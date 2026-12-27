@@ -33,9 +33,9 @@ void prompt_windows() {
     check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
           commands == std::deque<std::string>{"BSTOP 1"}, "a stop for the slot being admitted stays queued");
     slots[0].stop = false;
-    commands = {"BSTOP 1", "PFREE 2"};
+    commands = {"BSTOP 1", "TRACE"};
     check(prompt_window_queue(commands, slots) && !slots[0].stop && commands.size() == 2,
-          "an ended request's stop and PFREE stay queued without holding the running slot's windows");
+          "an ended request's stop and TRACE stay queued without holding the running slot's windows");
     slots[0].stop = false;
     commands = {"BGEN 1 4 3,4", "BSTOP 0"};
     check(!prompt_window_queue(commands, slots) && commands.size() == 2 && !slots[0].stop,
@@ -144,6 +144,29 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
+        bool covered = true, least = true, bounded = true, tiled = true;
+        for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})
+            for (int64_t n = 1; n <= 30000; n += n < 5000 ? 1 : 37) {
+                const int64_t to = from + n;
+                int64_t at = from;
+                while (at < to) {
+                    const PromptGridSlice s = plan_prompt_grid(at, to, true, true, 8192, 65536, 1, false, 16384, 2048);
+                    if (s.end <= at || s.end > to) { covered = false; break; }
+                    least = least && (s.end - at >= 2048 || n < 2048);
+                    bounded = bounded && s.end - at <= 8192;
+                    tiled = tiled && (s.end == to || (s.end - from) % 256 == 0);
+                    at = s.end;
+                }
+            }
+        check(covered, "a least chunk beside running slots covers every read");
+        check(least, "no chunk of a longer read is under the least one");
+        check(bounded, "no chunk grows past the window grid");
+        check(tiled, "every cut beside running slots is whole tiles from the read's start");
+        const PromptGridSlice t = plan_prompt_grid(0, 8192 + 100, true, true, 8192, 65536, 1, false, 16384, 2048);
+        check(t.end == 6144 && t.beside, "the cut before a short rest moves back");
+    }
+    {
         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
         check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
@@ -174,6 +197,19 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+    using basalt::program::serve::join_read_tail;
+    for (int width : {2, 4, 8, 16}) {
+        for (int len = 1; len <= width * 3; ++len) {
+            int calls = 0, at = 0;
+            while (at < len - 1 && !join_read_tail(at, len - 1, len, width, 1)) {
+                at += std::min(width, len - 1 - at);
+                ++calls;
+            }
+            check(len - at <= width && calls + 1 == (len + width - 1) / width, "read: minimal passes including reply");
+        }
+    }
+    check(!join_read_tail(8, 9, 12, 8, 1), "read: no fold at intermediate checkpoint");
+    check(!join_read_tail(8, 9, 10, 8, 0), "read: no reply window");
 
     using basalt::program::serve::window_counter;
     bool counters = true;
@@ -257,6 +293,34 @@ void prompt_yield() {
     check(prompt_first_windows(slots, [] { return false; }, [&] { return basalt::program::serve::prompt_window_queue(commands, slots); },
                                [&] { ++windows; return true; }) && windows == 0 && commands.size() == 2,
           "pending control commands retain their place before extra first windows");
+    slots[1].active = true;
+    slots[1].produced = 0;
+    slots[1].swapped = true;
+    windows = 0;
+    check(prompt_first_windows(slots, [] { return false; }, ready, [&] { ++windows; return true; }) && windows == 0,
+          "an admitted slot preempted for KV room does not hold the read back for rounds of the others");
+    slots[1].swapped = false;
+
+    using basalt::program::serve::prompt_first_windows_before_resume;
+    constexpr int kBetween = (std::numeric_limits<int>::max)();   // reads between rounds, never beside them
+    check(prompt_first_windows_before_resume(true, true, true, false, 0, 0, 0, 1),
+          "a model that yields inside a chunk always gives the admitted slots their turn before the read resumes");
+    check(prompt_first_windows_before_resume(true, true, false, true, 56304, 16384, 0, kBetween),
+          "a between-rounds model that parked at a chunk's end gives the turn too");
+    check(!prompt_first_windows_before_resume(true, true, false, true, 56304, 16384, 0, 8192),
+          "a model that reads beside the running slots overlaps them anyway and takes no turn");
+    check(!prompt_first_windows_before_resume(true, true, false, true, 115, 8192, 0, kBetween),
+          "a short rest is read first, not held back behind a turn");
+    check(!prompt_first_windows_before_resume(true, true, false, false, 56304, 16384, 0, kBetween),
+          "with no slot running there is no one to give a turn to");
+    check(!prompt_first_windows_before_resume(false, true, true, true, 56304, 16384, 0, kBetween),
+          "the turn comes when the resumed read starts, not between its chunks");
+    check(!prompt_first_windows_before_resume(true, false, true, true, 56304, 16384, 0, kBetween),
+          "a read that never gave way takes no turn of this kind");
+    using basalt::program::serve::prompt_first_turn_takes_lines;
+    check(prompt_first_turn_takes_lines(true, true), "a read that yields inside a chunk lets control lines in during its turn");
+    check(!prompt_first_turn_takes_lines(true, false), "the turn before a read that parked at a chunk's end lets control lines wait");
+    check(!prompt_first_turn_takes_lines(false, true), "the turn before a fresh read lets control lines wait");
 
     using basalt::program::serve::prompt_first_windows_before_read;
     constexpr int kNoBeside = (std::numeric_limits<int>::max)();
@@ -501,6 +565,16 @@ int run_batch_plan_test() {
             return std::make_pair(split_rounds, time / rounds);
         };
         // a window that is cheaper a row when wider (a resident model): one group stays, a split is only tried now and then
+        for (int slots : {4, 5, 6}) {
+            basalt::program::serve::GroupPolicy decode;
+            int splits = 0;
+            for (int i = 0; i < 512; ++i) {
+                const auto groups = decode.groups(Rows(slots, 1), 8, 8);
+                splits += groups.size() > 1;
+                decode.observe_round(slots, 20.0 + 15.0 * groups.size());
+            }
+            check(splits > 0 && splits < 32, "GroupPolicy: unreachable group counts do not force repeated splits");
+        }
         basalt::program::serve::GroupPolicy wide;
         const auto w = sim(wide, [](int r) { return 4.0 - 0.02 * r; }, 8, 960);
         check(w.first <= 960 / 8, "GroupPolicy: a model whose wide window is cheapest keeps one group (tries only)");
@@ -720,6 +794,54 @@ int run_batch_plan_test() {
         const Rows sh_floor = buck.shares(thirty_five, 4, 64, bucket);
         check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
+    }
+    {   // DraftCost::shares lookahead bias when causal=false vs exact P=0.50 when causal=true.
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(384, 6);
+        for (int i = 0; i < 300; ++i) {
+            const int r = 1 + (i % 48);
+            dc.observe(r, 24.3 + 0.35 * r + 0.35 * dc.uniq(r));
+        }
+        dc.observe_draft(2.0);
+        Joint j_good(2), j_bad(2);
+        const double c0 = 0.226;
+        double xg = c0, xb = c0;
+        j_good[0].push_back(c0);
+        j_bad[0].push_back(c0);
+        for (int k = 0; k < 4; ++k) {
+            j_good[0].push_back(xg *= 0.99);
+            j_bad[0].push_back(xb *= 0.05);
+        }
+        j_good[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        j_bad[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        const auto exact_p0 = [](bool t0, bool t1) {
+            const double p[2] = {0.5, 0.5}, q[2] = {0.9, 0.1};
+            const bool t[2] = {t0, t1};
+            const double r0 = std::max(0.0, p[0] - q[0]), r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = (r0 + r1 > 0.0) ? r0 / (r0 + r1) : p[0];
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (t[d]) {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                } else {
+                    out += q[d] * p[0];
+                }
+            }
+            return out;
+        };
+        const Rows s_good_old = dc.shares(j_good, 11, 64, {}, false);
+        const Rows s_bad_old = dc.shares(j_bad, 11, 64, {}, false);
+        check(s_good_old[0] >= 2 && s_bad_old[0] == 1 &&
+                  std::fabs(exact_p0(s_good_old[0] >= 2, s_bad_old[0] >= 2) - 0.55) < 1e-12,
+              "DraftCost::shares lookahead skews P=0.55");
+        const Rows s_good_new = dc.shares(j_good, 11, 64, {}, true);
+        const Rows s_bad_new = dc.shares(j_bad, 11, 64, {}, true);
+        check(s_good_new[0] == 1 && s_bad_new[0] == 1 &&
+                  std::fabs(exact_p0(s_good_new[0] >= 2, s_bad_new[0] >= 2) - 0.50) < 1e-12,
+              "causal DraftCost::shares gives P=0.50");
+        check(dc.shares(j_good, 11, 64, {}, false) == dc.shares(j_good, 11, 64),
+              "greedy DraftCost::shares unchanged");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

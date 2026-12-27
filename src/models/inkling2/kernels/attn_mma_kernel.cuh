@@ -246,6 +246,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 }
                 mx = warp_max(mx);
                 const float mold = rm[i], mnew = fmaxf(mold, mx);
+                __syncwarp();   // order every lane's sp[i].s and rm[i] reads before sp[i].p and rm[i] are overwritten
                 float l = 0.0f;
 #pragma unroll
                 for (int u = 0; u < CHUNK / 32; ++u) {
@@ -415,6 +416,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 }
                 mx = warp_max(mx);
                 const float mold = rm[i], mnew = fmaxf(mold, mx);
+                __syncwarp();   // order every lane's sp[i].s and rm[i] reads before sp[i].p and rm[i] are overwritten
                 float l = 0.0f;
 #pragma unroll
                 for (int u = 0; u < CHUNK / 32; ++u) {

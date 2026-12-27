@@ -30,11 +30,27 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
-    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
-        if (!greedy || constrained || room <= neural) return neural;
+    /// The rows a copy may fill. A greedy, unconstrained one takes the verifier's whole width. A sampled continuation, or
+    /// one under a grammar, tends to diverge earlier, leaving most of a wide verification unused: it goes as wide as
+    /// `wide_cap`, the width its own copies have earned (WideCopy, draft_policy.hpp; 0: the regular window). Keep the
+    /// regular window at a short tail.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained, int wide_cap = 0) {
+        if (room <= neural) return neural;
+        if (!greedy || constrained) {
+            if (wide_cap <= neural || lookup <= neural) return neural;
+            if (wide_cap < lookup) lookup = wide_cap;
+        }
         return room < lookup ? (int) room : lookup;
+    }
+
+    /// Whether a lookup proposal may replace neural drafts when `allow_override` is false.
+    /// Under sampling, conditioning adoption on `lookup0 == draft0` changes whether row 0 uses the p/q check
+    /// or a direct draw from p, biasing the marginal away from `lookup0`.
+    static constexpr bool lookup_adopt_allowed(int n_draft, int32_t lookup0, int32_t draft0,
+                                               bool allow_override, bool sampled) noexcept {
+        if (n_draft <= 0 || allow_override) return true;
+        if (sampled) return false;
+        return lookup0 == draft0;
     }
 
     /// The proposals that let a lookup window replace a drafter's launch: the window's own room (window - 1 tokens) up

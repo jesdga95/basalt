@@ -49,9 +49,11 @@ struct PrimaryCtxFns {
            f.primary_ctx_state(cu, &flags, &active) == CUDA_SUCCESS && active != 0;
 }
 
-bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
-                           const std::vector<int>* mapped = nullptr) {
+bool query_host_pin_budget(uint64_t& limit, std::string& why, bool host_vmm, bool current_only,
+                           const std::vector<int>* mapped = nullptr, bool settled = false) {
     if constexpr (!platform::kBoundHostRegistration) {
+        (void) settled;
+        (void) host_vmm;
         (void) current_only;
         (void) mapped;
         return platform::pin_budget(limit, why);
@@ -99,8 +101,8 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
             }
         }
         using platform::PinMapping;
-        const auto mapping = current_only ? PinMapping::SingleVmm :
-                             devices.size() > 1 ? PinMapping::Shared : PinMapping::Portable;
+        const auto mapping = devices.size() > 1 ? PinMapping::Shared :
+                             host_vmm ? (settled ? PinMapping::SettledVmm : PinMapping::SingleVmm) : PinMapping::Portable;
         bool known = false;
         for (size_t i = 0; i < devices.size(); ++i) {
             if (!valid[i]) continue;
@@ -122,11 +124,11 @@ bool query_host_pin_budget(uint64_t& limit, std::string& why, bool current_only,
 }  // namespace
 
 bool host_pin_budget(uint64_t& limit, std::string& why) {
-    return query_host_pin_budget(limit, why, /*current_only=*/false);
+    return query_host_pin_budget(limit, why, /*host_vmm=*/false, /*current_only=*/false);
 }
 
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices, const std::vector<int>* devices) {
-    return query_host_pin_budget(limit, why, /*current_only=*/!all_devices, devices);
+    return query_host_pin_budget(limit, why, /*host_vmm=*/true, /*current_only=*/!all_devices, devices);
 }
 
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
@@ -362,6 +364,7 @@ struct HostVmmTrack {
     bool initial_has_nvml = false;
     std::string initial_why;
     bool budget_known = false;
+    bool refused = false;   // by the driver, whatever the budget says
     bool warned = false;
 };
 constexpr int kMaxTrackedDevices = 16;
@@ -369,6 +372,24 @@ std::mutex g_host_vmm_mu;
 HostVmmTrack g_host_vmm_dev[kMaxTrackedDevices]{};
 HostVmmTrack g_host_vmm_shared{};
 }  // namespace
+
+bool host_pin_left(uint64_t& left) {
+    std::lock_guard<std::mutex> lk(g_host_vmm_mu);
+    const bool one = g_host_vmm_shared.pinned == 0 && std::any_of(std::begin(g_host_vmm_dev), std::end(g_host_vmm_dev),
+                                                                  [](const HostVmmTrack& t) { return t.pinned > 0; });
+    std::string why;
+    bool known = query_host_pin_budget(left, why, /*host_vmm=*/one, /*current_only=*/false, nullptr, /*settled=*/one);
+    if (!known) left = ~uint64_t(0);
+    const auto keep = [&](const HostVmmTrack& t) {
+        if (!t.budget_known && !t.refused) return;
+        known = true;
+        const uint64_t limit = one ? settled_pin_limit(t.initial_budget, t.initial_host_cap, t.initial_vram_cap) : t.initial_budget;
+        left = t.refused ? 0 : pin_left(left, limit, t.pinned);
+    };
+    keep(g_host_vmm_shared);
+    for (const HostVmmTrack& t : g_host_vmm_dev) keep(t);
+    return known;
+}
 
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit) {
     if constexpr (!platform::kBoundHostRegistration) return 0;
@@ -412,12 +433,13 @@ RamAllocation& RamAllocation::operator=(RamAllocation&& other) noexcept {
     allocation_pinned_ = std::exchange(other.allocation_pinned_, false);
     vmm_capped_ = std::exchange(other.vmm_capped_, false);
     vmm_shared_ = std::exchange(other.vmm_shared_, false);
+    vmm_placed_ = std::exchange(other.vmm_placed_, false);
     vmm_device_ = std::exchange(other.vmm_device_, -1);
     return *this;
 }
 
 bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devices, const std::vector<int>* host_devices,
-                             uint64_t card_slots) {
+                             uint64_t card_slots, uint8_t* at) {
     reset();
     if (!bytes) return true;
     if (bytes > SIZE_MAX - ((2ull << 20) - 1)) return false;
@@ -481,6 +503,8 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     return check_dev(cur_dev);
                 }
             };
+            vmm_shared_ = shared;
+            vmm_device_ = shared ? -1 : cur_dev;
             const auto track_name = [&]() -> std::string {
                 return shared ? "shared" : ("CUDA" + std::to_string(cur_dev));
             };
@@ -522,7 +546,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
             // Track cumulative host-VMM allocations per adapter (or across adapters for shared peer mappings)
             // so multi-layer loops stay below WDDM host commit and hidden local VidMm ceilings.
             if ((!track.budget_known && !known) || bytes <= remaining) {
-                data_ = vmm::alloc_host(bytes, capacity_, all_devices, host_devices);
+                data_ = vmm::alloc_host(bytes, capacity_, all_devices, host_devices, at);
                 if (data_ != nullptr) {
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
@@ -530,7 +554,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         post_ok = min_mapped_vram(after);
                     }
                     if (!post_ok) {
-                        vmm::free_host(data_, capacity_);
+                        vmm::free_host(data_, capacity_, at == nullptr);
                         data_ = nullptr;
                         capacity_ = 0;
                         vmm_capped_ = true;
@@ -558,12 +582,12 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                         track.warned = true;
                     } else {
                         allocation_pinned_ = true;
-                        vmm_shared_ = shared;
-                        vmm_device_ = shared ? -1 : cur_dev;
+                        vmm_placed_ = at != nullptr;
                         track.pinned += capacity_;
                     }
                 } else {
                     vmm_capped_ = true;
+                    track.refused = true;
                     if (!track.warned) {
                         track.warned = true;
                         basalt::log::warn(
@@ -614,29 +638,30 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
 }
 
 void RamAllocation::reset() {
-    if (allocation_pinned_) {
-        vmm::free_host(data_, capacity_);
+    if (allocation_pinned_) vmm::free_host(data_, capacity_, !vmm_placed_);
+    else platform::free_aligned(data_);
+    if (allocation_pinned_ || vmm_capped_) {
         std::lock_guard<std::mutex> lk(g_host_vmm_mu);
         HostVmmTrack* track = vmm_shared_ ? &g_host_vmm_shared
                                           : (vmm_device_ >= 0 && vmm_device_ < kMaxTrackedDevices
                                                  ? &g_host_vmm_dev[vmm_device_]
                                                  : nullptr);
         if (track != nullptr) {
-            track->pinned = track->pinned > capacity_ ? track->pinned - capacity_ : 0;
-            if (track->pinned == 0) {
+            if (allocation_pinned_) track->pinned = track->pinned > capacity_ ? track->pinned - capacity_ : 0;
+            if (track->pinned == 0) {   // also where the driver took none: the next tier starts afresh
                 track->budget_known = false;
                 track->initial_budget = 0;
+                track->refused = false;
                 track->warned = false;
             }
         }
-    } else {
-        platform::free_aligned(data_);
     }
     data_ = nullptr;
     bytes_ = capacity_ = 0;
     allocation_pinned_ = false;
     vmm_capped_ = false;
     vmm_shared_ = false;
+    vmm_placed_ = false;
     vmm_device_ = -1;
 }
 
@@ -651,6 +676,13 @@ RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bou
         if (device) *device = allocation.data();
         return p;
     }
+    if (!allocation.needs_registration()) {
+        RamPin p;
+        p.capped = true;
+        p.cap_why = "host VMM limit";
+        p.lock_note = "none (kept pageable)";
+        return p;
+    }
     return pin_ram(allocation.data(), allocation.capacity(), allocation.bytes(), bounds, mapped, device);
 }
 
@@ -659,20 +691,13 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
     std::vector<uint64_t> bytes;
     bool has_ordinary = false;
     for (const auto& a : allocations) {
-        const bool skip_reg = a.allocation_pinned() || (platform::kBoundHostRegistration && a.vmm_capped());
-        ordinary.push_back(skip_reg ? nullptr : a.data());
+        ordinary.push_back(a.needs_registration() ? a.data() : nullptr);
         bytes.push_back(a.bytes());
         has_ordinary = has_ordinary || ordinary.back() != nullptr;
     }
     auto pins = has_ordinary ? pin_ram_spans(ordinary, bytes, mapped) : std::vector<RamPin>(allocations.size());
     for (size_t i = 0; i < allocations.size(); ++i) {
-        if (allocations[i].allocation_pinned()) {
-            pins[i] = pin_ram(allocations[i], {}, mapped);
-        } else if (platform::kBoundHostRegistration && allocations[i].vmm_capped()) {
-            pins[i].capped = true;
-            pins[i].refused = "over the pin budget";
-            pins[i].lock_note = "none (kept pageable)";
-        }
+        if (!ordinary[i]) pins[i] = pin_ram(allocations[i], {}, mapped);
     }
     return pins;
 }
@@ -688,19 +713,9 @@ std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std:
         {
             std::lock_guard<std::mutex> lk(g_host_vmm_mu);
             if (known) {
-                if (g_host_vmm_shared.budget_known) {
-                    const uint64_t tracked = g_host_vmm_shared.initial_budget > g_host_vmm_shared.pinned
-                                                 ? g_host_vmm_shared.initial_budget - g_host_vmm_shared.pinned
-                                                 : 0;
-                    budget = std::min(budget, tracked);
-                }
-                for (int d = 0; d < kMaxTrackedDevices; ++d) {
-                    if (!g_host_vmm_dev[d].budget_known) continue;
-                    const uint64_t tracked = g_host_vmm_dev[d].initial_budget > g_host_vmm_dev[d].pinned
-                                                 ? g_host_vmm_dev[d].initial_budget - g_host_vmm_dev[d].pinned
-                                                 : 0;
-                    budget = std::min(budget, tracked);
-                }
+                if (g_host_vmm_shared.budget_known) budget = pin_left(budget, g_host_vmm_shared.initial_budget, g_host_vmm_shared.pinned);
+                for (const HostVmmTrack& t : g_host_vmm_dev)
+                    if (t.budget_known) budget = pin_left(budget, t.initial_budget, t.pinned);
             }
         }
         for (size_t i = 0; i < n; ++i) {

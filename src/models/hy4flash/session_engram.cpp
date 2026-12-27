@@ -12,7 +12,7 @@ bool Session::engram(int l, int64_t pos0, int R, const int32_t* tokens, std::str
         ok = engram_step(l, pos0 + off, std::min(arows_, R - off), tokens + off, err, off);
     }
     X_ = x0;
-    if (ok && !win(R) && !pf_.empty()) {
+    if (ok && !pf_.empty()) {
         const EngramInfo& en = m_.pack().engram;
         for (size_t e = 0; e < en.layers.size(); ++e) {
             if (en.layers[e] != l) continue;
@@ -30,20 +30,28 @@ void Session::issue_engram_layer(size_t e) {
     const int n_cols = en.n_cols(), W = en.row_values;
     Prefetch& p = pf_[e];
     p.valid.assign((size_t) pf_R_, 1.f);
-    p.at.assign((size_t) pf_R_, -1);
-    for (int t = 0; t < pf_R_; ++t)
-        if (early_of_[(size_t) t] >= 0) p.valid[(size_t) t] = early_[(size_t) early_of_[(size_t) t]].valid;
-    std::vector<uint32_t> ids(pf_own_.size() * n_cols);
-    for (size_t i = 0; i < pf_own_.size(); ++i) {
-        const int t = pf_own_[i];
+    p.at.assign((size_t) pf_R_, 0);
+    std::vector<uint32_t> ids((size_t) pf_R_ * n_cols);
+    size_t own = 0;
+    for (int t = 0; t < pf_R_; ++t) {
         const int64_t pos = pf_pos0_ + t;
-        const int32_t p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
-        engram_ids(en, (int) e, hist_[(size_t) pos], p1, p2, pos, false, ids.data() + i * n_cols, p.valid[(size_t) t]);
-        p.at[(size_t) t] = (int) i;
+        const int32_t tok = hist_[(size_t) pos], p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
+        if (e == 0) {
+            for (size_t k = 0; k < early_.size(); ++k) {
+                const EarlyRow& er = early_[k];
+                if (er.pos != pos || er.tok != tok || er.p1 != p1 || er.p2 != p2) continue;
+                p.at[(size_t) t] = -1 - (int) k;
+                p.valid[(size_t) t] = er.valid;
+                break;
+            }
+            if (p.at[(size_t) t] < 0) continue;
+        }
+        engram_ids(en, (int) e, tok, p1, p2, pos, false, ids.data() + own * n_cols, p.valid[(size_t) t]);
+        p.at[(size_t) t] = (int) own++;
     }
-    if (pf_own_.empty()) return;
-    p.raw.resize(pf_own_.size() * n_cols * W);
-    p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
+    if (own == 0) return;
+    p.raw.resize(own * n_cols * W);
+    p.tk = m_.engram_reader().issue(ids.data(), own * n_cols, p.raw.data());
     p.issued = true;
 }
 
@@ -82,37 +90,23 @@ void Session::drain_next_engram() {
 
 void Session::prefetch_engram(int64_t pos0, int R) {
     const EngramInfo& en = m_.pack().engram;
-    early_of_.assign((size_t) R, -1);
-    pf_own_.clear();
-    pf_own_.reserve((size_t) R);
-    for (int t = 0; t < R; ++t) {
-        const int64_t pos = pos0 + t;
-        const int32_t tok = hist_[(size_t) pos], p1 = pos >= 1 ? hist_[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist_[(size_t) pos - 2] : -1;
-        for (size_t k = 0; k < early_.size() && early_of_[(size_t) t] < 0; ++k) {
-            const EarlyRow& er = early_[k];
-            if (er.pos == pos && er.tok == tok && er.p1 == p1 && er.p2 == p2) early_of_[(size_t) t] = (int) k;
-        }
-        if (early_of_[(size_t) t] < 0) pf_own_.push_back(t);
-    }
     pf_pos0_ = pos0;
     pf_R_ = R;
     pf_.assign(en.layers.size(), Prefetch());
     if (en.layers.empty()) return;
-    if (R > kMaxWindow) {
-        // For prompt chunks, issue only the first Engram layer (layer 1) before layer 0 so layer 0 launches on the GPU
-        // immediately; later Engram layers (11, 21, 31) are staggered after the preceding Engram layer completes.
-        if (next_pf_.issued && next_pf_pos0_ == pos0 && next_pf_R_ == R && pf_own_.size() == (size_t) R) {
-            pf_[0] = std::move(next_pf_);
-            next_pf_ = Prefetch{};
-            next_pf_pos0_ = 0;
-            next_pf_R_ = 0;
-        } else {
-            if (next_pf_.issued) drain_next_engram();
-            issue_engram_layer(0);
-        }
-        return;
+    if (next_pf_.issued && next_pf_pos0_ == pos0 && next_pf_R_ == R) {
+        pf_[0] = std::move(next_pf_);
+        next_pf_ = Prefetch{};
+        next_pf_pos0_ = 0;
+        next_pf_R_ = 0;
+    } else {
+        if (next_pf_.issued) drain_next_engram();
+        issue_engram_layer(0);
     }
-    for (size_t e = 0; e < en.layers.size(); ++e) issue_engram_layer(e);
+    // Each later layer starts its reads once the preceding Engram layer has its rows.
+    // A layer listed out of order in the pack cannot wait for its predecessor.
+    for (size_t e = 1; e < en.layers.size(); ++e)
+        if (en.layers[e] <= en.layers[e - 1]) issue_engram_layer(e);
 }
 
 // Waits for the reads still in flight (their buffers are ours).
@@ -124,19 +118,19 @@ void Session::drain_prefetch() {
     settle_early();
 }
 
-// Every Engram layer's rows of window row (pos, tok) after p1 and p2, in one ticket.
+// The first Engram layer's rows of window row (pos, tok) after p1 and p2.
 void Session::issue_early(int64_t pos, int32_t tok, int32_t p1, int32_t p2) {
     const EngramInfo& en = m_.pack().engram;
     if (en.layers.empty() || early_.size() >= (size_t) kMaxWindow) return;
-    const int n_cols = en.n_cols(), W = en.row_values, ne = (int) en.layers.size();
+    const int n_cols = en.n_cols(), W = en.row_values;
     EarlyRow r;
     r.pos = pos;
     r.tok = tok;
     r.p1 = p1;
     r.p2 = p2;
-    std::vector<uint32_t> ids((size_t) ne * n_cols);
-    for (int e = 0; e < ne; ++e) engram_ids(en, e, tok, p1, p2, pos, false, ids.data() + (size_t) e * n_cols, r.valid);
-    r.raw.resize((size_t) ne * n_cols * W);
+    std::vector<uint32_t> ids((size_t) n_cols);
+    engram_ids(en, 0, tok, p1, p2, pos, false, ids.data(), r.valid);
+    r.raw.resize((size_t) n_cols * W);
     r.tk = m_.engram_reader().issue(ids.data(), ids.size(), r.raw.data());
     early_.push_back(std::move(r));
 }
@@ -150,7 +144,7 @@ void Session::early_window(int32_t anchor, int64_t pos) {
     issue_early(pos, anchor, pos >= 1 ? hist_[(size_t) pos - 1] : -1, pos >= 2 ? hist_[(size_t) pos - 2] : -1);
 }
 
-// The heads made draft j - 1, window row j's token (DflyRunner::finish's on_row: the card runs the next head meanwhile).
+// Draft j - 1 supplies window row j. Start its reads while the card works on the next confidence or pick.
 void Session::early_draft_row(int j, int32_t tok) {
     if (early_pos_ < 0 || j < 1 || j >= kMaxWindow) return;
     early_tok_[j] = tok;
@@ -204,8 +198,9 @@ bool Session::engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std
             pf->collected = true;
         }
         for (int t = 0; t < R; ++t) {
-            const int k = early_of_[(size_t) (off + t)];
-            if (k >= 0) {
+            const int at = pf->at[(size_t) (off + t)];
+            if (at < 0) {
+                const int k = -1 - at;
                 all_pf = false;
                 if (!early_[(size_t) k].collected) {
                     if (!collect(early_[(size_t) k].tk)) return false;
@@ -238,9 +233,8 @@ bool Session::engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std
         std::memcpy(h_dst, pf->raw.data() + (size_t) pf->at[(size_t) off] * row_bytes, (size_t) R * row_bytes);
     } else {
         for (int t = 0; t < R; ++t) {
-            const int k = early_of_[(size_t) (off + t)];
-            const uint8_t* src = k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * row_bytes
-                                        : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * row_bytes;
+            const int at = pf->at[(size_t) (off + t)];
+            const uint8_t* src = at < 0 ? early_[(size_t) (-1 - at)].raw.data() : pf->raw.data() + (size_t) at * row_bytes;
             std::memcpy(h_dst + (size_t) t * row_bytes, src, row_bytes);
         }
     }

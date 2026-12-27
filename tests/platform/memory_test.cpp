@@ -28,7 +28,6 @@
 #include <unistd.h>
 #endif
 
-
 namespace memory_test {
 
 // The file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
@@ -106,162 +105,6 @@ int ram_reserve_cases() {
         buf[0] = 0xA5; buf[n - 1] = 0x5A;
         fail |= buf[0] != 0xA5 || buf[n - 1] != 0x5A;
         free_reclaimable(buf, n);
-    }
-    return fail;
-}
-// Host reserve vs cgroup ceiling: --ram-reserve-mib applies to host RAM while a finite cgroup keeps at most the
-// default headroom below its own ceiling.
-int cgroup_reserve_cases() {
-    using namespace basalt::platform;
-    int fail = 0;
-    auto check = [&](const char* what, bool ok) {
-        std::printf("cgroup reserve %-57s -> %s\n", what, ok ? "ok" : "   <-- WRONG");
-        fail |= !ok;
-    };
-    const auto mk = [](double host_a, double host_p, double cg_a) {
-        HostMemory m;
-        m.host_available = gib(host_a);
-        m.host_pinnable = gib(host_p);
-        m.cgroup_available = cg_a < 0 ? ~uint64_t{0} : gib(cg_a);
-        m.cgroup_limit = m.cgroup_available;
-        m.available = m.cgroup_available < m.host_available ? m.cgroup_available : m.host_available;
-        m.pinnable = m.cgroup_available < m.host_pinnable ? m.cgroup_available : m.host_pinnable;
-        return m;
-    };
-    // The same 60 GiB of room belongs either to this process's leaf or to a slice shared with siblings.
-    namespace fs = std::filesystem;
-    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto dir = fs::temp_directory_path() / ("basalt-cgroup-test-" + std::to_string(stamp));
-    if (!fs::create_directory(dir)) return 1;
-    std::ofstream(dir / "meminfo") << "MemAvailable: 104857600 kB\n";
-    for (bool v1 : {false, true}) {
-        const auto root = dir / (v1 ? "v1" : "v2");
-        const auto parent = (v1 ? root / "memory" : root) / "slice";
-        const auto leaf = parent / "service";
-        fs::create_directories(leaf);
-        std::ofstream(dir / "self") << (v1 ? "5:memory:" : "0::") << "/slice/service\n";
-        auto set_limit = [&](const fs::path& group, int limit) {
-            std::ofstream(group / (v1 ? "memory.limit_in_bytes" : "memory.max"))
-                << (limit ? std::to_string(gib(limit)) : v1 ? "9223372036854771712" : "max");
-            std::ofstream(group / (v1 ? "memory.usage_in_bytes" : "memory.current")) << gib(12);
-            std::ofstream(group / "memory.stat") << (v1 ? "total_inactive_file 0\n" : "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
-        };
-        auto probe = [&](int ancestor, int own, int usable, int floor, int capacity) {
-            set_limit(parent, ancestor);
-            set_limit(leaf, own);
-            HostMemory m;
-            if (!host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string())) return false;
-            const auto guard = ram_guard_reading(m, gib(32));
-            return ram_usable(m, gib(32)) == gib(usable) && ram_usable(m, gib(32), false) == gib(usable) &&
-                   guard.floor == gib(floor) && guard.available == gib(usable + floor) &&
-                   ram_usable(m.capacity(gib(128)), gib(32)) == gib(capacity);
-        };
-        check(v1 ? "v1 leaf" : "v2 leaf", probe(0, 72, 58, 2, 70));
-        check(v1 ? "v1 parent" : "v2 parent", probe(72, 0, 28, 32, 40));
-        // The leaf is tighter before the reserve, but the parent binds once the full reserve is deducted.
-        check(v1 ? "v1 both" : "v2 both", probe(80, 72, 36, 32, 48));
-        // A container namespace can expose only the leaf at the root of its memory controller.
-        std::ofstream(dir / "self") << (v1 ? "5:memory:/" : "0::/") << "\n";
-        set_limit(v1 ? root / "memory" : root, 72);
-        HostMemory m;
-        check(v1 ? "v1 namespace root" : "v2 namespace root",
-              host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
-                  ram_usable(m, gib(32)) == gib(58));
-    }
-    fs::remove_all(dir);
-    // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve
-    {
-        const HostMemory m = mk(115.0, 115.0, 71.5);
-        check("115G host / 71.5G cg / 32G res: ram_usable == 69.5G", ram_usable(m, gib(32.0), true) == gib(69.5));
-        check("115G host / 71.5G cg / 32G res: effective == 2G", effective_ram_reserve(m, gib(32.0), true) == gib(2.0));
-        const HostMemory m_ok = mk(115.0, 115.0, 3.5);
-        const RamGuardReading g_ok = ram_guard_reading(m_ok, gib(32.0));
-        check("guard at 3.5G cg: {3.5G, 2G} and Ok",
-              g_ok.available == gib(3.5) && g_ok.floor == gib(2.0) &&
-                  ram_level(g_ok.available, g_ok.floor, ram_hard_floor(g_ok.floor), {}, 0) == RamLevel::Ok);
-        const RamGuardReading g_low = ram_guard_reading(mk(115.0, 115.0, 1.5), gib(32.0));
-        check("guard at 1.5G cg: {1.5G, 2G} and Low",
-              g_low.available == gib(1.5) && g_low.floor == gib(2.0) &&
-                  ram_level(g_low.available, g_low.floor, ram_hard_floor(g_low.floor), {}, 0) == RamLevel::Low);
-        const RamGuardReading g_crit = ram_guard_reading(mk(115.0, 115.0, 0.5), gib(32.0));
-        check("guard at 0.5G cg: {0.5G, 2G} and Critical",
-              g_crit.available == gib(0.5) && g_crit.floor == gib(2.0) &&
-                  ram_level(g_crit.available, g_crit.floor, ram_hard_floor(g_crit.floor), {}, 0) == RamLevel::Critical);
-    }
-    // reserve 0 / 1G / 2G
-    {
-        const HostMemory m = mk(115.0, 115.0, 71.5);
-        check("cgroup_ram_reserve(0/1G/2G/32G)",
-              cgroup_ram_reserve(0) == 0 && cgroup_ram_reserve(gib(1.0)) == gib(1.0) &&
-                  cgroup_ram_reserve(gib(2.0)) == gib(2.0) && cgroup_ram_reserve(gib(32.0)) == gib(2.0));
-        check("reserve 0: full 71.5G usable", ram_usable(m, 0, true) == gib(71.5));
-        check("reserve 1G: 70.5G usable", ram_usable(m, gib(1.0), true) == gib(70.5));
-        check("reserve 2G: 69.5G usable", ram_usable(m, gib(2.0), true) == gib(69.5));
-    }
-    // no cgroup
-    {
-        const HostMemory m = mk(100.0, 100.0, -1.0);
-        const RamGuardReading g = ram_guard_reading(m, gib(32.0));
-        check("no cgroup: host minus reserve, guard {100G, 32G}",
-              ram_usable(m, gib(32.0), true) == gib(68.0) && effective_ram_reserve(m, gib(32.0), true) == gib(32.0) &&
-                  g.available == gib(100.0) && g.floor == gib(32.0));
-    }
-    // host tighter than cgroup
-    {
-        const HostMemory m = mk(50.0, 50.0, 71.5);
-        const RamGuardReading g = ram_guard_reading(m, gib(32.0));
-        check("host tighter: usable 18G, effective 32G, guard {50G, 32G}",
-              ram_usable(m, gib(32.0), true) == gib(18.0) && effective_ram_reserve(m, gib(32.0), true) == gib(32.0) &&
-                  g.available == gib(50.0) && g.floor == gib(32.0));
-    }
-    // crossover: cgroup smaller raw, host tighter after reserve
-    {
-        const HostMemory m = mk(80.0, 80.0, 71.5);
-        check("crossover: usable 48G, effective 23.5G",
-              ram_usable(m, gib(32.0), true) == gib(48.0) && effective_ram_reserve(m, gib(32.0), true) == gib(23.5));
-    }
-    // CMA excluded from host_pinnable only
-    {
-        const HostMemory m = mk(100.0, 80.0, 71.5);
-        check("CMA + cgroup: pinned 48G, unpinned 68G",
-              ram_usable(m, gib(32.0), true) == gib(48.0) && ram_usable(m, gib(32.0), false) == gib(68.0));
-        // usable == 0 on pinned host while unpinned host and cgroup still have headroom
-        const HostMemory m0 = mk(25.0, 10.0, 14.0);
-        check("CMA usable==0 pinned: effective_ram_reserve == 12G (not 2G)",
-              ram_usable(m0, gib(12.0), true) == 0 && effective_ram_reserve(m0, gib(12.0), true) == gib(12.0));
-        check("CMA usable>0 unpinned: effective_ram_reserve == 2G",
-              ram_usable(m0, gib(12.0), false) == gib(12.0) && effective_ram_reserve(m0, gib(12.0), false) == gib(2.0));
-    }
-    // extra > 0 (e.g. disk_floor = guard + 1 GiB) and domain reporting
-    {
-        const RamGuardReading g1 = ram_guard_reading(mk(115.0, 115.0, 3.5), gib(32.0), gib(1.0));
-        const RamGuardReading g2 = ram_guard_reading(mk(115.0, 115.0, 2.5), gib(32.0), gib(1.0));
-        check("extra 1G: cg_floor 3G, Ok at 3.5G and Low at 2.5G",
-              g1.available == gib(3.5) && g1.floor == gib(3.0) && g1.cgroup &&
-                  g2.available == gib(2.5) && g2.floor == gib(3.0) && g2.cgroup);
-        const RamGuardReading host_win = ram_guard_reading(mk(35.0, 35.0, 30.0), gib(40.0));
-        check("host breach reports cgroup == false even when host > cg",
-              host_win.available == gib(35.0) && host_win.floor == gib(40.0) && !host_win.cgroup);
-        const RamGuardReading sep = ram_guard_reading_for(mk(115.0, 115.0, 72.0), gib(16.0), gib(8.0));
-        check("separate floors: 115G host / 72G cg -> cg wins with 8G floor",
-              sep.available == gib(72.0) && sep.floor == gib(8.0) && sep.cgroup);
-    }
-    // critical beats low even when low has a larger raw deficit
-    {
-        const RamGuardReading cg_crit = ram_guard_reading(mk(20.0, 20.0, 0.5), gib(32.0));
-        const RamGuardReading host_crit = ram_guard_reading(mk(0.5, 0.5, 1.5), gib(32.0));
-        check("critical beats low: cgroup critical wins over 12G host deficit",
-              cg_crit.available == gib(0.5) && cg_crit.floor == gib(2.0));
-        check("critical beats low: host critical wins over cgroup low",
-              host_crit.available == gib(0.5) && host_crit.floor == gib(32.0));
-    }
-    // overflow safety in sat_add
-    {
-        const HostMemory m = mk(115.0, 115.0, 71.5);
-        const RamGuardReading ov = ram_guard_reading(m, UINT64_MAX - 10, 20);
-        check("sat_add overflow does not wrap host_floor", ov.floor >= gib(2.0));
-        const RamGuardReading ov_nocg = ram_guard_reading(mk(100.0, 100.0, -1.0), UINT64_MAX - 10, 20);
-        check("sat_add overflow clamps to UINT64_MAX without cgroup", ov_nocg.floor == UINT64_MAX);
     }
     return fail;
 }
@@ -422,248 +265,7 @@ int drop_view_cases() {
     std::filesystem::remove(path, ec);
     return fail;
 }
-// The serve guard with a view handed to it: with a reading within its lead of the floor the guard gives the view's
-// pages back (Windows; Linux leaves them to MemAvailable) and they read back as written; once the view is withdrawn
-// the guard leaves it alone. The floor is left at 0 afterwards, so the guard thread never reads low again.
-int guard_reclaim_cases() {
-    using namespace basalt::platform;
-    int fail = 0;
-    const uint64_t bytes = 64ull << 20;
-    std::vector<uint8_t> pattern(bytes);
-    for (uint64_t i = 0; i < bytes; ++i) pattern[i] = (uint8_t) (i * 29u + (i >> 10) * 3u);
-    const std::string path = (std::filesystem::temp_directory_path() / "basalt_memory_test_guard.bin").string();
-    {
-        std::ofstream f(path, std::ios::binary);
-        f.write((const char*) pattern.data(), (std::streamsize) bytes);
-        if (!f) return 1;
-    }
-    const uint8_t* base = nullptr;
-#if defined(_WIN32)
-    const std::wstring wpath = basalt::platform::to_wide(path);
-    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        HANDLE m = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        base = (const uint8_t*) MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
-        CloseHandle(m);
-        CloseHandle(h);
-    }
-#else
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        void* view = mmap(nullptr, (size_t) bytes, PROT_READ, MAP_PRIVATE, fd, 0);
-        ::close(fd);
-        if (view != MAP_FAILED) base = (const uint8_t*) view;
-    }
-#endif
-    if (base == nullptr) {
-        std::printf("guard view %-57s   <-- cannot map\n", "read-only view");
-        std::filesystem::remove(path);
-        return 1;
-    }
-    auto touch = [&]() {
-        volatile uint8_t sink = 0;
-        // A sequential scan can lose its first pages before we measure residency. Visit every page once
-        // in a nonsequential order. The odd stride is coprime to the power-of-two page count.
-        const uint64_t pages = bytes / 4096;
-        for (uint64_t i = 0; i < pages; ++i) sink = (uint8_t) (sink + base[(i * 257 % pages) * 4096]);
-    };
-    auto intact = [&]() {
-        for (uint64_t i = 0; i < bytes; i += 997) if (base[i] != pattern[i]) return false;
-        return base[bytes - 1] == pattern[bytes - 1];
-    };
-    // the share of the view's pages in the process's working set; -1 where it is not measured
-    auto resident = [&]() -> double {
-#if defined(_WIN32)
-        const uint64_t pages = bytes / 4096;
-        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> ws(pages);
-        for (uint64_t i = 0; i < pages; ++i) ws[i].VirtualAddress = (PVOID) (base + i * 4096);
-        if (!QueryWorkingSetEx(GetCurrentProcess(), ws.data(), (DWORD) (pages * sizeof ws[0]))) return 0.0;
-        uint64_t in = 0;
-        for (const PSAPI_WORKING_SET_EX_INFORMATION& w : ws) in += w.VirtualAttributes.Valid;
-        return (double) in / (double) pages;
-#else
-        return -1.0;
-#endif
-    };
-    // half a GiB under the reading: inside the guard's lead without reading as low; set again on every poll, so the
-    // machine's own drift does not carry the reading out of the lead
-    auto near_floor = [] {
-        const uint64_t a = available_memory();
-        return a > (512ull << 20) ? a - (512ull << 20) : 0;
-    };
-    auto report = [&](const char* what, double share, bool ok) {
-        if (share < 0) std::printf("guard view %-57s -> %s%s\n", what, ok ? "ok" : "failed", ok ? "" : "   <-- WRONG");
-        else std::printf("guard view %-57s -> %.0f%% resident%s\n", what, share * 100.0, ok ? "" : "   <-- WRONG");
-        fail |= !ok;
-    };
-    const bool measured = resident() >= 0;
-
-    touch();
-    const double before = resident();
-    report("read, before the guard has it", before, !measured || before > 0.9);
-
-    ram_guard_reclaim_view(base, bytes);
-    double given = before;
-    for (int i = 0; i < 60; ++i) {
-        start_ram_guard(near_floor());
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        given = resident();
-        if (measured && given < 0.1) break;
-    }
-    report("handed to the guard, reading within the lead", given, !measured || given < 0.1);
-    report("given back, the bytes read as written", -1.0, intact());
-
-    ram_guard_reclaim_view(nullptr, 0);
-    touch();
-    for (int i = 0; i < 10; ++i) {
-        start_ram_guard(near_floor());
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    const double kept = resident();
-    report("withdrawn, read again, reading within the lead", kept, !measured || kept > 0.9);
-    start_ram_guard(0);
-
-#if defined(_WIN32)
-    UnmapViewOfFile((void*) base);
-#else
-    munmap((void*) base, (size_t) bytes);
-#endif
-    std::error_code ec;
-    std::filesystem::remove(path, ec);
-    return fail;
-}
-// When the guard gives the mapped view back, on injected readings
-int reclaim_due_cases() {
-    using namespace basalt::platform;
-    int fail = 0;
-    const uint64_t floor = gib(6.0), lead = gib(1.0), after = gib(7.0), step = 256ull << 20;
-    auto check = [&](const char* what, bool got, bool want) {
-        std::printf("reclaim due %-62s %s%s\n", what, got ? "yes" : "no", got == want ? "" : "   <-- WRONG");
-        fail |= got != want;
-    };
-    check("above the lead: no", reclaim_due(floor + lead, floor, lead, 0, 0), false);
-    check("within the lead, none given yet: yes", reclaim_due(floor + lead - 1, floor, lead, 0, 0), true);
-    check("reading unknown: no", reclaim_due(0, floor, lead, 0, 0), false);
-    check("view refilled a chunk, cooldown over: yes", reclaim_due(after - step, floor, lead, after, 250), true);
-    check("view refilled a chunk, cooldown running: no", reclaim_due(after - step, floor, lead, after, 249), false);
-    check("less than a chunk refilled: no", reclaim_due(after - step + 1, floor, lead, after, 10000), false);
-    check("low and nothing refilling: no", reclaim_due(floor + lead - 1, floor, lead, floor + lead - 1, 10000), false);
-    check("rose above the lead, fell back a chunk: yes", reclaim_due(floor + lead - 1, floor, lead, gib(9.0), 250), true);
-    return fail;
-}
-// The watchdog's line: the budget flag is named only when the resident copy is big enough for it to shrink.
-int exhausted_message_cases() {
-    using basalt::platform::ram_exhausted_message;
-    int fail = 0;
-    const uint64_t margin = gib(4.0);
-    struct Case { const char* what; bool resident; double copy_gib; bool names_budget; bool names_mmap; };
-    const Case cases[] = {
-        {"mapped experts, nothing resident", false, 0.0, false, true},
-        {"tiny resident copy", true, 0.008, false, false},
-        {"empty resident copy", true, 0.0, false, false},
-        {"large resident copy", true, 60.0, true, false},
-    };
-    for (const Case& c : cases) {
-        const std::string m = ram_exhausted_message(gib(1.0), c.resident, gib(c.copy_gib), margin);
-        const bool budget = m.find("--resident-budget-gib") != std::string::npos;
-        const bool mmap = m.find("--mmap-experts") != std::string::npos;
-        const bool ok = budget == c.names_budget && mmap == c.names_mmap && m.find("1024 MiB free") != std::string::npos;
-        std::printf("ram message %-56s -> %s%s\n", c.what, m.c_str(), ok ? "" : "   <-- WRONG");
-        fail |= !ok;
-    }
-    return fail;
-}
-// Without a stall reading: samples every 100 ms through BelowFloorClock into ram_level
-int ram_level_sustained_cases() {
-    using namespace basalt::platform;
-    int fail = 0;
-    const uint64_t floor = gib(3.09), hard = kRamHardFloor;
-    const MemoryStalls none{false, 0.0, 0.0}, calm{true, 2.0, 0.0}, busy{true, kStallSomePct, 0.0};
-    auto check = [&](const char* what, bool ok) {
-        std::printf("ram level %-60s -> %s\n", what, ok ? "ok" : "   <-- WRONG");
-        fail |= !ok;
-    };
-    // a run of `ms` of readings at `gib_avail`, then the level of the last sample
-    auto run = [&](BelowFloorClock& clk, int64_t& t, double gib_avail, int64_t ms, const MemoryStalls& st) {
-        RamLevel lv = RamLevel::Ok;
-        for (int64_t end = t + ms; t <= end; t += 100)
-            lv = ram_level(gib(gib_avail), floor, hard, st, clk.update(t, ram_below_floor(gib(gib_avail), floor)));
-        return lv;
-    };
-    {
-        BelowFloorClock clk;
-        int64_t t = 0;
-        check("a 3 s dip below the guard stays low", run(clk, t, 3.05, 3000, none) == RamLevel::Low);
-        check("back above the guard: ok", run(clk, t, 5.0, 100, none) == RamLevel::Ok);
-        check("a 9.9 s dip after it restarts the run, still low", run(clk, t, 3.05, 9900, none) == RamLevel::Low);
-    }
-    {
-        BelowFloorClock clk;
-        int64_t t = 0;
-        check("below for 9 s: low", run(clk, t, 3.05, 9000, none) == RamLevel::Low);
-        check("below for 10 s: critical", run(clk, t, 3.05, 1000, none) == RamLevel::Critical);
-        check("RAM back: ok", run(clk, t, 4.0, 100, none) == RamLevel::Ok);
-        check("a new dip is low again", run(clk, t, 3.05, 500, none) == RamLevel::Low);
-    }
-    {
-        BelowFloorClock clk;
-        int64_t t = 0;
-        check("swinging around the guard every 2 s never goes critical", [&] {
-            for (int i = 0; i < 20; i++)
-                if (run(clk, t, i % 2 ? 3.2 : 3.05, 2000, none) == RamLevel::Critical) return false;
-            return true;
-        }());
-    }
-    {
-        BelowFloorClock clk;
-        int64_t t = 0;
-        check("under the hard floor: critical at the first sample", run(clk, t, 0.9, 0, none) == RamLevel::Critical);
-    }
-    {
-        BelowFloorClock clk;
-        int64_t t = 0;
-        check("stall reading calm: low however long below", run(clk, t, 3.05, 30000, calm) == RamLevel::Low);
-        check("stall reading busy: critical at once", run(clk, t, 3.05, 0, busy) == RamLevel::Critical);
-    }
-    return fail;
-}
-// The serve guard's level: below the floor a request runs on unless RAM is under the hard floor or the OS stalls on it
-int ram_level_cases() {
-    using namespace basalt::platform;
-    int fail = 0;
-    const uint64_t floor = gib(3.09), hard = kRamHardFloor;
-    const MemoryStalls calm{true, 2.0, 0.0}, busy{true, kStallSomePct, 0.0}, stalled{true, 5.0, kStallFullPct},
-                       none{false, 0.0, 0.0};
-    struct Case { const char* what; double avail; MemoryStalls st; RamLevel want; };
-    const Case cases[] = {
-        {"above the floor", 7.13, calm, RamLevel::Ok},
-        {"exactly at the floor", 3.09, calm, RamLevel::Ok},
-        {"unknown reading (0)", 0.0, stalled, RamLevel::Ok},
-        {"the incident's reading, calm", 3139.0 / 1024, calm, RamLevel::Low},
-        {"below the floor, calm", 2.5, calm, RamLevel::Low},
-        {"just above the hard floor, calm", 1.01, calm, RamLevel::Low},
-        {"under the hard floor, calm", 0.99, calm, RamLevel::Critical},
-        {"below the floor, some stalls at the limit", 2.5, busy, RamLevel::Critical},
-        {"below the floor, full stalls at the limit", 2.5, stalled, RamLevel::Critical},
-        {"above the floor, stalls high", 5.0, stalled, RamLevel::Ok},
-        {"below the floor, no stall reading, brief", 2.5, none, RamLevel::Low},
-        {"above the floor, no stall reading", 5.0, none, RamLevel::Ok},
-    };
-    const char* names[] = {"ok", "low", "critical"};
-    for (const Case& c : cases) {
-        const RamLevel got = ram_level(gib(c.avail), floor, hard, c.st, 0);
-        std::printf("ram level %-60s -> %s%s\n", c.what, names[(int) got], got == c.want ? "" : "   <-- WRONG");
-        fail |= got != c.want;
-    }
-    // a hard floor above the guard's own is capped at it
-    const bool capped = ram_level(gib(1.5), gib(2.0), gib(4.0), calm, 0) == RamLevel::Critical &&
-                        ram_level(gib(2.5), gib(2.0), gib(4.0), calm, 0) == RamLevel::Ok;
-    std::printf("ram level %-60s -> %s\n", "hard floor above the guard's", capped ? "capped" : "not capped   <-- WRONG");
-    fail |= !capped;
-    fail |= ram_level_sustained_cases();
-    return fail;
-}
+#include "memory_reclaim_cases.inc"
 // How long a request arriving below the floor waits
 // The guard paused (a sleeping engine) judges no reading; unpausing judges a fresh one before it returns.
 int guard_pause_cases() {
@@ -871,6 +473,49 @@ int memlock_limit_cases() {
     return fail;
 }
 #endif
+// map_fresh: every page of the range is there afterwards, and no byte outside the range is written
+int map_fresh_cases() {
+    int fail = 0;
+    const uint64_t page = basalt::platform::system_page_size(), bytes = 512 * page;
+    {
+        std::vector<uint8_t> v(5 * page, 7);
+        const uint64_t from = page / 2 + 1, n = 3 * page;
+        basalt::platform::map_fresh(v.data() + from, n);
+        bool outside = true;
+        for (uint64_t i = 0; i < v.size(); ++i) outside = outside && ((i >= from && i < from + n) || v[i] == 7);
+        std::printf("map_fresh: the bytes around the range are kept%s\n", outside ? "" : "   <-- WRONG");
+        fail |= !outside;
+        basalt::platform::map_fresh(nullptr, page);
+        basalt::platform::map_fresh(v.data(), 0);
+    }
+#if !defined(_WIN32)
+    const auto faults_of_writing = [&](bool map) {   // a fresh region, written once
+        void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return -1L;
+        if (map) basalt::platform::map_fresh(p, bytes);
+        const auto faults = [] {
+            rusage u{};
+            getrusage(RUSAGE_SELF, &u);
+            return u.ru_minflt + u.ru_majflt;
+        };
+        const long before = faults();
+        for (uint64_t at = 0; at < bytes; at += page) ((volatile uint8_t*) p)[at] = 1;
+        const long n = faults() - before;
+        munmap(p, bytes);
+        return n;
+    };
+    long plain = 0, mapped = 1;
+    for (int k = 0; (plain <= 0 || mapped != 0) && k < 20; ++k) {   // again when something else in the process took a fault
+        plain = faults_of_writing(false);
+        mapped = faults_of_writing(true);
+    }
+    const bool ok = plain > 0 && mapped == 0;
+    std::printf("map_fresh: writing 512 fresh pages takes %ld faults, after map_fresh %ld%s\n", plain, mapped, ok ? "" : "   <-- WRONG");
+    fail |= !ok;
+#endif
+    return fail;
+}
+
 }  // namespace memory_test
 
 using namespace memory_test;
@@ -882,7 +527,7 @@ int main() {
 #if !defined(_WIN32)
                     memlock_limit_cases() |
 #endif
-                    hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
+                    map_fresh_cases() | hugepages_hint_cases() | thp_defrag_cases() | thp_budget_cases() | collapse_cases() | commit_cases();
     bool reduced = false;
     const uint64_t bytes = lock_test_bytes(reduced);
     if (bytes == 0) {

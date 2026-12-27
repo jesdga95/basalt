@@ -198,7 +198,10 @@ int Engine::init_verify() {
         }
         ver.set_tp_rank0(&tp.ver, &tp.dec_sync[0], tp.head_r0, tp.head_r1);
     }
-    if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
+    if (peer.valid()) {
+        const uint64_t growth = xcache.segmented() ? basalt::core::session_kv_grow_bytes(ss, ss.max_cells) : 0;
+        ver.set_peer(&peer, growth > 0 && growth > (uint64_t) room_above_reserve());
+    }
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
@@ -213,7 +216,7 @@ int Engine::init_verify() {
         (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
         ver.enable_series();
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
-                  err, segment, single) ||
+                  err, segment, single, df_on ? &dflash2 : nullptr) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
@@ -336,6 +339,26 @@ int Engine::init_verify() {
                 return 1;
             }
         }
+    }
+    // the GDN fold on every batch window where its rule holds (Verifier::fold_rule, which the start's budget counted);
+#ifdef BASALT_MTP_SLOT_CHECKS
+    const bool check = o.diag_batch_check;
+#else
+    constexpr bool check = false;
+#endif
+    if (basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == GpuMode::One, o.batch > 0 && !turns,
+                                          mtp_on && !df_on && !dm_on, !mrope_host.empty(), o.spec)) {
+        std::string why;
+        if (ver.fold_fits(why) && !ver.fold_init(check ? 2 : 1, err)) {
+            if (check) {
+                basalt::log::error("basalt serve", "%s", err.c_str());
+                return 1;
+            }
+            (void) cudaGetLastError();   // a failed allocation leaves the fold off, nothing else
+            basalt::log::warn("basalt serve", "gdn fold: off: %s", err.c_str());
+            err.clear();
+        }
+        if (!why.empty()) basalt::log::info("basalt serve", "gdn fold: off with %s", why.c_str());
     }
     if (pipe_batch_on && o.batch > 0 && !turns) {   // chain B's slot windows: the same slot sessions on each stage
         for (size_t k = 0; k < 2; ++k) {

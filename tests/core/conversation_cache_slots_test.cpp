@@ -4,6 +4,116 @@
 
 namespace conversation_cache_test {
 void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vector<int64_t>& b) {
+    {
+        auto saved = kv_image({1, 2, 3, 4}, 4096);
+        ConversationCheckpoint checkpoint;
+        checkpoint.ids = {1, 2, 3};
+        checkpoint.state_a.assign(32, 7);
+        saved.checkpoints.push_back(checkpoint);
+        const size_t budget = saved.bytes();
+        ConversationCache cache(budget, 1);
+        cache.set_lock(&kFakeLock, budget);
+        check(cache.put(std::move(saved)), "a reusable image fits the exact budget");
+        const std::vector<int32_t> prompt{1, 2, 3, 9};
+        for (int receiver = 0; receiver < 6; ++receiver) {
+            const auto match = cache.best(prompt, {}, 0);
+            check(match.tokens == 3 && !match.live && !cache.shares_start_only(match),
+                  "each receiver reaches the deepest checkpoint");
+            check(cache.keep_after_restore(match, 6) && !cache.keep_after_restore(match, 1),
+                  "parallel restoration keeps an image that a sole receiver consumes");
+            cache.note_hit(match.index);
+            auto loan = cache.take(match.index);
+            check(cache.bytes() == 0 && cache.slot_bytes() == 0 && cache.evictable_bytes() == 0,
+                  "an outstanding loan leaves no duplicate budget accounting");
+            check(!cache.make_room(1, loan.bytes()), "a loan at the budget leaves no room for another allocation");
+            check(!cache.put(image({9, 8}), loan.bytes()), "another park cannot hide the loan's bytes");
+            check(cache.put_back(std::move(loan), 6) && cache.bytes() == budget && cache.size() == 1,
+                  "returning a successful, refused or cancelled loan counts its bytes once");
+            check(cache.retained_bytes() == 0 && cache.evictions() == 0,
+                  "a loan never transfers its payload into active segment reuse");
+        }
+        auto live = cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0);
+        check(live.live && cache.keep_after_restore(live, 6), "parallel receivers keep a live-image match too");
+        auto returned = cache.take(live.index);
+        check(returned.hits == 6, "all borrowed restores contribute to the value policy");
+        check(cache.locked_bytes() == 0, "the final take releases the returned image's lock");
+        check(!cache.keep_after_restore({}, 6) && !cache.keep_after_restore({99, 3, true}, 6),
+              "absent matches cannot borrow an image");
+    }
+    {
+        auto saved = kv_image({1, 2, 3, 4}, 256);
+        saved.checkpoints.push_back(saved.live);
+        const size_t budget = saved.bytes();
+        ConversationCache cache(budget, 2);
+        cache.put_slot(std::move(saved), 6);
+        for (int receiver = 0; receiver < 6; ++receiver) {
+            const auto match = cache.best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0);
+            check(cache.keep_after_restore(match, 6), "idle-slot images are reusable across parallel receivers");
+            auto loan = cache.take(match.index);
+            check(loan.from_slot && cache.slot_size() == 0 && cache.slot_bytes() == 0,
+                  "taking a slot loan decrements both slot counters");
+            check(cache.put_back(std::move(loan), 6), "the slot image is returned");
+            check(cache.size() == 1 && cache.slot_size() == 1 && cache.slot_bytes() == budget &&
+                  cache.bytes() == budget && cache.evictable_bytes() == budget,
+                  "returning a slot loan restores both counters exactly");
+        }
+        auto newer = image({1, 2, 3, 4, 8});
+        ConversationCheckpoint checkpoint;
+        checkpoint.ids = {1, 2, 3, 4};
+        newer.checkpoints.push_back(checkpoint);
+        check(cache.put(std::move(newer)) && cache.superseded() == 1 && cache.size() == 1 &&
+              cache.slot_size() == 0 && cache.slot_bytes() == 0,
+              "a later turn supersedes a returned slot image without stale duplicates");
+        check(cache.evictable_bytes() == cache.bytes() && cache.bytes() <= budget,
+              "supersession moves no slot bytes into uncounted budgeted storage");
+    }
+    for (const bool slot : {false, true}) {
+        ConversationCache cache(1 << 20, 8);
+        auto old = image({1, 2, 3, 4});
+        old.checkpoints.push_back(old.live);
+        if (slot) cache.put_slot(std::move(old), 6);
+        else check(cache.put(std::move(old)), "the older turn parks");
+        auto loan = cache.take(0);
+        auto newer = image({1, 2, 3, 4, 5});
+        newer.checkpoints = {loan.live, newer.live};
+        check(cache.put(std::move(newer)), "the outgoing state parks while its predecessor is borrowed");
+        const size_t bytes = cache.bytes();
+        check(cache.put_back(std::move(loan), 6) && cache.size() == 1 && cache.bytes() == bytes &&
+              cache.slot_size() == 0 && cache.superseded() == 1,
+              "returning a borrowed predecessor never resurrects a superseded turn");
+    }
+    {
+        ConversationCache cache(1 << 20, 4);
+        auto loan = image({1, 2, 3, 4, 5, 6, 7, 8});
+        ConversationCheckpoint root;
+        root.ids = {1, 2, 3};
+        loan.checkpoints.push_back(root);
+        check(cache.put(std::move(loan)), "a live match with an earlier root parks");
+        loan = cache.take(0);
+        auto outgoing = image({1, 2, 3, 99, 98, 97});
+        outgoing.checkpoints.push_back(root);
+        check(cache.put(std::move(outgoing)), "a displaced branch sharing only the root parks during restore");
+        check(cache.put_back(std::move(loan), 6), "the deeper live image returns");
+        check(cache.best(std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9}, {}, 0).tokens == 8,
+              "a common root does not let an older divergent tail supersede a borrowed live prefix");
+        check(cache.size() == 2 && cache.best(std::vector<int32_t>{1, 2, 3, 99, 98, 97, 96}, {}, 0).tokens == 6,
+              "returning an old loan also preserves the newly displaced divergent branch");
+    }
+    {
+        ConversationCache cache(0, 1);
+        auto saved = image({1, 2, 3, 4});
+        ConversationCheckpoint root, turn;
+        root.ids = {1};
+        turn.ids = {1, 2, 3};
+        saved.checkpoints = {root, turn};
+        cache.put_slot(std::move(saved), 1);
+        check(!cache.keep_after_restore(cache.best(std::vector<int32_t>{1, 2, 3, 9}, {}, 0), 1),
+              "a sole untiered receiver still consumes its deepest match");
+        check(cache.keep_after_restore(cache.best(std::vector<int32_t>{1, 9}, {}, 0), 1),
+              "a sole untiered receiver still borrows only a shared root");
+        check(cache.drop_untiered_park() && cache.size() == 0 && cache.slot_bytes() == 0,
+              "untiered replacement releases the sole reusable park as before");
+    }
     {   // an idle slot's conversation: outside the byte budget, at most `keep` of them, the longest parked leaving
         ConversationCache off(0, 4);
         off.put_slot(image({1, 2, 3}), 2);

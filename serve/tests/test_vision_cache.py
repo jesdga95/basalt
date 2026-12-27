@@ -1,6 +1,7 @@
 """The encoded-image cache on the sidecar and `--vision dynamic` paths."""
 import builtins
 import hashlib
+import os
 import shutil
 import threading
 import unittest
@@ -546,9 +547,9 @@ class VisionCache(BothPaths):
             v.raw_keys = {}
             v.normalize = lambda raw: b"norm:" + raw
             with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
-                for i in range(300):
+                for i in range(600):
                     v.read([f"img-{i}"], allowed=True)
-            self.assertLessEqual(len(v.raw_keys), 256)
+            self.assertLessEqual(len(v.raw_keys), 512)
         finally:
             shutil.rmtree(v.dir, ignore_errors=True)
 
@@ -630,6 +631,142 @@ class ReadBefore(BothPaths):
             self.assertFalse(request.supply("the prompt and its images do not match"))
             self.assertEqual(v.pinned, {})
 
+    def test_retry_keeps_rows_already_in_the_request_with_the_cache_off(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            encodes_as(v, lambda data: data * 3)
+            v.encode(blobs(["a", "b"]))[0].read()
+            sent = []
+
+            def encode(data):
+                sent.append(data)
+                return data.upper() * 3
+            encodes_as(v, encode)
+            request, _ = v.encode(blobs(["b", "c", "a", "c", "a"]))
+            self.assertEqual(carried(request), [None, b"CCC", None, b"CCC", None])
+            original = [row[0] for row in heads(request)]
+            self.assertEqual((v.cache, v.pinned), ({}, {}))
+            sent.clear()
+            self.assertTrue(request.supply("media rows needed 2"))
+            self.assertEqual(sent, [b"a"])
+            self.assertEqual(carried(request), [None, b"CCC", b"AAA", b"CCC", None])
+            # The encoder returned different bytes for a. Its name still identifies the first read.
+            v.encode(blobs(["other"]))
+            sent.clear()
+            self.assertTrue(request.supply("media rows needed 0,2"))
+            self.assertEqual(sent, [b"b"])
+            self.assertEqual(carried(request), [b"BBB", b"CCC", b"AAA", b"CCC", None])
+            self.assertEqual([row[0] for row in heads(request)], original)
+            self.assertFalse(request.supply("media rows needed 0,2"))
+            self.assertTrue(all(m.blob is None for m in request.media))
+            self.assertEqual((v.cache, v.pinned), ({}, {}))
+
+    def test_retry_verifies_each_carried_record_before_reusing_it(self):
+        def missing(p):
+            p.unlink()
+
+        def shorter(p):
+            p.write_bytes(p.read_bytes()[:-1])
+
+        def larger(p):
+            with p.open("ab") as f:
+                f.write(b"x")
+
+        def changed(p):
+            p.write_bytes(p.read_bytes()[:-3] + b"bad")
+
+        for v in self.each_path():
+            v.cache_limit = 0
+            for damage in (missing, shorter, larger, changed):
+                with self.subTest(damage=damage.__name__):
+                    v.encode(blobs(["a"]))[0].read()
+                    req, _ = v.encode(blobs(["a", "b", "c"]))
+                    damage(req.path)
+                    seen = handed(v)
+                    self.assertTrue(req.supply("media rows needed 0"))
+                    self.assertEqual(carried(req), [SVE, SVE, SVE])
+                    self.assertEqual(seen, [b"a", b"c"] if damage == changed else [b"a", b"b", b"c"])
+                    self.assertEqual(v.pinned, {})
+
+    def test_retry_skips_a_nonregular_path_before_open(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            req, _ = v.encode(blobs(["a", "b"]))
+            old, opened, lstat = req.path, builtins.open, Path.lstat
+
+            def regular_only(path, *args, **kwargs):
+                self.assertNotEqual(path, old)
+                return opened(path, *args, **kwargs)
+
+            def info(path):
+                return v.dir.stat() if path == old else lstat(path)
+            seen = handed(v)
+            with mock.patch.object(Path, "lstat", info), mock.patch("builtins.open", regular_only):
+                self.assertTrue(req.supply("media rows needed 0"))
+            self.assertEqual((seen, carried(req)), ([b"a", b"b"], [SVE, SVE]))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs a FIFO")
+    def test_retry_ignores_a_pipe_at_the_request_path(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            req, _ = v.encode(blobs(["a", "b"]))
+            req.path.unlink()
+            os.mkfifo(req.path)
+            seen = handed(v)
+            self.assertTrue(req.supply("media rows needed 0"))
+            self.assertEqual((seen, carried(req)), ([b"a", b"b"], [SVE, SVE]))
+
+    def test_bad_positions_cannot_change_the_request(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            req, _ = v.encode(blobs(["a", "b"]))
+            old = req.path
+            seen = handed(v)
+            for value in ("-1", "2", "0,4", "0,", "", "no"):
+                self.assertFalse(req.supply("media rows needed " + value))
+            self.assertEqual((seen, req.path, carried(req)), ([], old, [None, SVE]))
+
+    def test_gather_failure_releases_pins_without_forgetting_the_carried_rows(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            req, _ = v.encode(blobs(["b", "a"]))
+            old = req.path
+            with mock.patch.object(v, "_read_verified", side_effect=OSError("cache unavailable")):
+                with self.assertRaisesRegex(OSError, "cache unavailable"):
+                    req.supply("media rows needed 1")
+            self.assertEqual((req.path, carried(req), v.pinned), (old, [SVE, None], {}))
+            seen = handed(v)
+            self.assertTrue(req.supply("media rows needed 1"))
+            self.assertEqual(seen, [b"a"])
+
+    def test_failed_retry_leaves_the_request_intact(self):
+        for v in self.each_path():
+            v.cache_limit = 0
+            v.encode(blobs(["a"]))[0].read()
+            req, _ = v.encode(blobs(["a", "b"]))
+            old = req.path
+            files = set(v.dir.glob("req-*.sve"))
+            opened = builtins.open
+
+            def full(path, mode="r", *args, **kwargs):
+                if mode == "wb" and Path(path).name.startswith("req-"):
+                    with opened(path, mode) as f:
+                        f.write(b"x")
+                    raise OSError("short write")
+                return opened(path, mode, *args, **kwargs)
+            with mock.patch("builtins.open", full), self.assertRaisesRegex(OSError, "short write"):
+                req.supply("media rows needed 0")
+            self.assertEqual((req.path, carried(req)), (old, [None, SVE]))
+            self.assertEqual((set(v.dir.glob("req-*.sve")), v.pinned), (files, {}))
+            seen = handed(v)
+            self.assertTrue(req.supply("media rows needed 0"))
+            self.assertEqual(seen, [b"a"])
+            self.assertFalse(old.exists())
+
     def test_a_picture_that_came_normalized_is_known_by_its_raw_bytes(self):
         for v in self.each_path():
             v.raw_keys, calls = {}, []
@@ -645,10 +782,10 @@ class ReadBefore(BothPaths):
                 request, counts = v.encode(v.read(["img"], allowed=True))
                 self.assertEqual((carried(request), counts, calls), ([None], [7], [b"img"]))
                 seen = handed(v)
-                v.raw_keys = {str(i): str(i) for i in range(256)}  # other pictures have pushed it out
+                v.raw_keys = {str(i): str(i) for i in range(512)}  # other pictures have pushed it out
                 self.assertTrue(request.supply("media rows needed 0"))
                 self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
-                self.assertLessEqual(len(v.raw_keys), 256)
+                self.assertLessEqual(len(v.raw_keys), 512)
 
     def test_a_video_is_named_whole(self):
         for v in self.each_path():

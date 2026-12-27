@@ -6,11 +6,12 @@ import itertools
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, media_of
+from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
@@ -66,6 +67,11 @@ def _chunks_of(lines):
         own = dict(sampling) if sampling else None
         if obj.get("max_tokens") is not None:
             own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
         yield StreamingInput(prompt, own)
 
 
@@ -108,6 +114,13 @@ class RawRoutes:
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
+    def _check_raw_sampling(self, s):
+        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) > float(hi):
+            raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        checked_sampling(s)
+        self.svc.require_more_samplers(s)
+
     def _sampling_from_raw(self, req, kobold: bool) -> dict:
         """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
         `kobold` adds the KoboldCpp/Horde field names (rep_pen, max_length as max_tokens elsewhere...)."""
@@ -137,11 +150,7 @@ class RawRoutes:
                     temp = 1.0 if t is None else float(t)
                     s["dynatemp_min"] = max(0.0, temp - float(dr))
                     s["dynatemp_max"] = max(0.0, temp + float(dr))
-        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
-        if _num(lo) and _num(hi) and float(lo) > float(hi):
-            raise ValueError("dynatemp_min must not exceed dynatemp_max")
-        checked_sampling(s)
-        self.svc.require_more_samplers(s)
+        self._check_raw_sampling(s)
         # koboldcpp's field is singular, the horde's plural; both name the same thing
         order = g("samplers_order")
         if order is None:
@@ -198,15 +207,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as inference:
+                for kind, x in inference:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -230,11 +240,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
-        stream_gen = primed(pieces(), prompt_text)
-        self._sse()
+        raw_gen = pieces()
+        stream_gen = primed(raw_gen, prompt_text)
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -252,7 +263,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _completions_stream(self, req, lines):
         """POST /v1/completions/stream: a session whose input arrives as the body's lines - `req` is the first
@@ -274,17 +289,33 @@ class RawRoutes:
         self._take_turn(stream, prompt="")
         self.svc.load()
         cancel = self._client_cancel()
+
+        def check_override(merged):
+            # Chunks pass their fields straight to the engine, including ones outside the raw request's subset.
+            if merged.get("samplers_order") is None and merged.get("sampler_order") is not None:
+                merged = {**merged, "samplers_order": merged["sampler_order"]}
+            try:
+                self._check_raw_sampling(merged)
+            except (ValueError, OverflowError) as exc:
+                field = str(exc).partition(":")[0]
+                where = f"sampling.{field}" if field.isidentifier() and field in merged else "sampling"
+                raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
+
         inp = InputStream()
-        inp.feed(_chunks_of(lines))
-        gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
-                                  live=self.live, pin_session=self._pin_session())
+        self._start_body_feed(inp, _chunks_of(lines))
         try:
+            gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
+                                      live=self.live, pin_session=self._pin_session(),
+                                      check_override=check_override)
             if stream:
                 self._stream_session(gen, cancel)
             else:
                 self._json(200, self._session_answer(gen))
         finally:
-            inp.cancel()                                  # the pump stops at its next push: the session is over
+            try:
+                inp.cancel()                              # the pump stops at its next push: the session is over
+            finally:
+                self._stop_body_feed()
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
@@ -392,13 +423,11 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-        stream_gen = primed(
-            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
-            prompt_text,
-        )
-        self._sse()
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                   session=self._session_id(req), live=self.live, pin_session=self._pin_session())
+        stream_gen = primed(raw_gen, prompt_text)
         try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -412,7 +441,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -439,7 +472,7 @@ class RawRoutes:
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        tools, _, _ = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
@@ -449,7 +482,7 @@ class RawRoutes:
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
         kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)

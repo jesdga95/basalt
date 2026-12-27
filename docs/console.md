@@ -11,13 +11,14 @@ From the left: the version, the two pages (Console and Requests, with a count of
 the icons: Chat, Share, the cogwheel and the `...` menu.
 
 - **The model control** names the model, with its state as the colour of its outline; its menu lists every configured model with a power icon (load or
-  unload) and a sleep icon ([start-up](running.md#start-up)). Each row has a facts line, the context, the cards and an icon
+  unload) and, on a base model's row, a sleep icon ([start-up](running.md#start-up)). Adapter rows show an `adapter` label in
+  place of the power and sleep icons: they share their base model's engine. Each row has a facts line, the context, the cards and an icon
   for image or video input, with the KV type and slots in its tooltip; click the name to copy it. Unload and Sleep are off, with
   the reason, while the model has a request running or queued. With several loaded, the control counts them.
 - **The cogwheel** opens the [config editor](#the-config-editor). A yellow arrow beside it says that the config file sets something
   the server did not start with; it goes with the next restart, or when the file is changed back.
-- **`...`:** the server's address, with a copy button, and the language, one of the console's languages. The choice
-  changes every label, the chat's included, and nothing the model reads.
+- **`...`:** the server's address, with a copy button, Show Salty (he stands in the [chat](#salty)), and the language, one of the
+  console's languages. The choice changes every label, the chat's included, and nothing the model reads.
 - **The API key:** a server started with `api-key` shows a lock screen until the key is pasted; the console keeps it for the
   browser tab and sends it in the `Authorization` header, never in the address.
 
@@ -77,8 +78,11 @@ round the request offers no tools and asks him to answer from what he has; a cal
 calls fold into a Worked row above the answer, each with its argument and, opened, its result.
 
 With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
-folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
-waits at the foot of the drawer with a tip; click him for the next one.
+folder the server ships beside `serve/`; without it his toggle is off and says why.
+
+He stands on the chat's message field and shows what goes on there: thinking, reading the docs, writing, a change that waits for Apply.
+In an empty chat with Salty on he has a tip in a bubble, the next one on a click. Drag him to another place; right click or hold him to
+hide him, and Show Salty in the `...` menu brings him back.
 
 ### Changing the config
 
@@ -160,7 +164,7 @@ Share in the top bar draws a share card, a PNG to post, of two kinds:
   build. It needs a loaded model with a measured speed.
 - **Bench:** the Benchmark's results, with Run again.
 
-Switch style flips a card to Salty's look, a trading card in one of his poses. Copy image needs HTTPS or `localhost`;
+Switch style flips a card to Salty's look, a trading card in one of his poses; he moves on screen and stands still in the image. Copy image needs HTTPS or `localhost`;
 Download works anywhere. The card is always in English, whatever the console's language.
 
 ## Pricing and totals
@@ -178,7 +182,11 @@ before the cost of the hardware and its power.
 The counts and prices are kept in a totals file beside the config (with several models, one per model), so they survive
 a restart; with no config file and no `totals-file` they last until the server stops. Reset totals starts the count fresh and keeps the old file
 as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
-`POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
+`POST /api/pricing`. See the `cost-*` and `totals-*` [settings](configuration/index.md).
+
+The pricing dialog keeps the model shown when you opened it, even if another model starts serving requests.
+For `POST /api/pricing` and `POST /api/totals-reset`, the optional `model` field names the configured model whose
+totals to change. Omitting it selects the model shown when the server handles the request.
 
 If access to the totals file is denied, the server warns once and tries again after each completed request.
 The next successful save includes the counts accumulated while the file was unavailable.

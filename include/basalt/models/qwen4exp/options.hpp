@@ -56,11 +56,6 @@ struct Options : CommonOptions {
     bool peer_exclusive = false;
     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
     bool no_prompt_split = false;
-    /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
-    /// then the routing counted since the start; the format of data/profiles); on QUIT and every
-    /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
-    std::string expert_profile_save;
-    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;
@@ -144,5 +139,8 @@ struct Options : CommonOptions {
 inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
 }
+
+/// The MTP drafter drafts alone (no block drafter beside it or in its place), once the drafter is decided.
+inline bool mtp_drafts_alone(const Options& o) { return !o.mtp.empty() && o.spec >= 2 && o.dflash2.empty() && o.dmtp.empty(); }
 
 }  // namespace basalt::models::qwen4exp

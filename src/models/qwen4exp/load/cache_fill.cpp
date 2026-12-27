@@ -265,8 +265,8 @@ int cache_fill(Context& context) {
             if (!o.serve) return 0;
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
-            if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
+            if (stage_batch_slots > 0)   // a later stage of a layer split: no GDN fold (Verifier::fold_rule)
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows, false);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
@@ -310,7 +310,7 @@ int cache_fill(Context& context) {
         if (kv_floor > 0) {
             int64_t tail = 0;
             auto add = [&](const basalt::core::SessionState& s) {
-                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+                tail += (int64_t) basalt::core::session_kv_grow_bytes(s, s.max_cells);
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())

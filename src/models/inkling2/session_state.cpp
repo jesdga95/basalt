@@ -151,6 +151,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
 // The caches give their pools back what lies past `keep` positions.
 bool Session::trim_to(int64_t keep) {
     const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(keep, 0));
     const uint64_t base = backing_bytes(), d0 = dspark_.backing_bytes();
     const int64_t backed_keep = keep <= 0 ? 0 : std::max(keep, kv_floor());   // 0: the conversation left, the rings too
     for (int c = 0; c < m_.cards(); ++c)
@@ -287,6 +288,8 @@ size_t Session::running_bytes() const {
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
+        return {model::Status::Error, "inkling2: checkpoint past valid cells"};
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kWindowRows)
         return {model::Status::Error, "inkling2: the rings have moved on more than " + std::to_string(kWindowRows) + " positions past the checkpoint"};
@@ -319,10 +322,70 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
 }
 
 model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
-    if (!dspark_.running_restored(pos, head))
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "inkling2: restored checkpoint past valid cells"};
+    if (!dspark_.running_restored(pos, head)) {
+        cells_valid_ = 0;
         return {model::Status::Error, "inkling2: restoring the drafter's state failed"};
+    }
+    cells_valid_ = pos;
     if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    win_rows_ = win_off_ = 0;
+    batch_segs_.clear();
     stale_ = false;   // the rings are the checkpoint's again
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || m_.wedged() || admitted_ || from.admitted_ ||
+        fork_open_ || from.fork_open_ || positions < 0 || positions > m_.context() || positions > from.backed_ ||
+        positions > from.cells_valid_ || vc_.size() != from.vc_.size() || slot_card_ != from.slot_card_) return false;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const Lane& a = lane_[c];
+        const Lane& b = from.lane_[c];
+        if (a.device != b.device || a.device != m_.card_device(c) || !pooled_[c].usable() || !from.pooled_[c].usable()) return false;
+        for (cudaStream_t s : {a.stream, a.ra_st, a.pf_st, a.fl_st, b.stream, b.ra_st, b.pf_st, b.fl_st})
+            plan.add_stream(a.device, s);
+    }
+    for (size_t l = 0; l < vc_.size(); ++l) {
+        const VisitCache& a = vc_[l];
+        const VisitCache& b = from.vc_[l];
+        if (a.ring != b.ring || a.cap != b.cap) return false;
+        if (a.ring) continue;   // attention and convolution rings travel in running_state
+        if (positions > a.cap) return false;
+        const int card = slot_card_[l];
+        if (card < 0 || card >= m_.cards()) return false;
+        plan.rows(a.k, b.k, cell_bytes(), positions, 0, 0, m_.card_device(card), lane_[card].stream, from.lane_[card].stream);
+        plan.rows(a.v, b.v, cell_bytes(), positions, 0, 0, m_.card_device(card), lane_[card].stream, from.lane_[card].stream);
+    }
+    if (!dspark_.cells_plan(from.dspark_, positions, plan, m_.device(), stream_, from.stream_)) return false;
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::NotImplemented, "inkling2: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        return {model::Status::Error, "inkling2: " + err};
+    }
+    const core::OnDevice on(m_.device());
+    if (model::Result r = kv_back(positions); !r.ok()) return r;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "inkling2: " + err};
+    }
+    cells_valid_ = positions;
     return {};
 }
 
@@ -337,10 +400,14 @@ size_t Session::cells_bytes(int64_t positions) const {
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (stale_) return stale();
     if (m_.wedged()) return wedged();
-    if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
+    if (positions < 0 || positions > backed_ || positions > cells_valid_)
+        return {model::Status::Error, "inkling2: positions past valid cells"};
     const core::OnDevice on_main(m_.device());
-    cudaStreamSynchronize(stream_);
-    if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice here(lane_[c].device);
+        if (cudaStreamSynchronize(lane_[c].stream) != cudaSuccess)
+            return {model::Status::Error, "inkling2: the session stream failed"};
+    }
     kv.clear();
     const size_t run = (size_t) positions * cell_bytes();
     for (const VisitCache& c : vc_) {
@@ -371,8 +438,12 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
     if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
     const core::OnDevice on_main(m_.device());
-    cudaStreamSynchronize(stream_);
-    if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
+    cells_valid_ = 0;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice here(lane_[c].device);
+        if (cudaStreamSynchronize(lane_[c].stream) != cudaSuccess)
+            return {model::Status::Error, "inkling2: the session stream failed"};
+    }
     const size_t run = (size_t) positions * cell_bytes();
     size_t i = 0;
     for (const VisitCache& c : vc_) {
@@ -392,6 +463,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (dspark_.on() && !dspark_.restore_cells(kv, i, positions, stream_))   // DSPARK HOOK
         return {model::Status::Error, "inkling2: a parked conversation has no drafter cells"};
     if (i != kv.size()) return {model::Status::Error, "inkling2: a parked conversation has other caches"};
+    cells_valid_ = positions;
     return {};
 }
 

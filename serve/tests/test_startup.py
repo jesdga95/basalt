@@ -15,9 +15,11 @@ from pathlib import Path
 from unittest import mock
 
 from serve import config, handler, server
+from serve.adapted import AdaptedService
 from serve.engine.errors import ModelUnavailable, ServerStarting
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
+from serve.prompt import ADAPTER_KEY
 from serve.router import Router
 from serve.service import Service
 from serve.startup import Registry, Shared
@@ -48,9 +50,10 @@ class Up(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
 
-    def call(self, method, path, body=None):
+    def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        c.request(method, path, json.dumps(body) if body is not None else None, {"Content-Type": "application/json"})
+        hdrs = {"Content-Type": "application/json", **(headers or {})}
+        c.request(method, path, json.dumps(body) if body is not None else None, hdrs)
         r = c.getresponse()
         data = r.read()
         c.close()
@@ -104,6 +107,48 @@ class Loading(Up):
         self.assertEqual(r.getheader("Retry-After"), "5")
         self.assertIn("starting", body["error"]["message"])
 
+    def test_prometheus_metrics_answers_503_until_a_model_is_registered(self):
+        prom_accept = (
+            "application/openmetrics-text;version=1.0.0;escaping=allow-utf-8;q=0.6,"
+            "application/openmetrics-text;version=0.0.1;q=0.5,"
+            "text/plain;version=0.0.4;q=0.4,*/*;q=0.2"
+        )
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+            ("/metrics", {"Accept": "text/plain; version=0.0.4"}),
+        ):
+            with self.subTest(path=path, headers=hdrs):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 503)
+                self.assertEqual(r.getheader("Retry-After"), "5")
+                self.assertIn("starting", body["error"]["message"])
+
+        self.router.shared.api_key = "k3y"
+        try:
+            status, _, _ = self.call("GET", "/metrics?format=prometheus")
+            self.assertEqual(status, 401)
+            status, body, r = self.call("GET", "/metrics?format=prometheus",
+                                        headers={"Authorization": "Bearer k3y"})
+            self.assertEqual(status, 503)
+            self.assertEqual(r.getheader("Retry-After"), "5")
+            self.assertIn("starting", body["error"]["message"])
+        finally:
+            self.router.shared.api_key = ""
+
+        self.register(0, "Alpha")
+        for path, hdrs in (
+            ("/metrics?format=prometheus", None),
+            ("/metrics", {"Accept": prom_accept}),
+        ):
+            with self.subTest(after_register=path):
+                status, body, r = self.call("GET", path, headers=hdrs)
+                self.assertEqual(status, 200)
+                self.assertIn("text/plain", r.getheader("Content-Type") or "")
+                text = body.decode("utf-8")
+                self.assertIn('basalt_requests_running{model_name="Alpha"} 0', text)
+                self.assertNotIn('model_name="Beta"', text)
+
 
 class Waiting(Up):
     def chat(self, model):
@@ -145,6 +190,101 @@ class Waiting(Up):
         self.registry.finish()
         self.assertEqual(self.chat("zzz")[0], 404)
         self.assertEqual(self.chat("b.basalt")[0], 503)
+
+
+class FileAndAlias(Up):
+    names = [(None, "a.basalt"), ("a.basalt", "b.basalt")]
+
+    def chat(self):
+        return self.call(
+            "POST",
+            "/v1/chat/completions",
+            {"model": "a.basalt", "messages": MSGS, "max_tokens": 32},
+        )
+
+    def test_the_alias_answers_even_when_the_file_registered_first(self):
+        first = service("Alpha")
+        first.engine.model_path = "/packs/a.basalt"
+        self.router.add_service(first, 0)
+        with mock.patch("serve.router.REGISTER_WAIT_S", 0):
+            self.assertEqual(self.chat()[0], 503)
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+    def test_a_failed_alias_never_sends_the_request_to_the_file(self):
+        self.register(0, "Alpha")
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        status, body, _ = self.chat()
+        self.assertEqual(status, 503)
+        self.assertIn("a.basalt did not start: bad pack", body["error"]["message"])
+        self.assertEqual(self.call("GET", "/props?model=a.basalt")[0], 404)
+
+    def test_a_failed_file_does_not_block_the_alias(self):
+        self.registry.failed(0, "bad pack")
+        self.register(1, "a.basalt")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", "/v1/models/a.basalt")[1]["status"]["value"], "loaded")
+        status, body, _ = self.chat()
+        self.assertEqual((status, body["model"]), (200, "a.basalt"))
+
+
+class SharedFile(Up):
+    names = [("A", "f.basalt"), (None, "f.basalt")]
+
+    def test_a_listed_placeholder_remains_retrievable(self):
+        path = "/v1/models/f.basalt"
+        self.assertEqual(self.call("GET", path)[1]["status"]["value"], "starting")
+        self.register(0, "A")
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", path)[1]["status"], {"value": "failed", "error": "bad pack"})
+
+    def test_props_uses_a_ready_profile_when_the_first_failed(self):
+        self.registry.failed(0, "bad profile")
+        self.register(1, "B")
+        self.registry.finish()
+        self.assertEqual(self.call("GET", "/props?model=f.basalt")[1]["model_alias"], "B")
+
+
+class AdapterAndFile(Up):
+    names = [(None, "tone.basalt"), ("Base", "b.basalt", 0, ["tone.basalt"])]
+
+    def test_a_waiting_request_runs_on_the_adapter_not_the_file(self):
+        self.register(0, "First")
+        base = service("Base")
+        view = AdaptedService(base, "tone.basalt", "tone", {})
+        waiting = threading.Event()
+        wait = self.registry.cv.wait
+
+        def entered(timeout):
+            waiting.set()
+            return wait(timeout)
+
+        replies = []
+        request = {"model": view.model, "messages": MSGS, "max_tokens": 32}
+        with mock.patch.object(self.registry.cv, "wait", entered):
+            thread = threading.Thread(target=lambda: replies.append(self.call("POST", "/v1/chat/completions", request)))
+            thread.start()
+            try:
+                self.assertTrue(waiting.wait(5))
+            finally:
+                self.router.add_service(base, 1, adapted=[view])
+                self.registry.finish()
+                thread.join(5)
+        self.assertEqual(replies[0][0], 200)
+        self.assertEqual(base.engine.requests[-1][1][ADAPTER_KEY], "tone")
+
+    def test_a_pack_name_cannot_take_an_adapter_id(self):
+        with self.assertRaisesRegex(ValueError, "alias"):
+            self.registry.check_name(0, "tone.basalt")
+        self.registry.failed(0, "name collision")
+        self.registry.failed(1, "bad base")
+        rows = self.call("GET", "/v1/models")[1]["data"]
+        self.assertEqual([r["id"] for r in rows], ["Base", "tone.basalt"])
+        self.assertEqual(self.call("GET", "/v1/models/tone.basalt")[1]["status"]["error"], "bad base")
 
 
 class RegistryRules(unittest.TestCase):

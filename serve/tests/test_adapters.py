@@ -51,12 +51,12 @@ class Config(Files):
         self.assertEqual(len(settings), 1)
         a, _, words, _ = settings[0]
         got = [words[i + 1] for i, w in enumerate(words) if w == "--adapter"]
-        self.assertEqual(got, [f"{self.here}/always", f"{self.here}/a,name=tone/1%2C%20new", f"{self.here}/b.gguf,scale=0.8,name=tone/1%2C%20new",
-                               f"{Path.home()}/v.gguf,layers=4-44,mode=project,decode-only=1,name=steered"])
+        self.assertEqual(got, [str(self.here / "always"), str(self.here / "a") + ",name=tone/1%2C%20new", str(self.here / "b.gguf") + ",scale=0.8,name=tone/1%2C%20new",
+                               str(Path.home() / "v.gguf") + ",layers=4-44,mode=project,decode-only=1,name=steered"])
         self.assertEqual([(e.alias, own.temperature, own.top_p, own.reasoning_effort) for e, own in a.adapters],
                          [("tone/1, new", None, 0.9, None), ("steered", 0.2, 0.9, "low")])
-        self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here}/always"])
-        self.assertEqual((a.temperature, a.adapter_files), (0.9, [f"{self.here}/always"]))
+        self.assertEqual([x for x in start_items(words, []) if x.startswith("adapter")], [f"adapter={self.here / 'always'}"])
+        self.assertEqual((a.temperature, a.adapter_files), (0.9, [str(self.here / "always")]))
 
     def test_errors_name_the_entry(self):
         one = {"alias": "x", "base": "Qwen4", "adapter": "a"}
@@ -95,7 +95,7 @@ class Config(Files):
         with mock.patch("serve.config.engine_flags_of", return_value=None), self.assertRaisesRegex(ValueError, "cannot run"):
             bench_args(path, "engine")
         with mock.patch("serve.config.engine_flags_of", return_value={"--adapter"}):
-            self.assertEqual(bench_args(path, "engine")[-2:], ["--adapter", f"{self.here}/always"])
+            self.assertEqual(bench_args(path, "engine")[-2:], ["--adapter", str(self.here / "always")])
 
 
 class Requests(unittest.TestCase):
@@ -132,6 +132,12 @@ class Requests(unittest.TestCase):
             self.assertEqual((sampling.get(ADAPTER_KEY), sampling["temperature"]), (adapter, temperature))
         self.assertEqual(ProcessEngine.sampling_keys(sampling | {ADAPTER_KEY: "Qwen4%20pi"}), " adapter=Qwen4%20pi temperature=0.9")
         self.assertEqual(self.svc.sampling_defaults, {"temperature": 0.9})
+
+    def test_the_adapter_name_wins_over_its_base_file(self):
+        self.engine.model_path = "/packs/Qwen4 pi"
+        status, reply = self.chat("Qwen4 pi")
+        self.assertEqual((status, reply["model"]), (200, "Qwen4 pi"))
+        self.assertEqual(self.engine.requests[-1][1][ADAPTER_KEY], "Qwen4%20pi")
 
     def test_raw_completions_take_the_name_too(self):
         self.assertEqual(self.ask("POST", "/v1/completions", {"model": "Qwen4 pi", "prompt": "hi", "max_tokens": 4})[0], 200)

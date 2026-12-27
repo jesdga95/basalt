@@ -30,8 +30,10 @@
 
 #include "native_mmvq_small.cuh"
 
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -77,20 +79,16 @@ __device__ __forceinline__ void qc_mma(int (&d)[4], uint32_t a0, uint32_t a1, ui
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
-__device__ __forceinline__ void qc_copy16(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
-__device__ __forceinline__ void qc_copy8(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
-}
+__device__ __forceinline__ void qc_copy16(void* dst, const void* src) { ptx::cp_async_ca_16(dst, src); }
+__device__ __forceinline__ void qc_copy8(void* dst, const void* src) { ptx::cp_async_ca_8(dst, src); }
 // four 8 x 16-byte matrices of shared memory, lane L naming row L % 8 of matrix L / 8: an m16n8k32 int8 A fragment
 __device__ __forceinline__ void qc_ldsm_x4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-                 : "r"((unsigned) __cvta_generic_to_shared(p)));
+                 : "r"(ptx::smem_u32(p)));
 }
-__device__ __forceinline__ void qc_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template<int N> __device__ __forceinline__ void qc_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
+__device__ __forceinline__ void qc_commit() { ptx::cp_async_commit(); }
+template<int N> __device__ __forceinline__ void qc_wait() { ptx::cp_async_wait<N>(); }
 #endif
 __device__ __forceinline__ float qc_out(float v, float softcap) { return softcap > 0.0f ? softcap * tanhf(v * (1.0f / softcap)) : v; }
 
@@ -390,15 +388,9 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
 
 template<int CT, int CG, int RW, int MT, class W>
 void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
-    static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(native_q8p_chain_kernel<CT, CG, RW, MT, W>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 kQcSmemBytes<CT, CG, RW>) != cudaSuccess)
-            throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
-        raised[dev].store(true, std::memory_order_release);
-    }
+    if (cuda_launch::ensure_dynamic_smem<native_q8p_chain_kernel<CT, CG, RW, MT, W>>(kQcSmemBytes<CT, CG, RW>) !=
+        cudaSuccess)
+        throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
     constexpr int COLS = 8 * CT * CG;
     launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
@@ -415,17 +407,7 @@ void launch_q8p_chain_wide(const W& w, const SegArgs& a, int shape, int tiles, i
 }
 
 // The card's SMs, once per device
-int sm_count() {
-    static std::atomic<int> sms[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    int n = sms[dev].load(std::memory_order_relaxed);
-    if (n == 0) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev].store(n, std::memory_order_relaxed);
-    }
-    return n;
-}
+int sm_count() { return cuda_launch::device_sms(); }
 
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
 // 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small

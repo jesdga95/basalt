@@ -1,7 +1,33 @@
 // src/program/serve/request.cpp - ordered execution of one request.
+#include "err_line.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
+
+Request::~Request() {
+    try {
+        return_incoming();
+    } catch (const std::bad_alloc&) {
+        // Returning a cache loan is best effort while unwinding a failed request.
+        drop_incoming();
+    }
+}
+
+void Request::return_incoming() {
+    if (!incoming || !incoming_lent) return;
+    incoming_lent = false;
+    if (incoming->from_slot) {
+        const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
+        // A sole untiered park belongs to the displaced conversation when one was captured.
+        if (!untiered || runtime_.conversations->slot_size() == 0) {
+            const size_t limit = runtime_.conversations->has_recyclable_slot()
+                ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) incoming->live.ids.size())) : 0;
+            (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.bs.size(), limit);
+        }
+    } else {
+        (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.bs.size());
+    }
+}
 
 Flow Request::execute() {
     if (basalt::core::diagnostics().decode_timing) first_token_timing.emplace(Clock::now());
@@ -22,8 +48,7 @@ Flow Request::execute() {
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
-                std::printf("ERR %s\n", runtime_.err.c_str());
-                std::fflush(stdout);
+                emit_err("%s", runtime_.err.c_str());
                 return Flow::error;
             }
             runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool

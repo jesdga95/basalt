@@ -9,7 +9,6 @@ namespace basalt::vision {
 namespace {
 
 constexpr int E = 1152, H = 16, D = 72, DP = 80;   // the 1152-wide towers: 16 heads of 72, padded to 80
-using attention::BQ;
 
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
@@ -120,7 +119,8 @@ template <int HD, int HDP>
 __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
                                                     int q_begin, int q_end, float scale_log2) {
-    attention::block<HD, HDP>(Q, K, V, O, n, q_begin, q_end, scale_log2, H, blockIdx.x, blockIdx.y, threadIdx.x);
+    const int q0 = q_begin + blockIdx.x * attention::BQ;
+    attention::run<HD, HDP>(Q, K, V, O, n, H, blockIdx.y, q0, q_end, 0, n, q_begin, scale_log2);
 }
 
 __global__ void bias_residual_k(float* x, const float* g, const float* bias, size_t total, int cols) {
@@ -460,7 +460,7 @@ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, _
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {
-    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
+    const dim3 grid(blocks((size_t) (q_end - q_begin), attention::BQ), H);
     if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
     else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
 }

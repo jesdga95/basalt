@@ -57,6 +57,15 @@ def model_arch(model_path: str) -> str | None:
     return (meta.get("gguf_kv") or {}).get("general.architecture")
 
 
+def arch_fixtures(folder: Path, arch: str | None) -> Path:
+    """The architecture's own fixtures under `folder`, or `folder` when it has none. The folders carry Basalt's names,
+    which leave out the dash a GGUF's architecture can have (glm5-next)."""
+    for name in (arch, arch.replace("-", "")) if arch else ():
+        if (folder / name).is_dir():
+            return folder / name
+    return folder
+
+
 def for_arch(args: list[str], arch: str | None) -> list[str]:
     """`args` without the flags (and values) that data/flags.toml restricts to models other than `arch`."""
     takes = {}
@@ -272,10 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     if not ((a.slots is not None and a.ref is None) or (a.slots is None and a.ref is not None and a.new is not None)):
         ap.error("give REF_BIN NEW_BIN, or --slots BIN")
 
-    fixtures = Path(a.fixtures)
     arch = model_arch(a.model)
-    if arch and (fixtures / arch).is_dir():
-        fixtures = fixtures / arch
+    fixtures = arch_fixtures(Path(a.fixtures), arch)
     prompts = []
     for name in PROMPTS:
         path = fixtures / f"{name}.ids"

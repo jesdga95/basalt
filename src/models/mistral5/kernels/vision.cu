@@ -92,7 +92,8 @@ namespace attn = basalt::vision::attention;
 __global__ void __launch_bounds__(128) attention_kernel(const __half* q, const __half* k, const __half* v, __half* out,
                                                         int n, int begin, int end, float scale_log2) {
     constexpr int D = kVisionHeadDim;
-    attn::block<D, D>(q, k, v, out, n, begin, end, scale_log2, gridDim.y, blockIdx.x, blockIdx.y, threadIdx.x);
+    attn::run<D, D>(q, k, v, out, n, gridDim.y, blockIdx.y, begin + blockIdx.x * attn::BQ, end,
+                    0, n, begin, scale_log2);
 }
 
 __device__ void swiglu_stage(const float* gu, int f, uint16_t* out, int r) {

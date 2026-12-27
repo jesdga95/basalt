@@ -13,7 +13,7 @@ vocabulary (154843..154850). The template writes each role as its own token (`<|
 inside `
 ...
 `. A reply is reasoning in a ``
- block, optional because the template switches it off with `enable_thinking`.
+ block; with thinking off the prompt closes it (`_Renderer`).
 """
 from __future__ import annotations
 
@@ -47,6 +47,7 @@ class GlmParser:
         self.buf = ""
         self.stream_tools = stream_tools
         self.props = {t.get("name"): frontend._tool_properties(t) for t in tools or []}
+        self.forced_name = ""
         self.call: ToolCall | None = None
         self.args: dict = {}
         self.key, self.schema = "", None
@@ -71,9 +72,16 @@ class GlmParser:
             self.lead = False                       # the answer has begun: from here on, text is text
         self._text(out, self.state, upto)
 
+    def set_forced_opening(self, opening: str) -> None:
+        # The forced prefix may already include the first key opener.
+        self.forced_name = opening.removeprefix(CALL).removesuffix(KEY)
+
+    def _allowed(self) -> bool:
+        return self.call is not None and (not self.forced_name or self.call.name == self.forced_name)
+
     def _start(self, out: list) -> None:
         """The call as it begins: the client gets its index before the argument pieces stream into it."""
-        if self.stream_tools:
+        if self.stream_tools and self._allowed():
             out.append(Event("tool_start", call=self.call))
 
     def _frag(self, out: list, name: str, value) -> None:
@@ -86,17 +94,15 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts)
-        if isinstance(self.schema, dict) and self.schema:
-            value = frontend._decode_param(text, self.schema)
-        else:
-            value = text
-        self.args[self.key] = value
-        self._frag(out, self.key, value)
+        if self._allowed():
+            text = "".join(self._raw_parts)
+            value = frontend._decode_param(text, self.schema) if isinstance(self.schema, dict) and self.schema else text
+            self.args[self.key] = value
+            self._frag(out, self.key, value)
         self.key, self.schema, self._raw_parts = "", None, []
 
     def _end_call(self, out: list) -> None:
-        if self.call is not None:
+        if self._allowed():
             if self.stream_tools:
                 out.append(Event("tool_args", "}" if not self.first else "{}", call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=self.args,
@@ -255,20 +261,32 @@ class GlmParser:
                 return out
 
     def finish(self) -> list:
-        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported, so an
-        incomplete argument never reaches the client as a call."""
+        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported and the arguments
+        it streamed stay open, so an incomplete argument never reaches the client as a call."""
         out: list = []
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            if self.stream_tools and self.call is not None and not self.first:
-                out.append(Event("tool_args", "}", call=self.call))
             self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
             self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, len(self.buf))
         return out
+
+
+class _Renderer:
+    """The model's template, with the think block its generation prompt opens closed when the request turned thinking
+    off: the template has no switch for it, and writes a past turn without thinking the same way."""
+
+    def __init__(self, source: str):
+        self.inner = frontend.ChatTemplate(source)
+        self.source = source
+
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+        text = self.inner.render(messages, tools=tools, add_generation_prompt=add_generation_prompt, **kwargs)
+        off = add_generation_prompt and kwargs.get("enable_thinking") is False
+        return text + THINK_END if off and text.endswith(THINK) else text
 
 
 class Glm5Next(Dialect):
@@ -285,7 +303,8 @@ class Glm5Next(Dialect):
     # chat_template.jinja: tools and several calls per turn, a leading system turn, and a `reasoning_effort` of only
     # `low` and `high` (anything else is the template's own `max`), which it states in its first line itself. Its
     # `clear_thinking` is the switch for the thinking of turns before the last user one. There is no thinking switch:
-    # `` is how the template writes no thinking, and `reasoning_close` closes the block the generation prompt opens.
+    # `` is how the template writes no thinking, `_Renderer` closes the
+    # block the generation prompt opens when thinking is off, `reasoning_close` one the model left open.
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
@@ -304,7 +323,7 @@ class Glm5Next(Dialect):
         return out
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return _Renderer(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlmParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
@@ -319,3 +338,11 @@ class Glm5Next(Dialect):
     def forced_opening(self, name):
         # The first argument or the end of a parameterless call follows the name.
         return CALL + (name or "")
+
+    def unguarded_opening(self, name, tools):
+        # Only a required argument guarantees that a key follows the name.
+        tool = next(t for t in tools if t.get("name") == name)
+        params = tool.get("parameters")
+        required = params.get("required") if isinstance(params, dict) else None
+        needs_key = isinstance(required, list) and any(isinstance(k, str) and k for k in required)
+        return self.forced_opening(name) + (KEY if needs_key else "")

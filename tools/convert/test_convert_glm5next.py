@@ -299,13 +299,14 @@ class Glm5NextTest(unittest.TestCase):
             self.iq[name] = data.tobytes()
             g.add_raw(name, list(shape), ty, self.iq[name])
 
+        # A lookup reads a single column. Its scale should not depend on the vocabulary size.
+        vals = rng.standard_normal([E, VOCAB])
+        self.f32vals["token_embd.weight"] = vals
         if embed_type == "F32":
-            f32("token_embd.weight", [E, VOCAB])
+            data = np.asfortranarray(vals, dtype="<f4").tobytes(order="F")
         else:
-            vals = rng.standard_normal([E, VOCAB])
-            self.f32vals["token_embd.weight"] = vals
             self.packed_bytes["token_embd.weight"] = data = q8_0_blocks(vals)
-            g.add_raw("token_embd.weight", [E, VOCAB], embed_type, data)
+        g.add_raw("token_embd.weight", [E, VOCAB], embed_type, data)
         f32("output.weight", [E, VOCAB])
         f32("output_norm.weight", [E])
 
@@ -397,7 +398,10 @@ class Glm5NextTest(unittest.TestCase):
         """The token embedding as Q8_0, which is the form the forward pass dequantizes on the host: one row per
         token, contiguous, so a token costs one read. The bytes are checked against `ggufq.dequantize` row by row -
         the same read order the engine performs - and against the values the fixture drew for the same tensor."""
+        self.gguf(self.t / "float-embed.gguf", runnable=True)
+        reference = self.f32vals["token_embd.weight"]
         file = self.gguf(self.t / "packed-embed.gguf", runnable=True, embed_type="Q8_0")
+        np.testing.assert_array_equal(self.f32vals["token_embd.weight"], reference)
         on_disk = {t.name: t for t in GGUFFile(file).tensors}
         t = on_disk["token_embd.weight"]
         data = self.packed_bytes["token_embd.weight"]

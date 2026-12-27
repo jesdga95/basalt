@@ -156,7 +156,8 @@ public:
     /// A prompt-time stage on this card takes slots `first` and up for one prompt: their experts stop being resident,
     /// and `lent` gets each one's residency index and slot.  No swap may be in flight (apply_pending first).
     bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
-    /// Queues the copies that put the lent slots' experts back, from the expert source, on the refill stream.
+    /// Puts the lent slots' experts back: those the source holds in RAM are queued on the refill stream, those only the
+    /// file holds are read by a loader and have landed when this returns.
     bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
     bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
@@ -250,7 +251,7 @@ public:
     };
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
-    double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
+    double ms_wait = 0;                               ///< cumulative host time in idle() waiting for this peer stream
 
 private:
     int device_ = -1;
@@ -310,6 +311,12 @@ private:
     int64_t armed_tok_ = 0, armed_k_ = 0;
     kernels::NativeExpertLayout armed_L_{};           ///< the armed share's kernels, which its fetched entries run too
     std::vector<int32_t> plan_experts_;               ///< [group] expert id for h_meta_
+    std::vector<int32_t> grp_of_;                     ///< plan() scratch: expert -> group, stamped per call
+    std::vector<int32_t> grp_stamp_;
+    std::vector<int32_t> grp_counts_;
+    int32_t grp_cur_ = 0;
+    std::vector<int32_t> slot_of_;                    ///< plan_fetched() scratch: expert -> scratch slot
+    std::vector<int32_t> slot_stamp_;
     std::vector<int32_t> fplan_experts_;              ///< [group] expert id for h_fplan_
     std::vector<std::vector<int>> stq_gu_types_;      ///< [layer][expert] per-expert STQ gate/up type (empty = uniform)
     std::vector<std::vector<int>> stq_d_types_;       ///< [layer][expert] per-expert STQ down type (empty = uniform)

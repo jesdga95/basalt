@@ -437,5 +437,60 @@ __global__ void hca_group_merge_kernel(const float* __restrict__ src, int n_grou
     if (c < gout) dst[((size_t) t * n_groups + grp) * gout + c] = src[(size_t) t * gout + c];
 }
 
+__global__ void gather_f32_to_f16_kernel(const float* __restrict__ x, const int32_t* __restrict__ tok,
+                                         uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = __half_as_ushort(__float2half_rn(x[(size_t) tok[r] * (size_t) n + (size_t) c]));
+}
+
+__global__ void cast_f32_to_f16_vec4_kernel(const float4* __restrict__ x, uint2* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = x[i];
+    const __half2 h01 = __float22half2_rn(make_float2(v.x, v.y));
+    const __half2 h23 = __float22half2_rn(make_float2(v.z, v.w));
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&h01);
+    out.y = *reinterpret_cast<const uint32_t*>(&h23);
+    dst[i] = out;
+}
+
+__global__ void cast_f32_to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ dst, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    dst[i] = __half_as_ushort(__float2half_rn(x[i]));
+}
+
+__global__ void gather_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                       uint4* __restrict__ dst, int64_t rows, int n8) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n8) return;
+    const int64_t r = blockIdx.y;
+    if (r >= rows) return;
+    dst[(size_t) r * (size_t) n8 + (size_t) c] = x[(size_t) tok[r] * (size_t) n8 + (size_t) c];
+}
+
+__global__ void gather_f16_scalar_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ tok,
+                                         uint16_t* __restrict__ dst, int64_t total, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n;
+    const int c = (int) (i - r * n);
+    dst[i] = x[(size_t) tok[r] * (size_t) n + (size_t) c];
+}
+
+__global__ void situ_glu_interleaved_f16_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h, int64_t n,
+                                                float beta, float linear_beta) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gu[2 * i], u = gu[2 * i + 1];
+    const float sg = __fmul_rn(beta * tanhf(g / beta), 1.0f / (1.0f + expf(-g)));
+    const float su = linear_beta * tanhf(u / linear_beta);
+    h[i] = __half_as_ushort(__float2half_rn(__fmul_rn(sg, su)));
+}
+
 }  // namespace
 }  // namespace basalt::models::ernie55

@@ -51,6 +51,13 @@ Vocab::Vocab(std::vector<std::string> bytes, std::vector<int32_t> end_ids)
     for (size_t t = 0; t < bytes_.size(); ++t) {
         if (bytes_[t].empty() || is_end[t]) continue;
         const std::string& s = bytes_[t];
+        bool has_comma = false, has_key_ch = false;
+        for (char c : s) {
+            if (c == ',') { has_comma = true; has_key_ch = true; break; }
+            if (c == '"' || c == '\\') has_key_ch = true;
+        }
+        if (has_comma) json_comma_tokens_.push_back((int32_t) t);
+        if (has_key_ch) json_key_tokens_.push_back((int32_t) t);
         const uint8_t b0 = (uint8_t) s[0];
         uint64_t pfx = 0;
         const size_t rem = s.size() - 1;
@@ -633,6 +640,19 @@ bool GrammarState::fire(size_t from, bool by_token, int32_t token_id, std::strin
     tail_.clear();
     pieces_.clear();
     if (!triggers_.once && arena_->set_only_empty(set_id_) && utf8_.n_remain == 0) reset();
+    return true;
+}
+
+bool GrammarState::start(std::string_view text) {
+    if (!g_ || active_) return false;
+    int32_t st = root_set();
+    Utf8 u;
+    if (!advance(st, u, text, -1)) return false;
+    set_id_ = st;
+    utf8_ = u;
+    active_ = true;
+    tail_.clear();
+    pieces_.clear();
     return true;
 }
 

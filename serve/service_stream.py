@@ -30,13 +30,15 @@ class ServiceStream:
     """Service's streaming-input session: the raw run over a stream of prompt chunks."""
 
     def run_stream(self, stream: InputStream, max_new: int, sampling: dict | None, cancel: threading.Event,
-                   session: str | None = None, live=None, pin_session: bool = False) -> Iterator[tuple[str, object]]:
+                   session: str | None = None, live=None, pin_session: bool = False,
+                   *, check_override=None) -> Iterator[tuple[str, object]]:
         """Yield ("piece", str) as text arrives, ("ping", None) as heartbeat (also while the producer is slow),
         ("chunk", (index, done)) when a chunk's generation ends (done in the raw path's shape), then
         ("done", {...}) for the session: finish, completion_tokens over all chunks, the last prompt's
         prompt_tokens, chunks (how many ran), reused. `max_new` caps each chunk unless its sampling
         carries `max_new`; the session's chunks are text or token ids, not both. ValueError when the
-        stream carried no chunks or mixed the two."""
+        stream carried no chunks or mixed the two. If the producer raises StreamTimeout,
+        propagate it instead of sending keep-alives for a failed input stream."""
         mode = None                       # "text" or "ids": the session's chunks are one or the other
         context = ""                      # everything fed so far and everything the model wrote (text mode)
         ids_so_far: list[int] = []        # ... and the session's tokens so far (ids mode)
@@ -88,6 +90,8 @@ class ServiceStream:
                     cap = max(1, ctx - CTX_SLACK) if ctx > 0 else 4096
                 prompt_obj = PromptText(self.tok, context, (), clip=unset or self.fit_max_tokens)
             chunk_sampling = {**(sampling or {}), **own} if own else sampling
+            if own and check_override is not None:
+                check_override(chunk_sampling)
             reply: list[str] = []
             gen_ids: list[int] = []
             chunk_done = None
@@ -135,7 +139,9 @@ class ServiceStream:
                 return
             try:
                 chunk = stream.get(timeout=INPUT_BEAT_S)
-            except StreamTimeout:
+            except StreamTimeout as exc:
+                if stream.failed_with(exc):
+                    raise
                 yield "ping", None
                 continue
             except StreamCancelled:
