@@ -41,6 +41,9 @@ bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int
 /// IQ2_S on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
 bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                         void* stream);
+/// Q4_K on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool q4k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream);
 bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                       void* stream);
 
