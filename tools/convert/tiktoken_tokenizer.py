@@ -44,6 +44,13 @@ def reserved_name(i: int) -> str:
     return f"<|reserved_token_{i}|>"
 
 
+def same_tokens(a, b) -> bool:
+    """Compare token IDs in order, allowing GGUF and checkpoint names for the same unused ID."""
+    if a is None or b is None or len(a) != len(b):
+        return a == b
+    return all(x == y or {x, y} == {f"[PAD{i}]", reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
+
+
 def read_ranks(path: pathlib.Path) -> dict[bytes, int]:
     """The entries of a tiktoken.model: token bytes -> rank. The ranks must be 0..n-1 (they are the token ids)."""
     ranks: dict[bytes, int] = {}
