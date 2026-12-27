@@ -370,6 +370,7 @@ private:
     }
     // session_state.cpp
     bool evict_graphs(int64_t keep_keys = -1);
+    bool clear_tail_tags();
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);

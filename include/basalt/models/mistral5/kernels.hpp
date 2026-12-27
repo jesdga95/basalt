@@ -307,7 +307,26 @@ struct SdsaCache {
     int64_t cs = 0;
     /// Optional independent stride for `idx` when split from `kv` (e.g., hybrid idx-in-VRAM + kv-in-host-VMM); 0 uses `cs`.
     int64_t idx_cs = 0;
+    /// Optional 4-way set-associative VRAM cache for streamed host-VMM KV reads (null = off).
+    uint8_t* tail_data = nullptr;
+    int32_t* tail_tags = nullptr;
 };
+
+/// 4-way set-associative VRAM cache for host-VMM KV rows (4,096 sets x 4 ways = 16,384 slots).
+/// Trailing `kKvTailSets` ints store per-set state: bit 0 is 1 = FREE / 0 = BUSY, bits 1..2 are the round-robin victim way.
+constexpr int kKvTailSets = 4096;
+constexpr int kKvTailWays = 4;
+constexpr int kKvTailSlots = kKvTailSets * kKvTailWays;
+constexpr int kKvTailTagInts = kKvTailSlots + kKvTailSets;
+constexpr size_t kv_tail_data_bytes(KvFmt fmt) {
+    return ((size_t) kKvTailSlots * kv_row_bytes(fmt) + 255u) & ~(size_t) 255u;
+}
+constexpr size_t kv_tail_tag_bytes() {
+    return ((size_t) kKvTailTagInts * sizeof(int32_t) + 255u) & ~(size_t) 255u;
+}
+constexpr size_t kv_tail_layer_bytes(KvFmt fmt) {
+    return kv_tail_data_bytes(fmt) + kv_tail_tag_bytes();
+}
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
