@@ -899,7 +899,8 @@ int bench_museglimmer() {
     float *gsd = dev_copy(std::vector<float>((size_t) T, 1.0f));
     float *dst = dev_copy(std::vector<float>((size_t) T * QG, 0.0f));
     float *dst_o = dev_copy(std::vector<float>((size_t) T * E, 0.0f));
-    const float q_attn = tms([&] { fd::rms_norm_quantize_static(dx, norm_w, 1e-5f, T, E, sc + 3, act, gs, nullptr); });
+    const float q_attn = tms([&] { fd::rms_norm_quantize(dx, norm_w, 1e-5f, T, E, act, gs, nullptr, nullptr); });
+    const float q_attn_st = tms([&] { fd::rms_norm_quantize_static(dx, norm_w, 1e-5f, T, E, sc + 3, act, gs, nullptr); });
     const float p_qgkv = tms([&] { fd::product(wq, sc, QG, E, act, gs, T, dst, QG, false, nullptr); });
     const float q_o = tms([&] { fd::quantize(doh, T, QD, QD, act_o, gs_o, nullptr); });
     const float p_o = tms([&] { fd::product(wo, sc + 1, E, QD, act_o, gs_o, T, dst_o, E, false, nullptr); });
@@ -907,7 +908,7 @@ int bench_museglimmer() {
     const float p_gu = tms([&] { fd::swiglu_quantize_static(wg, wu, sc, sc + 1, F, E, act, gs, T, sc + 3, a4d, gsd, nullptr); });
     const float p_down = tms([&] { fd::product(wd, sc + 2, E, F, a4d, gsd, T, dst_o, E, false, nullptr); });
     const double f_qgkv = 2.0 * T * QG * E, f_o = 2.0 * T * E * QD, f_gu = 2.0 * T * 2 * F * E, f_down = 2.0 * T * E * F;
-    std::printf("museglimmer T=%lld attn quantize: %.1f us\n", (long long) T, q_attn * 1e3f);
+    std::printf("museglimmer T=%lld attn quantize (dynamic): %.1f us (static: %.1f us)\n", (long long) T, q_attn * 1e3f, q_attn_st * 1e3f);
     std::printf("museglimmer T=%lld qgkv [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, (long long) QG, (long long) E, p_qgkv,
                 tf(f_qgkv, p_qgkv));
     std::printf("museglimmer T=%lld o quantize: %.1f us  o [%lld x %lld]: %.3f ms (%.0f TFLOP/s)\n", (long long) T, q_o * 1e3f,
