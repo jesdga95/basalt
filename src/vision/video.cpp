@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -17,6 +16,7 @@
 #include <sstream>
 #include <thread>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 
 namespace basalt::vision {

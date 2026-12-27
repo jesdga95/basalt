@@ -3,11 +3,11 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
 #include "models/museglimmer/image_pair_plan.hpp"
 
-#include <chrono>
 #include <cstdlib>
 #include <future>
 #include <limits>
