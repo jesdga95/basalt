@@ -3,7 +3,8 @@
 //   ds41_vision_parity PROJECTOR.gguf IMAGE REF.bin [OUT.bin]
 #include "basalt/models/deepseek41/vision.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cmath>
 #include <cstdio>
 #include <fstream>

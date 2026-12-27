@@ -36,8 +36,6 @@ constexpr uint64_t kContextBytes = 4ull << 20;
 // it), and each second card this much more beside its slots (the exchange's buffers and kernel modules).
 constexpr uint64_t kPeerMainLess = 27ull << 20, kPeerCardBytes = 99ull << 20;
 
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
-
 // The 256-byte-aligned pieces of plan()'s single dense weight arena. `missing` names the first tensor the pack lacks.
 struct Dense {
     const Pack& pk;

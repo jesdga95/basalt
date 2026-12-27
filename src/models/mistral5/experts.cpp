@@ -11,6 +11,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
@@ -21,7 +22,6 @@
 #include <algorithm>
 #include <atomic>
 #include <bitset>
-#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <thread>

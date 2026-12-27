@@ -1,8 +1,8 @@
 // Parity and microbench for single-token native gate/up rows.
+#include "basalt/platform/clock.hpp"
 #include "iq_avx2_test.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

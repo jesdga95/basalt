@@ -6,9 +6,9 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../kernels/cpu/sectors/landing.hpp"
 
-#include <chrono>
 #include <functional>
 #include <memory>
 

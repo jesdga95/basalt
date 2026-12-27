@@ -5,10 +5,10 @@
 
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -247,7 +247,7 @@ layernorm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, 
 }
 
 void check_geometry(int n) {
-    if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
+    if (n % 4 || n > 4 * kMaxVec * kThreads) basalt::throw_invalid("row norm: unsupported width");
 }
 
 }  // namespace
@@ -278,7 +278,7 @@ void rms_norm_pair(const float* x, const float* wa, const float* wb, int n, floa
 void rms_norm_sum(const float* a, const float* b, const float* c, const float* w, int n, float eps, float* residual,
                   float* out, void* stream) {
     check_geometry(n);
-    if (!c && !residual) throw std::invalid_argument("row norm: missing residual output");
+    if (!c && !residual) basalt::throw_invalid("row norm: missing residual output");
     launch_pdl(c ? rms_norm_sum_kernel<true> : rms_norm_sum_kernel<false>, dim3(1), dim3(kThreads), 0,
                (cudaStream_t) stream, (const float4*) a, (const float4*) b, (const float4*) c, w, n, eps,
                (float4*) residual, out);
@@ -309,7 +309,7 @@ void layernorm_rows(const float* x, const float* w, const float* b, int n_tokens
 
 void layernorm_affine_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
                            void* stream) {
-    if (n <= 0 || n > 4096) throw std::invalid_argument("layernorm: unsupported width");
+    if (n <= 0 || n > 4096) basalt::throw_invalid("layernorm: unsupported width");
     const int threads = 128, blocks = (n_tokens + threads - 1) / threads;
     layernorm_affine_rows_kernel<<<blocks, threads, 0, (cudaStream_t) stream>>>(x, w, b, n_tokens, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);

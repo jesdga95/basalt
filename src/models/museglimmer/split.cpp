@@ -54,7 +54,6 @@ model::SplitSpec split_spec_of(const Pack& pack, int64_t context, KvType kv, con
 
 namespace {
 
-constexpr uint64_t kMiB = 1ull << 20;
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
 constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
 

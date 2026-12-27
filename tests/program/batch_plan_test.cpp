@@ -77,18 +77,18 @@ void prompt_windows() {
           "a runnable slot beside a swapped one still runs windows");
 
     using basalt::program::serve::prompt_decode_windows;
-    using namespace std::chrono_literals;
+    using ms = std::chrono::milliseconds;
     int windows = 0;
-    const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
+    const auto next = [&] { ++windows; TestClock::time += ms(2); return true; };
     const auto ready = [] { return true; };
     auto start = TestClock::now();
-    TestClock::time += 12ms;
+    TestClock::time += ms(12);
     check(prompt_decode_windows(start, ready, next) && windows == 3, "a twelve-ms chunk gives three two-ms windows");
     start = TestClock::now();
     check(prompt_decode_windows(start, ready, next) && windows == 4, "a short chunk still gives a ready slot one window");
     check(prompt_decode_windows(start, [] { return false; }, next) && windows == 4, "no ready slot takes no window");
     start = TestClock::now();
-    TestClock::time += 12ms;
+    TestClock::time += ms(12);
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");

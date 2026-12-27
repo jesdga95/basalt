@@ -3,6 +3,7 @@
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"
 #include "sdsa_sampled.cuh"
@@ -15,8 +16,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -25,7 +24,7 @@ namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_max(float v) {
@@ -484,7 +483,7 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
                         bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv) {
     if (rows <= 0) return;
-    if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
+    if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
     const int slice = std::min(rows, kAttnSlice);
     Part* parts = static_cast<Part*>(scratch);
@@ -543,9 +542,9 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
                  void* stream, bool fragments) {
     if (fragments && (rows > kDecScoreRows || heads != kIdxHeads || ((uintptr_t) qf & 15) ||
                       (((uintptr_t) c.idx | (uintptr_t) idx_stride(c)) & 15)))
-        throw std::runtime_error("mistral5: invalid index query fragment geometry");
+        basalt::throw_runtime("mistral5: invalid index query fragment geometry");
     if (rows <= 0) return;
-    if (heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare: too many indexer heads");
+    if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 idx_prepare: too many indexer heads");
     bk::launch_pdl(fragments ? idx_prepare_kernel<true> : idx_prepare_kernel<false>, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
                    k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
     check("idx_prepare");
@@ -563,9 +562,9 @@ void idx_gather(const SdsaCache& c, int count, uint8_t* dest, void* stream) {
 
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream) {
     if (count <= 0 || rows < 32) return;
-    if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panels: rows must be a multiple of 32");
+    if (rows % 32 != 0) basalt::throw_runtime("mistral5 idx_panels: rows must be a multiple of 32");
     if (((uintptr_t) keys & 15u) != 0 || ((uintptr_t) queries & 15u) != 0 || ((uintptr_t) qf & 15u) != 0)
-        throw std::runtime_error("mistral5 idx_panels: buffers must be 16-byte aligned");
+        basalt::throw_runtime("mistral5 idx_panels: buffers must be 16-byte aligned");
     const cudaStream_t st = (cudaStream_t) stream;
     bk::launch_pdl(idx_key_panels_kernel, dim3((unsigned) ((count + kKeyPanel - 1) / kKeyPanel)), dim3(256), 0, st,
                    c.idx, idx_stride(c), keys, count, 0);
@@ -577,7 +576,7 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || live <= top_k) return;
-    if (rows % 32 != 0) throw std::runtime_error("mistral5 idx_panel_scores: rows must be a multiple of 32");
+    if (rows % 32 != 0) basalt::throw_runtime("mistral5 idx_panel_scores: rows must be a multiple of 32");
     const int n_tiles = (live + kKeyPanel - 1) / kKeyPanel;
     const bool cs = panel_use_stream_stores(rows, ld, stream);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, panel_score_grid(rows, n_tiles, stream),
@@ -601,9 +600,9 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream, bool fragments) {
     if (fragments && (rows > kDecScoreRows || heads != kIdxHeads || ((uintptr_t) qf & 15) ||
                       (((uintptr_t) c.idx | (uintptr_t) idx_stride(c)) & 15)))
-        throw std::runtime_error("mistral5: invalid index query fragment geometry");
+        basalt::throw_runtime("mistral5: invalid index query fragment geometry");
     if (rows <= 0 || max_keys <= top_k) return;
-    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+    if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_scores: the indexer has 4 heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
@@ -726,7 +725,7 @@ int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream) {
     if (rows <= 0) return;
-    if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
+    if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
     const bool h8 = heads <= 8;

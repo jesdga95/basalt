@@ -19,6 +19,7 @@
 // two are not the same code.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,7 +28,6 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
-#include <chrono>
 #include <random>
 #include <string>
 #include <vector>

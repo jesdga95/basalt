@@ -4,6 +4,7 @@
 // new directories and files are owner-only and an existing directory keeps its mode; on Linux the scratch directory
 // follows $TMPDIR. CPU only.
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
@@ -14,7 +15,6 @@
 
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

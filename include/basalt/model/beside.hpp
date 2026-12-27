@@ -2,9 +2,10 @@
 // share these (session_request_read.cpp read_beside, a model's paced prefill_chunk).
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <thread>
 

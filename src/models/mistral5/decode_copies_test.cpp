@@ -48,7 +48,6 @@ struct FakeBackend {
     bool unpinned_draft = false;
 
     uint8_t dummy_ram[kLayers] = {};
-    std::vector<uint8_t> device_backing;
     uint64_t allocated_bytes = 0;
     uint8_t* allocated_ptr = nullptr;
     bool stream_created = false;
@@ -102,7 +101,6 @@ struct FakeBackend {
             return CopyAlloc::Oom;
         }
         // Synthetic non-null address space for offset checks without allocating multi-GiB host memory.
-        device_backing.resize(1);
         allocated_ptr = reinterpret_cast<uint8_t*>(uintptr_t{0x100000000ull});
         allocated_bytes = bytes;
         free_vram -= bytes;
