@@ -135,7 +135,7 @@ int mmvq_mma_sms() {
 }
 // The single-matrix mmvq (128-thread blocks, one per 4 rows) does not stage the tables: the 2-8 KB per block cost
 // more than it saved there, while the grouped expert kernels gain (bitwise the same either way).
-constexpr bool g_stage_grid_mmvq = false;
+constexpr bool g_stage_grid_mmvq = true;  // experiment: staged grid LUT for IQ2 types (16,17,22) in mmvq_multi_kernel
 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
