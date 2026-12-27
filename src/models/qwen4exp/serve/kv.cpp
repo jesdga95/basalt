@@ -362,7 +362,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
     if (!xc.segmented()) return true;
     // a full-size cache may still owe slots their experts: an earlier refill whose copies failed left its entries listed
     const bool owed = regrow_refill_due(*sd.evicted, xc.slots());
-    if (!regrow_needed(xc.mapped_bytes(), xc.full_mapped_bytes(), *sd.evicted, xc.slots())) return true;
+    if (xc.mapped_bytes() >= xc.full_mapped_bytes() && !owed) return true;
     std::optional<basalt::core::OnDevice> dev_on;   // the side's own card (side 0 is CUDA0, sd.dev < 0)
     if (sd.dev >= 0) dev_on.emplace(sd.dev);
     // Wait briefly if session_kv_map just ran on a paged driver so free-VRAM telemetry includes those new KV mappings.

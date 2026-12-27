@@ -177,8 +177,8 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
-    /// Full bytes backed when every segment is mapped (the reserved range when segmented, else full_bytes).
-    int64_t full_mapped_bytes() const { return !segs_.empty() ? (int64_t) reserved_ : (base_ != nullptr ? full_bytes() : 0); }
+    /// `mapped_bytes()` with every segment mapped: past `full_bytes()` by open_sized's kReadPast and the last segment's rounding.
+    int64_t full_mapped_bytes() const { return segs_.empty() ? mapped_bytes() : (int64_t) reserved_; }
     /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
     /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
     /// call failed.
@@ -193,7 +193,7 @@ public:
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.
     bool grow(int64_t want_bytes, std::string& err);
-    /// The number of leading slots that fit wholly inside the first `bytes` bytes (including `kReadPast` for open_sized).
+    /// The number of leading slots that fit wholly inside the first `bytes` mapped bytes, a sized slot with kReadPast after it.
     int64_t slots_within(int64_t bytes) const;
     /// Leading sized slots (cumulative ends `off[1..n]`) that retain `kReadPast` mapped bytes inside `bytes`.
     static int64_t sized_slots_within(const std::vector<uint64_t>& off, int64_t bytes) {

@@ -619,7 +619,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
             fake_proc.wait.side_effect = subprocess.TimeoutExpired("basalt", 5)
             with mock.patch("serve.engine.process.lifeline.popen", return_value=fake_proc), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
-                with self.assertRaises(EngineStartError):
+                with self.assertRaisesRegex(EngineStartError, "before it was ready .*no exit status"):
                     ProcessEngine("basalt", [], log=str(log_path))
             self.assertTrue(fake_proc.stdin.called)
             self.assertTrue(fake_proc.stdout.closed)

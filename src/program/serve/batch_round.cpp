@@ -262,9 +262,12 @@ bool Runtime::batch_round() {
             const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
             const int most = std::max(1, sess0.max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
+            bool any_sampled = false;
             for (int i = 0; i < n_local; ++i) {
                 const int b = slots_in[(size_t) i];
                 const BSlot& sl = bs[(size_t) b];
+                const auto& sp = slot_sampling[(size_t) b];
+                if (!(sp.greedy || sp.temperature <= 0.0f)) any_sampled = true;
                 const int own_lim = slot_session(b).window_limit(sl.p);
                 const int lim = (int) std::min<int64_t>(
                     {(int64_t) sl.n_dr, (int64_t) most - 1, std::max<int64_t>(0, slot_context(b) - sl.p - 1),
@@ -273,7 +276,7 @@ bool Runtime::batch_round() {
                 for (int k = 0; k < lim; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
             const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
-            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
+            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows, any_sampled);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;

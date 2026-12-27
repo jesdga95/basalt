@@ -321,7 +321,7 @@ void ExpertTier::shrink_ext(int64_t keep_bytes) {
     if (keep_bytes > 0 && !tier_failed_) {
         std::string err;
         if (keep_bytes >= ext_.mapped_bytes()) kept = ext_.slots();
-        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots_within(ext_.mapped_bytes());
+        else if (ext_.shrink(keep_bytes, err)) kept = ext_.slots();
         if (kept) kept_direct_.assign(res_.size(), -1);
     }
     for (int64_t s = nb; s < (int64_t) owner_.size(); ++s) {
