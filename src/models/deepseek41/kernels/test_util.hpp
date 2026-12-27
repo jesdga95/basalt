@@ -28,6 +28,19 @@ inline void check(cudaError_t e, const char* what) {
     }
 }
 
+// The peer card runs cuBLAS on its own architecture's kernels: two cards of one model give the reference's bits, two
+// different models (say a 32 GB and a 16 GB card) pick other GEMM algorithms and differ in the last digits of values
+// that reach 1e5. The bound is absolute for equal cards and a small share of the reference's largest value otherwise.
+inline double peer_tol(const std::vector<float>& ref) {
+    cudaDeviceProp a{}, b{};
+    if (cudaGetDeviceProperties(&a, 0) != cudaSuccess || cudaGetDeviceProperties(&b, 1) != cudaSuccess ||
+        std::strcmp(a.name, b.name) == 0)
+        return 1e-4;
+    double mx = 0;
+    for (float f : ref) mx = std::max(mx, (double) std::fabs(f));
+    return std::max(1e-4, 2e-4 * mx);
+}
+
 template <class T>
 struct Dev {
     T* p = nullptr;

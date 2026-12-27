@@ -309,10 +309,9 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     }
     const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
-    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity);
-    // This pool never measures decode batches. Keep its half-E-core choice on hybrid CPUs.
-    // A guest with no visible core classes needs a measurement before reducing the count.
-    if (count.low > 0) count = {cpu::detect_cpu_topology(true).is_hybrid ? count.low : count.workers};
+    // This pool never measures decode batches. Keep its existing hybrid and SMT choices.
+    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity, /*tune_guest=*/false);
+    if (count.low > 0) count = {count.low};
     p.pool = std::make_unique<cpu::ExpertPool>(count, affinity);
     *p.bell = CpuBell{};
     p.server = std::thread([&p] { p.serve(); });

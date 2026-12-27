@@ -403,6 +403,18 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     return true;
 }
 
+// Whether the current card holds `need` more bytes (ctxp::chunk_fits): always, short of a paging driver. The prompt may take
+// from --vram-reserve-mib, which covers its scratch, as an allocation does elsewhere, but not from the driver's stall floor.
+bool Session::vram_fits(uint64_t need, bool last_resort) {
+    const bool paging = basalt::platform::gpu_memory_pages();
+    size_t avail = 0;
+    if (paging && basalt::core::gpu_mem_info_after_reserve(basalt::core::kPagedRuntimeFloor, &avail, nullptr) != cudaSuccess) {
+        cudaGetLastError();
+        return true;   // no reading: the allocation decides
+    }
+    return ctxp::chunk_fits(paging, need, avail, last_resort);
+}
+
 // The session's row buffers are `b`'s from here on.
 void Session::use(const Bufs& b) {
     big_bufs_ = &b == &big_;
