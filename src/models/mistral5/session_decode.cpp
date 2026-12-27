@@ -193,10 +193,11 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (!ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
+    const core::HeadRows h{active_logits(), stream_, d_hist_, history_len_};
+    if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + w_.R, &t, e)) return {model::Status::Error, "mistral5: " + e};
     token = t;
     return {};
 }
@@ -204,9 +205,10 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
+    const core::HeadRows h{active_logits(), stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
@@ -214,8 +216,9 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    if (batch_logits_stale()) return {model::Status::Error, "mistral5: batch logits were overwritten by a later batch round"};
     if (std::string e; !ensure_exact_logits(e)) return {model::Status::Error, "mistral5: " + e};
-    if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (core::device_copy(out, active_logits() + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};
 }
