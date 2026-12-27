@@ -497,7 +497,12 @@ class ChatStreamCleanup(unittest.TestCase):
                         self.assertEqual(json_replies[0][0], 200)
                         self.assertEqual(json_replies[0][2], ["close"])
                         reply = json_replies[0][1]
-                        text = reply["choices"][0]["message"]["content"] if path == "/v1/chat/completions" else reply["content"][0]["text"]
+                        if path == "/v1/chat/completions":
+                            msg = reply["choices"][0]["message"]
+                            text = msg.get("content") or msg.get("reasoning_content")
+                        else:
+                            block = reply["content"][0]
+                            text = block.get("text") or block.get("thinking")
                         self.assertEqual(text, "abc")
 
 
