@@ -59,7 +59,7 @@ struct LayerWeights {
     int n_spill = 0;                         ///< experts in RAM (spill.hpp): the layer's last slots
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
     const int32_t* slot_full = nullptr;      ///< gpu-mode peer: slot_map with the second card's experts in their slots too (slot_map has -1 for them)
-    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (pinned), null without a spill
+    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (page-locked or pageable fallback), null without a spill
     const float* msg_query = nullptr;        ///< core layers: [kStreams][n_embd]
     const uint16_t* ctrl_down[kStreams] = {};   ///< BF16 [gate_rank][2 n_embd]
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
@@ -470,8 +470,9 @@ std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, in
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
 
 /// Allocates host memory for Inkling 2's spilled experts: tries portable page-locked RAM first and falls back to
-/// 4 KiB aligned pageable RAM when pinning fails (e.g. WDDM/WSL2 pin ceiling). Paired with `free_spill_host`.
-bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, bool fail_pin = false);
+/// 4 KiB aligned pageable RAM only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are
+/// propagated via `err` without clearing the runtime error state. Paired with `free_spill_host`.
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error = 0);
 int free_spill_host(uint8_t*& ptr, bool& pinned);
 
 }  // namespace basalt::models::inkling2
