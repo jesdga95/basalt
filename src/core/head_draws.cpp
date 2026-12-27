@@ -50,7 +50,7 @@ bool HeadDraws::redraw(const HeadRows& h, int row, kernels::SamplerParams sp, co
     if (bias && !device_bias(d_resample_bias_, bias, h.stream, err)) return false;
     sp.logit_bias = bias ? d_resample_bias_ : (bias_on_ ? d_bias_ : nullptr);
     sp.allow_mask = mask ? d_mask_ : nullptr;
-    sp.counter += (uint64_t) row;
+    sp.counter = redraw_counter(sp.counter + (uint64_t) row, mask != nullptr, bias != nullptr);
     if (reserve_wide && !sp.greedy && sp.temperature > 0.f &&
         kernels::sampler_list_len(sp.top_k, n_vocab_) > kernels::kSamplerNarrowMax &&
         !kernels::sampler_wide_reserve(n_vocab_, h.stream)) {

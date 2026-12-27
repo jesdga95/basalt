@@ -258,7 +258,11 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
     p.geo = g;
     p.has_stq = has_stq;
     p.mx8 = mx8;
-    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + 256 * kMiB;
+    // Beside them: kernel modules, cuBLAS, stream resources, and with several slots what the others hold before their first
+    // cells (logits, rings, window graphs), which no plan counts. A lone session on one card used under 64 MiB of it at 256K
+    // tokens with a 4096-token picture.
+    const uint64_t uncounted = (sessions > 1 || split ? 256 : 96) * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows, kv_host_vmm, kv_stage_slots, text_split, split) + uncounted;
 }
 
 bool MuseGlimmerModel::mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,

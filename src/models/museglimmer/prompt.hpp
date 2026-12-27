@@ -140,6 +140,16 @@ private:
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
+    // Set when base_ is a reserved range backed by mapped pieces instead of one cudaMalloc block.
+    struct Piece {
+        uint64_t off = 0, bytes = 0;
+        unsigned long long handle = 0;
+    };
+    static constexpr uint64_t kPieceBytes = uint64_t(64) << 20;
+    std::vector<Piece> pieces_;
+    uint64_t range_bytes_ = 0;
+    bool map_pieces(size_t bytes);
+    void free_base();
     int cap() const;                   // the most rows of a chunk
     int32_t* io_h_ = nullptr;          // pinned: tokens [cap()], positions [cap()]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
