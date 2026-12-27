@@ -1,6 +1,8 @@
 // src/models/mistral5/tp_experts_async.hpp - Deferred-publication async promotion state for TpExpertStore.
 #pragma once
 
+#include "models/mistral5/tp_limits.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -31,7 +33,10 @@ struct AsyncState {
     std::vector<InflightPromo> inflight;   // transferring on copy_st[r] until done_ev signals
     std::vector<uint8_t> slot_busy;        // [total_slots] 1 while reserved as old_slot or new_slot
     bool busy = false;
+    bool start_armed = false;
     cudaEvent_t done_ev = nullptr;         // recorded on copy_st[r] strictly for async promotion batches
+    cudaEvent_t start_ev = nullptr;        // recorded on copy_st[r] before async H2D copies to estimate copy rate
+    double dma_ms_per_item = 0.0;          // EMA of copy_st elapsed ms per promotion item
 
     void init(int64_t n_stage, int64_t total_slots) {
         stage_n = n_stage;
@@ -44,6 +49,33 @@ struct AsyncState {
         inflight.clear();
         slot_busy.assign((size_t) total_slots, 0);
         busy = false;
+        start_armed = false;
+    }
+
+    void record_batch_ms() {
+        if (!start_armed || !start_ev || !done_ev) return;
+        start_armed = false;
+        float ems = 0.0f;
+        if (cudaEventElapsedTime(&ems, start_ev, done_ev) == cudaSuccess)
+            dma_ms_per_item = tp_ema_dma_ms(dma_ms_per_item, (double) ems, inflight.size());
+        else (void) cudaGetLastError();
+    }
+
+    bool init_events(std::string& err) {
+        if (cudaEventCreateWithFlags(&done_ev, cudaEventDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&start_ev, cudaEventDefault) != cudaSuccess) {
+            err = std::string("mistral5 tensor-mode experts: promo event: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        return true;
+    }
+
+    // Caller must synchronize copy_st before destroying these events.
+    void destroy_events() {
+        if (start_ev) (void) cudaEventDestroy(start_ev);
+        if (done_ev) (void) cudaEventDestroy(done_ev);
+        start_ev = done_ev = nullptr;
+        start_armed = false;
     }
 
     bool uses_async() const { return !free_slots.empty() || !retiring_slots.empty() || !queued.empty() || busy; }
@@ -105,17 +137,21 @@ inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, i
 template <class SlotPtrFn>
 inline bool issue_batch(AsyncState& a, cudaStream_t copy_st, SlotPtrFn&& slot_ptr, std::string& err) {
     if (a.queued.empty() || a.busy) return true;
+    a.start_armed = a.start_ev && (cudaEventRecord(a.start_ev, copy_st) == cudaSuccess);
+    if (a.start_ev && !a.start_armed) (void) cudaGetLastError();
     cudaError_t ce = cudaSuccess;
     for (const InflightPromo& p : a.queued) {
         ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
         if (ce != cudaSuccess) {
             (void) cudaGetLastError();
+            a.start_armed = false;
             err = std::string("async promotion copy: ") + cudaGetErrorString(ce);
             return false;
         }
     }
     if (const cudaError_t ev_e = cudaEventRecord(a.done_ev, copy_st); ev_e != cudaSuccess) {
         (void) cudaGetLastError();
+        a.start_armed = false;
         err = std::string("async promotion event: ") + cudaGetErrorString(ev_e);
         return false;
     }
@@ -155,6 +191,7 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
     }
     a.inflight.clear();
     a.busy = false;
+    a.start_armed = false;
 }
 
 // Plans balanced main-layer compaction for cache[r] below `keep_main` across all `n_moe` layers. Because async

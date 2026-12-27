@@ -149,8 +149,9 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]);
+            async[r].destroy_events();
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], async[r].done_ev, log_ev[r], r == 0 ? win_ev : nullptr})
+            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr})
                 if (e) cudaEventDestroy(e);
             if (copy_st[r]) cudaStreamDestroy(copy_st[r]);
             for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
@@ -311,8 +312,10 @@ struct TpExpertStore::Impl {
         else for (int r = 0; r < 2; ++r) if (async[r].busy) on_rank(r, worker, [&] { qry(r); });
         for (int r = 0; r < 2; ++r) {
             if (!async[r].busy) continue;
-            if (q[r] == cudaSuccess) commit_promo(r);
-            else if (q[r] != cudaErrorNotReady) {
+            if (q[r] == cudaSuccess) {
+                on_rank(r, worker, [&] { async[r].record_batch_ms(); });
+                commit_promo(r);
+            } else if (q[r] != cudaErrorNotReady) {
                 (void) cudaGetLastError();
                 fail("GPU " + std::to_string(dev[r]) + " async promotion query: " + cudaGetErrorString(q[r]));
             }
@@ -400,7 +403,7 @@ struct TpExpertStore::Impl {
         return found;
     }
 
-    // Expert e of layer l (in RAM, earned its slot) onto the card with the colder victim (shorter queued batch on a tie).
+    // Expert e of layer l (in RAM, earned its slot) onto the card with the colder victim (DMA rate, stamp, then queue on ties).
     bool promote(int l, int e, uint64_t pass0, int max_per_card) {
         const size_t idx_e = (size_t) l * NE + e;
         if (promo_busy[idx_e]) return false;
@@ -419,12 +422,9 @@ struct TpExpertStore::Impl {
         }
         if (!has[0] && !has[1]) return false;
         int r = has[0] ? 0 : 1;
-        if (has[0] && has[1]) {
-            if (em[0] != em[1]) r = em[0] ? 0 : 1;
-            else if (core::policy::yields_before(vl[0], vt[0], vl[1], vt[1])) r = 0;
-            else if (core::policy::yields_before(vl[1], vt[1], vl[0], vt[0])) r = 1;
-            else r = q_len[0] <= q_len[1] ? 0 : 1;
-        }
+        if (has[0] && has[1])
+            r = tp_pick_promo_rank(em[0], em[1], vl[0], vt[0], q_len[0], async[0].dma_ms_per_item,
+                                   vl[1], vt[1], q_len[1], async[1].dma_ms_per_item);
         if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) return false;
         if (use_a[r]) {
             tp_ex_async::queue_promo(async[r], l, e, NE, em[r], vs[r], em[r] ? -1 : slot_exp[r][(size_t) vs[r]],
@@ -838,7 +838,7 @@ struct TpExpertStore::Impl {
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]) &&
-                        cuda_ok(cudaEventCreateWithFlags(&async[r].done_ev, cudaEventDisableTiming), "promo event", e[r]);
+                        async[r].init_events(e[r]);
                 done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])
                     ok[r] = ok[r] && cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "layer event", e[r]);
