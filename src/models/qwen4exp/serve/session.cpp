@@ -170,8 +170,11 @@ bool Session::batch_reserve(const basalt::model::DecodeRequest& r, std::string& 
     if (!cr.ok()) { err = cr.message; return false; }
     const Result br = e_.ensure_slot_backed(b_, r.pos + r.n_tokens);
     if (!br.ok()) { err = br.message; return false; }
+    if (r.pos == 0) bind_gen();
     return true;
 }
+
+void Session::bind_gen() { gen_ = e_.ver.fold_gen(b_); }
 
 bool Session::batch_forward(const basalt::model::BatchView& v, std::string& err) {
     Session* ss[basalt::kernels::kVerifyMaxT] = {};
@@ -262,12 +265,19 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
     Session* self = this;
     std::string err;
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
+    e_.solo_err_.clear();
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
+    if (!e_.solo_err_.empty()) return {Status::Error, e_.solo_err_};
     if (solo_win_ || r.pos == 0) clear_drawn();
-    if (solo_win_) return e_.solo_window(*this, r);
+    if (solo_win_) {
+        const Result res = e_.solo_window(*this, r);
+        if (r.pos == 0) bind_gen();
+        return res;
+    }
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
     if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, r.n_tokens); !zr.ok()) return zr; }
+    if (r.pos == 0) bind_gen();
     if (r.pos > 0) { if (const Result pr = e_.privatize_slot(b_, r.pos); !pr.ok()) return pr; }
     if (const Result br = e_.ensure_slot_backed(b_, r.pos + r.n_tokens); !br.ok()) return br;
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
@@ -326,11 +336,24 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
         }
         if (!rt.dmtp.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err)) return {Status::Error, err};
     }
+    // the GDN fold: the keep names the window's ticket and each slot as its session took it
+    int kb[basalt::kernels::kVerifyMaxT];
+    uint32_t kg[basalt::kernels::kVerifyMaxT];
+    const basalt::core::Verifier::FoldKeep fk{ch.ticket, kb, kg, n};
+    const basalt::core::Verifier::FoldKeep* keep = nullptr;
+    if (ch.v0->fold_on()) {
+        for (int i = 0; i < n; ++i) {
+            const Session& s = *static_cast<Session*>(sessions[i]);
+            kb[i] = s.b_;
+            kg[i] = s.gen_;
+        }
+        keep = &fk;
+    }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
-        if (!ch.v0->commit_slots_begin(nk, err)) return {Status::Error, err};
+        if (!ch.v0->commit_slots_begin(nk, err, keep)) return {Status::Error, err};
         ch.commit_open = true;
-    } else if (!ch.v0->commit_slots(nk, err)) {
+    } else if (!ch.v0->commit_slots(nk, err, keep)) {
         return {Status::Error, err};
     }
     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
@@ -720,10 +743,13 @@ bool Session::shares_prompt_prefixes() const {
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0) { if (const Result zr = e_.zero_slot(b_, read_positions(0, r.n_tokens, r.total_tokens)); !zr.ok()) return zr; }
+    if (r.pos == 0) bind_gen();
+    else if (!e_.gdn_current(b_, "prompt", true, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
@@ -767,42 +793,5 @@ Result Session::round_begin(int running) {
     return {};
 }
 
-basalt::core::DecodeHostTiming::AdaptStats Session::decode_adapt_stats() const {
-    return {e_.adapt_in_bytes.load(std::memory_order_relaxed), e_.adapt_out_bytes.load(std::memory_order_relaxed),
-            e_.adapt_worker_ns.load(std::memory_order_relaxed)};
-}
-
-// ---- the engine's facts
-
-Result Session::set_low_memory(bool low, int64_t& expert_slots) {
-    std::string err;
-    if (!e_.sleep_cache(low, expert_slots, err)) return {Status::Error, err};
-    return {};
-}
-
-Result Session::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
-    std::string err;
-    if (!e_.vram_reserve(mib, expert_slots, err)) return {Status::Error, err};
-    return {};
-}
-
-Session::ExpertCounts Session::expert_counts() const {
-    const basalt::program::serve::LookupCounts c = e_.lookup_counts_now();
-    ExpertCounts o;
-    o.hits = c.hits;
-    o.lookups = c.lookups;
-    o.offloaded = c.offloaded;
-    o.files = c.files;
-    o.peer = c.peer;
-    return o;
-}
-
-std::vector<Session::CardExperts> Session::experts_by_card() const { return e_.cards_experts(); }
-
-bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
-    return e_.expert_map(total, homes, routed);
-}
-
-std::string Session::info_words() const { return e_.info_words(); }
 
 }  // namespace basalt::models::qwen4exp::serve

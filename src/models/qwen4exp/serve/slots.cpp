@@ -3,7 +3,6 @@
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
@@ -11,7 +10,6 @@
 #include "session.hpp"
 #include "slot_back.hpp"
 
-#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -198,6 +196,13 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};
+    if (ver.fold_on()) {   // the fold's stash lands, and every stream stops writing the slot (a window that failed after its launch)
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("zeroing", e)) {
+            ver.fold_zeroed(b, false);
+            return {Status::Error, e};
+        }
+        if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
+    }
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -217,6 +222,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            ver.fold_zeroed(b, false);
             return {Status::Error, e};
         }
     }
@@ -230,6 +236,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -346,6 +353,16 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
+    // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
+    if (positions <= 0 && ver.fold_on()) {
+        if (solo_bound_ != nullptr && solo_b_ == b) solo_leave(e);   // its solo windows end with it
+        e.clear();
+        if (!commit_settle(e) || !ver.wait_commit(e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+        if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+    }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
@@ -456,35 +473,6 @@ int64_t Engine::room_above_reserve(int side) const {
     return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
 }
 
-std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) {
-    // each side's share on its own card: CUDA0's and a layer split's later stages'; deduplicate COW-shared physical
-    // granules already counted on lower-numbered slots so summing across slots reports true physical VRAM per card.
-    std::vector<basalt::model::ModelSession::CardKv> out;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        std::unordered_set<unsigned long long> seen;
-        if (!bslot_ss.empty() && k < bslot_ss.size()) {
-            for (int p = 0; p < b && (size_t) p < bslot_ss[k].size(); ++p)
-                (void) basalt::core::session_kv_unique_mapped_bytes(*bslot_ss[k][(size_t) p], seen);
-        }
-        basalt::core::SessionState& u = stage_state(k, b);
-        out.push_back({k == 0 ? home_dev() : stages[k - 1]->dev,
-                       basalt::core::session_kv_unique_mapped_bytes(u, seen) + basalt::core::session_kv_bytes_for(u, 0)});
-    }
-    return out;
-}
-
-std::string Engine::kv_line(int b) {
-    if (kv_floor <= 0) return "KV: whole";
-    // the cells the slot backs on every side: the least over the sides
-    int64_t cells = -1;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        const int64_t c = basalt::core::session_kv_cells(stage_state(k, b));
-        cells = cells < 0 ? c : std::min(cells, c);
-    }
-    std::vector<KvLineStage> later;
-    for (const auto& st : stages) later.push_back({st->dev, st->cache.slots(), st->cache.full_slots()});
-    return kv_line_text(cells, b, xcache.slots(), xcache.full_slots(), later);
-}
 
 int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
     if (kv_floor <= 0) return -1;
@@ -618,6 +606,7 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("running state", e)))
         return false;   // every stream is idle
+    if (save && !gdn_current(b, "save", false, e)) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -700,8 +689,19 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
             }
         }
     }
-    if (!cards_idle("running state", e)) return {Status::Error, e};
+    if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
     return {};
+}
+
+bool Engine::gdn_current(int b, const char* why, bool writes, std::string& e) {
+    return !ver.fold_on() || ver.fold_settle(&b, 1, why, writes, e);
+}
+
+// a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
+bool Engine::slot_restore_begin(int b, std::string& e) {
+    if (!ver.fold_on()) return true;
+    solo_leave(e);
+    return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);
 }
 
 void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
