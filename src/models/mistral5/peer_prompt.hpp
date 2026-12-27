@@ -73,11 +73,22 @@ private:
         float* rw = nullptr;
         ExpertBufs eb;
         float* ex_rows = nullptr;
+        uint8_t* out_slab = nullptr;   // [partial | packed_count | packed_pos | packed_out]
         float* partial = nullptr;
+        int32_t* packed_count = nullptr;
+        int32_t* packed_pos = nullptr;
+        float* packed_out = nullptr;
     };
 
+    struct OutLayout {
+        size_t off_cnt = 0;
+        size_t off_pos = 0;
+        size_t off_out = 0;
+        size_t total = 0;
+    };
+    OutLayout out_layout(int rows, int cap) const;
     void free_read_bufs();
-    uint64_t peer_bytes(int rows, int sub_rows) const;
+    uint64_t peer_bytes(int rows, int sub_rows, int cap) const;
 
     Mistral5Model& m_;
     int main_sms_ = 0;
@@ -85,6 +96,7 @@ private:
     bool all_p2p_ = true;
     bool active_ = false;
     int rows_ = 0;
+    int compact_cap_ = 0;
     int last_layer_ = -1;
     int last_card_ = -1;
 
@@ -94,8 +106,14 @@ private:
     uint8_t* is_peer_dev_ = nullptr;
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
+    uint8_t* out_slab_main_ = nullptr;
     float* partial_main_ = nullptr;
-    float* local_sum_ = nullptr;   // hold_main's [rows][LT]
+    int32_t* packed_count_main_ = nullptr;
+    int32_t* packed_pos_main_ = nullptr;
+    float* packed_out_main_ = nullptr;
+    float* local_sum_ = nullptr;   // late_scratch BF16 workspace [rows][LT]
+    float* held_ex_ = nullptr;     // hold_main's exact-order [rows * k][LT] copy
+    float* held_rw_ = nullptr;     // hold_main's [rows][k] weights copy
     uint8_t* host_bounce_ = nullptr;
 
     std::vector<uint8_t> is_peer_host_;
