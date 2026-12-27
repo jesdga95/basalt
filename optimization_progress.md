@@ -161,3 +161,15 @@ Latest local Nsight result (recorded above): GU and down together 57.6% of recor
 - Nsight C1 evidence: GU 37.8%, down 19.8%, combined 57.6%; doorbell 0.3%; D2H ~2 KiB. Therefore P3 kernel patch is the next measured performance candidate.
 - After ABBA: calculate isolated kernel absolute/% delta, each fixture absolute/% delta and cumulative stack delta; record raw JSON. Run C1/C4/C8/C12 only after parity/greedy and native ABBA qualify. Then final GPT-6.2 Sol Medium review is required for candidate PR.
 - SSH VM normal access is `ssh -J p16 z000g9hu@192.168.250.100`; P16 host port 2222 remains network-policy-sensitive and is not a VM authorization issue. Do not disable SSH authentication.
+
+## PR #4749 controlled conv ABBA result — 2026-12-27
+- VM 100 GiB, service disabled, VRAM empty before run. Same model, 450 W, INT8 KV, PLE RAM, 15 workers, `r=2`, conv fixture.
+- A1 154.370/152.098 (mean 153.234, 1033/1154 tokens); B1 156.474/156.437 (mean 156.455, 1134/1008); B2 161.362/144.057 (mean 152.710, 1200/1046); A2 152.447/165.693 (mean 159.070, 1150/1200).
+- A arm mean = 156.152 tok/s; B arm mean = 154.583 tok/s; delta = -1.569 tok/s (-1.00%). Acceptance A=56.590%, B=55.990%. Result is not a robust speed gain; B2 has 11.4% internal spread and EOS token counts differ.
+- Native C1 whole-model qualification fails for #4749 on the current 450 W SM120 target. Keep as parity/reference evidence only; do not prepare production PR. Isolated kernel specialization may still be architecturally useful, but the current diff is not qualified as an end-to-end optimization.
+
+## PR #4749 controlled conv ABBA result — 2026-12-27
+- VM 100 GiB, service disabled, VRAM empty before run. Same model, 450 W, INT8 KV, PLE RAM, 15 workers, `r=2`, conv fixture.
+- A1 154.370/152.098 (mean 153.234, 1033/1154 tokens); B1 156.474/156.437 (mean 156.455, 1134/1008); B2 161.362/144.057 (mean 152.710, 1200/1046); A2 152.447/165.693 (mean 159.070, 1150/1200).
+- A arm mean = 156.152 tok/s; B arm mean = 154.583 tok/s; delta = -1.569 tok/s (-1.00%). Acceptance A=56.590%, B=55.990%. Result is not a robust speed gain; B2 has 11.4% internal spread and EOS token counts differ.
+- Native C1 whole-model qualification fails for #4749 on the current 450 W SM120 target. Keep as parity/reference evidence only; do not prepare production PR. Isolated kernel specialization may still be architecturally useful, but the current diff is not qualified as an end-to-end optimization.
