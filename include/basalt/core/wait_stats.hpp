@@ -66,7 +66,7 @@ inline constexpr int64_t kSpinBudgetDefault = 50 * 1000;  // ns - starting budge
 inline constexpr int64_t kSpinBudgetFloor   = 5 * 1000;   // ns - the wake sliver: the shortest spin a wait keeps, to wake the core out of idle
 inline constexpr int64_t kSpinBudgetStep    = 20 * 1000;  // ns - each delayed wait steps the budget down toward the floor by this much
 
-// --- predictive wait (v3, fully live): sleep through most of a drain, spin the tail to catch its end -------------
+// --- predictive wait (v3, fully live): sleep through most of a drain, sliver the tail to catch its end ----------
 //
 // The spin budget above only decides WHEN a wait stops spinning; it does not know when the drain will end, so the
 // sleep phase below it wakes every kSleepPhaseUs and re-checks - hundreds of wakes for a millisecond drain, each
@@ -328,7 +328,7 @@ inline const PredictRing& ref_drain_ring(WaitKind kind) {
 }
 
 // Predictive-wait outcome counters (see note_predict_caught / note_predict_mispredict / observe_overshoot): how each
-// kind's predictive sleeps ended - caught (the spin tail met the drain), overshot (the wake landed after a faster
+// kind's predictive sleeps ended - caught (the tail met the drain), overshot (the wake landed after a faster
 // drain), mispredicted (the tail expired short).  They monitor the predictor; the gradient state they sit beside
 // (predict_q_wake / predict_q_cap) is what they adapt.  Indexed like predict_samples.
 inline thread_local int64_t predict_caught[kNumPredictKinds] = {};

@@ -25,7 +25,9 @@
 //
 // Past the spin budget the wait predicts instead of merely sleeping: once a kind's drains have been observed
 // enough times (wait_stats.hpp), the predictive sleep wakes at the quantile its recent drain history points to and
-// spins the tail, so a millisecond drain costs one wake plus that spin instead of hundreds.  The estimator is fully
+// slivers the tail, so a millisecond drain costs one wake plus that sliver-paced tail instead of hundreds of
+// wakes.  The tail holds the core free between its checks like the sleep phase does, so the catch burns a
+// fraction of what a pause-paced tail would - watts a power-capped machine's GPU keeps.  The estimator is fully
 // live (v3): fixed-size rings of recent drain durations and wake costs, gradient-adapted wake and cap quantiles,
 // and a variance regime guard that declines to predict while wake timing is no more precise than drain timing.
 // The wait never parks: a miss stretches the catch window instead of collapsing it, and every wait the predictive
@@ -94,11 +96,12 @@ inline void prompt_sleep() {
 }
 
 /// The predictive sleep (wait_stats.hpp's kPredictMinSamples): once a kind's drain predictor is ready, sleep until
-/// just before the wake target the drain ring's live q_wake quantile points to, then spin - pausing to ramp the
-/// core and querying every kQueryBackoff - until the data actually lands, so the completion is caught at full
-/// speed the instant it arrives instead of after another wake.  Returns how the wait ended: RegimeSkip (the live
+/// just before the wake target the drain ring's live q_wake quantile points to, then sliver the tail - the sleep
+/// phase's own prompt checks, one query per kSleepPhaseUs, the core held free between them - until the data
+/// actually lands, so the completion is caught within one sliver of arriving instead of after another wake, at a
+/// fraction of the pause-spin's core burn beside the GPU.  Returns how the wait ended: RegimeSkip (the live
 /// variance check says wake timing is no more precise than drain timing - prediction would not pay; the caller
-/// falls back to prompt slivers without treating it as a mispredict), Caught (the spin saw the drain land, or no
+/// falls back to prompt slivers without treating it as a mispredict), Caught (the tail saw the drain land, or no
 /// sleep ran and the drain was already there), Overshot (the wake landed on target and the drain had already
 /// beaten it - a genuinely fast drain), LateWake (the sleep woke materially past its intended point, so a drain
 /// found at the first probe may have landed during the late wake rather than beaten an on-time one - the estimate
@@ -114,11 +117,11 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
     // wake-cost ring's spread is as wide as the drain ring's, the sleep's own wake jitter swamps the prediction.
     // Declining is not a mispredict: the caller slivers the wait and nothing adapts.
     if (wait_stats::regime_skip(kind)) return PredictResult::RegimeSkip;
-    // Wake at the drain ring's live q_wake quantile (predict_wake_target_ns), then spin until the data actually
-    // lands.  The quantile is the ring's own - a bad stretch moves the target with the distribution instead of
-    // dragging a lifetime average - and the fastest few drains land during the sleep, caught on the spin's first
-    // probe.  The spin is bounded by the live catch cap (catch_spin_cap_ns: the drain ring's q_cap quantile past
-    // the spin's own start) so a runaway drain cannot burn the core without limit; a miss widens q_cap, so a bad
+    // Wake at the drain ring's live q_wake quantile (predict_wake_target_ns), then sliver the tail until the data
+    // actually lands.  The quantile is the ring's own - a bad stretch moves the target with the distribution
+    // instead of dragging a lifetime average - and the fastest few drains land during the sleep, caught on the
+    // tail's first probe.  The tail is bounded by the live catch cap (catch_spin_cap_ns: the drain ring's q_cap
+    // quantile past the tail's own start) so a runaway drain cannot hold the catch open without limit; a miss widens q_cap, so a bad
     // stretch stretches the window instead of collapsing it.
     //
     // The wake margin is this sleep's OWN measured idle-exit cost, fed back below: the target is pulled earlier by
@@ -153,15 +156,25 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
         // The first probe after the sleep: if the drain already landed and the wake arrived on target, it finished
         // faster than the wake target (a genuine overshoot); if the wake ran late, it may merely have landed during
         // the sleep (LateWake).  With no sleep at all - the target was already past - the first probe is just the
-        // spin meeting a drain that landed before it started, a plain catch.  Later probes are the spin catching the
-        // drain as it lands.
+        // tail meeting a drain that landed before it started, a plain catch.  Later probes are the tail catching
+        // the drain as it lands.
         if (query() == cudaSuccess) {
             wait_stats::note_predict_spin(duration_cast<nanoseconds>(steady_clock::now() - spin_start).count());
             if (!first || !slept) return PredictResult::Caught;
             return woke_late ? PredictResult::LateWake : PredictResult::Overshot;
         }
         first = false;
-        for (int k = 0; k < kQueryBackoff; ++k) basalt::platform::cpu_relax();
+        // Sliver-pace the tail with the sleep phase's own checks: one query per kSleepPhaseUs with the core held
+        // free between them.  A pause-paced tail burns the core for the whole catch - milliseconds of C0 beside
+        // the GPU on every drain - while a sliver costs at most one sliver of promptness: the drain lands within
+        // a sliver of a check either way, and on a power-capped machine the watts a pause-paced tail would burn
+        // are watts the GPU keeps.  Where short sleeps are not prompt the fallback interval spends the same
+        // kSleepPhaseUs between checks in yields and pauses, exactly as the sleep phase does.
+        if (basalt::platform::short_sleeps_are_prompt()) {
+            prompt_sleep();
+        } else {
+            fallback_interval();
+        }
         if (steady_clock::now() >= spin_end) {
             wait_stats::note_predict_spin(duration_cast<nanoseconds>(steady_clock::now() - spin_start).count());
             return PredictResult::Mispredicted;
@@ -218,9 +231,9 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
         } else {
             ++sleep_checks;
             // Predictive wait: once this kind's drain predictor is ready, sleep until just before the predicted
-            // completion and spin the tail so the core is at full speed to catch it (detail::predictive_sleep).  A
-            // tail that runs short degrades to the prompt slivers below for the rest of the wait - mispredicted
-            // bounds the core burn, and the wait never parks.
+            // completion and sliver the tail to catch it with the core held free between checks
+            // (detail::predictive_sleep).  A tail that runs short degrades to the prompt slivers below for the
+            // rest of the wait - mispredicted bounds the core burn, and the wait never parks.
             if (!mispredicted && wait_stats::predictor_ready(kind) && wait_stats::predictor_past_warmup()) {
                 auto outcome = detail::predictive_sleep(t_start, kind, [s]() { return cudaStreamQuery(s); });
                 if (outcome == detail::PredictResult::RegimeSkip) {
