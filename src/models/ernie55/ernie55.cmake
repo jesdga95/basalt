@@ -26,6 +26,7 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/session_prompt.cpp
     src/models/ernie55/session_ring.cpp
     src/models/ernie55/session_state.cpp
+    src/models/ernie55/stq_peer_prefill.cpp
     src/models/ernie55/tokenizer/pretok_ernie55.cpp
 )
 target_include_directories(model_ernie55
@@ -65,7 +66,7 @@ if(BUILD_TESTING)
     target_include_directories(ernie55_pack_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_link_libraries(ernie55_pack_test PRIVATE model_file platform)
+    target_link_libraries(ernie55_pack_test PRIVATE model_file kernels_cpu platform)
     basalt_cpu_test(NAME ernie55_pack_test COMMAND ernie55_pack_test)
 
     add_executable(ernie55_context_policy_test
