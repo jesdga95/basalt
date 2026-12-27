@@ -156,7 +156,8 @@ public:
     /// A prompt-time stage on this card takes slots `first` and up for one prompt: their experts stop being resident,
     /// and `lent` gets each one's residency index and slot.  No swap may be in flight (apply_pending first).
     bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
-    /// Queues the copies that put the lent slots' experts back, from the expert source, on the refill stream.
+    /// Puts the lent slots' experts back: those the source holds in RAM are queued on the refill stream, those only the
+    /// file holds are read by a loader and have landed when this returns.
     bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
     bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
