@@ -29,11 +29,13 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream);
 
 /// native_expert_grouped's contract with `x` the tokens' float rows (n_embd each): group g's blob at grp_ptr[g],
 /// its entries [grp_start[g], grp_start[g+1]) read row ent_tok[e] of x and write row ent_dst[e] of `out`.
-/// When `swiglu_limit > 0`, gate is capped at `swiglu_limit` and up is clamped to [-swiglu_limit, swiglu_limit].
+/// When `gate_softcap > 0`, applies SiTU-GLU: gate_softcap*tanh(g/gate_softcap)*sigmoid(g)*(up_softcap>0 ? up_softcap*tanh(u/up_softcap) : u).
+/// Otherwise when `swiglu_limit > 0`, gate is capped at `swiglu_limit` and up is clamped to [-swiglu_limit, swiglu_limit].
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups, float swiglu_limit = 0.f);
+                         int64_t grid_groups, float swiglu_limit = 0.f,
+                         float gate_softcap = 0.f, float up_softcap = 0.f);
 
 /// One rate bucket of a multi-rate v8 grouped call (`exl3_expert_grouped_v8`): `count` groups whose
 /// indices into `grp_ptr`/`grp_start` live at `grp_idx[off .. off + count)`.
@@ -52,7 +54,8 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit = 0.f);
+                            float swiglu_limit = 0.f,
+                            float gate_softcap = 0.f, float up_softcap = 0.f);
 
 /// Per-expert device descriptor for CUDA-graph-compatible v8 PAIR1 grouped dispatch (`exl3_expert_grouped_v8_dev`).
 struct Exl3ExpertDesc {

@@ -210,6 +210,44 @@ void weighted_sum_mapped_f32(const float* pair_rows, const int32_t* pair_map, co
         pair_rows, pair_map, weights, top_k, dim, out);
 }
 
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    const int64_t total = rows * n;
+    if (total <= 0) return;
+    gather_f32_to_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+}
+
+void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) x & 15) == 0) && (((uintptr_t) dst & 7) == 0)) {
+        const int64_t n4 = total >> 2;
+        cast_f32_to_f16_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const float4*) x, (uint2*) dst, n4);
+    } else {
+        cast_f32_to_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
+    }
+}
+
+void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int n8 = n >> 3;
+        gather_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+            (const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+    } else {
+        const int64_t total = rows * (int64_t) n;
+        gather_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            x_f16, tok, dst, total, n);
+    }
+}
+
+void situ_glu_interleaved_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float beta, float linear_beta,
+                              void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    situ_glu_interleaved_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        gu, h, n, beta, linear_beta);
+}
+
 namespace {
 // [T][G][w] <-> [G][T][w]: block (row, group) moves one row of w floats
 __global__ void group_transpose_kernel(const float* __restrict__ src, int n_tokens, int n_groups, int w, bool to_groups,

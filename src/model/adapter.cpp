@@ -176,6 +176,10 @@ Result ModelSession::prefill_embeddings(const float* rows, int n_rows, int64_t p
     return {Status::NotImplemented, "this model takes no images"};
 }
 
+Result ModelSession::prefill_image_group(const PrefillImageSpan*, int, const PrefillCallbacks&) {
+    return {Status::NotImplemented, "this model does not group picture prefills"};
+}
+
 std::string LoadedModel::gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
 
 std::unique_ptr<LoadedModel> ModelAdapter::make_model() const { return nullptr; }

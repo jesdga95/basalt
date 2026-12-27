@@ -85,9 +85,9 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
-    /// and a pass; after decode windows (windows_ran()) it opens again.
+    /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -95,7 +95,7 @@ public:
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
-    int pass_limit() const;
+    int pass_limit() const { return kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
