@@ -1,7 +1,7 @@
 // src/kernels/cuda/stq_prompt_mxfp8.cu - MXFP8 (kind::mxf8f6f4.m16n8k32) prompt path for the dense STQ-Trellis
 // (PAIR1) projections:
 //   - PAIR1 -> MXFP8 (E4M3 + UE8M0 per 32 K) strip dequantization into existing aliased prompt scratch (0 B extra VRAM)
-//   - Row-invariant 128x128x128 double-buffered cp.async.cg MXFP8 tensor-core GEMM (FP32 accum)
+//   - Row-invariant MXFP8 tensor-core GEMM (FP32 accum)
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
@@ -28,16 +28,8 @@ namespace {
 
 namespace bk = basalt::kernels;
 
-constexpr int kMxBT = 128;
-constexpr int kMxBR = 128;
 constexpr int kMxBK = 128;
-constexpr int kMxNS = 2;
 constexpr int kMxThreads = 256;
-constexpr int kMxStageCodes = kMxBT * kMxBK;                  // 16384 B
-constexpr int kMxStageScales = kMxBT * 4;                     // 512 B (4 UE8M0 per row)
-constexpr int kMxStageBytes = kMxStageCodes + kMxStageScales; // 16896 B
-constexpr int kMxSmemBytes = kMxNS * 2 * kMxStageBytes;       // 67584 B (also holds 128x128 f32 + 2x128 f32 epilogue)
-static_assert(kMxSmemBytes >= 128 * 128 * 4 + 2 * 128 * 4, "epilogue Hadamard staging must fit in K-loop SMEM");
 
 void check_cuda_mx(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -378,140 +370,6 @@ struct MxGemmArgs {
     int act_row0, act_rows;   // the first matrix's first activation row, the activation planes' rows
 };
 
-__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
-    extern __shared__ __align__(1024) uint8_t smem[];
-    bk::pdl_wait();
-
-    const int tid = (int) threadIdx.x;
-    const int warp = tid >> 5, lane = tid & 31;
-    const int warp_m = warp >> 2, warp_n = warp & 3;   // 2 token halves (64 tok) x 4 row quarters (32 rows)
-    const int group = lane >> 2, tig = lane & 3;
-    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3);
-    const int a_col = ((lane >> 4) & 1) * 16;
-    const int sfa_row = ((lane & 1) << 3) | group;
-
-    const int n_tiles = a.strip_rows / kMxBR;
-    const int m = (int) blockIdx.x / n_tiles;
-    const int block_n = (int) blockIdx.x % n_tiles;
-    const int block_m = (int) blockIdx.y;
-    const int nkt = a.K / kMxBK;
-
-    const uint8_t* a_codes_m = a.a_codes + ((size_t) a.act_row0 + (size_t) m * (size_t) a.M) * (size_t) a.K;
-    const uint8_t* a_scales_m = a.a_scales + ((size_t) a.act_row0 + (size_t) m * (size_t) a.M) * 4;
-    const uint8_t* w_codes_m = a.w_codes + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * (size_t) a.K;
-    const uint8_t* w_scales_m = a.w_scales + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * 4;
-
-    auto load_stage = [&](int stage, int kt) {
-        uint8_t* as = smem + stage * kMxStageBytes;
-        uint8_t* bs = smem + kMxNS * kMxStageBytes + stage * kMxStageBytes;
-#pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const int idx = tid + s * kMxThreads;
-            const int r = idx >> 3, q = idx & 7;
-            const int tok = min(block_m * kMxBT + r, a.M - 1);
-            cp_async_cg_16(as + sw128(r, q << 4), a_codes_m + (size_t) tok * (size_t) a.K + (size_t) kt * kMxBK + (q << 4));
-            cp_async_cg_16(bs + sw128(r, q << 4), w_codes_m + (size_t) r * (size_t) a.K + (size_t) kt * kMxBK + (q << 4));
-        }
-        if (tid < kMxBT) {
-            const int tok = min(block_m * kMxBT + tid, a.M - 1);
-            cp_async_ca_4(as + kMxStageCodes + tid * 4, a_scales_m + (size_t) tok * 4 + (size_t) kt * (size_t) a.act_rows * 4);
-        } else {
-            const int r = tid - kMxBT;
-            cp_async_ca_4(bs + kMxStageCodes + r * 4, w_scales_m + (size_t) r * 4 + (size_t) kt * (size_t) (a.n_mat * a.strip_rows) * 4);
-        }
-    };
-
-    float acc[4][4][4] = {};
-    if (nkt > 0) {
-        load_stage(0, 0);
-        cp_async_commit();
-    }
-
-#pragma unroll 1
-    for (int kt = 0; kt < nkt; ++kt) {
-        const bool has_next = kt + 1 < nkt;
-        if (has_next) {
-            load_stage((kt + 1) & 1, kt + 1);
-            cp_async_commit();
-            cp_async_wait<1>();
-        } else {
-            cp_async_wait<0>();
-        }
-        __syncthreads();
-
-        const int st = kt & 1;
-        const uint8_t* as = smem + st * kMxStageBytes;
-        const uint8_t* bs = smem + kMxNS * kMxStageBytes + st * kMxStageBytes;
-        const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + kMxStageCodes);
-        const uint32_t* bsc = reinterpret_cast<const uint32_t*>(bs + kMxStageCodes);
-
-        unsigned sfa[4], sfb[4];
-#pragma unroll
-        for (int mt = 0; mt < 4; ++mt) sfa[mt] = asc[warp_m * 64 + mt * 16 + sfa_row];
-#pragma unroll
-        for (int r = 0; r < 4; ++r) sfb[r] = bsc[warp_n * 32 + r * 8 + group];
-
-        auto step = [&]<int KS>() {
-            unsigned af[4][4];
-#pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                      smem_u32(as + sw128(warp_m * 64 + mt * 16 + a_row, KS * 32 + a_col)));
-            }
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int sr = warp_n * 32 + r * 8 + group;
-                const unsigned b0 = *reinterpret_cast<const uint32_t*>(bs + sw128(sr, KS * 32 + 4 * tig));
-                const unsigned b1 = *reinterpret_cast<const uint32_t*>(bs + sw128(sr, KS * 32 + 16 + 4 * tig));
-#pragma unroll
-                for (int mt = 0; mt < 4; ++mt) mma_mxfp8<KS>(acc[mt][r], af[mt], b0, b1, sfa[mt], sfb[r]);
-            }
-        };
-        step.template operator()<0>();
-        step.template operator()<1>();
-        step.template operator()<2>();
-        step.template operator()<3>();
-        __syncthreads();
-    }
-
-    // Signal dependents only after the K-loop so multi-wave GEMMs never lose SM slots to waiting consumers.
-    bk::pdl_launch_dependents();
-
-    // Fused epilogue: scatter 128 tokens x 128 rows into dead K-loop SMEM, apply exact fwht128 * svh, coalesced store.
-    float* out_sm = reinterpret_cast<float*>(smem);
-    float* fw_sm = reinterpret_cast<float*>(smem + 128 * 128 * sizeof(float));
-#pragma unroll
-    for (int mt = 0; mt < 4; ++mt) {
-        const int lt0 = warp_m * 64 + mt * 16 + group;
-        const int lt1 = lt0 + 8;
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int lr0 = warp_n * 32 + r * 8 + 2 * tig;
-            out_sm[lt0 * 128 + lr0] = acc[mt][r][0];
-            out_sm[lt0 * 128 + lr0 + 1] = acc[mt][r][1];
-            out_sm[lt1 * 128 + lr0] = acc[mt][r][2];
-            out_sm[lt1 * 128 + lr0 + 1] = acc[mt][r][3];
-        }
-    }
-    __syncthreads();
-
-    const int grp = tid >> 7, i128 = tid & 127;
-    const uint16_t* svh_m = m == 0 ? a.svh0 : a.svh1;
-    const float sv = svh_m ? __half2float(__ushort_as_half(svh_m[a.row0 + block_n * 128 + i128])) : 1.0f;
-    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y;
-    const int col_out = block_n * 128 + i128;
-    float* my_fw = fw_sm + grp * 128;
-    const int lim = min(kMxBT, a.M - block_m * kMxBT);
-    const int n_it = (lim + 1) >> 1;
-    for (int it = 0; it < n_it; ++it) {
-        const int lt = 2 * it + grp;
-        float v = out_sm[lt * 128 + i128];
-        if (svh_m) v = fwht128(v, my_fw, i128) * sv;
-        const int gt = block_m * 128 + lt;
-        if (gt < a.M) om[(size_t) gt * (size_t) a.ld_y + (size_t) col_out] = v;
-    }
-}
-
 #include "stq_prompt_mxfp8_tma.cuh"
 #include "stq_prompt_mxfp8_packed.cuh"
 
@@ -523,10 +381,8 @@ void ensure_mxfp8_smem() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
-    const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
-    const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
-    if (e2 != cudaSuccess) basalt::throw_runtime("stq_mxfp8 tma smem attr: %s", cudaGetErrorString(e2));
-    if (e != cudaSuccess) basalt::throw_runtime("stq_mxfp8 smem attr: %s", cudaGetErrorString(e));
+    const cudaError_t tma = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
+    if (tma != cudaSuccess) basalt::throw_runtime("stq_mxfp8 tma smem attr: %s", cudaGetErrorString(tma));
     for_each_packed_schedule([&]<int TokenTiles>() {
         const cudaError_t packed =
             cudaFuncSetAttribute(stq_mxfp8_packed_kernel<TokenTiles>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -618,22 +474,14 @@ void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8
                     const uint16_t* svh0, const uint16_t* svh1, float* out, int64_t ld_y,
                     int K, int M, int row0, int strip_rows, int n_mat, int act_row0, int act_rows, cudaStream_t st) {
     ensure_mxfp8_smem();
-    MxGemmArgs a{a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat, act_row0, act_rows};
-    if (M > kTmMinRows) {
-        TmaGemmArgs t{};
-        code_map(&t.act, a_codes, act_rows, K, kTmBT);
-        code_map(&t.wgt, w_codes, (int64_t) n_mat * strip_rows, K, kTmBR);
-        t.g = a;
-        bk::launch_pdl(stq_mxfp8_tma_kernel,
-                       dim3((unsigned) ((M + kTmBT - 1) / kTmBT), (unsigned) (n_mat * ((strip_rows + kTmBR - 1) / kTmBR))),
-                       dim3(kMxThreads), kTmSmem, st, t);
-        check_cuda_mx("stq_mxfp8_tma");
-        return;
-    }
-    const dim3 grd((unsigned) (n_mat * (strip_rows / kMxBR)), (unsigned) ((M + kMxBT - 1) / kMxBT));
-    const dim3 blk(kMxThreads);
-    bk::launch_pdl(stq_mxfp8_gemm_kernel, grd, blk, kMxSmemBytes, st, a);
-    check_cuda_mx("stq_mxfp8_gemm");
+    TmaGemmArgs t{};
+    code_map(&t.act, a_codes, act_rows, K, kTmBT);
+    code_map(&t.wgt, w_codes, (int64_t) n_mat * strip_rows, K, kTmBR);
+    t.g = {a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat, act_row0, act_rows};
+    bk::launch_pdl(stq_mxfp8_tma_kernel,
+                   dim3((unsigned) ((M + kTmBT - 1) / kTmBT), (unsigned) (n_mat * ((strip_rows + kTmBR - 1) / kTmBR))),
+                   dim3(kMxThreads), kTmSmem, st, t);
+    check_cuda_mx("stq_mxfp8_tma");
 }
 
 constexpr int kShortReadMaxTokens = 768;
@@ -690,7 +538,7 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
 // one tile per SM (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
 int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
     const int fit = max_strip_rows_for(free_bytes, K, 1, total);
-    if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
+    if (fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
     const int sms = current_device_sm_count();
     const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
     const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
