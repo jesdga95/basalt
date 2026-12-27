@@ -19,7 +19,7 @@ using namespace detail;
 // the next one's attention half, when it would idle.  The next layer reads the ones its routing picked in place;
 // what was copied ahead never changes what is computed or in which order.
 bool Prefill::Run::Chunk::copy_ahead(int64_t L) {
-    if (ahead_n <= 0 || L >= LE || m.guess_layer != L) return true;
+    if (ahead_n <= 0 || L >= c_le || m.guess_layer != L) return true;
     // a layer whose K/V streams from the host uploads it on the compute stream: no copies ahead of it
     if (core::is_qsa_layer(g, L)) {
         int64_t qi = 0;

@@ -2,9 +2,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine_local.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 namespace basalt::models::qwen4exp::engine_local {
 
@@ -67,6 +67,58 @@ size_t peer_hot_share_order(std::vector<std::pair<int32_t, int32_t>>& profile, d
     out.insert(out.end(), profile.begin() + (long) fill, profile.end());
     profile.swap(out);
     return n_moved;
+}
+
+JobRunner::~JobRunner() {
+    join();
+    if (th_.joinable()) {
+        { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
+        cv_.notify_one();
+        th_.join();
+    }
+}
+
+void JobRunner::run(std::function<void()> fn) {
+    if (!th_.joinable()) th_ = std::thread([this] { loop(); });
+    {
+        std::lock_guard<std::mutex> lk(m_);
+        fn_ = std::move(fn);
+        done_.store(false, std::memory_order_relaxed);
+        has_ = true;
+    }
+    busy_ = true;
+    cv_.notify_one();
+}
+
+void JobRunner::join() {
+    if (!busy_) return;
+    // the caller has nothing else to do: poll rather than sleep, so the job's end is seen at once
+    basalt::core::SpinWait spin;
+    while (!done_.load(std::memory_order_acquire)) spin();
+    busy_ = false;
+}
+
+void JobRunner::loop() {
+    std::unique_lock<std::mutex> lk(m_);
+    for (;;) {
+        cv_.wait(lk, [this] { return has_ || stop_; });
+        if (!has_) return;
+        std::function<void()> fn = std::move(fn_);
+        has_ = false;
+        lk.unlock();
+        fn();
+        done_.store(true, std::memory_order_release);
+        lk.lock();
+    }
+}
+
+TpPeer::~TpPeer() {
+    if (sync_ready) {
+        basalt::kernels::tp_sync_free(dec_sync);
+        basalt::kernels::tp_sync_free(pf_sync);
+        sync_ready = false;
+    }
+    if (head_xfer != nullptr) cudaFreeHost(head_xfer);
 }
 
 }  // namespace basalt::models::qwen4exp::engine_local

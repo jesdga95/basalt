@@ -2,10 +2,13 @@
 // capacity-matched placement, VRAM savings vs uniform max_b, byte-exact home swaps with and without file spill, homes
 // of every size that keep moving through exact-size RAM places, homes that stay when the RAM budget is a byte short of a
 // free place of each size or the tier is frozen, lookups that return each expert's own bytes with swaps outstanding and
-// across requests, exact zero-slack sizing when all experts reside as main-card homes, and the planned RAM of a pack
-// with a uniform layer.
+// across requests, exact zero-slack sizing when all experts reside as main-card homes, the planned RAM of a pack
+// with a uniform layer, and a RAM tier in size classes that spills within a budget while large homes give way to small
+// experts.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -13,12 +16,14 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -112,6 +117,24 @@ int main() {
     for (const auto& ly : layers)
         for (int e = 24; e < kExperts; ++e) exact_ram += ly.expert_bytes[(size_t) e];
     const uint64_t swap_ram = exact_ram + (uint64_t) kLayers * (l_xl.bytes + l_md.bytes + l_sm.bytes);   // a free place of each size a layer
+    // with experts in the file: the places in size classes of ranks 24 to 24 + n - 1 in every layer, and a free one
+    const auto class_ram = [&](int n) {
+        uint64_t sum = 0;
+        for (const auto& ly : layers) {
+            const std::vector<uint64_t>& all = ly.expert_bytes;
+            std::vector<std::pair<uint64_t, uint64_t>> sizes;
+            for (const uint64_t b : all) sizes.push_back({b, 1});
+            const std::vector<uint64_t> caps = core::policy::least_waste_classes(sizes, core::policy::kSpillRamClasses);
+            CHECK(caps.size() == 3);
+            const std::vector<uint64_t> off(all.begin() + 24, all.end()), held(all.begin() + 24, all.begin() + 24 + n);
+            const core::policy::RamClassPlan plan = core::policy::plan_ram_class_slots(caps, all, off, held, true);
+            CHECK(plan.total_bytes == core::policy::tiered_class_span_bytes(caps, all, off, held, true));
+            sum += plan.total_bytes;
+        }
+        return sum;
+    };
+    const uint64_t spill_ram = class_ram(12);
+    CHECK(spill_ram < (uint64_t) kLayers * (12 + 1) * l_xl.bytes);
     struct Case {
         const char* name;
         int ram, file;
@@ -120,7 +143,7 @@ int main() {
         uint64_t ram_bytes;
     };
     const Case cases[] = {
-        {"test-v8-homes-spill", 12, 12, 0, false, true, (uint64_t) kLayers * (12 + 1) * l_xl.bytes},
+        {"test-v8-homes-spill", 12, 12, 0, false, true, spill_ram},
         {"test-v8-homes-ram", 24, 0, 0, false, true, swap_ram},
         {"test-v8-homes-budget", 24, 0, swap_ram, false, true, swap_ram},
         {"test-v8-homes-tight-budget", 24, 0, swap_ram - 1, false, false, exact_ram},
@@ -159,6 +182,10 @@ int main() {
         CHECK(ok4);
         if (ok4) {
             CHECK(tier4.spill().experts == (int64_t) kLayers * c.file);
+            uint64_t file_bytes = 0;
+            for (const auto& ly : layers)
+                for (int e = kExperts - c.file; e < kExperts; ++e) file_bytes += ly.expert_bytes[(size_t) e];
+            CHECK(tier4.spill().bytes == file_bytes);
             CHECK(tier4.ram_bytes() == c.ram_bytes);
             CHECK(plan_counts(plan4, c.ram_bytes));
             const uint64_t uniform_h = (uint64_t) kLayers * 24ull * a_xl;
@@ -348,6 +375,389 @@ int main() {
         const bool ok6 = tier6->open(res6, h_rows, plan6, err);
         if (!ok6) std::fprintf(stderr, "%s: %s\n", s6.name.c_str(), err.c_str());
         CHECK(ok6 && tier6->ram_bytes() == want && plan_counts(plan6, want));
+    }
+
+    // 4. Dual-GPU peer with v8 3-class main-card homes: main-card homes of every size follow use through exact-size
+    //    RAM places while compact peer-card homes remain fixed and untouched, and swap-place sizing skips peer ranks.
+    if (n_dev >= 2) {
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        (void) cudaFree(0);
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+
+        constexpr int kPeerMain = 16;
+        const uint64_t keep1 =
+            (uint64_t) kLayers * 12ull * a_md + (uint64_t) core::policy::kPeerFetchSlots * a_xl + (4ull << 20);
+        if (mem1_ok && free1 > keep1 + (32ull << 20)) {
+            auto fresh_peer_res_mib = [&]() -> int {
+                uint64_t f1 = 0, t1 = 0;
+                std::string why;
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                const bool ok1 = core::device_memory(-1, f1, t1, why);
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+                return (ok1 && f1 > keep1) ? (int) ((f1 - keep1) >> 20) : -1;
+            };
+            auto ram_for_peer = [&](int peer_n, uint64_t& exact_ram_out, uint64_t& swap_ram_out) {
+                exact_ram_out = swap_ram_out = 0;
+                const core::policy::Homes hp{kPeerMain, peer_n, kExperts - kPeerMain - peer_n, 0};
+                for (int l = 0; l < kLayers; ++l) {
+                    const auto& ly = layers[(size_t) l];
+                    for (int e = kPeerMain + peer_n; e < kExperts; ++e) exact_ram_out += ly.expert_bytes[(size_t) e];
+                    for (const uint64_t b : core::policy::swap_sizes_of_ranks(
+                             hp, kExperts, [&](int r) { return ly.expert_bytes[(size_t) r]; }))
+                        swap_ram_out += b;
+                }
+                swap_ram_out += exact_ram_out;
+            };
+            auto make_peer_spec = [&](const char* name, uint64_t budget, bool frozen, int res_mib) {
+                core::ExpertTierSpec sp;
+                sp.area = "basalt test";
+                sp.name = name;
+                sp.n_layers = kLayers;
+                sp.n_expert = kExperts;
+                sp.top_k = 4;
+                sp.n_embd = kDim;
+                sp.n_ff = kDim;
+                sp.layers = layers;
+                sp.path = path;
+                sp.fd = fd;
+                sp.range = core::FileRange(path, 0, data.size());
+                sp.diag_tier_vram = kPeerMain;
+                sp.diag_tier_ram = -1;
+                sp.resident_budget = budget;
+                sp.diag_tier_frozen = frozen;
+                sp.keep_homes = true;
+                sp.victim_half_life = 64;
+                sp.peer_reserve_mib = res_mib;
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[0].device = 0;
+                sp.gpus.cards[1].device = 1;
+                return sp;
+            };
+            auto copy_peer_bytes = [&](uint8_t* dst, const uint8_t* src, uint64_t sz) {
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                CHECK(cudaMemcpy(dst, src, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+            };
+
+            enum class BudgetMode { Unbounded, ExactSwap, TightSwap };
+            struct PeerCase {
+                const char* name;
+                BudgetMode budget_mode;
+                bool frozen, homes_move;
+            };
+            const PeerCase pcases[] = {
+                {"test-v8-peer-homes-ram", BudgetMode::Unbounded, false, true},
+                {"test-v8-peer-homes-budget", BudgetMode::ExactSwap, false, true},
+                {"test-v8-peer-homes-tight-budget", BudgetMode::TightSwap, false, false},
+                {"test-v8-peer-homes-frozen", BudgetMode::Unbounded, true, false},
+            };
+            for (const PeerCase& pc : pcases) {
+                std::unique_ptr<core::ExpertTier> tier_p;
+                core::LoadPlan plan;
+                std::string err;
+                int peer_n = 0;
+                uint64_t exact_peer_ram = 0, swap_peer_ram = 0;
+                bool ok = false;
+                if (pc.budget_mode == BudgetMode::Unbounded) {
+                    const int rm = fresh_peer_res_mib();
+                    tier_p = std::make_unique<core::ExpertTier>(make_peer_spec(pc.name, 0, pc.frozen, rm));
+                    core::ExpertTier::Reserve res;
+                    ok = tier_p->open(res, h_rows, plan, err);
+                    if (ok && tier_p->slots_by_card().size() == 2) {
+                        peer_n = (int) (tier_p->slots_by_card()[1].slots / kLayers);
+                        if (peer_n > 0 && kPeerMain + peer_n < kExperts)
+                            ram_for_peer(peer_n, exact_peer_ram, swap_peer_ram);
+                    }
+                } else {
+                    // Match the exact swap-RAM budget to this open's own peer count so free-VRAM drift on a desktop
+                    // peer GPU between opens never pairs one open's budget with a previous open's peer count.
+                    int target_peer = 0;
+                    for (int attempt = 0; attempt < 16; ++attempt) {
+                        uint64_t budget = 0;
+                        if (target_peer > 0) {
+                            ram_for_peer(target_peer, exact_peer_ram, swap_peer_ram);
+                            budget = pc.budget_mode == BudgetMode::ExactSwap ? swap_peer_ram : swap_peer_ram - 1;
+                        }
+                        const int rm = fresh_peer_res_mib();
+                        core::LoadPlan cand_plan;
+                        core::ExpertTier::Reserve res;
+                        auto cand = std::make_unique<core::ExpertTier>(make_peer_spec(pc.name, budget, pc.frozen, rm));
+                        ok = cand->open(res, h_rows, cand_plan, err);
+                        if (!ok) break;
+                        const int got_peer = cand->slots_by_card().size() == 2
+                                                 ? (int) (cand->slots_by_card()[1].slots / kLayers)
+                                                 : 0;
+                        if (target_peer > 0 && got_peer == target_peer && cand->spill().experts == 0) {
+                            tier_p = std::move(cand);
+                            plan = std::move(cand_plan);
+                            peer_n = got_peer;
+                            break;
+                        }
+                        target_peer = (cand->spill().experts == 0 && got_peer > 0 && kPeerMain + got_peer < kExperts)
+                                          ? got_peer
+                                          : 0;
+                    }
+                    if (ok && !tier_p) {
+                        err = "peer count did not stabilize across exact-budget attempts";
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    core::Loader loader;
+                    ok = loader.run(plan, err) && tier_p->attach(err);
+                }
+                if (!ok) std::fprintf(stderr, "%s: %s\n", pc.name, err.c_str());
+                CHECK(ok);
+                if (!ok) continue;
+                auto& tier = *tier_p;
+                const uint64_t want_ram = pc.homes_move ? swap_peer_ram : exact_peer_ram;
+                CHECK(peer_n > 0 && kPeerMain + peer_n + 8 <= kExperts);
+                CHECK(swap_peer_ram > exact_peer_ram);
+                CHECK(tier.spill().experts == 0);
+                CHECK(tier.slots_by_card().size() == 2);
+                CHECK(tier.slots_by_card()[1].slots == (int64_t) kLayers * peer_n);
+                CHECK(tier.ram_bytes() == want_ram);
+                CHECK(plan_counts(plan, want_ram));
+
+                // Verify every expert's bytes across GPU 0, GPU 1 (peer), and RAM, and assert peer homes never move.
+                auto check_all_bytes = [&]() {
+                    std::vector<uint8_t> buf(l_xl.bytes);
+                    for (int l = 0; l < kLayers; ++l) {
+                        const auto& ly = layers[(size_t) l];
+                        for (int e = 0; e < kExperts; ++e) {
+                            const core::ExpertTier::Source src = tier.locate(l, e);
+                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                            const uint8_t* want = data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                            const bool expect_peer = e >= kPeerMain && e < kPeerMain + peer_n;
+                            CHECK((src.peer != nullptr) == expect_peer);
+                            if (src.dev) {
+                                CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            } else if (src.peer) {
+                                copy_peer_bytes(buf.data(), src.peer, sz);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            } else {
+                                CHECK(src.pinned != nullptr);
+                                if (src.pinned) CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                            }
+                        }
+                    }
+                };
+                check_all_bytes();
+
+                std::vector<uint8_t> on_main((size_t) kLayers * kExperts, 0);
+                auto moved_by_size = [&](int (&gone)[3], int (&moved)[3]) {
+                    for (int i = 0; i < 3; ++i) gone[i] = moved[i] = 0;
+                    for (int l = 0; l < kLayers; ++l)
+                        for (int e = 0; e < kExperts; ++e) {
+                            const uint64_t b = layers[(size_t) l].expert_bytes[(size_t) e];
+                            const int size = b == l_xl.bytes ? 0 : (b == l_md.bytes ? 1 : 2);
+                            const uint8_t dev = tier.locate(l, e).dev != nullptr;
+                            uint8_t& was = on_main[(size_t) (l * kExperts + e)];
+                            gone[size] += e < kPeerMain && !dev;
+                            moved[size] += was != dev;
+                            was = dev;
+                        }
+                };
+                int gone[3], moved[3];
+                moved_by_size(gone, moved);
+                Lcg rng_p{24680};
+                std::vector<uint8_t> got(l_xl.bytes);
+                auto check_lookup = [&](int l, const core::ExpertTier::Lookup& lk) {
+                    const auto& ly = layers[(size_t) l];
+                    for (int i = 0; i < 4; ++i) {
+                        const size_t e = (size_t) lk.experts[i];
+                        const uint64_t sz = ly.expert_bytes[e];
+                        const uint8_t* want = data.data() + ly.offset + ly.expert_offset[e];
+                        if (lk.dev[i]) {
+                            CHECK(cudaMemcpy(got.data(), lk.dev[i], sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(got.data(), want, sz) == 0);
+                        } else if (lk.peer[i]) {
+                            copy_peer_bytes(got.data(), lk.peer[i], sz);
+                            CHECK(std::memcmp(got.data(), want, sz) == 0);
+                        } else {
+                            CHECK(lk.host[i] != nullptr);
+                            if (lk.host[i]) CHECK(std::memcmp(lk.host[i], want, sz) == 0);
+                        }
+                    }
+                };
+
+                int outstanding = 0;
+                for (int t = 0; t < 600 && ok; ++t) {
+                    if (t % 150 == 100) {
+                        moved_by_size(gone, moved);
+                        tier.settle();
+                        moved_by_size(gone, moved);
+                        outstanding += moved[0] + moved[1] + moved[2];
+                        tier.forget_use();
+                        check_all_bytes();
+                    }
+                    if (t == 500) {
+                        tier.settle();
+                        moved_by_size(gone, moved);
+                    }
+                    tier.begin_token(1);
+                    for (int l = 0; l < kLayers && ok; ++l) {
+                        int32_t ids[4];
+                        int n = 0;
+                        while (n < 4) {
+                            const int32_t e = (int32_t) (rng_p.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        tier.pump(l, 0);
+                        ok = tier.lookup(l, ids, 4, lk, err) && tier.await_reads(err);
+                        CHECK(ok);
+                        if (!ok) break;
+                        check_lookup(l, lk);
+                        tier.promote(l, lk);
+                        tier.mark_gap(nullptr);
+                        tier.pump(-1, 3);
+                    }
+                }
+                tier.settle();
+                check_all_bytes();
+                moved_by_size(gone, moved);
+                CHECK(pc.homes_move == (outstanding > 0));
+                for (int i = 0; i < 3; ++i) CHECK(pc.homes_move ? gone[i] > 0 && moved[i] > 0 : gone[i] == 0);
+                std::printf("expert_tier_v8_homes_test: %s ok (peer=%d/layer, main homes off card XL %d, MD %d, SM %d; moved last %d, %d, %d)\n",
+                            pc.name, peer_n, gone[0], gone[1], gone[2], moved[0], moved[1], moved[2]);
+            }
+        }
+    }
+
+    // 5. A RAM budget the experts off the card do not fit: size classes hold more of them than places of the largest size
+    //    would, within the budget, and small RAM experts in use take the slots of idle large homes, which move to RAM.
+    {
+        constexpr int kUniform = 10;   // places of the largest size a layer in the budget
+        core::ExpertTierSpec s7;
+        s7.area = "basalt test";
+        s7.name = "test-v8-homes-spill-budget";
+        s7.n_layers = kLayers;
+        s7.n_expert = kExperts;
+        s7.top_k = 4;
+        s7.n_embd = kDim;
+        s7.n_ff = kDim;
+        s7.layers = layers;
+        s7.path = path;
+        s7.fd = fd;
+        s7.range = core::FileRange(path, 0, data.size());
+        s7.diag_tier_vram = 24;
+        s7.resident_budget = (uint64_t) kLayers * kUniform * l_xl.bytes;
+        s7.keep_homes = true;   // homes_.main = 24, and the slot used longest ago gives way
+        auto tier7 = std::make_unique<core::ExpertTier>(s7);
+        core::LoadPlan plan7;
+        core::ExpertTier::Reserve res7;
+        std::string err;
+        bool ok = tier7->open(res7, h_rows, plan7, err);
+        if (ok) {
+            core::Loader loader7;
+            ok = loader7.run(plan7, err) && tier7->attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "%s: %s\n", s7.name.c_str(), err.c_str());
+        CHECK(ok);
+        if (ok) {
+            const int in_ram = 24 - (int) (tier7->spill().experts / kLayers);
+            CHECK(in_ram > kUniform && in_ram < 24);
+            CHECK(tier7->spill().experts < (int64_t) kLayers * (kExperts - 24 - kUniform));
+            CHECK(tier7->ram_bytes() <= s7.resident_budget && tier7->ram_bytes() == class_ram(in_ram));
+            CHECK(plan_counts(plan7, tier7->ram_bytes()));
+            CHECK(class_ram(in_ram + 1) > s7.resident_budget);   // one more a layer would not have fit
+
+            std::vector<uint8_t> buf(l_xl.bytes);
+            const auto same = [&](int l, int e, const uint8_t* dev, const uint8_t* host) {
+                const auto& ly = layers[(size_t) l];
+                const uint64_t sz = ly.expert_bytes[(size_t) e];
+                if (dev && cudaMemcpy(buf.data(), dev, sz, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                const uint8_t* got = dev ? buf.data() : host;
+                return got && std::memcmp(got, data.data() + ly.offset + ly.expert_offset[(size_t) e], sz) == 0;
+            };
+            // every expert's own bytes on the card, in RAM or in the file, and no RAM place with two experts
+            const auto check_all = [&] {
+                int from_card = 0, from_ram = 0, from_file = 0;
+                for (int l = 0; l < kLayers; ++l) {
+                    std::vector<int32_t> places;
+                    for (int e = 0; e < kExperts; ++e) {
+                        const core::ExpertTier::Source src = tier7->locate(l, e);
+                        CHECK(same(l, e, src.dev, src.pinned ? src.pinned : tier7->host_blob(l, e)));
+                        ++(src.dev ? from_card : src.pinned ? from_ram : from_file);
+                        if (const int32_t p = tier7->ram_table()[(size_t) (l * kExperts + e)]; p >= 0) places.push_back(p);
+                    }
+                    std::sort(places.begin(), places.end());
+                    CHECK(!places.empty() && places.front() >= 0 && places.back() <= in_ram);
+                    CHECK(std::adjacent_find(places.begin(), places.end()) == places.end());
+                }
+                CHECK(from_card == kLayers * 24 && from_ram > 0 && from_file > 0);
+            };
+            check_all();
+            const auto step = [&](int l, const int32_t* ids, int n) {
+                core::ExpertTier::Lookup lk;
+                tier7->pump(l, 0);
+                if (!tier7->lookup(l, ids, n, lk, err) || !tier7->await_reads(err)) return false;
+                for (int i = 0; i < n; ++i) CHECK(same(l, lk.experts[i], lk.dev[i], lk.host[i]));
+                tier7->promote(l, lk);
+                tier7->mark_gap(nullptr);
+                tier7->pump(-1, 3);
+                return true;
+            };
+
+            // The start's homes but the XL ones (0, 8, 16) are used once, then three SM experts of the RAM tier in every
+            // token: each earns a slot at the same lookup, and the XL homes are the ones used longest ago. The first goes to
+            // the free place, the others to the places of the idle XL experts in RAM.
+            const int32_t sm_ids[] = {25, 26, 28}, xl_ids[] = {0, 8, 16};
+            for (const int32_t e : sm_ids) CHECK(layers[0].expert_bytes[(size_t) e] == l_sm.bytes);
+            for (const int32_t e : xl_ids) CHECK(layers[0].expert_bytes[(size_t) e] == l_xl.bytes);
+            std::vector<int32_t> others;
+            for (int32_t e = 0; e < 24; ++e)
+                if (e % 8 != 0) others.push_back(e);
+            tier7->begin_token(1);
+            for (int l = 0; l < kLayers && ok; ++l) ok = step(l, others.data(), (int) others.size());
+            for (int t = 0; t < core::policy::kPromoteUses + 4 && ok; ++t) {
+                tier7->begin_token(1);
+                for (int l = 0; l < kLayers && ok; ++l) ok = step(l, sm_ids, 3);
+            }
+            CHECK(ok);
+            tier7->settle();
+            for (int l = 0; l < kLayers; ++l) {
+                for (const int32_t e : sm_ids) CHECK(tier7->locate(l, e).dev != nullptr);
+                for (const int32_t e : xl_ids) CHECK(tier7->locate(l, e).dev == nullptr);
+                int xl_in_ram = 0;
+                for (const int32_t e : xl_ids) xl_in_ram += tier7->locate(l, e).pinned != nullptr;
+                CHECK(xl_in_ram > 0);
+            }
+            check_all();
+
+            // then any experts: the reads take the places the swaps left free
+            Lcg r7{97531};
+            for (int t = 0; t < 400 && ok; ++t) {
+                tier7->begin_token(1);
+                for (int l = 0; l < kLayers && ok; ++l) {
+                    int32_t ids[4];
+                    for (int n = 0; n < 4;) {
+                        ids[n] = (int32_t) (r7.next() % kExperts);
+                        if (std::find(ids, ids + n, ids[n]) == ids + n) ++n;
+                    }
+                    ok = step(l, ids, 4);
+                }
+                if (t % 100 == 50) {
+                    tier7->settle();
+                    check_all();
+                }
+            }
+            if (!ok) std::fprintf(stderr, "%s: %s\n", s7.name.c_str(), err.c_str());
+            CHECK(ok);
+            tier7->settle();
+            check_all();
+            CHECK(tier7->ram_bytes() == class_ram(in_ram));
+            std::printf("expert_tier_v8_homes_test: %s ok (%d experts a layer in %llu bytes of RAM, %d in places of one size)\n",
+                        s7.name.c_str(), in_ram, (unsigned long long) tier7->ram_bytes(), kUniform);
+        }
     }
 
     cudaFreeHost(h_rows);

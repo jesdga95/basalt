@@ -1,8 +1,8 @@
 #include "serving_session_fixture.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <chrono>
 #include <filesystem>
 
 using namespace serving_session_test;
@@ -10,6 +10,27 @@ using namespace serving_session_test;
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
     const std::vector<int32_t> prefix(prompt.begin(), prompt.end() - 1);
+    {
+        Fixture fixture(true);
+        auto& rt = *fixture.runtime;
+        const auto handle = fixture.hold(prompt);
+        rt.in_lines.push_back("BGEN 0 4 #" + std::to_string(handle));
+        rt.stop_request();
+        check(rt.dispatch() == Flow::next, "an early STOP reaches the request parser");
+        check(!rt.bs[0].active && !rt.stop_req.load(), "the stopped admission retires without a running slot");
+        fixture.admit(1, handle);
+        check(rt.bs[1].active, "a new admission does not inherit the stop");
+        fixture.finish();
+    }
+    {
+        Fixture fixture(true);
+        auto& rt = *fixture.runtime;
+        // A one-token prompt, like a fully reused prefix, skips every prefill chunk.
+        rt.in_lines.push_back("SGEN 0 4 17");
+        rt.stop_request();
+        check(rt.dispatch() == Flow::next, "a stopped one-token prompt returns to dispatch");
+        check(fixture.sessions[0]->cells.empty(), "STOP before the first window prevents decoding");
+    }
     for (const bool slots : {false, true}) {
         Fixture fixture(false);
         auto saved = fixture.image(prefix);

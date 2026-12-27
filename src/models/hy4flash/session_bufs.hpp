@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -38,6 +39,9 @@ constexpr int kStqMaxBuckets = kernels::cpu::kExl3MaxRateBuckets; // rate bucket
 static_assert(kLaunchRows >= kStqChunkRows, "STQ prompt sub-chunk fits stage.tok");
 // The most words a v8 grouped dispatch packs: [ptr(2*ng) | start(ng+1) | ng(1) | dst(ne) | tok(ne) | vec(ng) | dn(ng) | gui(ng) | di(ng)]
 constexpr int kMaxV8Words = 7 * core::ExpertTier::kMaxK + 2 * kLookupK + 4;
+
+// One layer's pinned plans: seven words per expert plus two header words and at most one pad word per batch.
+inline int64_t stq_v8_host_words(int64_t experts) { return std::max<int64_t>(kMaxV8Words, 10 * experts + 64); }
 
 // What a card's expert tier leaves free beside its slots: the kernel modules still to load, and beside the homes the
 // prompt path's workspaces.
@@ -102,8 +106,9 @@ struct Bufs {
     const void **h_w_gu[2] = {nullptr, nullptr}, **h_w_dn[2] = {nullptr, nullptr};
     size_t gu_bytes = 0, h_bytes = 0, pair_rows_bytes = 0;
     // the STQ prompt (has_stq_layers() and R > kMaxWindow): the chunk's latent rows in FP16, the per-parity pinned
-    // staging of the launches' token rows and of the v8 plans, and the largest Phase-1 batch rows
+    // staging of the launches' token rows and v8 plans, and the prompt's two slots for staged small experts
     uint16_t* stq_x_f16 = nullptr;
+    uint8_t* stq_batch_blobs[2] = {nullptr, nullptr};
     int32_t* stq_tok_h[2] = {nullptr, nullptr};
     uint32_t* stq_v8_h[2] = {nullptr, nullptr};
     int64_t stq_v8_max_rows = 0;
@@ -147,7 +152,7 @@ struct Scratch {
     // slot, and the stream and events that overlap the dequant with the GEMMs (build_scratch)
     void *stq_dq_gu[2] = {nullptr, nullptr}, *stq_dq_dn[2] = {nullptr, nullptr};
     void *stq_gu = nullptr, *stq_fused_scr = nullptr;
-    uint8_t *stq_stage_dev[2] = {nullptr, nullptr}, *stq_stage_host[2] = {nullptr, nullptr};
+    uint8_t* stq_stage_dev[2] = {nullptr, nullptr};
     StqFusedPlan *stq_fused_plan = nullptr;    // device: [layer parity][expert] plans of the fused prompt path
     StqFusedPlan *h_stq_fused_plan = nullptr;  // pinned host twin
     cudaStream_t stq_dq_stream = nullptr;

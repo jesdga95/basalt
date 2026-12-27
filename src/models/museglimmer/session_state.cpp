@@ -257,7 +257,7 @@ void Session::kv_trim(int64_t positions) {
     nocapture_.clear();   // each request may find the memory for a graph that an earlier one did not
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
-        split_sync();
+        if (alone()) split_sync();
         clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
     } else if (ds_ && positions < ds_->end) {

@@ -13,6 +13,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "window_plan.hpp"
 #include "attn_mma.cuh"
 #include "prep.cuh"
@@ -27,8 +28,6 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
-#include <stdexcept>
-#include <string>
 #include <tuple>
 #include <vector>
 
@@ -47,7 +46,7 @@ namespace basalt::models::inkling2 {
 
 int opt_in_device() {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kOptInDevices) throw std::runtime_error("inkling2: device out of range");
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kOptInDevices) basalt::throw_runtime("inkling2: device out of range");
     return dev;
 }
 
@@ -206,17 +205,17 @@ bool attention_decode_int8_test(const AttnArgs& a, int rows, int64_t max_keys, v
                                 bool mma, Int8MmaPlan plan, Int8MmaPlanInfo* info, Int8MmaShards shards, int shard_count) {
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
     if (!a.int8 || a.window != 0 || rows < 1 || rows > limit)
-        throw std::invalid_argument("inkling2: test needs a full-cache INT8 decode window");
+        basalt::throw_invalid("inkling2: test needs a full-cache INT8 decode window");
     if (plan != Int8MmaPlan::Auto) {
         const bool singleton_plan = plan == Int8MmaPlan::NarrowRing || plan == Int8MmaPlan::Direct;
         const bool register_plan = plan == Int8MmaPlan::RegisterRing || plan == Int8MmaPlan::RegisterPingPong ||
                                    plan == Int8MmaPlan::SharedRing;
         if (!mma || (register_plan ? rows < 2 : singleton_plan ? rows != 1 : rows * kGroup <= kMmaRows))
-            throw std::invalid_argument("inkling2: forced MMA plan does not match the test window");
+            basalt::throw_invalid("inkling2: forced MMA plan does not match the test window");
     }
     if (!mma && (shards != Int8MmaShards::Auto || shard_count != 0))
-        throw std::invalid_argument("inkling2: shard override needs the MMA reader");
-    if (shard_count < 0) throw std::invalid_argument("inkling2: negative shard count");
+        basalt::throw_invalid("inkling2: shard override needs the MMA reader");
+    if (shard_count < 0) basalt::throw_invalid("inkling2: negative shard count");
     return launch_attention_decode(a, rows, max_keys, scratch, out, stream, mma, 1, false, plan, info, shards, shard_count);
 }
 
@@ -225,7 +224,7 @@ int attention_decode_int8_test_min_keys() { return kMmaMinKeys; }
 int attention_decode_int8_slices() { return mma_device(opt_in_device()).slices; }
 
 void attention_decode_int8_test_set_slices(int slices) {
-    if (slices < kWindowMmaSplits || slices > kMaxSplits) throw std::invalid_argument("inkling2: test slice count out of range");
+    if (slices < kWindowMmaSplits || slices > kMaxSplits) basalt::throw_invalid("inkling2: test slice count out of range");
     const int dev = opt_in_device();
     (void) mma_device(dev);   // probed first, so the probe does not reset the count
     MmaDevice& d = mma_devices[dev];

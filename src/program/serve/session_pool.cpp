@@ -1,6 +1,7 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
 #include "idle_yield_policy.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -8,6 +9,7 @@ namespace basalt::program::serve {
 /// A checkpoint's or a parked conversation's running state back into the session.
 basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
     basalt::core::RunningState rs;
+    if (const basalt::model::Result r = session().running_restore_begin(pos); !r.ok()) return r;
     if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
     if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
     std::string e;
@@ -552,7 +554,7 @@ bool SessionRuntime::batch_running() const {
 
 /// --draft-log FILE, opened once.
 FILE* SessionRuntime::draft_log() {
-    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a");
     return f;
 }
 

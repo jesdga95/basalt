@@ -202,6 +202,7 @@ public:
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
+    bool uses_fused_fp4(int64_t rows) const;
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -211,6 +212,10 @@ public:
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
+
+    /// On: the runs go beside other work on the card, so none waits for the whole device: no new product size is warmed
+    /// (that allocates and frees), and the first layer's checkpoint waits for the run's own stream.
+    void set_beside(bool on) { beside_ = on; }
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -271,6 +276,7 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+    uint64_t stage_reserve_bytes = 0;  ///< device bytes to leave free when adding temporary disk KV stages
     /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
     /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
     std::function<bool(int64_t done)> keep_here;
@@ -323,6 +329,7 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    bool beside_ = false;               ///< set_beside
     bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last

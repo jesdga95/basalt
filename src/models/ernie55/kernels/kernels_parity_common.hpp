@@ -142,6 +142,7 @@ void test_dsa_preabsorbed_mma512();
 void test_dsa_indexer_batched128();
 // kernels_parity_prefill.cpp
 void test_prefill_fast_kernels();
+void test_stq_prompt_helpers();
 // kernels_parity_long_ctx.cpp
 void test_long_ctx_decode_kernels();
 

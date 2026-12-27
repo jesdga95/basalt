@@ -8,6 +8,7 @@
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -15,8 +16,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -26,7 +25,7 @@ using namespace stq_detail;
 
 void check_cuda(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 struct Carve {
@@ -338,16 +337,16 @@ void launch_rows(const DenseRowsArgs& a, cudaStream_t st) {
 }
 
 void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
-    if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_dense: null matrix pointer");
+    if (!m.trellis || !m.suh || !m.svh) basalt::throw_invalid("stq_dense: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
-        throw std::invalid_argument("stq_dense: shape not divisible by 128");
+        basalt::throw_invalid("stq_dense: shape not divisible by 128");
     if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
-        throw std::invalid_argument("stq_dense: invalid PAIR1 rate_n");
-    if (m.window != 16 && m.window != 18) throw std::invalid_argument("stq_dense: window must be 16 or 18");
+        basalt::throw_invalid("stq_dense: invalid PAIR1 rate_n");
+    if (m.window != 16 && m.window != 18) basalt::throw_invalid("stq_dense: window must be 16 or 18");
     if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
-        throw std::invalid_argument("stq_dense: W18 rate_n outside 44..64");
-    if (T < 1 || T > 64 || T > sc.max_rows) throw std::invalid_argument("stq_dense: T outside 1..max_rows");
-    if (m.K > sc.max_k || m.rows > sc.max_out) throw std::invalid_argument("stq_dense: scratch too small");
+        basalt::throw_invalid("stq_dense: W18 rate_n outside 44..64");
+    if (T < 1 || T > 64 || T > sc.max_rows) basalt::throw_invalid("stq_dense: T outside 1..max_rows");
+    if (m.K > sc.max_k || m.rows > sc.max_out) basalt::throw_invalid("stq_dense: scratch too small");
 }
 
 DenseRowsArgs make_rows_args(const StqDenseMat& m0, const StqDenseMat* m1, int T, const StqDecodeScratch&,
@@ -430,7 +429,7 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
     validate_mat(gate, T, sc);
     validate_mat(up, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_swiglu: gate/up shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_swiglu: gate/up shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,
@@ -460,7 +459,7 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     validate_mat(up, T, sc);
     validate_mat(down, T, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || 2 * gate.K > sc.max_k)
-        throw std::invalid_argument("stq_dense_mlp: gate/up/down shape or scratch mismatch");
+        basalt::throw_invalid("stq_dense_mlp: gate/up/down shape or scratch mismatch");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     __half* hi = reinterpret_cast<__half*>(sc.act_hi);
     bk::launch_pdl(stq_dense_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) T), dim3(kHad), 0, st, x,

@@ -3,6 +3,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -16,7 +17,6 @@
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include "tensor_budget.hpp"
-#include <chrono>
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
@@ -203,6 +203,8 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        la.gdn_fold = basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
+                                                        *context.mtp_on && !*context.df_on && !*context.dm_on, o.vision, o.spec);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;

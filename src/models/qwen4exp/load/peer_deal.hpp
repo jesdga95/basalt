@@ -4,6 +4,7 @@
 // shared deal (tests/models/qwen4exp/load/peer_deal_test.cpp).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -44,12 +45,13 @@ inline std::vector<uint64_t> peer_deal_bytes(const std::vector<uint64_t>& ranked
 }
 
 struct PeerPick {
-    std::vector<LayerExpert> experts;   ///< what the card fills, in the deal's order
+    std::vector<LayerExpert> experts;   ///< what the card fills, in slot order: the deal's, its copies turned round
     int64_t copies = 0;                 ///< how many of them are copies of the main card's experts
 };
 
 /// Card `card`'s experts of the deal `owner` (each entry of `d.experts`'s card, -1 none).  The card's experts the main
-/// card does not hold are `experts.size() - copies`: what it adds to the experts on the GPUs.
+/// card does not hold are `experts.size() - copies`: what it adds to the experts on the GPUs.  The copies end with the
+/// coldest: a prompt stage borrows the card's last slots, and the coldest experts are the ones the RAM copy backs.
 inline PeerPick peer_pick(const PeerDealList& d, const std::vector<int>& owner, int card) {
     PeerPick p;
     for (size_t j = 0; j < d.experts.size() && j < owner.size(); ++j)
@@ -57,6 +59,7 @@ inline PeerPick peer_pick(const PeerDealList& d, const std::vector<int>& owner, 
             p.experts.push_back(d.experts[j]);
             if (j >= d.own) ++p.copies;
         }
+    std::reverse(p.experts.end() - (std::ptrdiff_t) p.copies, p.experts.end());
     return p;
 }
 
