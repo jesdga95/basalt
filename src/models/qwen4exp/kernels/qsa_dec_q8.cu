@@ -841,8 +841,7 @@ DevCaps q8_dev_caps() {
             cudaGetLastError();
             l2 = 0;
         }
-        // Scale activation floor with L2 size so large-L2 / high-BW discrete GPUs stay on direct FP32
-        // while pooled keys still fit mostly in L2 (~3 KiB/block across layers -> 8K on 24 MiB, 32K on 96 MiB).
+        // Scale activation floor with L2 size so large-L2 cards stay on direct FP32 while pooled keys fit mostly in L2.
         const int l2_blocks = l2 / 3072;
         minb = l2_blocks > (int) kQsaDecQ8MinActiveBlocks ? l2_blocks : (int) kQsaDecQ8MinActiveBlocks;
         minb_of[dev].store(minb, std::memory_order_release);
@@ -900,7 +899,7 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
     const int s_ctas = clamp_ctas(gx, 1, kMaxSampleCtas);
     const int r_ctas = clamp_ctas(gx / (int) nq, 1, gx);
 
-    // For nq > 4, run 2+ rows of <4, 4> (128 regs, 2x occupancy, 327 KB sample fits in L2) instead of <8, 4>.
+    // For nq > 4, run rows of <4, 4> to keep register pressure bounded and fit the sampled rows in L2.
     auto go_samp = [&](auto kernel, dim3 grid, int warps) {
         launch_pdl(kernel, grid, dim3((unsigned) (warps * 32)), 0, cs,
                    q8, q8_stride, synced_dev, q_idx, steps, (int) nq, max_blocks, dc.min_active_blocks, q8_scratch);

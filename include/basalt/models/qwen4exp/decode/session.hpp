@@ -163,9 +163,9 @@ uint64_t session_kv_reclaimable_bytes(const SessionState& s, int64_t cells);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
 /// from the reference's own `zeros()`.
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
-/// Returns true when syncing any QSA layer's INT8-g32 decode indexer companion at `pos0` needs a device launch.
+/// Returns true when syncing any QSA layer's INT8-g16 decode indexer companion at `pos0` needs a device launch.
 bool session_idx_q8_needs_sync(const SessionState& s, const ModelGeometry& g, int64_t pos0);
-/// Syncs every QSA layer's INT8-g32 decode indexer companion up to `pos0 / idx_block` on `stream`.
+/// Syncs every QSA layer's INT8-g16 decode indexer companion up to `pos0 / idx_block` on `stream`.
 void session_idx_q8_sync(SessionState& s, const ModelGeometry& g, int64_t pos0, void* stream);
 
 /// A prompt-time stage's session for layers [layer_lo, layer_hi): only what the prompt path reads and writes - the GDN

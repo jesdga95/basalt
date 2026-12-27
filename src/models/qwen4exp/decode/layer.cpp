@@ -754,6 +754,7 @@ bool qsa_state_idx_q8_needs_sync(const QsaState& st, const ModelGeometry& g, int
     const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
     if (target < st.idx_q8_synced_h || st.idx_q8_dev_dirty) return true;
     if (target == st.idx_q8_synced_h) return false;
+    if (st.idx_q8_arena != nullptr && st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block)) return false;
     return force || (target >= basalt::kernels::kQsaDecQ8MinActiveBlocks &&
                      (st.idx_q8_synced_h == 0 || target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride));
 }
@@ -766,7 +767,8 @@ void qsa_state_idx_q8_sync(const QsaState& st, const ModelGeometry& g, int64_t c
     const int64_t target = std::clamp<int64_t>(committed_blocks, 0, max_blk);
     const bool clamped = target < st.idx_q8_synced_h;
     if (clamped) st.idx_q8_synced_h = target;
-    const bool quant = target > st.idx_q8_synced_h &&
+    const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(st.idx_q8_synced_h * s.idx_block);
+    const bool quant = writable && target > st.idx_q8_synced_h &&
                        (force || (target >= basalt::kernels::kQsaDecQ8MinActiveBlocks &&
                                   (st.idx_q8_synced_h == 0 ||
                                    target - st.idx_q8_synced_h >= basalt::kernels::kQsaDecQ8SyncStride)));

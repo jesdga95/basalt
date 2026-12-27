@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_prep_uncertain_kernel(cons
     int aboveL = 0, aboveU = 0;
 
     if (cand_cnt <= kPrepRegCap) {
-        // Fast path (99.9% of calls): load cblk/cL/cU once into registers, fused 2-pass bf16 [lk_key, uk_key].
+        // Register-cached fast path: load cblk/cL/cU once into registers, fused 2-pass bf16 [lk_key, uk_key].
         const int active_iters = (cand_cnt + kPrepThreads - 1) / kPrepThreads;
         uint32_t kL[kPrepPerThread];
         uint32_t kU[kPrepPerThread];

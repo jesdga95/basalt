@@ -9,15 +9,17 @@
 //   1. Quantize:  k_hat[16g + j] = clamp(round(k / s_g), -127, 127) * s_g,
 //                 rnorm >= ||k - k_hat||_2, knorm >= ||k_hat||_2 (double, rounded up),
 //                 rn_eff = fmaf_ru(kAccFactor, knorm, rnorm).
-//   2. Pass 1:    Shared-query strided sample over 4096 blocks chooses lower-bound floor F (~4-sigma binomial
-//                 margin). All SMs then stream the 160 B quantized rows (3.2x bandwidth cut, 8-deep cp.async)
-//                 with exact IEEE-754 directed-rounding enclosure L_b <= S_ref(b) <= U_b, emitting only
-//                 candidates with U_b >= F via per-warp shared-memory coalescing. Uncommitted tail blocks
+//   2. Pass 1:    Shared-query strided sample over 2048 blocks chooses lower-bound floor F (~4-sigma binomial
+//                 margin, 2-pass bf16 floor). All SMs then stream the 160 B quantized rows (3.2x bandwidth cut,
+//                 64-block chunked per-layer interleaving, 8-deep cp.async, 3-shuffle fast-reject) with exact
+//                 IEEE-754 directed-rounding enclosure L_b <= S_ref(b) <= U_b, emitting only candidates with
+//                 U_b >= F via per-warp shared-memory coalescing. Uncommitted tail blocks
 //                 b >= min(synced, pos / 4) (plus dead) are scored in exact FP32 inline.
-//   3. Pass 2:    1024-thread register-cached per-warp radix select computes exact weighted thresholds [L_k, U_k]
-//                 over the candidates in L2, rescores ONLY uncertain blocks (U_b >= L_k && L_b <= U_k) in exact
-//                 bit-for-bit FP32 across all SMs, and emits the exact same ascending cell IDs as
-//                 qsa_block_scores + qsa_block_topk (including ties) via warp-shuffle bitonic sort.
+//   3. Pass 2:    256-thread fused 2-pass bf16 radix select computes conservative thresholds [L_k, U_k] over
+//                 the candidates in L2, rescores ONLY uncertain blocks (U_b >= L_k && L_b <= U_k) in exact
+//                 bit-for-bit FP32 across all SMs, and a 512-thread register-cached exact radix select + 10-sync
+//                 warp-shuffle bitonic sort emits the exact same ascending cell IDs as qsa_block_scores +
+//                 qsa_block_topk (including ties).
 //
 // Any query below the device L2-aware activation threshold or hitting a non-finite norm/score, candidate overflow,
 // or > 1024 tied blocks at the threshold falls back seamlessly to exact multi-CTA FP32 scoring + block_topk.
@@ -39,7 +41,7 @@ constexpr int kQsaDecQ8CandCap = 16384;               ///< per-query candidate l
 constexpr int64_t kQsaDecQ8SyncStride = 64;           ///< batch incremental decode sync every 64 committed blocks (256 toks)
 
 /// Per-query scratch size (4 KiB aligned): 128 B header + CandCap * (int32 blk + float L + float U + uint16 unc_idx).
-/// The 4096-word sample buffer aliases `cand_blk[0..4096)` during Stage 1 before Stage 2 populates candidates.
+/// The 2048-word sample buffer aliases `cand_blk[0..2048)` during Stage 1 before Stage 2 populates candidates.
 constexpr uint64_t kQsaDecQ8QueryBytes = ((128u + (uint64_t) kQsaDecQ8CandCap * 14u) + 4095u) & ~uint64_t(4095u);
 constexpr uint64_t qsa_dec_q8_query_bytes() { return kQsaDecQ8QueryBytes; }
 
@@ -57,7 +59,8 @@ constexpr bool qsa_dec_q8_supported(const QsaShapes& s, int64_t pages) {
 }
 
 /// Quantize FP32 pooled blocks [b0, b1) into compact 160-byte INT8-g16 rows and publish `new_synced` to `*synced_dev`
-/// (if non-null). `pooled_stride` is in floats; `q8_stride` is in bytes (160 contiguous, or 160 * layers interleaved).
+/// (if non-null). `pooled_stride` is in floats; `q8_stride` is in bytes (160 contiguous, or 160 * layers in 64-block
+/// per-layer chunks when interleaved).
 void qsa_idx_q8_quantize_range(const float* pooled, int64_t pooled_stride, uint8_t* q8, int64_t q8_stride,
                                int64_t b0, int64_t b1, int32_t* synced_dev, int32_t new_synced, void* stream);
 

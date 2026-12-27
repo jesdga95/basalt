@@ -177,7 +177,7 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
         check_ids(c.name, c.nq, cap, steps, down(d_ids_q8, (size_t) c.nq * cap), down(d_ids_ref, (size_t) c.nq * cap));
     }
 
-    // 2. Contiguous stride + adversarial patterns (49156 blocks -> activates two-pass on every Blackwell L2 size).
+    // 2. Contiguous stride + adversarial patterns (49156 blocks -> activates two-pass above every L2 threshold).
     const int64_t adv_b = 49156;
     std::vector<float> pooled_c((size_t) adv_b * ID, 0.0f);
     for (int pat = 1; pat <= 4; ++pat) {
@@ -296,6 +296,71 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
     check_ids("seg 24 rows (4 slots, mixed null, -1 pad)", nq, cap, steps,
               down(d_ids_q8, (size_t) nq * cap), down(d_ids_ref, (size_t) nq * cap), row_slot);
 
+    // Width & row-position invariance + plain double-precision CPU reference check on slot 3 (196K ctx, two-pass active).
+    {
+        const int target_row = 13;   // row 13 belongs to slot 3 (offset 2 -> slot_pos[3] + 2)
+        const std::vector<int32_t> seg_ids_all = down(d_ids_q8, (size_t) nq * cap);
+        const int32_t* seg_row = seg_ids_all.data() + (size_t) target_row * cap;
+        const int target_pos = (int) slot_pos[3] + 2;
+        const int target_w = steps[(size_t) target_row * k::kStepCount + k::kStepWidth];
+        const float* target_q = q.data() + (size_t) target_row * IQ * ID;
+        for (auto [wnq, wpos] : std::vector<std::pair<int, int>>{{1, 0}, {4, 2}, {8, 5}}) {
+            std::vector<float> qw((size_t) wnq * IQ * ID, 0.0f);
+            for (float& x : qw) x = nd(rng);
+            std::memcpy(qw.data() + (size_t) wpos * IQ * ID, target_q, (size_t) IQ * ID * sizeof(float));
+            std::vector<int32_t> sw((size_t) wnq * k::kStepCount, 0);
+            for (int i = 0; i < wnq; ++i) k::qsa_step_fill(sw.data() + i * k::kStepCount, target_pos + (i - wpos), S_);
+            up(d_q, qw);
+            up(d_steps, sw);
+            ck(cudaMemsetAsync(d_ids_q8, 0xff, (size_t) wnq * cap * 4, st), "zq8 inv");
+            k::qsa_select_dec_q8_solo(d_p[3], ps_int, d_q8[3], qs_int, d_sync[3], d_dd[3], d_q, d_steps, wnq, MAXB,
+                                      cap, S_, d_sc_q8, d_scratch, d_ids_q8, st);
+            ck(cudaStreamSynchronize(st), "sync inv");
+            const std::vector<int32_t> got = down(d_ids_q8, (size_t) wnq * cap);
+            const int32_t* gr = got.data() + (size_t) wpos * cap;
+            bool ok = true;
+            for (int j = 0; j < target_w; ++j)
+                if (gr[j] != seg_row[j]) { ok = false; break; }
+            std::printf("width/pos invariance (nq=%d row=%d vs seg row=13)   %s\n", wnq, wpos, ok ? "ok" : "FAIL");
+            if (!ok) g_fail = true;
+        }
+        // Plain double-precision CPU reference check on a clean 40K-block query (no exact ties at cutoff).
+        const int n_bid = steps[(size_t) target_row * k::kStepCount + k::kStepNBid];
+        const int n_kv = steps[(size_t) target_row * k::kStepCount + k::kStepNKv];
+        const int w_tail = n_kv - n_bid * R;
+        const std::vector<float> p3_h = down(d_p[3], (size_t) MAXB * ps_int);
+        const std::vector<float> dd3_h = down(d_dd[3], (size_t) ID);
+        std::vector<std::pair<double, int>> scored((size_t) n_bid + 1);
+        for (int b = 0; b <= n_bid; ++b) {
+            const float* kb = (b == n_bid) ? dd3_h.data() : (p3_h.data() + (size_t) b * ps_int);
+            double sc = 0.0;
+            for (int h = 0; h < IQ; ++h) {
+                double d = 0.0;
+                for (int j = 0; j < ID; ++j) d += (double) kb[j] * (double) target_q[h * ID + j];
+                if (d > 0.0) sc += d;
+            }
+            if (b == n_bid && w_tail != 0) sc += 1e9;
+            scored[(size_t) b] = {sc, b};
+        }
+        std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+        std::vector<int32_t> cpu_ids;
+        cpu_ids.reserve((size_t) target_w);
+        for (const auto& [sc, b] : scored) {
+            const int w = b < n_bid ? R : w_tail;
+            for (int c = 0; c < w && (int) cpu_ids.size() < target_w; ++c) cpu_ids.push_back(b * R + c);
+            if ((int) cpu_ids.size() >= target_w) break;
+        }
+        std::sort(cpu_ids.begin(), cpu_ids.end());
+        int cpu_diff = 0;
+        for (int j = 0; j < target_w; ++j)
+            if (cpu_ids[(size_t) j] != seg_row[j]) ++cpu_diff;
+        std::printf("double-precision CPU reference (196K slot 3)      %s (diffs=%d)\n",
+                    cpu_diff == 0 ? "ok" : "FAIL", cpu_diff);
+        if (cpu_diff != 0) g_fail = true;
+    }
+
     for (void* p : {(void*) d_sl, (void*) d_rows, (void*) d_q, (void*) d_steps, (void*) d_sc_ref, (void*) d_sc_q8,
                     (void*) d_scratch, (void*) d_ids_ref, (void*) d_ids_q8})
         ck(cudaFree(p), "free seg");
@@ -352,7 +417,7 @@ void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
             // Read back QueryMeta[0] diagnostics (mode, cand_cnt, unc_n, need_fallback)
             int32_t meta_words[16] = {};
             ck(cudaMemcpy(meta_words, d_scratch, sizeof(meta_words), cudaMemcpyDeviceToHost), "meta");
-            std::printf("ctx=%6lld nq=%d | base=%7.1f us | q7=%7.1f us | speedup=%5.2fx (save %+6.1f us/lay) "
+            std::printf("ctx=%6lld nq=%d | base=%7.1f us | q8=%7.1f us | speedup=%5.2fx (save %+6.1f us/lay) "
                         "[mode=%d cand=%d unc=%d fb=%d]\n",
                         (long long) ctx, nq, base_us, q8_us, base_us / q8_us, base_us - q8_us,
                         meta_words[6], meta_words[8], meta_words[10], meta_words[11]);

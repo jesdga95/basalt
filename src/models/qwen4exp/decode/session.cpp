@@ -392,7 +392,7 @@ bool session_kv_needs_privatize(const SessionState& s, int64_t cells) {
 uint64_t session_kv_share_prefix(SessionState& dst, SessionState& src, int64_t prefix_cells, std::string& err) {
     err.clear();
     if (&dst == &src || prefix_cells <= 0) return 0;
-    // Quantize src's INT8-g32 indexer companion up to prefix_cells BEFORE share_prefix_from marks physical granules
+    // Quantize src's INT8-g16 indexer companion up to prefix_cells BEFORE share_prefix_from marks physical granules
     // read-only, so shared granules hold valid quantized blocks and dst never writes into them.
     if (src.qsa_states != nullptr) {
         bool synced_any = false;
@@ -491,8 +491,8 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.idx_q8 == nullptr) continue;
         if (cells <= 0) {
+            if (st.idx_q8_synced_h > 0) st.idx_q8_dev_dirty = true;
             st.idx_q8_synced_h = 0;
-            st.idx_q8_dev_dirty = false;
         } else {
             const int64_t blk_cells = st.idx_q8_arena != nullptr && st.idx_q8_arena->page_cells() > 0
                                           ? st.idx_q8_arena->page_cells() : 4;

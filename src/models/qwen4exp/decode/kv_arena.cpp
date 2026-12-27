@@ -343,7 +343,8 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
         if (!a.contents.empty() || !sa.contents.empty() || a.page_bytes != sa.page_bytes ||
             a.tail_bytes != sa.tail_bytes || a.page_bytes == 0)
             continue;
-        const uint64_t immutable_bytes = (uint64_t) immutable_pages * a.page_bytes;
+        const uint64_t raw_bytes = (uint64_t) immutable_pages * a.page_bytes;
+        const uint64_t immutable_bytes = raw_bytes > a.tail_bytes ? raw_bytes - a.tail_bytes : 0;
         std::string why;
         const uint64_t shared = immutable_bytes > 0 ? a.range->share_prefix_from(*sa.range, immutable_bytes, why) : 0;
         if (!why.empty()) {
@@ -392,7 +393,8 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
     const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
     for (Array& a : arrays_) {
         if (!a.contents.empty() || a.range->read_only_end() == 0) continue;
-        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
+        const uint64_t raw_off = (uint64_t) pages * a.page_bytes;
+        const uint64_t byte_off = raw_off > a.tail_bytes ? raw_off - a.tail_bytes : 0;
         if (byte_off >= a.range->read_only_end()) continue;
         std::string why;
         if (!a.range->privatize_from(byte_off, keep_free, why, nullptr, reservoir_)) {
@@ -418,7 +420,8 @@ uint64_t KvArena::privatize_bytes(int64_t cells) const {
     uint64_t b = 0;
     for (const Array& a : arrays_) {
         if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
-        const uint64_t byte_off = (uint64_t) pages * a.page_bytes;
+        const uint64_t raw_off = (uint64_t) pages * a.page_bytes;
+        const uint64_t byte_off = raw_off > a.tail_bytes ? raw_off - a.tail_bytes : 0;
         if (byte_off < a.range->read_only_end()) b += a.range->privatize_bytes(byte_off);
     }
     return b;
@@ -436,7 +439,9 @@ bool KvArena::needs_privatize(int64_t cells) const {
     const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
     for (const Array& a : arrays_) {
         if (!a.contents.empty() || !a.range || a.range->read_only_end() == 0) continue;
-        if ((uint64_t) pages * a.page_bytes < a.range->read_only_end()) return true;
+        const uint64_t raw_off = (uint64_t) pages * a.page_bytes;
+        const uint64_t byte_off = raw_off > a.tail_bytes ? raw_off - a.tail_bytes : 0;
+        if (byte_off < a.range->read_only_end()) return true;
     }
     return false;
 }

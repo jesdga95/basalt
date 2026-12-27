@@ -327,7 +327,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (st.idx_q8 != nullptr && st.idx_q8_synced != nullptr) {
         const int64_t b1 = (p0 + T) / s.idx_block;
         const int64_t b0 = std::min(p0 / s.idx_block, st.idx_q8_synced_h);
-        if (b1 > b0 || b1 != st.idx_q8_synced_h || st.idx_q8_dev_dirty) {
+        const bool writable = st.idx_q8_arena == nullptr || !st.idx_q8_arena->needs_privatize(b0 * s.idx_block);
+        if (writable && (b1 > b0 || b1 != st.idx_q8_synced_h || st.idx_q8_dev_dirty)) {
             basalt::kernels::qsa_idx_q8_quantize_range(st.idx_pooled, st.idx_pooled_stride, st.idx_q8,
                                                        st.idx_q8_stride, b0, b1, st.idx_q8_synced, (int32_t) b1, m.cs);
             st.idx_q8_synced_h = b1;
