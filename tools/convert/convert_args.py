@@ -142,8 +142,6 @@ def parse_args(description):
         ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")
-    global _PART_CUT
-    _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     ModelWriter.section_limit = int(a.max_part_gb * 1e9)
     if a.no_checkpoint_mtp:
         if not a.checkpoint or a.sections_from or a.requant_dense_q6k or a.drafter or a.dflash2 or a.splice or a.into:

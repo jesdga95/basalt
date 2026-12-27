@@ -15,7 +15,29 @@
 namespace basalt::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
+
+// Only signatures with a hardware PDEP implementation are accepted. Unknown signatures stay on the base rung.
+bool intel_fast_pdep_signature(unsigned family, unsigned model) {
+    if (family == 6) {
+        switch (model) {
+            case 0x3c: case 0x3d: case 0x3f: case 0x45: case 0x46: case 0x47:
+            case 0x4e: case 0x4f: case 0x55: case 0x56: case 0x5e: case 0x66:
+            case 0x6a: case 0x6c: case 0x7d: case 0x7e: case 0x8c: case 0x8d:
+            case 0x8e: case 0x8f: case 0x97: case 0x9a: case 0x9d: case 0x9e: case 0xa5:
+            case 0xa6: case 0xa7: case 0xaa: case 0xac: case 0xad: case 0xae:
+            case 0xb5: case 0xb7: case 0xba: case 0xbf: case 0xc5: case 0xc6:
+            case 0xcc: case 0xcf: case 0xd5: case 0xd7: case 0xe5:
+                return true;
+            default:
+                return false;
+        }
+    }
+    if (family == 18) return model == 0x01 || model == 0x03 || model == 0x06 || model == 0x07 || model == 0x09 ||
+                             model == 0x0a;
+    if (family == 19) return model == 0x01 || model == 0x08;
+    return false;
 }
+}  // namespace
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
@@ -96,6 +118,33 @@ bool cpu_avxvnni_ok() {
         if (!((r[1] >> 8) & 1u)) return false;             // BMI2 (the i-quant rows' grid indices)
         platform::cpuid(7, 1, r);
         return ((r[0] >> 4) & 1u) != 0;                    // AVX-VNNI
+    }();
+    return ok;
+}
+
+bool cpu_bmi2_fast_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        platform::cpuid(0, 0, r);
+        if (r[0] < 7) return false;
+        const bool intel = r[1] == 0x756e6547u && r[3] == 0x49656e69u && r[2] == 0x6c65746eu;
+        const bool amd = r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u;
+        if (!intel && !amd) return false;
+        platform::cpuid(7, 0, r);
+        if (!((r[1] >> 8) & 1u)) return false;             // BMI2
+        platform::cpuid(1, 0, r);
+        const unsigned eax = r[0];
+        // Display family adds the extended family; display model shifts the extended model by four.
+        const unsigned base_family = (eax >> 8) & 0xfu;
+        const unsigned family = base_family + (base_family == 0xfu ? ((eax >> 20) & 0xffu) : 0u);
+        const unsigned model = ((eax >> 4) & 0xfu) +
+                               ((base_family == 0x6u || base_family == 0xfu ? ((eax >> 16) & 0xfu) << 4 : 0u));
+        if (amd) {
+            if (family == 0x17u || family == 0x18u) return false;  // microcoded PDEP/PEXT
+            return family >= 0x19u;
+        }
+        return intel_fast_pdep_signature(family, model);
     }();
     return ok;
 }

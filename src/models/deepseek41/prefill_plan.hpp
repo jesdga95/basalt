@@ -85,6 +85,12 @@ inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
     return cards == 1 && !peer && all_stq;
 }
 
+// Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards
+// may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
+inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
+    return cards == 1 && !is_exl3 && !per_expert;
+}
+
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;
