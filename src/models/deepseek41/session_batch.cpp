@@ -331,7 +331,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                             nullptr, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        ops_->stage_rows(R, normed_, row_st_);
+        if (!ops_->stage_rows(R, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
