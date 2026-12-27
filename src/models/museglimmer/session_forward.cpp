@@ -58,7 +58,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     }
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
-    if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+    static const bool no_capture = std::getenv("BASALT_NATIVE_TIMING") && std::string(std::getenv("BASALT_NATIVE_TIMING")) != "0";
+    if (direct_.insert(key).second || nocapture_.count(key) != 0 || no_capture) {   // a shape's first window runs direct, as does one whose graph found no device memory; BASALT_NATIVE_TIMING disables graphs so native_product timing sees every call
         body(rows, head, logits_, tree, dma_prefix);
         return check(err);
     }

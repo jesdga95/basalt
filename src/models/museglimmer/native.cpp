@@ -112,6 +112,14 @@ struct NativeTiming {
     long flushed = 0;
     bool on;
     NativeTiming() : on(std::getenv("BASALT_NATIVE_TIMING") && std::string(std::getenv("BASALT_NATIVE_TIMING")) != "0") {}
+    ~NativeTiming() {
+        if (!on) return;
+        flush();  // settle the partial ring before printing
+        if (acc.empty()) return;
+        for (auto& [k, v] : acc)
+            basalt::log::info("basalt museglimmer", "native-timing final type=%d rows=%d quant=%d calls=%ld total=%.2fms avg=%.3fms",
+                              std::get<0>(k), std::get<1>(k), (int) std::get<2>(k), v.first, v.second, v.second / v.first);
+    }
     void begin(cudaStream_t st, int type, int rows, bool quant) {
         if (!on) return;
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
