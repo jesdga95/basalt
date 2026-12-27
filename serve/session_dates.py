@@ -1,14 +1,18 @@
 """Per-session pinning of a template's clock-dependent text.
 
 A session keeps the date its first render saw, so the prompt prefix (and the cached KV behind it) stays
-byte-identical across midnight. The pin lives only in memory: a restart or an eviction costs one re-read.
+byte-identical across midnight. With a `path`, the pins are also written to disk, so a server restart does
+not cost a re-read either; without one they live only in memory and a restart or an eviction costs one.
 """
 from __future__ import annotations
 
 import collections
 import hashlib
+import json
+import os
 import threading
 from datetime import date
+from pathlib import Path
 
 
 class _Any:
@@ -21,13 +25,55 @@ _ANY = _Any()
 class SessionDates:
     """Session id -> `YYYY-MM-DD`, keyed by a fixed-size hash so a client's string length bounds nothing.
 
-    Thread-safe and LRU-bounded: `seed` refreshes recency, `lookup` does not touch the order.
+    Thread-safe and LRU-bounded: `seed` refreshes recency, `lookup` does not touch the order. With `path`,
+    pins load from and are written to that JSON file (atomically, and only when a pin actually changes), so
+    a restart keeps the date a session first rendered with; a missing, corrupt or unwritable file falls
+    back to memory alone.
     """
 
-    def __init__(self, limit: int = 1024):
+    def __init__(self, limit: int = 1024, path: str | Path | None = None):
         self.limit = limit
+        self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._dates: collections.OrderedDict[bytes, str] = collections.OrderedDict()
+        self._load()
+
+    def _load(self) -> None:
+        if self.path is None:
+            return
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for key, value in raw.items():
+            try:
+                parsed = bytes.fromhex(key)
+            except ValueError:
+                continue
+            if len(parsed) != 16 or not isinstance(value, str):
+                continue
+            try:
+                if date.fromisoformat(value).isoformat() != value:
+                    continue
+            except ValueError:
+                continue
+            self._dates[parsed] = value
+        while len(self._dates) > self.limit:
+            self._dates.popitem(last=False)
+
+    def _persist_locked(self) -> None:
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(self.path.name + ".tmp")
+            tmp.write_text(json.dumps({key.hex(): value for key, value in self._dates.items()}),
+                           encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
 
     @staticmethod
     def _key(session: str) -> bytes:
@@ -40,10 +86,14 @@ class SessionDates:
             key = self._key(session)
             if unless is not _ANY and self._dates.get(key) != unless:
                 return
+            if self._dates.get(key) == date:
+                self._dates.move_to_end(key)
+                return
             self._dates[key] = date
             self._dates.move_to_end(key)
             while len(self._dates) > self.limit:
                 self._dates.popitem(last=False)
+            self._persist_locked()
 
     def lookup(self, session: str) -> str | None:
         """The session's pinned date, or None when it has none: no entry is created and recency is untouched."""
