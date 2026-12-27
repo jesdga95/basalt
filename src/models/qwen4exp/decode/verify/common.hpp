@@ -3,8 +3,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <string>
 

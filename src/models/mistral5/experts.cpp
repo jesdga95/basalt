@@ -8,6 +8,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
@@ -17,7 +18,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -325,12 +325,12 @@ struct TierExperts::Impl {
     }
 
     // The copies the window before carried land and the tables take them.
-    bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+    bool ready(cudaStream_t stream, std::string& err, bool window = false, bool drain_restore = true) {
         if (tier->reads_open() && !tier->await_reads(err)) {
             fail(err);
             return false;
         }
-        tier->settle();
+        tier->settle(drain_restore);
         return place(stream, err, window);
     }
 
@@ -578,7 +578,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert) && ram_ok)
             return true;
     }
-    return p.ready(stream, err, true);
+    return p.ready(stream, err, /*window=*/true, /*drain_restore=*/false);
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
@@ -631,6 +631,12 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
 }
 
+void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (p.off) p.fail(err.empty() ? "incomplete expert window" : err);
+    finish_peer_window(p, stream);
+}
+
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
     if (std::string ignored; !p.off || failed(ignored)) return;
@@ -643,10 +649,8 @@ void TierExperts::issue_copies() {
             return p.copies.submit(err);
         },
         [&](int l, int group) {
-            const int lo = group * p.layers_per_event;
-            if (l != lo) return;
-            const int hi = std::min(lo + p.layers_per_event, p.learn_layers);
-            p.tier->issue_after_layers(lo, hi, p.done_ev[(size_t) group]);
+            const auto range = copy_range(l, group, p.learn_layers, p.layers_per_event, /*first_staged=*/p.learn_layers);
+            if (range.end > l) p.tier->issue_after_layers(l, range.end, p.done_ev[(size_t) range.event]);
         },
         [&](const std::string& err) { p.fail(err); });
     if (p.tier->tier_failed()) p.fail("VRAM expert tier copy submission failed");
@@ -674,7 +678,7 @@ void TierExperts::settle_rows(int row0, int kept) {
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
-bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
+bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore) {
     Impl& p = *impl_;
     if (failed(err)) return false;
     if (p.tier->reads_open()) {
@@ -682,11 +686,11 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
             p.fail(err);
             return false;
         }
-        return p.ready(stream, err);
+        return p.ready(stream, err, /*window=*/false, drain_restore);
     }
     if (p.copies.active()) p.tables = false;
     if (!p.copies.release(stream, err)) return false;
-    if (!p.ready(stream, err)) return false;
+    if (!p.ready(stream, err, /*window=*/false, drain_restore)) return false;
     if (!p.learn(err, /*wait_merge=*/false)) {
         p.fail(err);
         return false;

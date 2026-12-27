@@ -18,6 +18,7 @@
 #include "models/mistral5/residency.hpp"
 
 #include <cmath>
+#include <stdexcept>
 #include <utility>
 
 namespace basalt::models::mistral5 {
@@ -101,16 +102,25 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
+    // A failed launch can leave a group's event pointing at the preceding window.
+    // Do not release promotions or publish a choice log against that stale event.
+    if (!ok || !check(err) || ex->failed(err)) {
+        ex->abort_window(err, stream_);
+        (void) cudaStreamSynchronize(side_);
+        (void) cudaStreamSynchronize(stream_);
+        return false;
+    }
     ex->issue_copies();
     ex->end_window(rows, stream_);
     head_exact_ = head == 0 || !vhead;
     win_pos_ = pos0;
     win_rows_ = rows;
     win_inplace_ = rows == 1;
+    win_conv_inplace_ = false;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
-    return ok && check(err) && !ex->failed(err);
+    return check(err) && !ex->failed(err);
 }
 
 bool Session::touched(const Work& w, At at) const {
@@ -189,7 +199,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                              (int64_t) b.state * (int64_t) sf};
             const int nseg = (int) segs_.size();
             gdp_conv_prep_segs(w.proj, P, b.gdp.conv, rows, s, w.ab, abw, b.gdp.a_log, b.gdp.dt_bias, m_.batch().gseg, nseg, off,
-                               stream_);
+                               stream_, m_.batch().seg_of);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
         } else {
             float* in = rec_in_ + (size_t) b.state * stride * cc;
@@ -765,8 +775,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     float* hn = window && segs_.empty() ? tap_ : w.hn;
     step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
-        for (const Seg& sg : segs_)
-            cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+        copy_rows_to_ptrs(w.hn, m_.batch().tap_row, rows, E, stream_);
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }

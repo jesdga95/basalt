@@ -3,7 +3,7 @@
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/core/device.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::models::deepseek41 {
 

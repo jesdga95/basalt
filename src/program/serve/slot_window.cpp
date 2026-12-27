@@ -7,9 +7,10 @@
 #include "state.hpp"
 #include "window_guards.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/log_text.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/protocol.hpp"
@@ -527,8 +528,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     }
-    if (!basalt::core::diagnostics().draft_log.empty()) {
-        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    if (!basalt::core::diagnostic_names().draft_log.empty()) {
+        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a");
         if (f != nullptr) {
             const auto msd = [](Clock::time_point x, Clock::time_point y) {
                 return std::chrono::duration<double, std::milli>(y - x).count();

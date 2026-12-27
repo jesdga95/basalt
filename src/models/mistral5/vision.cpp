@@ -18,13 +18,13 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <future>
 
 namespace basalt::models::mistral5 {
 
 namespace {
 
-constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 // mistral_common's DATASET_MEAN and DATASET_STD

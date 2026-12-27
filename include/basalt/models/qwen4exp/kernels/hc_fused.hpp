@@ -133,7 +133,7 @@ void hc_fused_init();
 bool hc_fused_supported();
 /// Enqueue the read on `stream` (a PdlScope applies).  Aborts on invalid arguments.
 void hc_fused_read(const HcFusedArgs& a, void* stream);
-/// The bench only: per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up
+/// The bench only, in a build with its stamping instances (stamps.hpp): per-CTA phase times (globaltimer ns) into dbg[nb][16]: start, after the dependency wait, down/up
 /// input ready, down/up done, router input ready, router rows done, top-10 done (last CTA), exit; [15] = 1 for a CTA
 /// that ran a down item, 2 for an up item.  nullptr = off.
 void hc_fused_set_debug(unsigned long long* dbg);

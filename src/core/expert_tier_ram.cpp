@@ -1,7 +1,9 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,8 +20,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -163,6 +165,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
     if (cover_ <= 0 && device_home.empty()) return true;
     if (cover_ > 0) {
+        int n_tiered = 0, first_tiered = -1;
+        int64_t tiered_experts = 0, uniform_experts = 0;
+        uint64_t tiered_bytes = 0;
         for (int l = 0; l < n_layers_; ++l) {
             // A v8 layer with nothing in the file packs its RAM experts at their exact sizes, with a free place of each
             // size a home can leave in where there is RAM for them; without, the main card's homes stay pinned and only
@@ -178,9 +183,52 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     free_places_[(size_t) l].push_back((int32_t) off.size() - 1);
                     off.push_back(off.back() + bytes);
                 }
+            } else if (homes_.file > 0 && (size_t) l < ram_class_caps_.size() && !ram_class_caps_[(size_t) l].empty()) {
+                // With experts in the file the places are a cache's, reused by whatever is read next: a few size classes.
+                std::vector<int> held_experts;   // [place] its expert, in the experts' order
+                std::vector<uint64_t> all_bytes, off_gpu_bytes, held_sizes;
+                for (int e = 0; e < n_expert_; ++e) {
+                    all_bytes.push_back(blob_bytes_at(l, e));
+                    if (!pinned(l, e)) continue;
+                    held_experts.push_back(e);
+                    held_sizes.push_back(all_bytes.back());
+                }
+                for (int r = 0; r < n_expert_; ++r) {
+                    const auto at = core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r);
+                    if (at == core::policy::Place::Ram || at == core::policy::Place::File)
+                        off_gpu_bytes.push_back(blob_bytes_at(l, ranked(l, r)));
+                }
+                const auto plan_l = core::policy::plan_ram_class_slots(ram_class_caps_[(size_t) l], all_bytes, off_gpu_bytes,
+                                                                       held_sizes, ram_moves());
+                std::vector<uint64_t>& off = place_off_[(size_t) l];
+                off.push_back(0);
+                for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap);
+                for (size_t i = 0; i < held_experts.size(); ++i)
+                    if (held_sizes[i] > place_cap(l, (int) i)) {
+                        err = s_.name + ": no RAM place fits expert " + std::to_string(held_experts[i]) + " in layer " +
+                              std::to_string(l);
+                        return false;
+                    }
+                if (ram_moves()) free_places_[(size_t) l].push_back((int32_t) held_experts.size());
+                if (n_tiered++ == 0) first_tiered = l;
+                tiered_experts += (int64_t) held_experts.size();
+                tiered_bytes += plan_l.total_bytes;
+                const int64_t same_room = (int64_t) (plan_l.total_bytes / s_.layers[(size_t) l].blob_bytes);
+                uniform_experts += std::max<int64_t>(0, same_room - (ram_moves() ? 1 : 0));
             } else if (ram_moves()) {
                 free_places_[(size_t) l].push_back(cover_);
             }
+        }
+        if (n_tiered > 0) {
+            std::string caps;
+            for (const uint64_t cap : ram_class_caps_[(size_t) first_tiered]) {
+                char b[32];
+                std::snprintf(b, sizeof b, "%s%.2f", caps.empty() ? "" : " ", (double) cap / 1048576.0);
+                caps += b;
+            }
+            basalt::log::info(s_.area.c_str(), "RAM expert tier size classes: %d of %d layers in %d classes [%s] MiB (%lld experts in %.2f GiB vs %lld uniform)",
+                              n_tiered, n_layers_, (int) ram_class_caps_[(size_t) first_tiered].size(), caps.c_str(),
+                              (long long) tiered_experts, (double) tiered_bytes / 1073741824.0, (long long) uniform_experts);
         }
     }
     ram_t0_ = std::chrono::steady_clock::now();

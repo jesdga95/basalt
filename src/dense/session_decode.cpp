@@ -1,6 +1,7 @@
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
 #include "session_internal.hpp"
+#include "basalt/core/diag_names.hpp"
 
 namespace basalt::dense {
 
@@ -14,7 +15,7 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     bool branch_tree = false;
     if (use_tree)
         for (int t = 1; t < T; ++t) branch_tree = branch_tree || h_dtree_.parent[t] != t - 1;
-    if (use_tree && !core::diagnostics().draft_log.empty()) {
+    if (use_tree && !core::diagnostic_names().draft_log.empty()) {
         ++shape_windows_;
         shape_nodes_ += T;
         for (int t = 1; t < T; ++t) shape_branches_ += h_dtree_.parent[t] != t - 1;

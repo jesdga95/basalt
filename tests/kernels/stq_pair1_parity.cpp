@@ -8,10 +8,10 @@
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "../platform/guard_pages.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <climits>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
