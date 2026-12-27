@@ -135,8 +135,7 @@ slots beside them adapt. The engine logs which at the start; no flag.
 ## Cards
 
 `gpu` names the cards and `gpu-mode` what they do ([GPUs](../configuration/gpus.md)); `"gpu": "0,1", "gpu-mode": "peer"`, or `"gpu":
-"all"`. The model runs `peer` on up to nine cards (the main card and eight peers) and `split` on two; `tensor` is refused with the
-modes it runs.
+"all"`. The model runs `peer` on up to nine cards (the main card and eight peers), and `split` and `tensor` on two.
 
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
@@ -149,6 +148,17 @@ modes it runs.
   chosen automatically from live free VRAM on cache-owning layer boundaries. Best for two symmetric smaller cards (such as two 16 GB
   cards), where splitting dense weights and KV caches raises per-layer VRAM residency on both cards; on strongly asymmetric pairs,
   `peer` stays faster because the slower card paces its layers.
+- **Tensor:** two cards run every layer, each with half of the dense products: query heads 0-31 or 32-63 (`attn_q_b` rows),
+  output groups 0-3 or 4-7 (`attn_output_a` rows) and their columns of `attn_output_b`, half the shared expert's hidden rows, half
+  the vocabulary of the head. The rest of a layer (hyper-connections, norms, the key and query latents, the compressor, the indexer,
+  the caches) is the same on both cards. Two FP32 all-reduces a layer join the halves. The routed experts run as in `peer` mode:
+  the second card is the main card's peer. A prompt is read by the main card's prompt path, then the second card takes its caches;
+  the drafter, sampling and checkpoints stay with the main card; a picture reads the same way. Up to 8 running requests
+  (`max-running`): their windows batch as in `peer` mode, each rank running every segment's attention over its own copy of
+  the conversation's caches, the head whole on the main card; a batched start loads every kernel up front, and each further
+  request keeps 256 MiB more free on both cards for its graphs. No adapters.
+  The second card holds about 4.5 GiB of dense weights and its caches, so it keeps fewer expert homes than a peer. Against
+  `peer` it differs at summation-order rounding, about as much as moving a few experts per layer from the peer to the CPU does.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
 - **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.

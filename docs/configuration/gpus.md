@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, Mistral 5 Nano and DeepSeek-V4.1-Flash, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -144,7 +144,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
-| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 9 cards: experts, a block of layers each | 2 cards | refused |
+| [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 9 cards: experts, a block of layers each | 2 cards | 2 cards: the dense halves, the experts as in peer |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#memory-and-cards) | up to 4 cards: experts and prompt layers | up to 8 cards | 2 cards |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
@@ -344,6 +344,16 @@ and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral
 - **Link:** as above: P2P with peer access both ways, else pinned host memory; `--diag-tensor-link host|p2p` picks one.
 - **Room:** each card holds its half of the dense weights, its KV cells and window buffers; the experts fill what is left
   above `vram-reserve-mib` on each card. `--gpu-plan` prints each card's part ([precision](../precision/mistral5.md#tensor-mode)).
+
+DeepSeek-V4.1-Flash with `--gpu 0,1 --gpu-mode tensor` splits the dense part of every layer (half the query heads and
+output groups, half the shared expert's rows, half the head's vocabulary) and keeps the routed experts as in `peer` mode:
+the second card holds homes of the main card's tier and computes their share ([DeepSeek-V4.1-Flash](../models/deepseek41.md#cards)).
+
+- **Needs:** two cards, no adapters; up to 8 slots (`max-running`).
+- **Link:** P2P with peer access both ways, else pinned host memory, chosen at start (the start line names it).
+- **Room:** the second card holds about 4.5 GiB of dense weights and a copy of every conversation's caches beside its
+  expert homes, so it keeps fewer homes than a peer; each further slot keeps 256 MiB more free on both cards.
+- **Prompts** are read by the main card's prompt path; the second card then copies the caches the read wrote.
 
 ## Two 16 GB cards
 
