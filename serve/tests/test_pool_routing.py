@@ -6,6 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock
 
+from serve.adapted import AdaptedService
 from serve.engine.errors import EngineDied
 from serve.router import Router
 from serve.service import Service
@@ -81,10 +82,20 @@ class PoolRouting(Base):
         self.assertEqual(len(self.router.telemetry_extra()["slot_tok_s"]), 4)
         self.assertNotIn("slots", self.router.metrics(primary))
 
+        adapter = AdaptedService(primary, "Style", "tone", {})
+        self.router.adapted.append(adapter)
+        status, metrics, _ = self.get("/metrics?model=Style")
+        self.assertEqual(status, 200)
+        self.assertEqual(metrics["engine"]["model"], "Style")
+        self.assertEqual(metrics["live"]["slots"]["total"], self.get("/props?model=Style")[1]["total_slots"])
+        self.assertEqual([r["gpu"] for r in metrics["replicas"]], [0, 1])
+        self.assertEqual(self.router.metrics(adapter, include_slots=True)["slots"], snap["slots"])
+
         # A stopped primary has no rows. The live replica keeps its own pair of display numbers.
         first.engine.up = False
         snap = self.router.metrics(primary, include_slots=True)
         self.assertEqual([r["id"] for r in snap["slots"]], [2, 3])
+        self.assertEqual(self.router.slot_rows(adapter), snap["slots"])
         self.assertEqual(self.get("/slots")[1], snap["slots"])
 
     def test_pool_concurrency_and_swap(self):

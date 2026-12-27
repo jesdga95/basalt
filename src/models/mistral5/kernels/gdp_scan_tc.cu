@@ -19,6 +19,7 @@
 //     - SM120 invariant: fence.proxy.async.shared::cta + __syncwarp() before every mbar_arrive(empty).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "models/mistral5/gdp_tc_plan.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -123,6 +124,8 @@ struct alignas(16) PackedPre {
     float pad[3];                     // 12 B
 };                                    // Total: 21264 B per (head, chunk)
 static_assert(sizeof(PackedPre) == 21264 && sizeof(PackedPre) % 16 == 0, "PackedPre must be 16B aligned");
+static_assert(sizeof(PackedPre) == kGdpTcRecordBytes, "PackedPre must match kGdpTcRecordBytes");
+static_assert(kTcC == kGdpTcChunkRows && kTcN == kGdpTcN, "TC chunk constants must match gdp_tc_plan.hpp");
 
 // ---- Stage A: Embarrassingly parallel over all (head, chunk) blocks ------------------------------------------------
 struct StageASmem {
@@ -138,8 +141,9 @@ struct StageASmem {
     float g_end;                               // 4 B
 };                                             // Total: ~25.5 KiB (3 CTAs/SM!)
 
+template <bool DirectAb>
 __global__ void __launch_bounds__(256)
-gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
+gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
                            int rows, int heads, int n_chunks, PackedPre* __restrict__ pre) {
     __shared__ StageASmem sm;
     bk::pdl_wait();
@@ -150,8 +154,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     const int ci = idx / heads, h = idx % heads;
     const int r0 = ci * kTcC;
     const int bn = min(kTcC, rows - r0);
-    const int qc = heads * kGdpK, kc = heads * kTcN * kGdpK;
-    const int cols = qc + kc + heads * kTcN * kGdpV;
+    const int qc = heads * kGdpK;
     const int ab_rec_off = heads * (1 + kTcN) + h * 16;
 
     // 1. Load Q[16][128] and K[48][128] directly from global -> convert to swizzled BF16 in SMEM.
@@ -159,7 +162,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
         const int rr = tid >> 4, cc = (tid & 15) << 3;
         uint4 qv = make_uint4(0, 0, 0, 0);
         if (rr < bn) {
-            const float* src = conv + (size_t) (r0 + rr) * cols + (size_t) h * kGdpK + cc;
+            const float* src = conv + (size_t) (r0 + rr) * ld + (size_t) h * kGdpK + cc;
             const float4 f0 = *reinterpret_cast<const float4*>(src);
             const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
             qv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
@@ -172,7 +175,7 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
             const int tok = p / kTcN, j = p % kTcN;
             uint4 kv = make_uint4(0, 0, 0, 0);
             if (tok < bn) {
-                const float* src = conv + (size_t) (r0 + tok) * cols + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
+                const float* src = conv + (size_t) (r0 + tok) * ld + qc + ((size_t) h * kTcN + j) * kGdpK + cc;
                 const float4 f0 = *reinterpret_cast<const float4*>(src);
                 const float4 f1 = *reinterpret_cast<const float4*>(src + 4);
                 kv = make_uint4(pack_bf16x2(f0.x, f0.y), pack_bf16x2(f0.z, f0.w),
@@ -185,8 +188,16 @@ gdp_scan_tc_stage_a_kernel(const float* __restrict__ conv, const float* __restri
     if (wl == 0 && lane < kTcC) {
         float gv = 1.0f, b0 = 0.f, b1 = 0.f, b2 = 0.f;
         if (lane < bn) {
-            const float4 abf = *reinterpret_cast<const float4*>(ab + (size_t) (r0 + lane) * ld_ab + ab_rec_off);
-            gv = abf.x; b0 = abf.y; b1 = abf.z; b2 = abf.w;
+            if constexpr (DirectAb) {
+                const float* abr = ab + (size_t) (r0 + lane) * ld_ab;
+                gv = abr[h];
+                b0 = abr[heads + h * kTcN + 0];
+                b1 = abr[heads + h * kTcN + 1];
+                b2 = abr[heads + h * kTcN + 2];
+            } else {
+                const float4 abf = *reinterpret_cast<const float4*>(ab + (size_t) (r0 + lane) * ld_ab + ab_rec_off);
+                gv = abf.x; b0 = abf.y; b1 = abf.z; b2 = abf.w;
+            }
         }
         const bool pos_g = (gv > 1e-30f);
         float lg = pos_g ? __logf(gv) : 0.f;
@@ -410,7 +421,7 @@ struct StageBSmem {
 };                                          // Total: 77632 B (75.8 KiB <= 101376 B SM120 limit)
 
 __global__ void __launch_bounds__((kTcCWarps + 1) * 32, 1)
-gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv,
+gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __restrict__ conv, int64_t ld,
                            const float* state, float* state_out, int rows, int heads,
                            int n_chunks, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -424,7 +435,6 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
     const int h = (int) blockIdx.x / v_ctas;
     const int v0 = ((int) blockIdx.x % v_ctas) * kTcVTile;
     const int qc = heads * kGdpK, kc = heads * kTcN * kGdpK;
-    const int cols = qc + kc + heads * kTcN * kGdpV;
 
     constexpr int kVChunks = kTcN * (kTcVTile / 4); // 12
     constexpr int kProdArrivals = 1 + kVChunks;       // lane 0: 1 bulk_copy of PackedPre + 12 lanes V
@@ -455,10 +465,10 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
                 const int vo = (vid % (kTcVTile / 4)) * 4;
                 const int r0 = ci * kTcC;
                 const int bn = min(kTcC, rows - r0);
-                const float* src = conv + (size_t) r0 * cols + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo;
+                const float* src = conv + (size_t) r0 * ld + qc + kc + ((size_t) h * kTcN + j) * kGdpV + v0 + vo;
                 for (int r = 0; r < bn; ++r) {
                     cp_async16_cg(&dst.V[r * kTcN + j][vo], src);
-                    src += cols;
+                    src += ld;
                 }
                 cp_async_mbar_noinc(&sm.full[sl]);
             }
@@ -633,7 +643,102 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
     }
 }
 
+constexpr size_t kStageBSmemBytes = sizeof(StageBSmem);
+static_assert(kStageBSmemBytes <= 101376, "StageBSmem exceeds dynamic shared memory cap");
+
+bool tc_device_supported() {
+    static std::atomic<int> cached[64] = {};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = cached[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, max_smem = 0;
+        const bool attr_ok =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess;
+        if (!attr_ok) return false;
+        v = (major >= 9 && (size_t) max_smem >= kStageBSmemBytes) ? 1 : -1;
+        cached[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
+
+template <bool DirectAb>
+void launch_stage_ab(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                     float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                     size_t scratch_bytes) {
+    int dev = -1;
+    if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 gdp_scan_tc device: ") + cudaGetErrorString(e));
+    const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
+    const size_t max_chunks = scratch_bytes / chunk_row_bytes;
+    const int strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
+    PackedPre* ws = reinterpret_cast<PackedPre*>(scratch);
+
+    const cudaStream_t st = (cudaStream_t) stream;
+    static std::atomic<int> set_smem[64] = {};
+    const int64_t out_cols = s.out_cols();
+
+    for (int r0 = 0; r0 < rows; ) {
+        const int sn = DirectAb ? gdp_tc_next_strip_rows(rows, r0, strip_rows) : std::min(strip_rows, rows - r0);
+        const float* conv_s = conv + (size_t) r0 * (size_t) ld;
+        const float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
+        const float* st_in = (r0 == 0) ? state : state_out;
+        float* out_s = out ? (out + (size_t) r0 * (size_t) out_cols) : nullptr;
+        if constexpr (!DirectAb) {
+            if (sn < 64) {
+                gdp_scan_prompt_tp2(conv_s, ab_s, ld_ab, st_in, state_out, sn, s, out_s, stream);
+                r0 += sn;
+                continue;
+            }
+        }
+        const int n_chunks = (sn + kTcC - 1) / kTcC;
+        bk::launch_pdl(gdp_scan_tc_stage_a_kernel<DirectAb>, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st,
+                       conv_s, ld, ab_s, ld_ab, sn, s.heads, n_chunks, ws);
+        check_tc("gdp_scan_tc_stage_a");
+
+        const bool cached = dev >= 0 && dev < 64;
+        if (!cached || (int) kStageBSmemBytes > set_smem[dev].load(std::memory_order_acquire)) {
+            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
+                                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                                           (int) kStageBSmemBytes);
+                e != cudaSuccess)
+                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
+            if (cached) set_smem[dev].store((int) kStageBSmemBytes, std::memory_order_release);
+        }
+        const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
+        bk::launch_pdl(gdp_scan_tc_stage_b_kernel, grid, dim3((kTcCWarps + 1) * 32), kStageBSmemBytes, st, ws, conv_s,
+                       ld, st_in, state_out, sn, s.heads, n_chunks, out_s);
+        check_tc("gdp_scan_tc_stage_b");
+        r0 += sn;
+    }
+}
+
 }  // namespace
+
+size_t gdp_scan_tc_prompt_strip_bytes(const GdpShape& s, int chunks) {
+    return (size_t) gdp_tc_strip_bytes(s.heads, chunks);
+}
+
+bool gdp_scan_tc_prompt_usable(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                               const float* state_out, int rows, const GdpShape& s, const float* out,
+                               const void* scratch, size_t scratch_bytes) {
+    if (!gdp_tc_usable_args(reinterpret_cast<uintptr_t>(conv), ld, reinterpret_cast<uintptr_t>(ab), ld_ab,
+                            reinterpret_cast<uintptr_t>(state), reinterpret_cast<uintptr_t>(state_out),
+                            reinterpret_cast<uintptr_t>(out), reinterpret_cast<uintptr_t>(scratch), scratch_bytes,
+                            rows, s.n, s.heads, kGdpK, kGdpV))
+        return false;
+    return tc_device_supported();
+}
+
+bool gdp_scan_tc_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                        float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                        size_t scratch_bytes) {
+    if (!gdp_scan_tc_prompt_usable(conv, ld, ab, ld_ab, state, state_out, rows, s, out, scratch, scratch_bytes))
+        return false;
+    launch_stage_ab<true>(conv, ld, ab, ld_ab, state, state_out, rows, s, out, stream, scratch, scratch_bytes);
+    return true;
+}
 
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch, size_t scratch_bytes) {
@@ -646,51 +751,13 @@ void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const fl
                          (!out || (reinterpret_cast<uintptr_t>(out) & 7) == 0);
     const size_t chunk_row_bytes = (size_t) s.heads * sizeof(PackedPre);
     if (rows < 64 || s.n != kTcN || !state || !state_out || !aligned || scratch == nullptr ||
-        (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes) {
+        (reinterpret_cast<uintptr_t>(scratch) & 15u) != 0 || scratch_bytes < 4 * chunk_row_bytes ||
+        !tc_device_supported()) {
         gdp_scan_prompt_tp2(conv, ab, ld_ab, state, state_out, rows, s, out, stream);
         return;
     }
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const size_t max_chunks = scratch_bytes / chunk_row_bytes;
-    const int strip_rows = (int) std::min<size_t>((size_t) rows, max_chunks * (size_t) kTcC);
-    PackedPre* ws = reinterpret_cast<PackedPre*>(scratch);
-
-    const cudaStream_t st = (cudaStream_t) stream;
-    constexpr size_t kSmemB = sizeof(StageBSmem);
-    static_assert(kSmemB <= 101376, "StageBSmem exceeds dynamic shared memory cap");
-    static std::atomic<int> set_smem[64];
-    const int64_t conv_cols = s.conv_cols();
-    const int64_t out_cols = s.out_cols();
-
-    for (int r0 = 0; r0 < rows; r0 += strip_rows) {
-        const int sn = std::min(strip_rows, rows - r0);
-        const float* conv_s = conv + (size_t) r0 * (size_t) conv_cols;
-        const float* ab_s = ab + (size_t) r0 * (size_t) ld_ab;
-        const float* st_in = (r0 == 0) ? state : state_out;
-        float* out_s = out ? (out + (size_t) r0 * (size_t) out_cols) : nullptr;
-        if (sn < 64) {
-            gdp_scan_prompt_tp2(conv_s, ab_s, ld_ab, st_in, state_out, sn, s, out_s, stream);
-            continue;
-        }
-        const int n_chunks = (sn + kTcC - 1) / kTcC;
-        bk::launch_pdl(gdp_scan_tc_stage_a_kernel, dim3((unsigned) (s.heads * n_chunks)), dim3(256), 0, st, conv_s,
-                       ab_s, ld_ab, sn, s.heads, n_chunks, ws);
-        check_tc("gdp_scan_tc_stage_a");
-
-        const bool cached = dev >= 0 && dev < 64;
-        if (!cached || (int) kSmemB > set_smem[dev].load(std::memory_order_acquire)) {
-            if (const cudaError_t e = cudaFuncSetAttribute(gdp_scan_tc_stage_b_kernel,
-                                                           cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemB);
-                e != cudaSuccess)
-                throw std::runtime_error(std::string("mistral5 gdp_scan_tc_stage_b smem: ") + cudaGetErrorString(e));
-            if (cached) set_smem[dev].store((int) kSmemB, std::memory_order_release);
-        }
-        const dim3 grid((unsigned) (s.heads * (kGdpV / kTcVTile)));
-        bk::launch_pdl(gdp_scan_tc_stage_b_kernel, grid, dim3((kTcCWarps + 1) * 32), kSmemB, st, ws, conv_s, st_in,
-                       state_out, sn, s.heads, n_chunks, out_s);
-        check_tc("gdp_scan_tc_stage_b");
-    }
+    launch_stage_ab<false>(conv, s.conv_cols(), ab, ld_ab, state, state_out, rows, s, out, stream, scratch,
+                           scratch_bytes);
 }
 
 }  // namespace basalt::models::mistral5

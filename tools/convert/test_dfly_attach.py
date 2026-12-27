@@ -121,7 +121,14 @@ class DflyAttachTest(unittest.TestCase):
                 f.write(struct.pack("<Q", len(data)) + data)
                 f.truncate(f.tell() + offset)
 
+        write_safetensors(self.st, self.names)
+        with self.assertRaisesRegex(SystemExit, "DFly2.1.*hidden_correction.*DFly2 shard"):
+            dfly_attach.dfly_record(self.st, cfg)
         write()
+        before = self.pack.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "DFly2 .*logit_correction.*DFly2.1 shard"):
+            dfly_attach.add_dfly(self.args())
+        self.assertEqual(self.pack.read_bytes(), before)
         rec = dfly_attach.dfly_record(self.st, cfg)
         self.assertEqual((rec["logit_correction_rank"], rec["vocab_size"], len(rec["tensors"])), (128, 120832, 91))
         # The INT4 target's original drafter has a separate head. An explicit matching

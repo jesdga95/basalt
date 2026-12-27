@@ -6,6 +6,7 @@
 
 #include <array>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -39,7 +40,7 @@ Flow SessionRequest::admit_room() {
         return Flow::proceed;
     }
     if (r.status != basalt::model::Status::Refused) {
-        emit_err("%s", r.message.c_str());
+        emit_engine_exit(r.message);
         return Flow::error;
     }
     // nothing runs that could give room back, the idle conversations and the reads that gave way are out: the pool can
@@ -462,6 +463,7 @@ Flow SessionRequest::read_to(int64_t to) {
             bool consumed = false;
             if (rt_.session().prefill_image_groups()) {
                 std::array<basalt::model::PrefillImageSpan, 3> group;
+                std::optional<basalt::model::PrefillTextSpan> text;
                 int grouped = 0;
                 size_t after = next_block_;
                 int64_t group_end = at;
@@ -474,9 +476,26 @@ Flow SessionRequest::read_to(int64_t to) {
                     group_end += b.n_rows;
                     ++after;
                 }
+                // A single complete text span may ride between two complete pictures, but never across this read's
+                // checkpoint interval. The model performs the width/resource admission and otherwise leaves these as
+                // the original image, text, image calls.
+                if (grouped == 1 && after < blocks_.size()) {
+                    const Block& b = blocks_[after];
+                    const int gap = image_gap_tokens(group_end, b.at, b.n_rows, to);
+                    const basalt::model::PrefillImageSpan following{b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid};
+                    const bool stop_before_next = b.at == to;
+                    if (gap && b.rows && group[0].same_shape(following)) {
+                        text = basalt::model::PrefillTextSpan{group_end, ids32.data() + group_end, gap, stop_before_next};
+                        group[1] = following;
+                        group_end = stop_before_next ? b.at : b.at + b.n_rows;
+                        grouped = 2;
+                        if (!stop_before_next) ++after;
+                    }
+                }
                 if (grouped >= 2) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    r = rt_.session().prefill_image_group(group.data(), grouped, pr);
+                    r = text ? rt_.session().prefill_image_text_pair(group.data(), *text, pr)
+                             : rt_.session().prefill_image_group(group.data(), grouped, pr);
                     mark_first_phase(FirstTokenTiming::Read);
                     consumed = r.status != basalt::model::Status::NotImplemented;
                     if (consumed && r.ok() && !runtime_.halted()) {
@@ -621,8 +640,7 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::next;
         }
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_engine_exit(r.message);
             return Flow::error;
         }
         if (runtime_.halted()) {
@@ -653,14 +671,14 @@ Flow SessionRequest::read_to(int64_t to) {
         if (pos > 0 && pos > root_at && !runtime_.halted() &&
             runtime_.capture_admit(runtime_.check_bytes + 2 * pos * sizeof(int32_t), runtime_.untiered_park_floor()) &&
             !rt_.checkpoint_at(pos, ConvCheckpoint::kPeriodic, ids)) {
-            emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
+            emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
             return Flow::error;
         }
     }
     for (int64_t& late : late_media_) {
         if (late < 0 || late > at) continue;
         if (!rt_.checkpoint_at(std::exchange(late, -1), ConvCheckpoint::kTurnEnd, ids)) {
-            emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
+            emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
             return Flow::error;
         }
     }
@@ -668,7 +686,7 @@ Flow SessionRequest::read_to(int64_t to) {
         !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
                                   : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
                                         ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
-        emit_err("saving a conversation checkpoint failed: %s", runtime_.err.c_str());
+        emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }
     if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
@@ -863,8 +881,7 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
         if (r.ok()) r = s->decode_kept(&s, &keep, 1);
         mark_first_phase(FirstTokenTiming::Commit);
         if (!r.ok()) {
-            basalt::log::error("basalt serve", "%s", r.message.c_str());
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_engine_exit(r.message);
             return Flow::error;
         }
         at += keep;

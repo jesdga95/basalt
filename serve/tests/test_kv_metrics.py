@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from serve.adapted import AdaptedService
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.engine.process_lines import PreemptClock
@@ -324,6 +325,8 @@ class PoolCounters(unittest.TestCase):
         engines[1].preempt(0)
         snap = router.prom_snapshot(svcs[0])
         self.assertEqual(snap["preemptions"]["count"], 3)
+        adapter = AdaptedService(svcs[0], "Style", "tone", {})
+        self.assertEqual(router.prom_snapshot(adapter)["preemptions"]["count"], 3)
         engines[0].info["elastic_kv_ceiling"] = 1000
         engines[1].info["elastic_kv_ceiling"] = 500
         m = router.metrics(svcs[0], model_queue=True)
