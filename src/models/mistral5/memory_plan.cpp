@@ -27,7 +27,7 @@ namespace {
 // free memory once the start is ready, against the plan's sums: the CUDA runtime's own memory, the prompt path's cuBLAS handle,
 // the kernel modules the first windows load, the page tables of the registered RAM. The same on a 16 GB and a 32 GB card, at
 // every context and for both KV formats.
-constexpr uint64_t kRuntimeBytes = 338ull << 20;
+constexpr uint64_t kRuntimeBytes = 274ull << 20;
 // Of those, what the engine's context takes before the tier opens, which the plan's own context does not show: the free
 // memory the tier is sized from is this much below the plan's reading minus the weights (the start's refusal at the least
 // placement moves with it).

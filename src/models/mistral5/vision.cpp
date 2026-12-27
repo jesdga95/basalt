@@ -146,8 +146,12 @@ struct ImageEncoder::Impl {
     bool pinned_all = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
+    // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
+    // region, which a full card cannot give while a picture is read.
+    cublasHandle_t blas = nullptr;
 
     ~Impl() {
+        if (blas) cublasDestroy(blas);
         if (host) cudaFreeHost(host);
     }
     bool init(const Geometry& g, std::string& err) {
@@ -349,6 +353,8 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
                 return false;
         }
     }
+    if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err)) return false;
+    cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
     impl_ = std::move(m);
     return true;
 }
@@ -403,19 +409,19 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     uint8_t* base = nullptr;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
-    cublasHandle_t blas = nullptr;
+    cublasHandle_t blas = m.blas;
     bool ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
     for (int i = 0; ok && i < 2; ++i)
         ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
              cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
-    ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     if (ok) {
         r = m.carve(base, n);
+        // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
+        // shrinks (ModelAdapter::blas_own_workspaces)
         cublasSetStream(blas, s);
         cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
@@ -546,7 +552,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     }
     if (s) cudaStreamSynchronize(s);
     if (cs) cudaStreamSynchronize(cs);
-    if (blas) cublasDestroy(blas);
+    // back on the default stream and workspace: the stream and the region are freed below
+    cublasSetStream(blas, nullptr);
     for (int i = 0; i < 2; ++i) {
         if (ready[i]) cudaEventDestroy(ready[i]);
         if (freed[i]) cudaEventDestroy(freed[i]);

@@ -2,6 +2,7 @@
 // reads the next token's embedding and the model's final state there) and its chain of drafts after an anchor.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -13,7 +14,6 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
-#include "models/mistral5/capture_or_direct.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -343,14 +343,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
                 evict_graphs(keys);
             }
             core::CapturedGraph gr;
-            const CaptureRun ran = capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); }, [&](std::string& e) {
-                (void) cudaGetLastError();
-                const cudaError_t rc = cudaStreamSynchronize(stream_);
-                if (rc != cudaSuccess) e = cudaGetErrorString(rc);
-                return rc == cudaSuccess;
-            }, err);
-            if (ran == CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
-            if (ran == CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n, keys); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "mistral5: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(key, std::move(gr));
             else ds_nocapture_.insert(key);
         }
     } catch (const std::exception& e) {

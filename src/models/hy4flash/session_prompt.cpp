@@ -252,7 +252,7 @@ void Session::release_prompt_card() {
     basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
                       (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
     if (n_stage_file_ > 0)
-        basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld in %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
+        basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld, waited for %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
     use(sc_->dec);
     ring_close();
     big_.release();

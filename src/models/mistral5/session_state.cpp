@@ -69,7 +69,9 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes());
+        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), tier->partial_lend(), tier->mapped_ext());
+        const uint64_t keep_free =
+            kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes(), shrinkable_ext);
         if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {

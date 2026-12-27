@@ -82,6 +82,23 @@ def check_qwen_cache(basalt, model, env):
         raise SystemExit(f"FAIL {model}: explicit cache {actual} differs from automatic cache {expected}")
 
 
+def check_split_reads(basalt, model, env):
+    # Probe without a pack first. A second card usable for peer mode need not support a split.
+    args = ("--gpu", "0,1", "--gpu-mode", "split")
+    probe = subprocess.run([basalt, "--gpu-plan", *args], capture_output=True, text=True, env=env, timeout=30)
+    if probe.returncode == 2 and "split and tensor run on" in json.loads(probe.stdout)["error"]:
+        return
+    probe.check_returncode()
+    # Plan as if both cards were idle (reclaim is capped at each card's total). An empty cut skips the search.
+    p, log = plan(basalt, model, env, *args, "--kv", "int8", "--kv-resident", "32768", "--spec", "0",
+                  "--plan-reclaim-mib", "0:131072,1:131072")
+    if not p.get("memory") or len(p["memory"]["cards"]) != 2 or "read_guard tally: " not in log:
+        raise SystemExit(f"FAIL {model}: missing split plan or read tally: {p.get('memory_reason')}")
+    over = over_read(log)
+    if over:
+        raise SystemExit(f"FAIL {model}: split read a section more than {MOST_READS} times over: {'; '.join(over)}")
+
+
 def main():
     if len(sys.argv) < 4:
         print("no pack given", file=sys.stderr)
@@ -126,6 +143,8 @@ def main():
                 print(f"ok {pack}: {m['verdict']}, weights {[c['weights'] for c in m['cards']]}")
                 if sparse["arch"] == "qwen4exp":
                     check_qwen_cache(basalt, copy, env)
+                    if sparse["visible_count"] >= 2:
+                        check_split_reads(basalt, copy, env)
                     args = ("--gpu", "0", "--kv", "k8v4", "--spec", "0", "--max-context", "262144", "--kv-resident")
                     unstreamed, _ = plan(basalt, copy, env, *args, "0")
                     if unstreamed["memory"] is None:
