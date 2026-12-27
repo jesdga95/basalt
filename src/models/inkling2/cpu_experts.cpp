@@ -309,9 +309,8 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     }
     const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
-    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity);
-    // This pool never runs the count measurement (run_split_multi_native without `decode`), so it starts at the
-    // smaller count rather than holding the larger one unmeasured.
+    // This pool never measures decode batches. Keep its existing hybrid and SMT choices.
+    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity, /*tune_guest=*/false);
     if (count.low > 0) count = {count.low};
     p.pool = std::make_unique<cpu::ExpertPool>(count, affinity);
     *p.bell = CpuBell{};
