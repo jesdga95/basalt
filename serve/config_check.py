@@ -24,6 +24,7 @@ import sys
 from serve import flag_table
 from serve.config import (ENGINE_FLAGS, ModelEntry, build_parser, check_engine_flags, check_engine_values, engine_flags_of,
                           engine_groups, load_config_file, model_settings)
+from serve.tls import tls_mode
 from tools.model_file import ModelFile
 
 # a message that starts with the setting it is about: server.port, engine.kv, models[1].gpu, models[0]
@@ -97,7 +98,12 @@ def problems(path: str, engine_bin: str | None = None, text: str | None = None) 
             except ValueError as e:
                 messages.append(str(e))
             else:
-                uses_models = not settings[0][0].mock_engine
+                a = settings[0][0]
+                uses_models = not a.mock_engine
+                try:
+                    tls_mode(a.tls, a.tls_cert, a.tls_key)
+                except ValueError as e:
+                    messages.append(f"server.tls: {e}")
         known = engine_flags_of(engine_bin) if engine_bin else None
         # the "engine" flags are the same in every entry: say each unknown one once
         shared = list(dict.fromkeys(tuple(g) for entry in cfg.models for g in engine_groups(entry.shared_words)))

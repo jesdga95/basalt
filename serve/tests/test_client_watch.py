@@ -1,15 +1,21 @@
-"""Client disconnect watcher: no busy-spin on unread bytes, works past FD_SETSIZE, and falls back cleanly."""
+"""Client disconnect watcher: no busy-spin on unread bytes, a TLS peer answered under the socket's lock, works
+past FD_SETSIZE, and falls back cleanly."""
 from __future__ import annotations
 
 import os
 import select
 import socket
+import ssl
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from serve import handler_body
+from serve.tests.test_cert import generate_self_signed_cert
+from serve.tls import handshake_server_socket, load_tls_context
 
 
 class _FakeShared:
@@ -215,6 +221,62 @@ class ClientWatchTest(unittest.TestCase):
             self.assertFalse(watcher.is_alive())
         self.assertFalse(cancel.is_set())
         h.watch_done.set()
+
+
+class ClientGoneTlsTest(unittest.TestCase):
+    """The watcher's TLS path: peer_closed answers under the socket's lock and through trailing bytes. A raw
+    descriptor peek instead blocks on the socket's timeout once OpenSSL already holds the pending record."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        d = Path(self.dir.name)
+        cert, key = generate_self_signed_cert(("localhost",), ("127.0.0.1",))
+        self.cert_path, self.key_path = d / "cert.pem", d / "key.pem"
+        self.cert_path.write_bytes(cert)
+        self.key_path.write_bytes(key)
+        self.config = load_tls_context(self.cert_path, self.key_path)
+
+    def _tls_pair(self):
+        """A connected client and its handshaken server-side socket; all three close when the test ends."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname())
+        raw, _ = listener.accept()
+        holder = {}
+
+        def handshake():
+            holder["ts"] = handshake_server_socket(self.config.context, raw, timeout_s=5)
+
+        th = threading.Thread(target=handshake, daemon=True)
+        th.start()
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.load_verify_locations(cafile=str(self.cert_path))
+        tls_client = ctx.wrap_socket(client, server_hostname="127.0.0.1")
+        th.join(5)
+        self.addCleanup(lambda: [s.close() for s in (holder.get("ts"), tls_client, listener)])
+        return tls_client, holder["ts"]
+
+    def test_a_silent_tls_peer_is_not_gone_and_the_call_never_blocks(self):
+        _, ts = self._tls_pair()
+        ts.settimeout(0.3)                                 # a raw descriptor peek would block this long and raise
+        started = time.monotonic()
+        self.assertFalse(handler_body._client_gone(ts))
+        self.assertLess(time.monotonic() - started, 0.25)
+
+    def test_trailing_bytes_do_not_hide_a_close_notify(self):
+        tls_client, ts = self._tls_pair()
+        tls_client.sendall(b"x" * 200)                     # more than one 64-byte read: a short drain stops short
+        tls_client.setblocking(False)                      # unwrap waits for the server's reply alert: never block on it
+        try:
+            tls_client.unwrap()
+        except OSError:
+            pass                                           # the close_notify went out; the wait ended in WantRead
+        finally:
+            tls_client.setblocking(True)
+        time.sleep(0.2)                                    # let both records land in the server's receive buffer
+        self.assertTrue(handler_body._client_gone(ts))
 
 
 if __name__ == "__main__":
