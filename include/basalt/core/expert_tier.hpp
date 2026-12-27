@@ -17,6 +17,7 @@
 #include "basalt/core/expert_tier_spec.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/platform/clock.hpp"
@@ -543,8 +544,27 @@ private:
     /// RAM place `place` of `layer`, and the place of pinned expert `e`.
     uint8_t* place_ptr(int layer, int place) const;
     uint8_t* ram_ptr(int layer, int e) const { return place_ptr(layer, ram_idx_[(size_t) layer * n_expert_ + e]); }
-    /// Whether `layer`'s RAM places have the exact sizes of their experts, so only an expert of the same size takes one.
-    bool exact_places(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
+    /// Whether `layer`'s RAM places differ in size (place_off_): exact_places have the sizes of their experts, so only an
+    /// expert of the same size takes one; tiered_ram, with experts in the file, has size classes (ram_class_caps_), whose
+    /// places take any expert that fits.
+    bool has_place_off(int layer) const { return !place_off_.empty() && !place_off_[(size_t) layer].empty(); }
+    bool exact_places(int layer) const { return homes_.file == 0 && has_place_off(layer); }
+    bool tiered_ram(int layer) const { return homes_.file > 0 && has_place_off(layer); }
+    uint64_t place_cap(int layer, int place) const;
+    void init_ram_classes();
+    /// The RAM tier's bytes under size classes: of placement `h` with `base_counts` copies a layer, or of `ram_slots`
+    /// experts a layer behind `dev_homes` on the cards; and the most such experts, short of all of them, that `room` holds.
+    uint64_t tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const;
+    uint64_t tiered_ram_bytes(int dev_homes, int ram_slots) const;
+    int tiered_ram_places(uint64_t room, int dev_homes) const;
+    /// Whether a copy on its way to a card reads (layer, e)'s RAM place.
+    bool ram_in_flight(int layer, int e) const;
+    /// Whether pinned expert `v` can leave tiered `layer`'s RAM for a home: the file still has it, and nothing reads it now.
+    bool ram_evictable(int layer, int v) const;
+    /// The largest home that tiered `layer`'s RAM can take now, 0 when none; take_home_place reserves a place for one of
+    /// `need_bytes` that `incoming_e` replaces: a free or vacant one, else the least recently used evictable expert's. -1: none.
+    uint64_t max_home_place_cap(int layer) const;
+    int32_t take_home_place(int layer, int incoming_e, uint64_t need_bytes);
     /// Whether experts move in and out of the RAM tier, a home leaving a card or a read from the file: a layer whose places
     /// take any expert then has a free one.
     bool ram_moves() const { return homes_.ram > 0 && (homes_.file > 0 || homes_.main > 0 || homes_.peer > 0); }
@@ -763,8 +783,10 @@ private:
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] its pinned RAM places
     /// [layer] where each RAM place starts, and the end: a v8 layer with nothing in the file, and every layer of a
-    /// lead-copies tier, has places of its experts' exact sizes. Empty: places of the layer's blob_bytes, which take any expert.
+    /// lead-copies tier, has places of its experts' exact sizes; a v8 layer with experts in the file, places of its size
+    /// classes. Empty: places of the layer's blob_bytes, which take any expert.
     std::vector<std::vector<uint64_t>> place_off_;
+    std::vector<std::vector<uint64_t>> ram_class_caps_;   ///< [layer] its size classes' capacities, ascending; empty: one size
     bool home_swaps_ = false;               ///< a v8 tier with nothing in the file has the RAM for a free place of each swap size
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
