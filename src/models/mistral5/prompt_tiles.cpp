@@ -25,6 +25,7 @@ constexpr int kProjectionRows = 256;   // below the column quantizer limit
 
 bool PromptPath::can_tile(int most, uint64_t available) const {
     const auto* tier = m_.tier();
+    if (tier->ext_lent_bytes()) return false;
     if (!tiled_prefill_enabled() || !most ||
         !tiles::eligible(banks_, !tier->peers().empty(), tier->main_card_homes(), m_.adapters() != nullptr)) return false;
     const uint64_t slot = m_.stage_slot();
@@ -176,7 +177,7 @@ void PromptPath::tiled_products(int l, const int32_t* ids, int rows, float* out,
     bk::NativeExpertLayout layout = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(layout, g.clamp);
     // The banks copy the tier's bytes as-is, including the down projection's layout.
-    layout.colmajor_down = m_.tier()->sparse_down();
+    layout.colmajor_down = m_.tier()->fmt(l).sparse_down;
     layout.down_sectors = m_.tier()->fmt(l).down_sectors;
     // The regular hidden planes are idle here. Size each slice against the
     // actual scratch requirement and keep the projection tail for outputs.

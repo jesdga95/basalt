@@ -174,6 +174,7 @@ add_library(model_qwen4exp_prefill STATIC src/models/qwen4exp/prefill/gemm.cu sr
   src/models/qwen4exp/prefill/pipeline.cpp
   src/models/qwen4exp/prefill/statistics.cpp
   src/models/qwen4exp/prefill/run.cpp
+  src/models/qwen4exp/prefill/grouped.cpp
   src/models/qwen4exp/prefill/inputs.cpp
   src/models/qwen4exp/prefill/ple.cpp
   src/models/qwen4exp/prefill/stream.cpp

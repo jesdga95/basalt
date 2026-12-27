@@ -75,7 +75,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     if (!stage_history(l)) return false;
     const core::LayerView v(*m.wt, l);
-    if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
+    if (l == std::max<int64_t>(c_lb, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
             const cudaError_t status = cudaStreamWaitEvent(m.cs, ple_wait);
@@ -241,7 +241,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+        const bool fuse = nl < c_le && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
@@ -269,7 +269,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 // nothing runs between this half and the next one's down product: the next half of this layer, or
                 // the next layer past its PLE stops (the layer head reads the PLE rows at layer max(LB, 1))
                 tail = wdn->fp8_scales != nullptr && wun->fp8_scales != nullptr &&
-                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1)));
+                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1)));
                 if (tail) {
                     const int next_half = half == 0 ? 1 : 0;
                     bool tapped = false;
@@ -351,7 +351,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
                                   *win = need(vn, ni.c_str(), err), *wun = need(vn, nu.c_str(), err);
             if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
-            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1));
+            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1));
             if (tail) {
                 const int next_half = half == 0 ? 1 : 0;
                 bool tapped = false;

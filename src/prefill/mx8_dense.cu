@@ -88,6 +88,12 @@ struct Args {
     int nseg, ntok, tok_tiles, row_tiles, group, k_tiles, tiles, bf16;   // k_tiles: blocks (128 K) a row
 };
 
+__device__ __forceinline__ float fast_tanh(float x) {
+    float r;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 // A quad's 4 x 4 words transposed: lane q's word j becomes lane j's word q.
 __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 #pragma unroll
@@ -287,6 +293,7 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         if constexpr (RELU2) {
             static_assert(WROW == 64 && MR == 8, "relu2 epilogue expects 64 rows (2 MXFP8 blocks) per warp");
             const float cap = p.relu2_cap;
+            const bool cap16 = (cap == 16.0f);
             const int64_t F = sg.rows;
             const int blk0 = rw >> 5;
             uint8_t* out_codes = static_cast<uint8_t*>(sg.dst);
@@ -306,9 +313,11 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
 #pragma unroll
                             for (int e = 0; e < 2; ++e) {
                                 // Match moe_mxfp8::run's relu2 expression bit for bit.
-                                const float c = fmaxf(cap * tanhf(acc[mt][hb * 4 + r][2 * h + e] / cap), 0.0f);
-                                v[2 * r + e] = c * c;
-                                amax = fmaxf(amax, v[2 * r + e]);
+                                const float x = acc[mt][hb * 4 + r][2 * h + e];
+                                const float c = fmaxf(cap * fast_tanh(cap16 ? (x * 0.0625f) : (x / cap)), 0.0f);
+                                const float sq = c * c;
+                                v[2 * r + e] = sq;
+                                amax = fmaxf(amax, sq);
                             }
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                         amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));

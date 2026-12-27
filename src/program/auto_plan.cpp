@@ -72,7 +72,8 @@ AutoPlan choose_auto(const AutoInputs& in) {
                        : p.pool_affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
                                                                  : basalt::kernels::cpu::PoolAffinity::Auto;
         const auto cnt = basalt::kernels::cpu::auto_pool_count(
-            in.worker_cores, in.p_cores, in.p_threads, in.e_cores, in.hybrid, in.cpu_quota, g.pool_affinity, aff, in.cpus);
+            in.worker_cores, in.p_cores, in.p_threads, in.e_cores, in.hybrid, in.cpu_quota, g.pool_affinity, aff, in.cpus,
+            in.guest_topology);
         p.pool_workers = cnt.workers;
         p.pool_workers_low = cnt.low;
     }
