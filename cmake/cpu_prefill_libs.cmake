@@ -107,7 +107,9 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/mxfp4_avx512.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
+                                         src/kernels/cpu/iq_avx2_bmi2.cpp
                                          src/kernels/cpu/iq1_avx2.cpp src/kernels/cpu/iq1_avx2_vnni.cpp
+                                         src/kernels/cpu/iq1_avx2_bmi2.cpp
                                          src/kernels/cpu/kq_avx2.cpp src/kernels/cpu/kq_avx2_vnni.cpp
                                          src/kernels/cpu/kq_avx2_vnni_int8.cpp
                                          src/kernels/cpu/kq_avx512.cpp
@@ -136,6 +138,9 @@ set_source_files_properties(src/kernels/cpu/mxfp4_avx512.cpp PROPERTIES COMPILE_
                             "${_isa_avx512_novbmi_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+# the same rows with BMI2 grid indices, called only behind cpu_bmi2_fast_ok()
+set_source_files_properties(src/kernels/cpu/iq_avx2_bmi2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")
+set_source_files_properties(src/kernels/cpu/iq1_avx2_bmi2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_bmi2_flags}")
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/iq1_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
@@ -162,7 +167,8 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq_single_token_gu_test
+                 iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -296,6 +302,18 @@ if(BUILD_TESTING)
   target_link_libraries(q8_gemm_long_test PRIVATE prefill_q8 window_gemm kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME q8_gemm_long_test COMMAND q8_gemm_long_test)
   set_tests_properties(q8_gemm_long_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+add_library(prefill_iq STATIC
+  src/prefill/moe_iq.cu src/prefill/moe_iq_q2k.cu src/prefill/moe_iq_iq1s.cu src/prefill/moe_iq_iq2xxs.cu
+  src/prefill/moe_iq_iq2xs.cu src/prefill/moe_iq_iq2s.cu src/prefill/moe_iq_iq3xxs.cu src/prefill/moe_iq_iq3s.cu)
+set_target_properties(prefill_iq PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(prefill_iq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(prefill_iq PUBLIC core ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(moe_iq_test tests/kernels/moe_iq_test.cpp)
+  target_link_libraries(moe_iq_test PRIVATE prefill_iq mmq kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_iq_test COMMAND moe_iq_test)
+  set_tests_properties(moe_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)
