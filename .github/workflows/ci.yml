@@ -260,7 +260,9 @@ jobs:
       - name: Names in the batches
         run: python3 tools/check_batches.py build
       - name: Compile
-        run: ninja -C build -k 0 $(python3 tools/cpp_objects.py build)
+        run: |
+          python3 tools/cpp_objects.py build > cpp_objects.txt
+          xargs -a cpp_objects.txt ninja -C build -k 0
 
   # the one required check of the main ruleset: the plan, the quick checks and the Python tests passed, no build was held
   # back for a draft, and every build the plan asked for passed (a skipped build counts only when the plan asked for none)
