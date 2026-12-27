@@ -135,6 +135,33 @@ int main(int argc, char** argv) {
         basalt::platform::arm_hard_exit_deadline(99, 50);
         basalt::core::end_engine(1, 50);
     }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-stderr") == 0) {
+        std::mutex ready_mu;
+        bool ready = false;
+        std::thread locker([&] {
+#if defined(_WIN32)
+            _lock_file(stderr);
+#else
+            flockfile(stderr);
+#endif
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                ready = true;
+            }
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        locker.detach();
+        for (;;) {
+            {
+                std::lock_guard<std::mutex> rk(ready_mu);
+                if (ready) break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit, 200);
+        basalt::log::error("basalt serve", "diagnostic blocked by held stderr lock");
+        basalt::core::end_engine(basalt::core::kStallExit);
+    }
     using namespace basalt::platform;
     const std::string self = module_path();
     check(!self.empty(), "the program knows its own path");
@@ -325,6 +352,26 @@ int main(int argc, char** argv) {
             child_close(ll.child);
         }
         std::remove(ll_log.c_str());
+    }
+    {
+        const std::string se_log = temp_dir() + "/basalt_process_pipe_blocked_stderr.err";
+        PipedChild se;
+        std::string se_err;
+        check(spawn_piped({self, "--hard-exit-blocked-stderr"}, se_log, se, se_err),
+              "blocked-stderr child starts: " + se_err);
+        if (se.in_fd >= 0) {
+            const int rc = child_wait(se.child, 5000);
+            if (rc == -1) {
+                child_terminate(se.child);
+                child_wait(se.child, -1);
+            }
+            check(rc == basalt::core::kStallExit,
+                  "hard-exit deadline fires with kStallExit (70) even when stderr is locked");
+            close_fd(se.in_fd);
+            close_fd(se.out_fd);
+            child_close(se.child);
+        }
+        std::remove(se_log.c_str());
     }
     return failures ? 1 : 0;
 }
