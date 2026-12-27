@@ -25,7 +25,7 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
     const uint64_t b = chunks ? gdp_scan_tc_prompt_strip_bytes(g.gdp, chunks) : 0;
     if (!b) return true;
     const uint64_t own = core::cuda_malloc_bytes(b);
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = m_.tier(card_);
     const uint64_t floor_m = (tier ? tier->free_floor() : 0) + margin;
     uint64_t spare = 0;
     size_t free_now = 0, total_now = 0;

@@ -25,6 +25,11 @@ void check(bool ok, const char* msg) {
 }  // namespace
 
 int main() {
+    // Split-disabled assertion: these helpers are consulted only for non-split, single-pool sessions.
+    // Mistral5Model::claim_idle_kv / reclaim_idle_kv / idle_kept_bytes return false/0 under split(), and
+    // Session::ensure / kv_trim / kv_room_take / kv_fits_after gate every idle-reclaim call on !m_.split(),
+    // so a split card's per-card pools never see idle-KV recycling. The assertions below therefore cover
+    // only the non-split helpers' rules.
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     constexpr uint64_t kMiB = 1ull << 20;
 

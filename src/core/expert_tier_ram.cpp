@@ -1,5 +1,4 @@
-// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
-// the seeding of the base slots.
+// src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, slot classes and base seeding.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/ram_classes.hpp"
 #include "basalt/core/profile_learning.hpp"
@@ -522,12 +521,11 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     return true;
 }
 
-// Non-evicting flat byte-packed PCIe fetch scratch from headroom left after base/ext VRAM slots. Before the first
 bool ExpertTier::held(int layer, int e) const {
     return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
 
-// The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
+// The lossy routing flags' table, counters and zero row once the slots are placed; off when every expert is held.
 bool ExpertTier::open_route(std::string& err) {
     if (s_.route_tail_skip <= 0 && s_.route_prior <= 0.0f) return true;
     bool all = true;
@@ -588,7 +586,7 @@ kernels::ResidentTabs ExpertTier::held_tabs(int layer) const {
     return t;
 }
 
-// The RAM tier's experts have landed (the pass's pinned staging is freed by then): its spans are pinned.
+// The RAM tier's experts have landed (the pass's pinned staging is freed by then), so its spans are pinned.
 bool ExpertTier::land_ram(std::string& err) {
     if (!ram_queued_) return true;
     if (shared_held_) return shared_await_landed(err);
@@ -646,9 +644,7 @@ bool ExpertTier::land_ram(std::string& err) {
     return true;
 }
 
-int ExpertTier::ranked(int layer, int r) const {
-    return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
-}
+int ExpertTier::ranked(int layer, int r) const { return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r]; }
 
 void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
     if (profile_looks_.empty()) return;
@@ -656,16 +652,19 @@ void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs)
     for (int l = 0; l < n_layers_; ++l) {
         for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
         rank_by_lookups(order, profile_looks_.data() + (size_t) l * n_expert_, [this, l](int e) { return blob_bytes_at(l, e); });
-        for (int e : order) pairs.emplace_back(s_.profile_layer_lo + l, e);
+        const int32_t layer_id =
+            !s_.profile_layer_ids.empty() && (size_t) l < s_.profile_layer_ids.size()
+                ? (int32_t) s_.profile_layer_ids[(size_t) l]
+                : (int32_t) (s_.profile_layer_lo + l);
+        for (int e : order) pairs.emplace_back(layer_id, e);
     }
 }
 
 // Read the full profile, keeping experts in file order within each layer owned by this tier.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
-    if (path.empty()) return true;
-    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
-    uint64_t bytes = 0;
+    if (path.empty() || n_layers_ <= 0) return true;
+    const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_; uint64_t bytes = 0;
     if (!platform::file_size(path, bytes)) {
         err = "cannot read the expert profile " + path;
         return false;
@@ -673,6 +672,14 @@ bool ExpertTier::load_rank(std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
+    if (!s_.profile_layer_ids.empty()) {
+        if ((int) s_.profile_layer_ids.size() != n_layers_) {
+            err = "expert profile: " + std::to_string(s_.profile_layer_ids.size()) + " layer ids for a tier of " +
+                  std::to_string(n_layers_) + " layers";
+            return false;
+        }
+        return core::build_expert_rank(pairs, total_layers, s_.profile_layer_ids, n_expert_, rank_, err);
+    }
     return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
 }
 
@@ -736,8 +743,8 @@ void ExpertTier::plan_layer_classes(int layer, int64_t N, std::vector<SlotClass>
     const int64_t K2 = std::min<int64_t>(n_expert_, std::max<int64_t>(N, 100));
     std::vector<int64_t> cnt(M, 0);
     int64_t cum_used = 0;
-    // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition holds
-    // for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest class when N < n_expert_).
+    // Walk largest-to-smallest capacity classes using cumulative upper tails (> szs[i - 1]) so Hall's condition
+    // holds for the top-N profile prefix and top-100 density (+1 slack, floor 2 on the largest when N < n_expert_).
     for (size_t i = M - 1; i >= 1; --i) {
         const uint64_t prev_cap = szs[i - 1];
         int64_t c_raw = 0, c_dom_cnt = 0;
@@ -867,14 +874,14 @@ uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) c
     return total;
 }
 
-// The base arena's layout: per_layer slots in every layer, or, for copies with layer weights, the same total spread by them.
+// The base arena's layout: per_layer slots in every layer, or for weighted copies the same total spread by them.
 void ExpertTier::set_base(int64_t per_layer) {
     const std::vector<int64_t> n = base_counts_for(per_layer, homes_.main == 0);
     base_lo_.assign((size_t) n_layers_ + 1, 0);
     for (int l = 0; l < n_layers_; ++l) base_lo_[(size_t) l + 1] = base_lo_[(size_t) l] + n[(size_t) l];
 }
 
-// Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
+// Copies the most routed RAM-tier experts the main card lacks into `n` slots of each layer.
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();

@@ -157,6 +157,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
     p.vram_floor = p.unified ? std::max(asked_free, p.eff_ram_reserve) : asked_free;
+    if (n_layers_ <= 0) { start_floor_ = free_floor_ = p.vram_floor; return true; }  // empty tier (a split card with no MoE layers)
     const uint64_t plan_extra = core::plan_reserve(p.ram_reserve) - p.ram_reserve;
     uint64_t pin_map_reserve = 0;
     {
@@ -223,6 +224,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
 bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& reads, std::string& err) {
     OpenProbe p;
     if (!probe_open(reserve, h_rows, /*planned_vram_on_dev=*/0, p, err)) return false;
+    if (n_layers_ <= 0) return true;  // empty tier: probe_open() set the floors and there is nothing to size
 
     platform::HostMemory hm;
     uint64_t free_raw = 0, avail = 0, usable_phys = 0;   // usable_phys drops the commit bound (file cache takes no commit)

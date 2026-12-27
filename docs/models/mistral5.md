@@ -63,17 +63,20 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows on one card or with off-card experts, 1,024 rows beside a peer when the cards start
-  with most of the experts (at least 75% of all, and at least 25% of a layer's on the peers), or 32 rows on fully resident TP2
-  runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
-  (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
-  more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
-  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
-  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
-  beside a peer too.
-  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
-  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
+- **Prompt:** a read longer than 320 rows on one card, in split or peer mode, with off-card experts, or in TP2 runs in chunks
+  of up to 16,384 rows, 1,024 rows beside a peer when the cards start with most of the experts (at least 75% of all, and at
+  least 25% of a layer's on the peers), or 32 rows on fully resident TP2. On one card or in peer mode, a pass takes the rows
+  of up to three full chunks, in as many chunks as the room beside the buffers (counted as they are allocated) holds
+  residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit, more, smaller chunks share it. Each
+  layer stages its experts once for the pass while each chunk keeps its own residual streams and positions. If even one
+  chunk cannot fit, the engine halves its width and tries to fit the extra streams again at that width. A final tail of
+  up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows beside a
+  peer too. A last piece above that, of up to 4,096 rows, is not counted among the three chunks: on one card or in peer
+  mode it joins the read's last pass as one more chunk, with a stream of its own sized to it (at most about 0.14 GiB),
+  so it does not make a pass, and a sweep of the staging, of its own. A split prompt pass reads one chunk per pass and
+  drops the 4,096-row rider: a final tail at or below `chunk_from()` rows is peeled to decode windows, while a
+  321..4,096-row final piece can still read as its own prompt pass/chunk. Split refuses `--kv-resident host`; the dense
+  weight arena is used only for non-split, non-TP2 loading.
   With every off-card expert in RAM on one card, a read of at most one chunk (also a tail that joins no pass) can be a
   routed read. Each layer's choices come back to the host first. The experts with the most rows are copied in and the CPU
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
@@ -103,7 +106,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+tier can give some experts a permanent home on the card. With a layer split, each card keeps its own KV pool
+(the cells and slot state of its layers) and its own expert tier.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -252,33 +256,8 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
-one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
-bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
-A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
-peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
-
-`--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
-the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
-MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
-draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
-the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
-computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
-reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
-no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
-`mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
-
-On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
-(`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
-are copied to the main card at about half the rate in every prompt chunk and keep their experts on the CPU in decode. So with
-one peer and the default `--peer-reserve-mib`, the start leaves the peer enough extra headroom for the limit to cover the RAM
-tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
-cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
-
-With ample RAM the main card holds copies only, made from RAM. Beside a peer, RAM also holds the hottest experts the peer homes, as many a
-layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
-lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
+Two-card and multi-card running — peer cards, a layer split over two to six cards, and tensor mode — is described in
+[Mistral 5 Nano on multiple cards](mistral5-multi-gpu.md).
 
 ## Flags
 

@@ -1,7 +1,9 @@
 // Mistral 5's real dry run and shared tier planner, with fixed pack metadata, host readings and workspace sizes.
 // The CPU test links neither the loader nor the kernels that query the device for scratch sizes.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt.hpp"
 #include "models/mistral5/routed_split.hpp"
+#include "models/mistral5/split_plan.hpp"
 
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -14,10 +16,13 @@
 
 namespace {
 constexpr uint64_t GiB = 1ull << 30;
+constexpr uint64_t kMiB = 1ull << 20;
 constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
-uint64_t available = 50 * GiB, container = ~uint64_t{0};
+uint64_t available = 50 * GiB;
+uint64_t physical = 64 * GiB;
+uint64_t container = ~uint64_t{0};
 }  // namespace
 
 namespace basalt::platform {
@@ -26,7 +31,7 @@ bool host_available_memory(HostMemory& h, const std::string&, const std::string&
     h.cgroup_available = container;
     return true;
 }
-uint64_t total_physical_memory() { return 64 * GiB; }
+uint64_t total_physical_memory() { return physical; }
 uint64_t ram_reserve() { return 2 * GiB; }
 }  // namespace basalt::platform
 
@@ -56,13 +61,84 @@ int verify_window_rows(const model::LoadRequest& req, int) {
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 0; }
 uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { return 0; }
 
+// Linker stubs only, so split_plan.cpp links without prompt.cpp; they are not reservation validation.
+// The real PromptPath reservation is tested in mistral5_split_test, which links model_mistral5.
+uint64_t PromptPath::reserve_bytes(const Geometry&, int64_t) { return 64 * kMiB; }
+uint64_t PromptPath::buffer_bytes(const Geometry&, int64_t, int rows) { return (uint64_t) rows * 4096 + 32 * kMiB; }
+uint64_t card_window_bytes(const Geometry&, int, int, int64_t) { return 4 * kMiB; }
+uint64_t batch_card_bytes(const Geometry&, int, int64_t, int) { return 0; }
+uint64_t batch_card_table_bytes(const Geometry&, int) { return 0; }
+uint64_t batch_main_bytes(const Geometry&, int, int64_t, bool) { return 0; }
+
 bool open_pack(const std::string& path, Pack& p, std::string&) {
+    if (path == "split") {   // the two-block pack the split dry run plans, for the free entry point
+        p.geo.n_embd = 2048;
+        p.geo.n_ff = 2048;
+        p.geo.n_vocab = 1024;
+        p.geo.context_length = 4096;
+        p.geo.n_head = 8;
+        p.geo.head_dim = 256;
+        p.geo.idx_heads = 4;
+        p.geo.idx_dim = 128;
+        p.geo.top_k = 256;
+        p.geo.gdp.heads = 4;
+        p.geo.gdp.n = 2;
+        p.geo.gdp.conv = 3;
+        p.geo.n_expert = 8;
+        p.geo.n_used = 2;
+        p.geo.n_ff_exp = 512;
+        p.geo.n_latent = 512;
+        Block b;
+        b.layer = 0;
+        b.kind = Kind::Gdp;
+        b.moe = p.geo.n_moe++;
+        p.geo.blocks.push_back(b);
+        b.layer = 1;
+        b.kind = Kind::Sdsa;
+        b.moe = p.geo.n_moe++;
+        p.geo.blocks.push_back(b);
+        const auto add_tensor = [&](const std::string& name, uint64_t bytes) {
+            TensorRef t;
+            t.name = name;
+            t.bytes = bytes;
+            p.tensors[name] = t;
+        };
+        add_tensor("output", 16 * kMiB);
+        add_tensor("output_norm", 0);
+        add_tensor("readout", 0);
+        for (const Block& bl : p.geo.blocks) {
+            const std::string n = "blk." + std::to_string(bl.layer) + ".";
+            add_tensor(n + "ffn_up", 64 * kMiB);
+            add_tensor(n + "ffn_down", 0);
+            for (const char* k : {"attn_norm", "attn_read", "attn_write", "attn_retain", "ffn_norm", "ffn_read", "ffn_write",
+                                  "ffn_retain", "moe_read", "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router",
+                                  "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down", "attn_out", "idx_q", "idx_kw",
+                                  "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+                add_tensor(n + k, 0);
+            if (bl.kind == Kind::Gdp) {
+                for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"})
+                    add_tensor(n + k, 0);
+            } else {
+                for (const char* k : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm",
+                                      "idx_k_norm_b"})
+                    add_tensor(n + k, 0);
+            }
+        }
+        p.experts.assign((size_t) p.geo.n_moe, ExpertLayer{39, 39, 0, 8 * kMiB});
+        return true;
+    }
     if (path == "vision") {
         p.geo.vision = true;
         p.geo.v_width = 1024;
         p.geo.v_ff = 4096;
         p.geo.v_patch = 16;
         p.geo.v_layers = 4;
+        // The dry run checks vision-tensor presence (vision_missing) before pricing the staged encoder.
+        for (const char* n : {"v.patch_embd", "v.ln_pre", "v.pre_proj_norm", "v.merger", "v.adapter_in", "v.adapter_out"})
+            p.tensors[n].bytes = 1;
+        for (int l = 0; l < p.geo.v_layers; ++l)
+            for (const char* n : {"attn_qkv", "attn_out", "ffn_gate_up", "ffn_down", "attn_norm", "ffn_norm"})
+                p.tensors["v.blk." + std::to_string(l) + "." + n].bytes = 1;
     }
     p.geo.n_moe = layers;
     p.geo.n_expert = experts;
@@ -99,6 +175,13 @@ uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
 }  // namespace basalt::models::mistral5
+namespace m5 = basalt::models::mistral5;
+namespace model = basalt::model;
+
+// PromptPath reservation is validated against the real prompt.cpp in mistral5_split_test
+// (which links model_mistral5); this target keeps only the linker stubs below.
+
+
 
 int main() {
     basalt::model::MemoryAsk ask;
@@ -267,7 +350,284 @@ int main() {
     ask.req.resident_budget = 0;
     available = 52 * GiB;
     want(None, "a second card");
+    // Split dry run: each card's expert tier is sized by plan_tier, honoring the RAM budget and mmap-backed experts.
+    {
+        m5::Geometry g;
+        g.n_embd = 2048;
+        g.n_ff = 2048;
+        g.n_vocab = 1024;
+        g.context_length = 4096;
+        g.n_head = 8;
+        g.head_dim = 256;
+        g.idx_heads = 4;
+        g.idx_dim = 128;
+        g.top_k = 256;
+        g.gdp.heads = 4;
+        g.gdp.n = 2;
+        g.gdp.conv = 3;
+        g.n_expert = 8;
+        g.n_used = 2;
+        g.n_ff_exp = 512;
+        g.n_latent = 512;
+        m5::Block b;
+        b.layer = 0;
+        b.kind = m5::Kind::Gdp;
+        b.moe = g.n_moe++;
+        g.blocks.push_back(b);
+        b.layer = 1;
+        b.kind = m5::Kind::Sdsa;
+        b.moe = g.n_moe++;
+        g.blocks.push_back(b);
+        m5::Pack pack;
+        pack.geo = g;
+        const auto add_tensor = [&](const std::string& name, uint64_t bytes) {
+            m5::TensorRef t;
+            t.name = name;
+            t.bytes = bytes;
+            pack.tensors[name] = t;
+        };
+        add_tensor("output", 16 * kMiB);
+        add_tensor("output_norm", 0);
+        add_tensor("readout", 0);
+        for (const m5::Block& bl : g.blocks) {
+            const std::string n = "blk." + std::to_string(bl.layer) + ".";
+            add_tensor(n + "ffn_up", 64 * kMiB);
+            add_tensor(n + "ffn_down", 0);
+            for (const char* k : {"attn_norm", "attn_read", "attn_write", "attn_retain", "ffn_norm", "ffn_read", "ffn_write",
+                                  "ffn_retain", "moe_read", "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router",
+                                  "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down", "attn_out", "idx_q", "idx_kw",
+                                  "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+                add_tensor(n + k, 0);
+            if (bl.kind == m5::Kind::Gdp) {
+                for (const char* k : {"gdp_in", "gdp_out", "gdp_ab", "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"})
+                    add_tensor(n + k, 0);
+            } else {
+                for (const char* k : {"attn_qkv", "attn_out", "idx_q", "idx_kw", "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+                    add_tensor(n + k, 0);
+            }
+        }
+        pack.experts.assign((size_t) g.n_moe, m5::ExpertLayer{39, 39, 0, 8 * kMiB});
+        available = 50 * GiB;
+        model::MemoryAsk sask;
+        sask.req.gpus.mode = basalt::program::GpuMode::Split;
+        sask.req.gpus.given.assign(2, 0.5);
+        sask.req.vram_reserve_given = true;
+        sask.req.vram_reserve_mib = 256;
+        sask.context = 4096;
+        sask.kv = "fp8";
+        sask.host_available = available;
+        sask.cards = {{0, 0, 8 * GiB, 16 * GiB, 0}, {1, 1, 8 * GiB, 16 * GiB, 0}};
+        const auto plan_split = [&](const model::MemoryAsk& a) {
+            model::MemoryPlan out;
+            m5::plan_memory_from_pack(a, pack, out);
+            return out;
+        };
+        const model::MemoryPlan plain = plan_split(sask);
+        if (!(plain.reason.empty() && plain.why.empty() && plain.cards.size() == 2 &&
+              plain.cards[0].experts + plain.cards[1].experts + plain.host.experts == plain.experts_total &&
+              plain.host.expert_bytes == plain.experts_total_bytes)) {
+            std::fprintf(stderr, "split plain plan: why '%s' reason '%s' cards %zu experts %lld/%lld host %lld/%llu total %lld/%llu\n",
+                         plain.why.c_str(), plain.reason.c_str(), plain.cards.size(),
+                         (long long) (plain.cards.size() > 0 ? plain.cards[0].experts : -1),
+                         (long long) (plain.cards.size() > 1 ? plain.cards[1].experts : -1), (long long) plain.host.experts,
+                         (unsigned long long) plain.host.expert_bytes, (long long) plain.experts_total,
+                         (unsigned long long) plain.experts_total_bytes);
+            ++failures;
+        }
+        model::MemoryAsk bask = sask;
+        bask.req.resident_budget = 16 * kMiB;   // two experts a layer on each one-layer card
+        const model::MemoryPlan budget = plan_split(bask);
+        if (!(budget.why.empty() && budget.cards.size() == 2 && budget.host.expert_bytes == 32 * kMiB)) {
+            std::fprintf(stderr, "split budget plan: why '%s' cards %zu host bytes %llu (want %llu)\n", budget.why.c_str(),
+                         budget.cards.size(), (unsigned long long) budget.host.expert_bytes,
+                         (unsigned long long) (32 * kMiB));
+            ++failures;
+        }
+        model::MemoryAsk mask = sask;
+        mask.req.mmap_experts = true;
+        const model::MemoryPlan mapped = plan_split(mask);
+        if (!(mapped.why.empty() && mapped.cards.size() == 2 && mapped.host.expert_bytes == 0 &&
+              mapped.cards[0].experts + mapped.cards[1].experts == mapped.experts_total)) {
+            std::fprintf(stderr, "split mmap plan: why '%s' cards %zu host bytes %llu cards experts %lld/%lld\n",
+                         mapped.why.c_str(), mapped.cards.size(), (unsigned long long) mapped.host.expert_bytes,
+                         (long long) (mapped.cards.size() > 0 ? mapped.cards[0].experts : -1),
+                         (long long) (mapped.cards.size() > 1 ? mapped.cards[1].experts : -1));
+            ++failures;
+        }
+        model::MemoryAsk hostvmm = sask;
+        hostvmm.req.kv_host_vmm = true;
+        const model::MemoryPlan refused = plan_split(hostvmm);
+        if (refused.why != "--kv-resident host is not supported with --gpu-mode split") {
+            std::fprintf(stderr, "split host-VMM plan: why '%s' (want the split host-VMM refusal)\n", refused.why.c_str());
+            ++failures;
+        }
+    }
+    // Planned pinned host buffers (embedding + vision staging) are deducted from current host availability before
+    // each split card's tier is sized, while total capacity keeps its own calculation.
+    {
+        m5::Geometry gt;
+        gt.n_embd = 2048;
+        gt.n_ff = 2048;
+        gt.n_vocab = 1024;
+        gt.context_length = 4096;
+        gt.n_head = 8;
+        gt.head_dim = 256;
+        gt.idx_heads = 4;
+        gt.idx_dim = 128;
+        gt.top_k = 256;
+        gt.gdp.heads = 4;
+        gt.gdp.n = 2;
+        gt.gdp.conv = 3;
+        gt.n_expert = 8;
+        gt.n_used = 2;
+        gt.n_ff_exp = 512;
+        gt.n_latent = 512;
+        for (int i = 0; i < 6; ++i) {
+            m5::Block b;
+            b.layer = i;
+            b.kind = m5::Kind::Gdp;
+            b.moe = gt.n_moe++;
+            gt.blocks.push_back(b);
+        }
+        gt.vision = true;
+        gt.v_layers = 1;
+        gt.v_width = 768;
+        gt.v_ff = 2048;
+        gt.v_heads = 12;
+        gt.v_patch = 14;
+        gt.v_image = 1540;
+        gt.v_merge = 2;
+        m5::Pack tp;
+        tp.geo = gt;
+        const auto add = [&](const std::string& name, uint64_t bytes) {
+            m5::TensorRef t;
+            t.name = name;
+            t.bytes = bytes;
+            tp.tensors[name] = t;
+        };
+        add("output", 16 * kMiB);
+        add("output_norm", 0);
+        add("readout", 0);
+        for (const m5::Block& bl : gt.blocks) {
+            const std::string n = "blk." + std::to_string(bl.layer) + ".";
+            add(n + "ffn_up", 64 * kMiB);
+            add(n + "ffn_down", 0);
+            for (const char* k : {"attn_norm", "attn_read", "attn_write", "attn_retain", "ffn_norm", "ffn_read", "ffn_write",
+                                  "ffn_retain", "moe_read", "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router",
+                                  "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down", "attn_out", "idx_q", "idx_kw",
+                                  "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b", "gdp_in", "gdp_out", "gdp_ab",
+                                  "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"})
+                add(n + k, 0);
+        }
+        tp.experts.assign((size_t) gt.n_moe, m5::ExpertLayer{39, 39, 0, 8 * kMiB});
+        for (const char* n : {"v.patch_embd", "v.ln_pre", "v.pre_proj_norm", "v.merger", "v.adapter_in", "v.adapter_out"})
+            add(n, 1);
+        for (int l = 0; l < gt.v_layers; ++l)
+            for (const char* n : {"attn_qkv", "attn_out", "ffn_gate_up", "ffn_down", "attn_norm", "ffn_norm"})
+                add("v.blk." + std::to_string(l) + "." + n, 1);
+        const uint64_t emb = 8 * kMiB;
+        add("token_embd", emb);
+        const uint64_t pinned = emb + m5::ImageEncoder::staged_bytes_ring(gt);
+        const uint64_t card_ram = (uint64_t) (gt.n_moe / 2) * 8 * kMiB;
+        available = basalt::core::plan_reserve(basalt::platform::ram_reserve()) + pinned + 8 * card_ram;
+        physical = 64 * GiB;
+        model::MemoryAsk task;
+        task.req.gpus.mode = basalt::program::GpuMode::Split;
+        task.req.gpus.given.assign(2, 0.5);
+        task.req.gpus.diag_cut = 3;
+        task.req.vram_reserve_given = true;
+        task.req.vram_reserve_mib = 256;
+        task.req.vision = true;
+        task.context = 4096;
+        task.kv = "fp8";
+        task.host_available = available;
+        task.cards = {{0, 0, 8 * GiB, 16 * GiB, 0}, {1, 1, 8 * GiB, 16 * GiB, 0}};
+        model::MemoryPlan out;
+        m5::plan_memory_from_pack(task, tp, out);
+        if (!(out.reason.empty() && out.why.empty() && out.cards.size() == 2 && out.host.pinned == pinned &&
+              out.host.expert_bytes == 0 && out.host.experts == 0 && out.cards[0].experts == 8 * 3 &&
+              out.cards[1].experts == 8 * 3)) {
+            std::fprintf(stderr, "tight pinned host plan: why '%s' reason '%s' cards %zu pinned %llu (want %llu) host bytes %llu experts %lld/%lld host %lld\n",
+                         out.why.c_str(), out.reason.c_str(), out.cards.size(), (unsigned long long) out.host.pinned,
+                         (unsigned long long) pinned, (unsigned long long) out.host.expert_bytes,
+                         (long long) (out.cards.size() > 0 ? out.cards[0].experts : -1),
+                         (long long) (out.cards.size() > 1 ? out.cards[1].experts : -1), (long long) out.host.experts);
+            ++failures;
+        }
+    }
 
+    // Per-slice host-RAM caps: each split card shares the whole machine's expert-RAM room by layer count.
+    {
+        m5::Geometry ga;
+        ga.n_embd = 2048;
+        ga.n_ff = 2048;
+        ga.n_vocab = 1024;
+        ga.context_length = 4096;
+        ga.n_head = 8;
+        ga.head_dim = 256;
+        ga.idx_heads = 4;
+        ga.idx_dim = 128;
+        ga.top_k = 256;
+        ga.gdp.heads = 4;
+        ga.gdp.n = 2;
+        ga.gdp.conv = 3;
+        ga.n_expert = 8;
+        ga.n_used = 2;
+        ga.n_ff_exp = 512;
+        ga.n_latent = 512;
+        for (int i = 0; i < 7; ++i) {
+            m5::Block b;
+            b.layer = i;
+            b.kind = m5::Kind::Gdp;
+            b.moe = ga.n_moe++;
+            ga.blocks.push_back(b);
+        }
+        m5::Pack ap;
+        ap.geo = ga;
+        const auto add = [&](const std::string& name, uint64_t bytes) {
+            m5::TensorRef t;
+            t.name = name;
+            t.bytes = bytes;
+            ap.tensors[name] = t;
+        };
+        add("output", 1 * kMiB);
+        add("output_norm", 0);
+        add("readout", 0);
+        for (const m5::Block& bl : ga.blocks) {
+            const std::string n = "blk." + std::to_string(bl.layer) + ".";
+            add(n + "ffn_up", 1 * kMiB);
+            add(n + "ffn_down", 0);
+            for (const char* k : {"attn_norm", "attn_read", "attn_write", "attn_retain", "ffn_norm", "ffn_read", "ffn_write",
+                                  "ffn_retain", "moe_read", "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router",
+                                  "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down", "attn_out", "idx_q", "idx_kw",
+                                  "idx_q_norm", "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b", "gdp_in", "gdp_out", "gdp_ab",
+                                  "gdp_conv", "gdp_a_log", "gdp_dt_bias", "gdp_norm"})
+                add(n + k, 0);
+        }
+        ap.experts.assign((size_t) ga.n_moe, m5::ExpertLayer{39, 39, 0, 1 * kMiB});
+        available = 50 * GiB;
+        physical = 4 * GiB + 116 * kMiB;
+        model::MemoryAsk aask;
+        aask.req.gpus.mode = basalt::program::GpuMode::Split;
+        aask.req.gpus.given.assign(2, 0.5);
+        aask.req.gpus.diag_cut = 4;
+        aask.req.vram_reserve_given = true;
+        aask.req.vram_reserve_mib = 256;
+        aask.context = 4096;
+        aask.kv = "fp8";
+        aask.host_available = available;
+        aask.cards = {{0, 0, 8 * GiB, 16 * GiB, 0}, {1, 1, 8 * GiB, 16 * GiB, 0}};
+        model::MemoryPlan out;
+        m5::plan_memory_from_pack(aask, ap, out);
+        if (!(out.reason.empty() && out.why.empty() && out.cards.size() == 2 && out.host.expert_bytes == 0 &&
+              out.host.experts == 0 && out.cards[0].experts == 8 * 4 && out.cards[1].experts == 8 * 3)) {
+            std::fprintf(stderr, "asymmetric slice cap plan: why '%s' reason '%s' cards %zu host bytes %llu experts %lld/%lld host %lld\n",
+                         out.why.c_str(), out.reason.c_str(), out.cards.size(), (unsigned long long) out.host.expert_bytes,
+                         (long long) (out.cards.size() > 0 ? out.cards[0].experts : -1),
+                         (long long) (out.cards.size() > 1 ? out.cards[1].experts : -1), (long long) out.host.experts);
+            ++failures;
+        }
+    }
     // Host KV reports indexer-only device bytes per token and counts host-VMM KV bytes in host.pinned.
     {
         basalt::model::MemoryAsk h_ask;
@@ -326,6 +686,56 @@ int main() {
                          missing.why.c_str(), multi.why.c_str());
             ++failures;
         }
+    }
+    // The free entry point dispatches Split to the split-aware planner, and check_ask's
+    // --diag-gpu-same refusal reaches One and Peer through it (not only plan_memory_from_pack).
+    {
+        available = 50 * GiB;
+        model::MemoryAsk sask;
+        sask.req.paths = {"split"};
+        sask.req.gpus.mode = basalt::program::GpuMode::Split;
+        sask.req.gpus.given.assign(2, 0.5);
+        sask.req.vram_reserve_given = true;
+        sask.req.vram_reserve_mib = 256;
+        sask.context = 4096;
+        sask.kv = "fp8";
+        sask.host_available = available;
+        sask.cards = {{0, 0, 8 * GiB, 16 * GiB, 0}, {1, 1, 8 * GiB, 16 * GiB, 0}};
+        model::MemoryPlan out;
+        basalt::models::mistral5::plan_memory(sask, out);
+        if (!(out.reason.empty() && out.why.empty() && out.cards.size() == 2 && out.cards[0].role == "main" &&
+              out.cards[1].role == "split" &&
+              out.cards[0].experts + out.cards[1].experts + out.host.experts == out.experts_total &&
+              out.host.expert_bytes == out.experts_total_bytes)) {
+            std::fprintf(stderr, "free plan_memory split dispatch: why '%s' reason '%s' cards %zu roles %s/%s experts %lld/%lld host %lld/%llu total %lld/%llu\n",
+                         out.why.c_str(), out.reason.c_str(), out.cards.size(),
+                         out.cards.size() > 0 ? out.cards[0].role.c_str() : "-",
+                         out.cards.size() > 1 ? out.cards[1].role.c_str() : "-",
+                         (long long) (out.cards.size() > 0 ? out.cards[0].experts : -1),
+                         (long long) (out.cards.size() > 1 ? out.cards[1].experts : -1), (long long) out.host.experts,
+                         (unsigned long long) out.host.expert_bytes, (long long) out.experts_total,
+                         (unsigned long long) out.experts_total_bytes);
+            ++failures;
+        }
+        const auto diag_same = [&](basalt::program::GpuMode mode, size_t ncards) {
+            model::MemoryAsk a;
+            a.req.paths = {"metadata"};
+            a.req.gpus.mode = mode;
+            a.req.gpus.diag_same = true;
+            a.context = 4096;
+            a.kv = "fp8";
+            a.host_available = available;
+            for (size_t i = 0; i < ncards; ++i) a.cards.push_back({(int) i, (int) i, 8 * GiB, 16 * GiB, 0});
+            model::MemoryPlan p;
+            basalt::models::mistral5::plan_memory(a, p);
+            if (p.reason.find("--diag-gpu-same needs --gpu-mode split") == std::string::npos || !p.cards.empty()) {
+                std::fprintf(stderr, "free plan_memory --diag-gpu-same (%s): reason '%s' cards %zu\n",
+                             mode == basalt::program::GpuMode::One ? "one" : "peer", p.reason.c_str(), p.cards.size());
+                ++failures;
+            }
+        };
+        diag_same(basalt::program::GpuMode::One, 1);
+        diag_same(basalt::program::GpuMode::Peer, 2);
     }
     return failures ? 1 : 0;
 }
