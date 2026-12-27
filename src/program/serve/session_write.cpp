@@ -278,7 +278,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // not where --conversation-cache-park-mode stream writes the park from the session
     const auto more = park_checkpoint_bytes(aside.strides, handoff);
     if (more.image && ram_on && !(disk_wants && park_prefers_stream()) &&
-        estimate + more.image + held <= conversations->prefault_room() &&
+        park_strides_fit(*conversations, estimate, more.image, held, !disk.enabled() && !warm_credit) &&
         capture_admit(allocation + more.allocation, floor)) {
         estimate += more.image;
         allocation += more.allocation;
