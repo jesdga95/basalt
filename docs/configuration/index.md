@@ -115,7 +115,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `terse` | entry or engine | switch | off | Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry or engine | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `reasoning-wrap-up` | entry or engine | `model` or `bare` | `model` | At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking). |
-| `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
+| `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking on a token loop (one token `N` times in a row, or repeated 5-grams over `max(512, 3*N)` tokens); `0` turns it off. |
 | `thinking-max-codeblocks` | entry or engine | integer | `0` | End thinking once it completes this many fenced code blocks (` ``` `); `0` turns it off (e.g. `6` to `8`). |
 | `answer-room` | entry or engine | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
 | `config` | command line | path | none | The config file. Command line only. |

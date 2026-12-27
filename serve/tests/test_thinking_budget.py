@@ -289,6 +289,57 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
 
+    def test_a_repeated_phrase_in_the_thinking_ends_it(self):
+        """A short phrase repeated back-to-back in the thinking ends it with reasoning_wrap_up == 'loop'."""
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = "Plan: " + "run the tunnel. " * 120
+        code, b = self.openai(max_tokens=4000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_a_shuffled_phrase_loop_in_the_thinking_ends_it(self):
+        """A non-periodic shuffled short-phrase loop ends the thinking without needing a fixed period."""
+        import random
+        self.engine.max_context = 16384
+        phrases = ("Alright.\n\n", "OK.\n\n", "Going.\n\n", "Let me write.\n\n",
+                   "Making the call.\n\n", "Let me check.\n\n", "Writing.\n\n", "Let me do it.\n\n")
+        rng = random.Random(42)
+        self.engine.THOUGHT = "Check:\n" + "".join(rng.choice(phrases) for _ in range(300))
+        code, b = self.openai(max_tokens=6000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_a_long_period_paragraph_loop_in_the_thinking_ends_it(self):
+        """A verbatim paragraph longer than 64 tokens repeated in the thinking ends it too."""
+        self.engine.max_context = 16384
+        para = ("Verify the request path and header forwarding before closing the session cleanly "
+                "so the downstream handler receives the original model name and status code.\n\n")
+        self.engine.THOUGHT = "Inspect:\n" + para * 12
+        code, b = self.openai(max_tokens=4000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 2)
+
+    def test_structured_thinking_and_answer_phrase_loops_stay(self):
+        """Structured changing rows in thinking and phrase loops in the answer are not closed as loops."""
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = "\n".join(f"| {i} | x_{i} | h_{i} | y_{i} | d_{i} |" for i in range(60))
+        self.engine.ANSWER = "run the tunnel. " * 120
+        code, b = self.openai(max_tokens=6000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
+        self.svc.thinking_loop_tokens = 0
+        self.engine.THOUGHT = "run the tunnel. " * 120
+        code, b = self.openai(max_tokens=6000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 2)
+
     def test_thinking_max_codeblocks_wraps_after_nth_block(self):
         self.svc.thinking_loop_tokens = 0
         self.svc.thinking_max_codeblocks = 3
@@ -512,6 +563,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40           # far longer than any budget below
         self._pt_engine()
@@ -541,6 +593,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertLessEqual(b["usage"]["completion_tokens"], 1000)
 
     def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         self._pt_engine()
@@ -563,6 +616,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
         from serve.service_core import REASONING_WRAP_UP
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
@@ -575,6 +629,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_the_automatic_answer_room_is_reported_as_a_budget_wrap_up(self):
         """No budget in the request: the answer room's own limit closes the thinking, and the usage names it."""
+        self.svc.thinking_loop_tokens = 0
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)

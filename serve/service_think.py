@@ -1,9 +1,15 @@
 """The thinking of a reply: the loop watch, a pass's sampling, the cap a text prompt settles and the close that ends it."""
 from __future__ import annotations
 
+from collections import deque
+
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 from serve.service_core import WRAP_SOFT_MAX, pass_effective
+
+_NGRAM_N = 5                # 5-token shingles separate structured tables/code from real loops
+_NGRAM_MIN_WINDOW = 512     # minimum trailing reasoning window for n-gram stagnation
+_NGRAM_PCT = 92             # trigger when >= 92% of trailing 5-grams appeared in recent history
 
 
 def at_text_boundary(parser, detok) -> bool:
@@ -34,19 +40,62 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
 
 
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token repeated, repeated token 5-grams, or code blocks piling up."""
 
-    def __init__(self):
+    def __init__(self, limit: int = 256):
+        self.limit = limit
         self.run_id, self.run_n = None, 0       # the token the thinking is repeating, and how often in a row
         self.fences, self.carry = 0, ""         # ``` fences counted across token boundaries in reasoning
+        self._window = max(_NGRAM_MIN_WINDOW, limit * 3) if limit else 0
+        self._history = self._window * 4
+        self._threshold = (self._window * _NGRAM_PCT + 99) // 100
+        self._tail: deque[int] = deque(maxlen=_NGRAM_N)
+        self._hist: deque[tuple[int, ...]] = deque()
+        self._hist_cnt: dict[tuple[int, ...], int] = {}
+        self._rep_win: deque[int] = deque()
+        self._rep_hits = 0
 
     def token(self, t, reasoning: bool) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
-        if reasoning:
-            self.run_n = self.run_n + 1 if t == self.run_id else 1
-            self.run_id = t
-        else:
+        if not self.limit:
+            return
+        if not reasoning:
             self.run_n = 0
+            if self._tail:
+                self._reset_ngram()
+            return
+        tid = int(t)
+        self.run_n = self.run_n + 1 if tid == self.run_id else 1
+        self.run_id = tid
+        self._tail.append(tid)
+        if len(self._tail) < _NGRAM_N:
+            return
+        g = tuple(self._tail)
+        seen = self._hist_cnt.get(g, 0)
+        rep = 1 if seen else 0
+        self._hist.append(g)
+        self._hist_cnt[g] = seen + 1
+        if len(self._hist) > self._history:
+            old = self._hist.popleft()
+            left = self._hist_cnt[old] - 1
+            if left:
+                self._hist_cnt[old] = left
+            else:
+                del self._hist_cnt[old]
+        self._rep_win.append(rep)
+        self._rep_hits += rep
+        if len(self._rep_win) > self._window:
+            self._rep_hits -= self._rep_win.popleft()
+
+    def loop_reason(self) -> str:
+        """Why the thinking's token stream has looped ("" when it has not, or when disabled)."""
+        if not self.limit:
+            return ""
+        if self.run_n >= self.limit:
+            return f"repeated one token {self.run_n} times"
+        if len(self._rep_win) == self._window and self._rep_hits >= self._threshold:
+            return f"repeated {_NGRAM_N}-grams ({self._rep_hits}/{self._window} tokens)"
+        return ""
 
     def stagnated(self, piece: str, reasoning: bool, max_codeblocks: int) -> str:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""
@@ -67,8 +116,16 @@ class ThinkWatch:
                 return f"completed {self.fences // 2} code blocks"
         return ""
 
+    def _reset_ngram(self) -> None:
+        self._tail.clear()
+        self._hist.clear()
+        self._hist_cnt.clear()
+        self._rep_win.clear()
+        self._rep_hits = 0
+
     def reset_fences(self) -> None:
         self.fences, self.carry = 0, ""
+        self._reset_ngram()
 
 
 class ServiceThink:
