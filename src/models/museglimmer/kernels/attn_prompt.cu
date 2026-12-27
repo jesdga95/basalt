@@ -662,7 +662,7 @@ int shape(PromptArgs& a, int rows, int G, int warps) {
 }
 
 template <int KF, int kKeys, int kStages, int kRawStages = 0, bool kSlabs = false, bool kPipe = false>
-void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
+void launch(PromptArgs a, int rows, int G, cudaStream_t st, int grid_blocks = 0) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
     static_assert(C::smem() <= 99 * 1024, "one block an SM");
     static_assert(kPipe == C::kPipe, "only a short read can use the four-stage fp16 tile");
@@ -696,7 +696,18 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
             a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
         }
     }
-    const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
+    int nblocks = shape(a, rows, G, C::kCons);
+    if constexpr (C::kSelf && kKeys == 32 && !kSlabs) {
+        if (grid_blocks == 0 && a.big > 0 && a.split > 0 && a.small == 1) {
+            // The leftover positions would be single-warp blocks in one more wave. The pipelined kernel spreads a
+            // position over three role warps with the same arithmetic order; the big blocks keep the rest.
+            launch<KF, kKeys, 4, 0, false, true>(a, a.split, G, st);
+            launch<KF, kKeys, kStages, 0, false, false>(a, rows, G, st, a.big);
+            return;
+        }
+        if (grid_blocks > 0) nblocks = grid_blocks;
+    }
+    const dim3 grid((unsigned) nblocks);
     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
