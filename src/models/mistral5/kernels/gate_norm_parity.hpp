@@ -17,7 +17,7 @@ namespace basalt::models::mistral5::kernel_test {
 inline bool test_gate_norm_projection() {
     namespace bk = basalt::kernels;
     const GdpShape s;
-    constexpr int R = kRows, E = 3072, kRuns = 64;
+    constexpr int R = kRows, E = 3072, kRuns = 64, kChain = 200;
     const int W = s.out_cols();
     float *x = dev(seeded_uniform((size_t) R * W, -1, 1, 51)), *gate = dev(seeded_uniform((size_t) R * W, -2, 2, 52));
     float *norm = dev(seeded_uniform(W, 0.5f, 1.5f, 53)), *y = zeros<float>((size_t) R * E);
@@ -41,17 +41,25 @@ inline bool test_gate_norm_projection() {
     pair(R);
     const std::vector<float> plain = take(R);
     bool ok = std::all_of(plain.begin(), plain.end(), [](float v) { return std::isfinite(v); });
-    for (const int rows : {1, 2, 3, 4, R}) {
+    struct Replay {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
+        ~Replay() { cudaGraphExecDestroy(exec), cudaGraphDestroy(graph); }
+    };
+    const auto capture = [&](Replay& g, int rows, int pairs) {
         cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
         {
             const bk::PdlScope pdl(true, true);
-            pair(rows);
+            for (int i = 0; i < pairs; ++i) pair(rows);
         }
-        cudaStreamEndCapture(st, &graph);
-        cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+        cudaStreamEndCapture(st, &g.graph);
+        cudaGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0);
         ck("capture");
+    };
+    for (const int rows : {1, 2, 3, 4, R}) {
+        Replay one, chain;
+        capture(one, rows, 1);
+        capture(chain, rows, kChain);   // timed back to back, so a launch and a wait of the host's are not the pair's
         int bad = 0;
         for (int i = 0; i < 2 * kRuns; ++i) {
             cudaMemsetAsync(codes, 0x55, code_bytes, st);
@@ -59,15 +67,14 @@ inline bool test_gate_norm_projection() {
                 const bk::PdlScope pdl(true, true);
                 pair(rows);
             } else {
-                cudaGraphLaunch(exec, st);
+                cudaGraphLaunch(one.exec, st);
             }
             bad += std::memcmp(take(rows).data(), plain.data(), (size_t) rows * E * sizeof(float)) != 0;
         }
-        const double us = time_us([&] { cudaGraphLaunch(exec, st); cudaStreamSynchronize(st); }, 1000);
+        const double us = time_us([&] { cudaGraphLaunch(chain.exec, st); cudaStreamSynchronize(st); }, 100) / kChain;
         std::printf("bench gate norm + projection T%d %.3f us %.1f GB/s; %d of %d runs differ from the plain launches\n", rows, us,
                     (double) mx.size() / (us * 1000.), bad, 2 * kRuns);
         ok &= bad == 0;
-        cudaGraphExecDestroy(exec), cudaGraphDestroy(graph);
     }
     cudaStreamDestroy(st);
     cudaFree(x), cudaFree(gate), cudaFree(norm), cudaFree(y), cudaFree(w), cudaFree(codes);
