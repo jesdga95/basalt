@@ -235,6 +235,9 @@ private:
     // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
     // else allocates meanwhile.
     static constexpr uint64_t kOwnHeadroom = 1ull << 30;
+    // With one slot no other slot backs cells beside or after a read, so only what else allocates counts.
+    static constexpr uint64_t kOwnHeadroomAlone = 128ull << 20;
+    uint64_t own_headroom() const { return o.batch > 1 ? kOwnHeadroom : kOwnHeadroomAlone; }
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
