@@ -28,6 +28,26 @@ struct StqLaunch {
     bool solo = false;   ///< a single expert of more than `max_rows` rows, whose tokens go up a slice at a time
 };
 
+template <class Exp>
+bool stq_staged_small(const Exp& x, int64_t fused_rows) {
+    return !x.src.dev && x.ne <= fused_rows;
+}
+
+/// A run of staged small experts within one token launch and read batch. An empty run leaves b0 to run alone.
+template <class Exp>
+StqLaunch next_stq_staged_small(const std::vector<Exp>& list, size_t b0, size_t end, size_t max_experts,
+                                int64_t max_rows, int64_t fused_rows) {
+    StqLaunch batch{b0, 0, false};
+    const size_t stop = stq_batch_end(b0, end, max_experts);
+    while (batch.end < stop) {
+        const Exp& x = list[batch.end];
+        if (!stq_staged_small(x, fused_rows) || batch.rows + x.ne > max_rows) break;
+        batch.rows += x.ne;
+        ++batch.end;
+    }
+    return batch;
+}
+
 /// The launch that starts at `u0`: the experts up to `end` whose rows together stay within `max_rows`, or a larger one alone.
 template <class Exp>
 StqLaunch next_stq_launch(const std::vector<Exp>& list, size_t u0, size_t end, int64_t max_rows) {
