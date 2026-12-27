@@ -1,0 +1,47 @@
+{
+  "submitter": "Marios",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.8,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5070",
+      "vram_gib": 12,
+      "power_w": 250,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.9,
+      "sm_mhz": 2842,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD EPYC 7742, 64 cores",
+  "ram_gbps": 149.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7677.7,
+  "prefill_64k_tps": 14784.1,
+  "decode_tps": 432.7,
+  "decode_conv_tps": 261.9,
+  "decode_struct_tps": 576.6,
+  "decode_prose_tps": 217.6,
+  "accept_conv_pct": 63.2,
+  "accept_struct_pct": 92.9,
+  "accept_prose_pct": 52.6,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0,1 --gpu-mode split --max-context 66661 --kv int8"
+}
