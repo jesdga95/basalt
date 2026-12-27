@@ -288,7 +288,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
     float yq[MAXT], yk[MAXT];
-    const bool is_tree = PAIR ? TREE : a.tree_parent != nullptr;
+    const bool is_tree = PAIR || SUB ? TREE : a.tree_parent != nullptr;   // SUB, the peer mixer, runs no tree windows
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;

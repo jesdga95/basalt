@@ -279,8 +279,7 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them;
     // CUDA0 reads them through the grouped kernels and the peer's EXL3 product reads the peer's entries (uniform layers: dm_init
     // keeps mixed-rate layers on the host-planned tail).
-    (void) has_peer;
-    return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
+    return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % (has_peer ? 512 : kDmThreads) == 0;
 }
 
 static const void* dm_peer_kernel_for(bool mix, bool tile, bool exl) {

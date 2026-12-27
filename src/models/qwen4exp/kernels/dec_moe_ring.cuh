@@ -248,10 +248,10 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const uint8_t* 
 }
 
 // The mixer item's projections: rows [0, rows) of w (rb bytes each) against the item's nt q8_1 rows (xs blocks
-// apart), one warp a row; token t's sum to out[t * ld + r].  A function: qkv and z call the same one, and the window
-// kernels compile it by itself.
+// apart), one warp a row; token t's sum to out[t * ld + r].  Inlined for qkv and for z: as a function that both call, the
+// kernel takes a quarter less time to compile and the two products 28 % longer.
 template<int TY>
-__device__ __noinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
+__device__ __forceinline__ void dm_mix_rows_t(const uint8_t* w, size_t rb, int rows, int n_in, const block_q8_1* x, int xs,
                                               int nt, float* out, int ld, int gw, int nw, int lane) {
     const int nbk = n_in / Fmt<TY>::qk;
     int off[kDmMixMaxT];
