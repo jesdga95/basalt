@@ -223,11 +223,11 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
     const uint64_t lent_b = tier->lent_bytes();
     const uint64_t free_total = free_bytes + lent_b;
     const uint64_t free_above = free_total > floor ? free_total - floor : 0;
-    const auto card_slots = tier->slots_by_card();
+    const uint64_t ext_b = (uint64_t) std::max<int64_t>(0, tier->mapped_ext());
     const uint64_t base_b = (uint64_t) std::max<int64_t>(0, tier->mapped_base());
-    const uint64_t main_b = card_slots.empty() ? 0 : card_slots[0].bytes + lent_b;
-    const uint64_t ext_bytes = main_b > base_b ? main_b - base_b : 0;
-    const uint64_t arena_bytes = tier->partial_lend() ? base_b : 0;
+    const bool copies_only = tier->main_card_homes() == 0;
+    const uint64_t ext_bytes = copies_only && tier->partial_lend() ? 0 : ext_b;
+    const uint64_t arena_bytes = copies_only && tier->partial_lend() ? base_b : 0;
     const bool direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes,
                                  direct, direct ? layout_savings(want) : 0);
@@ -412,6 +412,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 if (free_b >= required || !lent) break;
                 if (tier->mapped_base() >= mapped && tier->slots() >= slots) break;
             }
+            if (tier_ok && boundary < 0 && free_b < required && tier->main_card_homes() > 0 && tier->mapped_ext() > 0)
+                tier->shrink();
         } else if (tier->main_card_homes() > 0) {
             tier->shrink();
         } else {
