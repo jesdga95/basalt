@@ -55,7 +55,6 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
-
     // TpPromptPath arena reuse: upgrades 1-pass -> multi-pass, reuses trailing 1-pass slices, avoids capped thrashing.
     {
         const std::vector<int> empty;
@@ -98,6 +97,26 @@ int main() {
         CHECK(tp_min_want_p(false, 16384, 512) == 1);
         CHECK(tp_min_want_p(false, 513, 512) == 1);
         CHECK(tp_min_want_p(false, 512, 512) == 1);
+    }
+
+    // Async staging slot reservation: dynamic mode reserves kAsyncStageSlots when main room permits; frozen, tiny,
+    // or full-capacity exact --expert-cache counts reserve zero.
+    {
+        const int64_t roomy[2] = {1000, 1000};
+        int64_t plan_av[2] = {0, 0}, st[2] = {0, 0};
+        tp_reserve_stage_slots(roomy, 28, 512, true, true, 0, plan_av, st);
+        CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
+        CHECK(plan_av[0] == 1000 - kAsyncStageSlots && plan_av[1] == 1000 - kAsyncStageSlots);
+        tp_reserve_stage_slots(roomy, 28, 512, true, false, 0, plan_av, st);
+        CHECK(st[0] == 0 && st[1] == 0 && plan_av[0] == 1000 && plan_av[1] == 1000);
+        const int64_t tiny[2] = {256 + 28 + 2 * kAsyncStageSlots - 1, 256 + 28 + 2 * kAsyncStageSlots};
+        tp_reserve_stage_slots(tiny, 28, 512, true, true, 0, plan_av, st);
+        CHECK(st[0] == 0 && st[1] == kAsyncStageSlots);
+        const int64_t exact_av[2] = {64, 64};
+        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 120, plan_av, st);
+        CHECK(st[0] == 0 && st[1] == 0 && plan_av[0] == 64 && plan_av[1] == 64);
+        tp_reserve_stage_slots(exact_av, 28, 512, false, true, 100, plan_av, st);
+        CHECK(st[0] == kAsyncStageSlots && st[1] == kAsyncStageSlots);
     }
     std::puts("tensor expert limits OK");
 }
