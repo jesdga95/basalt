@@ -2,6 +2,7 @@
 #include "basalt/platform/system.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 
 #include <cctype>
@@ -283,6 +284,7 @@ void set_stdio_binary() {
 }
 
 std::string meminfo_path() { return std::string(); }
+std::string arcstats_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 
@@ -353,6 +355,7 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 void set_stdio_binary() {}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
+std::string arcstats_path() { return "/proc/spl/kstat/zfs/arcstats"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
 
@@ -381,7 +384,7 @@ ProcessMemory process_memory() {
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.footprint_mib = m.rss_mib;
     m.swap_mib = kb("/proc/self/status", "VmSwap:") >> 10;
-    m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
+    m.avail_mib = (kb("/proc/meminfo", "MemAvailable:") >> 10) + (arc_evictable_memory() >> 20);
     return m;
 }
 

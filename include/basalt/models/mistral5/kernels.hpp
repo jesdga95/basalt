@@ -495,6 +495,18 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
 /// recurrence (~3e-3 relative state error vs FP64) using caller-owned device scratch (`scratch`, `scratch_bytes`) in
 /// strips with zero internal allocations. Falls back to `gdp_scan_prompt_tp2` if `rows < 64`, `n != 3`, or `scratch`
 /// is null / too small.
+/// Scratch bytes for `gdp_scan_tc_prompt` holding `chunks` chunk-16 records across `s.heads`.
+size_t gdp_scan_tc_prompt_strip_bytes(const GdpShape& s, int chunks);
+/// True when `gdp_scan_tc_prompt` accepts the given strided FP32-`conv`, direct-`ab` (`gdp_gram` bypassed),
+/// FP32-state call on the active device.
+bool gdp_scan_tc_prompt_usable(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                               const float* state_out, int rows, const GdpShape& s, const float* out,
+                               const void* scratch, size_t scratch_bytes);
+/// Chunk-16 BF16 tensor-core WY DeltaProduct prompt scan reading strided FP32 `conv` and direct `ab` (no `gdp_gram`
+/// needed). Returns true if launched, false (no launch) if `gdp_scan_tc_prompt_usable` fails.
+bool gdp_scan_tc_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state,
+                        float* state_out, int rows, const GdpShape& s, float* out, void* stream, void* scratch,
+                        size_t scratch_bytes);
 void gdp_scan_tc_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                      int rows, const GdpShape& s, float* out, void* stream, void* scratch = nullptr,
                      size_t scratch_bytes = 0);

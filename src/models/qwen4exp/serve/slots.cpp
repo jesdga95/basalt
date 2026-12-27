@@ -3,7 +3,6 @@
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
-#include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
@@ -11,7 +10,6 @@
 #include "session.hpp"
 #include "slot_back.hpp"
 
-#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -198,6 +196,13 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
     if (!slot_kv_usable_all(b, e)) return {Status::Error, e};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return {Status::Error, e};
+    if (ver.fold_on()) {   // the fold's stash lands, and every stream stops writing the slot (a window that failed after its launch)
+        if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("zeroing", e)) {
+            ver.fold_zeroed(b, false);
+            return {Status::Error, e};
+        }
+        if (!ver.fold_zero_check(b, e)) return {Status::Error, e};   // check mode: the outgoing state compared before it is erased
+    }
     bool had_shared = false;
     for (size_t k = 0; k <= stages.size(); ++k)
         if (basalt::core::session_kv_has_read_only(stage_state(k, b))) { had_shared = true; break; }
@@ -217,6 +222,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
         else basalt::core::slot_state_zero(u, g, k == 0 ? main_cs : (void*) stages[k - 1]->stream);
         if (cudaStreamSynchronize(k == 0 ? main_stream : stages[k - 1]->stream) != cudaSuccess) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
+            ver.fold_zeroed(b, false);
             return {Status::Error, e};
         }
     }
@@ -230,6 +236,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
     if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
@@ -346,6 +353,16 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
 void Engine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    // a conversation that leaves its slot leaves its state too (a lazily backed slot's memory goes back with its cells):
+    // the fold lets go of the slot first, and nothing replays its pending rows into memory that is gone
+    if (positions <= 0 && ver.fold_on()) {
+        if (solo_bound_ != nullptr && solo_b_ == b) solo_leave(e);   // its solo windows end with it
+        e.clear();
+        if (!commit_settle(e) || !ver.wait_commit(e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+        if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
+        e.clear();
+    }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
@@ -419,7 +436,7 @@ void Engine::room_take() {
     // A single card retries while its slots still need their experts, including failed refills after a successful map.
     const bool was_short = regrow_short_;
     regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
-                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+                    (xcache.mapped_bytes() < xcache.full_mapped_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
     if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
     if (was_short && !regrow_short_)
         basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
@@ -456,35 +473,6 @@ int64_t Engine::room_above_reserve(int side) const {
     return std::max<int64_t>(0, read_kv_vram_room(side, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom()));
 }
 
-std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) {
-    // each side's share on its own card: CUDA0's and a layer split's later stages'; deduplicate COW-shared physical
-    // granules already counted on lower-numbered slots so summing across slots reports true physical VRAM per card.
-    std::vector<basalt::model::ModelSession::CardKv> out;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        std::unordered_set<unsigned long long> seen;
-        if (!bslot_ss.empty() && k < bslot_ss.size()) {
-            for (int p = 0; p < b && (size_t) p < bslot_ss[k].size(); ++p)
-                (void) basalt::core::session_kv_unique_mapped_bytes(*bslot_ss[k][(size_t) p], seen);
-        }
-        basalt::core::SessionState& u = stage_state(k, b);
-        out.push_back({k == 0 ? home_dev() : stages[k - 1]->dev,
-                       basalt::core::session_kv_unique_mapped_bytes(u, seen) + basalt::core::session_kv_bytes_for(u, 0)});
-    }
-    return out;
-}
-
-std::string Engine::kv_line(int b) {
-    if (kv_floor <= 0) return "KV: whole";
-    // the cells the slot backs on every side: the least over the sides
-    int64_t cells = -1;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        const int64_t c = basalt::core::session_kv_cells(stage_state(k, b));
-        cells = cells < 0 ? c : std::min(cells, c);
-    }
-    std::vector<KvLineStage> later;
-    for (const auto& st : stages) later.push_back({st->dev, st->cache.slots(), st->cache.full_slots()});
-    return kv_line_text(cells, b, xcache.slots(), xcache.full_slots(), later);
-}
 
 int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
     if (kv_floor <= 0) return -1;
@@ -618,6 +606,7 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("running state", e)))
         return false;   // every stream is idle
+    if (save && !gdn_current(b, "save", false, e)) return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
@@ -700,268 +689,19 @@ Result Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head) {
             }
         }
     }
-    if (!cards_idle("running state", e)) return {Status::Error, e};
+    if (!cards_idle("running state", e) || !ver.fold_restored(b, e)) return {Status::Error, e};
     return {};
 }
 
-// the cells: each stage's layers in turn, the main card's first, then the draft layer's
-size_t Engine::slot_cells_bytes(int b, int64_t positions, size_t* full_segments, std::vector<size_t>* segments) {
-    size_t n = 0;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        const basalt::core::SessionState& u = stage_state(k, b);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j)
-            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
-    }
-    if (tp.active) {
-        const basalt::core::SessionState& u = tp_slot_state(b);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j)
-            n += basalt::core::conversation_kv_bytes(u.qsa_states[u.qsa_ord0 + j], g, positions, true, full_segments, segments);
-    }
-    // The draft snapshot is saved afresh without the warm pool: count its bytes, never credit warm segments.
-    const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
-    if (draft_cells()) n += basalt::core::conversation_kv_bytes(mtp.kv_state(), mg, positions, false);
-    return n;
+bool Engine::gdn_current(int b, const char* why, bool writes, std::string& e) {
+    return !ver.fold_on() || ver.fold_settle(&b, 1, why, writes, e);
 }
 
-bool Engine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e,
-                               basalt::core::ConversationSegmentPool* pool,
-                               basalt::core::ConversationKvReuse* reuse, size_t* reused_bytes) {
+// a restore writes the slot's state: every stream idle first, then the fold holds the slot until slot_running_restored
+bool Engine::slot_restore_begin(int b, std::string& e) {
+    if (!ver.fold_on()) return true;
     solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("saving cells", e))
-        return false;
-    if (reused_bytes) *reused_bytes = 0;
-    size_t layers = 0;
-    for (size_t k = 0; k <= stages.size(); ++k) layers += size_t(stage_state(k, b).qsa_alloc);
-    if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
-    // Validate geometry before moving storage. The draft window is always saved afresh.
-    bool keep = reuse && reuse->kv.size() == layers + (draft_cells() ? 1 : 0) &&
-                reuse->unchanged_tokens > 0 && reuse->unchanged_tokens <= reuse->captured_tokens &&
-                reuse->unchanged_tokens <= positions;
-    size_t i = 0;
-    if (keep) {
-        for (size_t k = 0; k <= stages.size(); ++k) {
-            const auto& u = stage_state(k, b);
-            for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
-                std::string why;
-                if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
-                                                           reuse->captured_tokens, true, why)) keep = false;
-            }
-        }
-        if (tp.active) {
-            const auto& u = tp_slot_state(b);
-            for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
-                std::string why;
-                if (!basalt::core::conversation_kv_validate(reuse->kv[i], u.qsa_states[u.qsa_ord0 + j], g,
-                                                           reuse->captured_tokens, true, why)) keep = false;
-            }
-        }
-    }
-    kv.clear();
-    if (keep) kv = std::move(reuse->kv);
-    kv.resize(layers);
-    i = 0;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        basalt::core::SessionState& u = stage_state(k, b);
-        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
-            if (!basalt::core::conversation_kv_save(kv[i++], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
-                                                   keep ? reuse->unchanged_tokens : 0, reused_bytes, pool, keep)) return false;
-        }
-    }
-    if (tp.active) {
-        basalt::core::SessionState& u = tp_slot_state(b);
-        const basalt::core::OnDevice on1(tp.dev);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
-            if (!basalt::core::conversation_kv_save(kv[i++], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e,
-                                                   keep ? reuse->unchanged_tokens : 0, reused_bytes, pool, keep)) return false;
-        }
-    }
-    if (draft_cells()) {
-        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
-        kv.emplace_back();
-        if (batch_spec ? !mtp.save_store(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_save(kv.back(), mtp.kv_state(), mg, positions, false, e))
-            return false;
-    }
-    return true;
-}
-
-Result Engine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
-    std::string e;
-    solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_running_state: an open commit writes the indexer's rows
-    size_t layers = 0;
-    for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
-    if (tp.active) layers += (size_t) tp_slot_state(b).qsa_alloc;
-    if (kv.size() != layers + (draft_cells() ? 1 : 0)) return {Status::Error, "cells of another layout"};
-    const int64_t prev_cells = slot_backed_cells(b);
-    if (!drop_shared_slot(b, e)) return {Status::Error, e};
-    if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
-    if (!cards_idle("restoring cells", e)) return {Status::Error, e};
-    size_t i = 0;
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        basalt::core::SessionState& u = stage_state(k, b);
-        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
-            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e))
-                return {Status::Error, e};
-    }
-    if (tp.active) {
-        basalt::core::SessionState& u = tp_slot_state(b);
-        const basalt::core::OnDevice on1(tp.dev);
-        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
-            if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e))
-                return {Status::Error, e};
-    }
-    if (draft_cells()) {   // the draft layer's cells come in through the main sequence, then into the slot's store
-        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
-        if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), mg, positions, false, e) ||
-            cudaDeviceSynchronize() != cudaSuccess)
-            return {Status::Error, e};
-        mtp.restored_main(positions, kv.back().held_from);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
-    }
-    if (!cards_idle("restoring cells", e)) return {Status::Error, e};
-    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
-    if (df_on) dflash2.forget_before(b, 0);
-    return {};
-}
-
-// slot `from`'s cells below `positions` into slot `to`, device to device: the target K/V below a position the slot has
-// passed never changes, so the source may be decoding on.  The pages past `positions` and the indexer's spare row come
-// along with later contents; the checkpoint's running state, mounted after, rewrites the spare row.  The draft layer's
-// store keeps only its last pages: its copy is refused once the source has run past the window (copy_store `held`).
-Result Engine::slot_copy_cells(int from, int to, int64_t positions) {
-    std::string e;
-    if (from == to) return {Status::Error, "a slot copies no cells into itself"};
-    if (draft_cells() && !batch_spec) return {Status::Error, "the draft layer's cells have no slot stores"};
-    if (draft_cells() && !mtp.can_copy_store(from, positions))
-        return {Status::Error, "mtp: the source sequence's draft window has left its store"};
-    solo_leave(e);
-    if (!slot_kv_usable_all(from, e) || !slot_kv_usable_all(to, e)) return {Status::Error, e};
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("copying cells", e))
-        return {Status::Error, e};
-    const int64_t prev_cells = slot_backed_cells(to);
-    // Share complete immutable physical prefix granules read-only before backing the unshared tail so the destination
-    // never allocates duplicate VRAM for the shared prefix (skipped in TP mode where rank 1 holds separate KV).
-    for (size_t k = 0; !tp.active && k <= stages.size(); ++k) {
-        basalt::core::SessionState& s = stage_state(k, from);
-        basalt::core::SessionState& t = stage_state(k, to);
-        if (s.qsa_alloc != t.qsa_alloc) return {Status::Error, "cells of another layout"};
-        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        const bool was_empty = !t.kv_extra.empty() && basalt::core::session_kv_cells(t) == 0;
-        const uint64_t was_bytes = basalt::core::session_kv_mapped_bytes(t);
-        const uint64_t shared = basalt::core::session_kv_share_prefix(t, s, positions, e);
-        if (!e.empty()) {
-            for (size_t j = 0; j <= k; ++j) {
-                const basalt::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
-                std::string re;
-                (void) basalt::core::session_kv_unmap(stage_state(j, to), 0, re);
-            }
-            return {Status::Error, e};
-        }
-        if (basalt::core::session_kv_mapped_bytes(t) < was_bytes && kv_floor > 0) regrow_due_ = true;
-        if (was_empty && shared > 0 && basalt::core::session_kv_cells(t) > 0 &&
-            !basalt::core::slot_state_remap(t, e)) {
-            for (size_t j = 0; j <= k; ++j) {
-                const basalt::core::OnDevice on_j(j == 0 ? 0 : stages[j - 1]->dev);
-                std::string re;
-                (void) basalt::core::session_kv_unmap(stage_state(j, to), 0, re);
-            }
-            return {Status::Error, e};
-        }
-    }
-    if (const Result r = slot_kv_back_floor(to, positions, prev_cells); !r.ok()) return r;
-    if (const Result r = privatize_slot(to, positions); !r.ok()) return r;
-    if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return {Status::Error, e};
-    for (size_t k = 0; k <= stages.size(); ++k) {
-        const basalt::core::SessionState& s = stage_state(k, from);
-        const basalt::core::SessionState& t = stage_state(k, to);
-        if (s.qsa_alloc != t.qsa_alloc) return {Status::Error, "cells of another layout"};
-        const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
-        for (int64_t j = 0; j < t.qsa_alloc; ++j)
-            if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
-                return {Status::Error, e};
-    }
-    if (tp.active) {
-        const basalt::core::SessionState& s = tp_slot_state(from);
-        const basalt::core::SessionState& t = tp_slot_state(to);
-        if (s.qsa_alloc != t.qsa_alloc) return {Status::Error, "cells of another layout"};
-        const basalt::core::OnDevice on1(tp.dev);
-        for (int64_t j = 0; j < t.qsa_alloc; ++j)
-            if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
-                return {Status::Error, e};
-    }
-    if (!cards_idle("copying cells", e)) return {Status::Error, e};
-    if (df_on) dflash2.forget_before(to, positions);
-    return {};
-}
-
-// As slot_save_cells, with readers of the slot's buffers in place of copies.
-bool Engine::slot_cells_source(int b, std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions, std::string& e) {
-    solo_leave(e);
-    basalt::core::SessionState& u = slot_state(b);
-    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
-        if (e.empty()) e = std::string("reading cells: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    kv.clear();
-    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
-        kv.emplace_back();
-        if (!basalt::core::conversation_kv_source(kv.back(), u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
-    }
-    if (draft_cells()) {
-        const basalt::core::ModelGeometry& mg = mtp.geometry() != nullptr ? *mtp.geometry() : g;
-        kv.emplace_back();
-        if (batch_spec ? !mtp.store_source(b, positions, kv.back(), e)
-                       : !mtp.snapshot_main(e) || !basalt::core::conversation_kv_source(kv.back(), mtp.kv_state(), mg, positions, false, e))
-            return false;
-        kv.back().shared = kv.back().shared || !batch_spec;   // the main sequence's working state, which any session drafts in
-    }
-    return true;
-}
-
-// As slot_restore_cells, each layer's bytes copied in as the read delivers them.
-Result Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::ConversationKv>& shapes,
-                                       basalt::core::ConversationKvRead& kv, int64_t positions) {
-    std::string e;
-    solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e)) return {Status::Error, e};   // as slot_restore_cells
-    basalt::core::SessionState& u = slot_state(b);
-    const size_t layers = (size_t) u.qsa_alloc + (draft_cells() ? 1 : 0);
-    if (shapes.size() != layers || kv.layers() != layers) return {Status::Error, "cells of another layout"};
-    const int64_t prev_cells = slot_backed_cells(b);
-    if (!drop_shared_slot(b, e)) return {Status::Error, e};
-    if (const Result r = slot_kv_back_floor(b, positions, prev_cells); !r.ok()) return r;
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
-        return {Status::Error, e};
-    }
-    std::vector<basalt::core::ConversationKvTarget> to;
-    for (int64_t j = 0; j < u.qsa_alloc; ++j) to.push_back({&u.qsa_states[u.qsa_ord0 + j], true});
-    // the draft layer's cells come in through the main sequence, then into the slot's store
-    if (draft_cells()) {
-        if (!mtp.use_main(e)) return {Status::Error, e};
-        to.push_back({&mtp.kv_state(), false});
-    }
-    for (size_t j = 0; j < layers; ++j) {
-        std::array<uint64_t, 5> payload{};
-        for (int p = 0; p < 5; ++p) payload[(size_t) p] = kv.bytes(j, p);
-        if (!basalt::core::conversation_kv_validate(shapes[j], payload, *to[j].state, g, positions, to[j].include_index, e))
-            return {Status::Error, e};
-    }
-    if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return {Status::Error, e};
-    if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
-        mtp.restored_main(positions, shapes.back().held_from);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return {Status::Error, e};
-    }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
-        return {Status::Error, e};
-    }
-    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
-    if (df_on) dflash2.forget_before(b, 0);
-    return {};
+    return commit_settle(e) && ver.wait_commit(e) && cards_idle("running state", e) && ver.fold_restore_begin(b, e);
 }
 
 void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
