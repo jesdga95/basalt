@@ -61,6 +61,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/session.cpp
+  src/models/qwen4exp/serve/session_info.cpp
   src/models/qwen4exp/serve/session_cells.cpp
   src/models/qwen4exp/serve/slots.cpp
   src/models/qwen4exp/serve/slot_cells.cpp
@@ -77,6 +78,11 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/cli/options.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
+if(BUILD_TESTING AND BASALT_MTP_SLOT_CHECKS)
+  target_sources(model_qwen4exp PRIVATE src/models/qwen4exp/serve/fold_selftest.cpp)
+  set_source_files_properties(src/models/qwen4exp/serve/serve.cpp src/models/qwen4exp/serve/verify.cpp
+    src/models/qwen4exp/decode/verify/batch_sessions.cpp PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
+endif()
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer serve_shared model_qwen4exp_engine engine_session session_core grammar model_qwen4exp_prefill spec ${_gpu_runtime_target})
@@ -116,6 +122,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  # the GDN fold's books: windows, keeps, settles, restores, zeros and their refusals (host only)
+  add_executable(qwen4exp_fold_book_test tests/models/qwen4exp/fold_book_test.cpp)
+  target_include_directories(qwen4exp_fold_book_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_fold_book_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_fold_book_test COMMAND qwen4exp_fold_book_test)
+
   # a record on the wrong device is fenced by draining the stream, not left as a stale event (GPU only)
   add_executable(qwen4exp_record_event_test tests/models/qwen4exp/serve/record_event_test.cpp)
   target_include_directories(qwen4exp_record_event_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -311,6 +323,7 @@ endif()
 if(BASALT_MODEL_GEMMA4)
 add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu
   src/models/gemma4/kernels/glue.cu)
+set_target_properties(gemma4_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # packed E2M1 KV decode
 target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/model.cpp
