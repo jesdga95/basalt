@@ -365,11 +365,13 @@ class DeepSeek41Test(unittest.TestCase):
         command = [sys.executable, convert.__file__, "--into", str(pack), "--undo-dir", str(undo)]
         attach = ["--dspark", str(new_drafter)]
         replace = [*attach, "--replace-dspark"]
-        for args in (attach, [*replace, "--dry-run"], ["--replace-dspark", "--dspark", str(self.gguf)]):
-            failed = subprocess.run([*command, *args], capture_output=True, text=True)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertEqual(pack.read_bytes(), original)
-            self.assertFalse(undo.exists())
+        for args in (attach, [*replace, "--dry-run"], ["--replace-dspark", "--dspark", str(self.gguf)],
+                     [*replace, "--trunk", "q8"], [*replace, "--mmproj=other.gguf"], [*replace, "--workers", "16"]):
+            with self.subTest(args=args):
+                failed = subprocess.run([*command, *args], capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(pack.read_bytes(), original)
+                self.assertFalse(undo.exists())
         edited = subprocess.run([*command, *replace], capture_output=True, text=True)
         self.assertEqual(edited.returncode, 0, edited.stderr)
         after = ModelFile(str(pack))

@@ -1,6 +1,7 @@
 """Converter options and validation shared by the conversion paths."""
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import qwen4moe_spec as Q4
@@ -16,14 +17,12 @@ def checkpoint_model_type(d: Path) -> str | None:
 
 
 def check_replace_dspark(a, ap) -> None:
-    if a.replace_dspark and (
-        not a.into or not a.undo_dir or not a.dspark
-        or a.dfly or a.drafter or a.dmtp or a.roll_back
-        or a.mtp or a.splice or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.dense_i8
-        or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2
-        or a.verify or a.nvfp4 or a.dense_q6k or a.force or a.name or a.trunk_bf16
-        or a.mtp_source or a.mtp_dense or a.draft_vocab or a.head
-    ):
+    if not a.replace_dspark:
+        return
+    # In-place replacement accepts only these options, even if an extra option repeats its default.
+    allowed = {"--replace-dspark", "--dspark", "--into", "--undo-dir"}
+    extra = any(arg.startswith("--") and arg.partition("=")[0] not in allowed for arg in sys.argv[1:])
+    if extra or not (a.into and a.undo_dir and a.dspark):
         ap.error("--replace-dspark takes --dspark, --into and --undo-dir, and nothing else")
 
 
