@@ -355,6 +355,10 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
+    bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
+    float* active_logits() const {
+        return (batch_logits_ != nullptr && batch_logits_gen_ == m_.batch_round_gen()) ? batch_logits_ : logits_;
+    }
     bool check(std::string& err);
     /// An adapter of these rows changes `at` in the layer the body is in.
     bool touched(const Work& w, At at) const;
@@ -524,6 +528,8 @@ private:
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [w_.R][V]
+    float* batch_logits_ = nullptr;          // points into batch().logits while batch_logits_gen_ matches the current round
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_

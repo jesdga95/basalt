@@ -212,10 +212,13 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
   attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
-  drafter taps; on a two-card multi-slot start, decode overlaps two microbatches across the cards (`batch_stage0` /
-  `batch_stage1`) when drafted or past half a batch window. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
-  the current input. A stop drains the started chunk and reports the completed rows. Other prompts and pictures run
-  each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
+  drafter taps. On a two-card multi-slot start, decode overlaps two microbatches across the cards (`batch_stage0` /
+  `batch_stage1`) when drafted or past half a batch window. For a two-card NVFP4 text prompt, the main card can start
+  the next chunk once the second has taken the current input if no draft can reach the chunk or if the second card
+  has room to hold its taps.
+  A stop drains the started chunk and reports the completed rows.
+  Other prompts and pictures run each card's prompt path in turn. Window products plan by the main card's SM count and
+  later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk a draft can reach, to the main card's prompt path) and runs

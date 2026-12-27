@@ -90,8 +90,10 @@ public:
         for (int i = 0; i < n; ++i)
             if (!ss[(size_t) i]->batch_reserve(reqs[i], err)) return {Status::Refused, who + ": " + err};
         for (int i = 1; i < n; ++i) {
+            const cudaStream_t si = ss[(size_t) i]->batch_stream();
+            if (si == st) continue;
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // one per sync, not the loop
-            if (cudaStreamSynchronize(ss[(size_t) i]->batch_stream()) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
+            if (cudaStreamSynchronize(si) != cudaSuccess) return {Status::Error, who + ": a session's stream failed"};
         }
         std::vector<int> head((size_t) n, 0);
         for (int i = 0; i < n; ++i) {
