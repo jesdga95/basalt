@@ -101,6 +101,14 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
+    // A failed launch can leave a group's event pointing at the preceding window.
+    // Do not release promotions or publish a choice log against that stale event.
+    if (!ok || !check(err) || ex->failed(err)) {
+        ex->abort_window(err, stream_);
+        (void) cudaStreamSynchronize(side_);
+        (void) cudaStreamSynchronize(stream_);
+        return false;
+    }
     ex->issue_copies();
     ex->end_window(rows, stream_);
     head_exact_ = head == 0 || !vhead;
@@ -110,7 +118,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
-    return ok && check(err) && !ex->failed(err);
+    return check(err) && !ex->failed(err);
 }
 
 bool Session::touched(const Work& w, At at) const {
