@@ -54,12 +54,8 @@ bool Engine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            // The first set also takes the window arena, which the planner counted in late_b beside the cache but
-            // this guard did not: on a card sized to the reserve, capturing it here left the driver floor itself
-            // (and the prompt warm that followed) with ~nothing free.  Ask for the whole first set, arena included,
-            // from both the free check and the elastic tail, not just one graph's bytes.
-            // +32 MiB: the first set's views and runtime take a little more than arena + one graph on the cards
-            // sized to the reserve, and the elastic tail should hand it over rather than the driver floor.
+            // The first set also takes the window arena, which the planner counted but this guard did not: ask
+            // for the whole set (arena plus a little for the set's views and runtime), not just one graph's bytes.
             const int64_t need = (int64_t) kSoloGraphBytes + (sets == 0 ? (int64_t) window_arena_planned + (32ll << 20) : 0);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
