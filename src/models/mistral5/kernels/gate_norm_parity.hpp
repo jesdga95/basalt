@@ -13,7 +13,8 @@
 namespace basalt::models::mistral5::kernel_test {
 
 // The projection may start while the norm runs, so the codes between them are poisoned before each run: a read ahead of
-// the norm's end changes the bits. Direct and as a replayed graph, every row count gives the plain launches' rows.
+// the norm's end changes the bits. Direct and as a replayed graph, the last rows of the plain launches' window give the same
+// bits in a window of their own.
 inline bool test_gate_norm_projection() {
     namespace bk = basalt::kernels;
     const GdpShape s;
@@ -30,7 +31,8 @@ inline bool test_gate_norm_projection() {
     cudaStream_t st;
     cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
     const auto pair = [&](int rows) {
-        gdp_gate_norm(x, gate, W, norm, 1e-5f, rows, s, nullptr, codes, GdpCodes::Q8_1, st);
+        const size_t first = (size_t) (R - rows) * W;
+        gdp_gate_norm(x + first, gate + first, W, norm, 1e-5f, rows, s, nullptr, codes, GdpCodes::Q8_1, st);
         bk::native_mxfp8_mmvq(w, codes, y, W, E, rows, st);
     };
     const auto take = [&](int rows) {
@@ -69,7 +71,7 @@ inline bool test_gate_norm_projection() {
             } else {
                 cudaGraphLaunch(one.exec, st);
             }
-            bad += std::memcmp(take(rows).data(), plain.data(), (size_t) rows * E * sizeof(float)) != 0;
+            bad += std::memcmp(take(rows).data(), plain.data() + (size_t) (R - rows) * E, (size_t) rows * E * sizeof(float)) != 0;
         }
         const double us = time_us([&] { cudaGraphLaunch(chain.exec, st); cudaStreamSynchronize(st); }, 100) / kChain;
         std::printf("bench gate norm + projection T%d %.3f us %.1f GB/s; %d of %d runs differ from the plain launches\n", rows, us,
