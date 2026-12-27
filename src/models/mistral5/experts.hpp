@@ -88,7 +88,7 @@ public:
     void settle_rows(int row0, int kept);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
-    bool prompt_begin(cudaStream_t stream, std::string& err);
+    bool prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore = true);
     /// Park the doorbell thread while asleep (no periodic wakeups) and unpark it on wake.
     void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.

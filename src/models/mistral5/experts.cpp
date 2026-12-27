@@ -325,12 +325,12 @@ struct TierExperts::Impl {
     }
 
     // The copies the window before carried land and the tables take them.
-    bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+    bool ready(cudaStream_t stream, std::string& err, bool window = false, bool drain_restore = true) {
         if (tier->reads_open() && !tier->await_reads(err)) {
             fail(err);
             return false;
         }
-        tier->settle();
+        tier->settle(drain_restore);
         return place(stream, err, window);
     }
 
@@ -578,7 +578,7 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
             std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert) && ram_ok)
             return true;
     }
-    return p.ready(stream, err, true);
+    return p.ready(stream, err, /*window=*/true, /*drain_restore=*/false);
 }
 
 bool TierExperts::launch_peers(int rows, std::string& err) {
@@ -674,7 +674,7 @@ void TierExperts::settle_rows(int row0, int kept) {
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
 }
 
-bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
+bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore) {
     Impl& p = *impl_;
     if (failed(err)) return false;
     if (p.tier->reads_open()) {
@@ -682,11 +682,11 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
             p.fail(err);
             return false;
         }
-        return p.ready(stream, err);
+        return p.ready(stream, err, /*window=*/false, drain_restore);
     }
     if (p.copies.active()) p.tables = false;
     if (!p.copies.release(stream, err)) return false;
-    if (!p.ready(stream, err)) return false;
+    if (!p.ready(stream, err, /*window=*/false, drain_restore)) return false;
     if (!p.learn(err, /*wait_merge=*/false)) {
         p.fail(err);
         return false;

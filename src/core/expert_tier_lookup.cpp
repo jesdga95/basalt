@@ -146,7 +146,7 @@ void ExpertTier::land_all() {
     peer_moves_.clear();
 }
 
-void ExpertTier::settle() {
+void ExpertTier::settle(bool drain_restore) {
     // Only a peer signaling completion on the primary card can defer its finish.
     // A host worker owns the other shares and must collect their rows itself.
     for (const auto& p : peers_) {
@@ -160,6 +160,7 @@ void ExpertTier::settle() {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();
+    if (drain_restore) finish_deferred_restore(/*cancel_queued=*/false);
 }
 
 void ExpertTier::begin_token(int n_tokens) {
@@ -323,7 +324,7 @@ const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
 
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
-        ext_zero_pending_)
+        ext_zero_pending_ || has_deferred_restore())
         return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     if (slots() < (int64_t) total || res_.size() < total) return false;

@@ -2,6 +2,7 @@
 // keeping the hottest slots, lending the base or ext_ tail, and reclaiming.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/deferred_restore.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/log.hpp"
 
@@ -347,14 +348,17 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
-    if (free_b >= bytes + free_floor_) return true;
-    return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers);
+    return core::lend_with_deferred_cancel(
+        has_deferred_restore(), [&] { return finish_deferred_restore(/*cancel_queued=*/true); },
+        [&] { return free_b >= bytes + free_floor_; },
+        [&] { return lend_bytes(bytes + free_floor_ - free_b, scratch, preserve, staged_layers); });
 }
 
 bool ExpertTier::lend_bytes(uint64_t miss, bool scratch, uint64_t preserve, int staged_layers) {
     if (tier_failed_ || (!scratch && lent_bytes_) || ext_lent_bytes_ || !partial_lend() || lent_per_layer_ > 0 ||
         !cache_.valid() || miss > INT64_MAX)
         return false;
+    if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/true)) return false;
     if (!miss) return true;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.mapped_bytes() : 0;
     // Fast path: when ext_ is VMM-segmented and its mapped bytes cover `miss`, unmap only the exact tail segments
@@ -452,7 +456,13 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
         err = s_.name + ": invalid expert cache boundary";
         return false;
     }
-    if (boundary == mapped_base()) return true;
+    if (boundary == mapped_base()) {
+        if (has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
+            err = s_.name + ": failed to finish restoring the VRAM expert tier";
+            return false;
+        }
+        return true;
+    }
     settle();
     const int64_t want_base = std::min(boundary, base_cap);
     if (!live_.empty() && want_base > cache_.mapped_bytes()) {
@@ -502,14 +512,18 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
 // The slots a prompt borrowed come back at the size planned at the start, or as many as the card holds above the tier's
 // room and the reserve when what the prompt left (caches that grew) takes some of theirs; a later reclaim opens the
 // planned size again once it fits.
-bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
+bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room, bool defer_peer) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    if (!defer_peer && has_deferred_restore() && !finish_deferred_restore(/*cancel_queued=*/false)) {
+        err = s_.name + ": failed to finish restoring the VRAM expert tier";
+        return false;
+    }
     if (lent_bytes_) {
         ++backing_epoch_;
         lent_bytes_ = 0;
         count_live();
-        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        if (restore_lent && !restore(false, defer_peer)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
         return true;
     }
     if (ext_lent_bytes_) {
