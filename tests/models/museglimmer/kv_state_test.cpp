@@ -171,7 +171,7 @@ void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, cons
     q.progress = [&](int n) { reached = n; };
     q.stop = [&] { return reached > 0; };
     need(s.prefill_chunk(q), "stop a read");
-    check(reached == 2 * kChunk, "only the in-flight chunk drains after a stop");
+    check(reached == std::min(2 * kChunk, p.n_tokens), "only the in-flight chunk drains after a stop");
     q = p;
     q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
     need(s.prefill_chunk(q), "resume a read");
