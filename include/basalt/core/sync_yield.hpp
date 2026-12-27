@@ -204,7 +204,14 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
         for (;;) {
             q = cudaStreamQuery(s);
             if (q == cudaSuccess || q != cudaErrorNotReady) break;
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+            // Paced like every other sleep in this file: a prompt sliver where short sleeps are prompt, the
+            // fallback interval elsewhere - an unpaced requeue (Windows) would stretch the explored drain's
+            // measured duration and feed the ring upward-biased samples, against the de-biasing intent.
+            if (basalt::platform::short_sleeps_are_prompt()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            } else {
+                detail::fallback_interval();
+            }
         }
         if (q == cudaSuccess) {
             const int64_t true_drain = std::chrono::duration_cast<std::chrono::nanoseconds>(
