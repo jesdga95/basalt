@@ -161,6 +161,46 @@ int main() {
         check(l.dense.tensor_count() == 2, "two native matrices");
     }
 
+    std::printf("2b. BF16 attention projection (type 30) served natively alongside Q8_0\n");
+    {
+        const char* ATTN_K = "blk.11.attn_k.weight";
+        const fs::path pack = tmp.path / "bf16_attn";
+        fs::create_directories(pack);
+        const uint64_t bf16_bytes = NE0 * NE1 * 2;
+        std::string idx = "# align 256 pool " + std::to_string(bf16_bytes + 256) + " tensors 2\n";
+        idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(ATTN_K) + " 0 4 0 " + std::to_string(bf16_bytes) + " 256 " + std::to_string(bf16_bytes) +
+               " 256 4 0 0 1 0 0 0 0 0 0 0\n";
+        std::ofstream(pack / "index.txt", std::ios::binary) << idx;
+        std::vector<char> dummy(bf16_bytes, 0);
+        std::ofstream(pack / "dense.bin", std::ios::binary).write(dummy.data(), (std::streamsize) dummy.size());
+
+        const std::string shard = (tmp.path / "bf16_attn.gguf").string();
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 30, 5}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, "BF16 attention projection loads natively " + l.err);
+        check(l.skip.count(ATTN_K) == 1, "BF16 attention projection is skipped from arena");
+        const auto* ak = l.wt.find(ATTN_K);
+        check(ak && !ak->resident && ak->native_data && ak->native_type == 30,
+              "BF16 attention projection attached with native_type 30");
+        check(l.dense.tensor_count() == 2, "two native matrices loaded (Q8_0 + BF16)");
+        if (ak && ak->native_data) {
+            std::vector<unsigned char> back(bf16_bytes);
+            cudaMemcpy(back.data(), ak->native_data, back.size(), cudaMemcpyDeviceToHost);
+            bool same = true;
+            for (size_t i = 0; i < back.size(); ++i) same = same && back[i] == fixture::pattern(5, i);
+            check(same, "native BF16 bytes match GGUF payload");
+        }
+        // A quantized GGUF tensor against an unquantized BF16 index row must still fail.
+        const std::string bad_shard = (tmp.path / "bf16_attn_bad.gguf").string();
+        fixture::write(bad_shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {ATTN_K, {NE0, NE1}, 8, 5}});
+        Loaded bad;
+        load(pack, bad_shard, bad, NativeDense::LoadRole::Optional);
+        check(!bad.ok && bad.err == std::string("native dense: incompatible matrix ") + ATTN_K,
+              "quantized GGUF tensor against BF16 index row is still refused");
+    }
+
     // Check the optional path first because a settings refusal lasts until process exit.
     {
         check(basalt::core::start_exit_code(1) == 1, "ordinary failures remain retryable");
