@@ -173,3 +173,9 @@ Latest local Nsight result (recorded above): GU and down together 57.6% of recor
 - A1 154.370/152.098 (mean 153.234, 1033/1154 tokens); B1 156.474/156.437 (mean 156.455, 1134/1008); B2 161.362/144.057 (mean 152.710, 1200/1046); A2 152.447/165.693 (mean 159.070, 1150/1200).
 - A arm mean = 156.152 tok/s; B arm mean = 154.583 tok/s; delta = -1.569 tok/s (-1.00%). Acceptance A=56.590%, B=55.990%. Result is not a robust speed gain; B2 has 11.4% internal spread and EOS token counts differ.
 - Native C1 whole-model qualification fails for #4749 on the current 450 W SM120 target. Keep as parity/reference evidence only; do not prepare production PR. Isolated kernel specialization may still be architecturally useful, but the current diff is not qualified as an end-to-end optimization.
+
+## Candidate ledger update — #3719
+- #3719 modifies `native_down_sub8_kernel` and only selects for NVFP4 `n_ff=1152` or `512` via `down_sub8<TD>()`.
+- Active Hy4.1 geometry is `n_ff=1536`, so the active `launch_down` branch remains generic `native_down_multi`; #3719 cannot affect current decode. Classified `defer/not active`, no GPU benchmark required.
+- Candidate #4749 remains active because its new specialization condition exactly matches NVFP4 1536x1536.
+- Controlled C1 conv ABBA for #4749 completed after VM=100 GiB reset and no competing service: A1=153.234, B1=156.455, B2=152.710, A2=159.070 tok/s; arm means A=156.152, B=154.583, delta=-1.00%. This is not a robust whole-engine gain; hold patch as architecture/reference only until stronger isolated kernel evidence and another workload qualify it.
