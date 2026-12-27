@@ -158,6 +158,12 @@ int Session::prompt_fold_window() const {
                ? std::min(e_.S, basalt::kernels::kSegMaxT)
                : 1;
 }
+bool Session::fold_read_tail(const int32_t* tokens, int rows) {
+    if (rows < 1 || rows >= prompt_fold_window() || rows >= max_window() || !e_.solo_allowed() ||
+        e_.multi_gpu || e_.tp.active || e_.adapter_of(b_) >= 0) return false;
+    e_.dflash2.note_prompt(tokens, rows);
+    return true;
+}
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
 cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
