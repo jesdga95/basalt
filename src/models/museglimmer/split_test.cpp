@@ -893,6 +893,30 @@ int main() {
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
+        // auto reads in the larger chunk down to the last byte that keeps the whole KV beside it, then in the smaller one,
+        // whose buffers and rings still leave the KV on the card there.
+        {
+            Pack whole = mp;
+            whole.geo.n_ff = 9216, whole.geo.draft = {};
+            basalt::model::LoadRequest lone_req;
+            lone_req.draft = false;
+            lone_req.vram_reserve_given = true;
+            const auto chunk_at = [&](uint64_t f) { return auto_chunk(whole, lone_req, ctx, kv, gran, rows, 0, f); };
+            uint64_t below = 0, edge = 256 * kGiB;
+            while (edge - below > 1) (chunk_at(below + (edge - below) / 2) == kChunk ? edge : below) = below + (edge - below) / 2;
+            check(chunk_at(edge) == kChunk && chunk_at(edge - 1) == kSmallChunk && chunk_at(0) == kSmallChunk,
+                  "auto drops to the smaller prompt chunk one byte below the larger one's room");
+            Pack small = whole;
+            small.geo.chunk = kSmallChunk;
+            check(device_kv_fits(kv_floor_shape(small, kv, ctx, 1, false, rows, gran), 0,
+                                 shared_bytes(small.geo, ctx, kv, 1, false, small.has_stq, small.mx8, rows, false, 0), 0,
+                                 kSessionOwn + conv_bytes(small.geo, ctx, kv, false, rows), edge - 1),
+                  "the smaller prompt chunk keeps every global layer in VRAM there");
+            check(ring_cells(small.geo) == (512 + kSmallChunk + 95) / 96 * 96 && ring_cells(whole.geo) - ring_cells(small.geo) >= kSmallChunk - 95 &&
+                      prompt_grid(0, kSmallChunk) == kSmallChunk,
+                  "a start's chunk sizes its rings and its grid");
+        }
+
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
         const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {
             basalt::core::KvFloorShape lone = kv_floor_shape(mp, kv, ctx, 1, true, rows, gran, 0, -1, true, true);

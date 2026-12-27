@@ -629,6 +629,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    if (kv_auto) pack_.geo.chunk = auto_chunk(pack_, req, want, kv_, gran, verify_rows(), spare, free_b);
+    if (kv_auto && g.chunk != kChunk) {
+        vision_extra = vision_room(pack_, req.vision, has_drafter());
+        pool_spares_ = {spare + vision_extra};
+        basalt::log::info("basalt museglimmer", "prompt chunks of %d rows: the buffers of %d would push global layers off the card",
+                          g.chunk, kChunk);
+    }
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
     if (kv_auto) {
@@ -885,6 +892,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         ask.host_pinnable.has_value()
             ? ask.host_pinnable
             : (ask.host_available > 0 ? std::optional<uint64_t>{ask.host_available} : std::nullopt);
+    if (kv_auto) {   // plan()'s chunk, beside the weights it would place
+        const uint64_t w = plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense).gpu_weights;
+        const uint64_t spare = (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib,
+                                                                        models::kMuseglimmerReserve.mib, 0).mib * kMiB;
+        pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, c.free > w ? c.free - w : 0);
+    }
     const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense)
                                            : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
     c.weights = pl.gpu_weights;
