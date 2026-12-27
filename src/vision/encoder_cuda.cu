@@ -247,9 +247,12 @@ struct CudaEncoder::Impl {
                     up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2),
                     up(N / 4 * (size_t) proj * 4), kBlasWorkspace};
         }
-        return {up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
+        // On the same stream the patch product finishes before g is needed, and the last norm consumes x
+        // before the merged rows are written. Keep separate storage for the tower with extra newline rows.
+        const bool reuse = !hy4 && F >= 1536 && proj <= 4 * E;
+        return {reuse ? 0 : up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
-                up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
+                reuse ? 0 : up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
 
     // Y[M][N] = X[M][K] . W[N][K]^T
@@ -363,10 +366,12 @@ struct CudaEncoder::Impl {
         }
         size_t cur = placed_weights();
         auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
-        d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
+        d_patches = w.patches ? (float*) next(w.patches) : nullptr;
+        x = (float*) next(w.x); g = (float*) next(w.g);
+        if (!w.patches) d_patches = g;
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
-        d_out = (float*) next(w.out);
+        d_out = w.out ? (float*) next(w.out) : x;
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
         CK(cudaMemcpyAsync(arena, image, (pool || layerwise) ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
