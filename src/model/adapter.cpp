@@ -182,11 +182,17 @@ Result ModelSession::prefill_image_group(const PrefillImageSpan*, int, const Pre
     return {Status::NotImplemented, "this model does not group picture prefills"};
 }
 
+Result ModelSession::prefill_image_text_pair(const PrefillImageSpan*, const PrefillTextSpan&, const PrefillCallbacks&) {
+    return {Status::NotImplemented, "this model does not group text between pictures"};
+}
+
 std::string LoadedModel::gpu_report(int card) const { return peer() ? peer()->peer_report((size_t) card) : std::string(); }
 
 std::unique_ptr<LoadedModel> ModelAdapter::make_model() const { return nullptr; }
 
 std::vector<std::string> ModelAdapter::shipped_profiles(const std::string& /*key*/) const { return {}; }
+
+std::string ModelAdapter::profile_key_override(const core::Json& /*meta*/, const std::string& base_key) const { return base_key; }
 
 std::vector<SideTableSpec> ModelAdapter::side_tables(const ModelDesc&) const { return {}; }
 

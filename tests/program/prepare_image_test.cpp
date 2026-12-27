@@ -8,6 +8,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -51,6 +52,18 @@ struct FakeSession final : basalt::model::ModelSession {
     int pass_callbacks = 0;
     int image_begins = 0, image_dones = 0, image_encodes = 0;
     bool throw_image = false, throw_image_begin = false;
+    bool image_groups = false;
+    bool adjacent_only = false;
+    std::atomic<bool>* halt_group = nullptr;
+    basalt::model::Status group_status = basalt::model::Status::Ok;
+    int group_calls = 0;
+    std::vector<RecordedEmbed> grouped_images;
+    std::vector<std::vector<RecordedEmbed>> group_offers;
+    bool decline_triple = false;
+    std::vector<int32_t> grouped_text;
+    std::vector<std::string> read_order;
+    int64_t grouped_text_pos = -1;
+    bool grouped_stop_before = false;
 
     int grid = 0;
     int64_t media_cut = -1;
@@ -87,12 +100,47 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
                                              basalt::model::ImageGrid, const basalt::model::PrefillCallbacks&) override {
         ++prefill_calls;
+        read_order.push_back("image");
         embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f});
         return {};
     }
 
+    bool prefill_image_groups() const override { return image_groups; }
+    basalt::model::Result prefill_image_group(const basalt::model::PrefillImageSpan* images, int n_images,
+                                              const basalt::model::PrefillCallbacks& callbacks) override {
+        return record_group(images, n_images, callbacks, nullptr);
+    }
+    basalt::model::Result prefill_image_text_pair(const basalt::model::PrefillImageSpan* images,
+                                                  const basalt::model::PrefillTextSpan& text,
+                                                  const basalt::model::PrefillCallbacks& callbacks) override {
+        if (adjacent_only) return ModelSession::prefill_image_text_pair(images, text, callbacks);
+        return record_group(images, 2, callbacks, &text);
+    }
+    basalt::model::Result record_group(const basalt::model::PrefillImageSpan* images, int n_images,
+                                       const basalt::model::PrefillCallbacks& callbacks,
+                                       const basalt::model::PrefillTextSpan* text) {
+        ++group_calls;
+        read_order.push_back("group");
+        grouped_images.clear();
+        for (int i = 0; i < n_images; ++i)
+            grouped_images.push_back({images[i].pos, images[i].n_rows,
+                                      images[i].rows && images[i].n_rows ? images[i].rows[0] : 0.0f});
+        group_offers.push_back(grouped_images);
+        grouped_text.clear();
+        grouped_text_pos = text ? text->pos : -1;
+        grouped_stop_before = text && text->stop_before_next_image;
+        if (text) grouped_text.assign(text->tokens, text->tokens + text->n_tokens);
+        if (halt_group) {
+            *halt_group = true;
+            CHECK(callbacks.stop && callbacks.stop());
+        }
+        if (decline_triple && n_images == 3) return {basalt::model::Status::NotImplemented, "declined triple"};
+        return {group_status, group_status == basalt::model::Status::Ok ? "" : "test result"};
+    }
+
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
         ++prefill_calls;
+        read_order.push_back("text");
         text_parts.push_back(req.n_tokens);
         if (req.checkpoint) {
             CHECK(req.pos == 0 && req.n_tokens == 40960);
@@ -227,6 +275,8 @@ std::string put_block(SessionRuntime& rt, int n_rows, float val, uint64_t hash) 
     b.rows = std::make_shared<std::vector<float>>((size_t) n_rows * (size_t) kEmbd, val);
     return rt.media_cache.put(std::move(b));
 }
+
+#include "prepare_image_groups.inc"
 
 }  // namespace
 
@@ -408,6 +458,8 @@ int main() {
         CHECK(h.sess->text_parts == (lag == 64 ? std::vector<int>{16} : std::vector<int>({7, 6, 3})));
         CHECK(h.sess->saved == std::vector<int64_t>({7, 13, 15}));
     }
+
+    test_grouped_images(dir);
 
     // 1. Legacy .sve: two adjacent images with no separator token between them.
     {

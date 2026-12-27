@@ -4,6 +4,8 @@
 #include "basalt/adapter/apply.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -144,7 +146,7 @@ PromptPath::~PromptPath() {
     if (io_h_) cudaFreeHost(io_h_);
     if (cpos_h_) cudaFreeHost(cpos_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
-    if (base_) cudaFree(base_);
+    free_base();
 }
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
@@ -205,10 +207,46 @@ std::span<uint8_t> PromptPath::vision_scratch() const {
 void PromptPath::park() {
     if (!base_ && !kv_k_ && !kv_v_) return;
     free_kv_prefetch();
-    if (base_) {
-        cudaFree(base_);
-        base_ = nullptr;
+    free_base();
+}
+
+bool PromptPath::map_pieces(size_t bytes) {
+    const uint64_t g = core::vmm::supported() ? core::vmm::granularity() : 0;
+    if (g == 0) return false;
+    const uint64_t total = (bytes + g - 1) / g * g;
+    const uint64_t step = std::max<uint64_t>(g, kPieceBytes / g * g);
+    pieces_.reserve((total + step - 1) / step);
+    uint8_t* va = core::vmm::reserve(total);
+    if (va == nullptr) return false;
+    for (uint64_t off = 0; off < total; off += step) {
+        const uint64_t n = std::min(step, total - off);
+        const unsigned long long h = core::vmm::map(va + off, n);
+        if (h == 0) {
+            for (const Piece& p : pieces_) (void) core::vmm::unmap(va + p.off, p.bytes, p.handle);
+            pieces_.clear();
+            (void) core::vmm::release_range(va, total);
+            return false;
+        }
+        pieces_.push_back({off, n, h});
     }
+    base_ = va, range_bytes_ = total;
+    basalt::log::info("basalt museglimmer", "prompt path: %.2f GiB mapped as %zu pieces (no single free block that large)",
+                      (double) total / (double) (1ull << 30), pieces_.size());
+    return true;
+}
+
+void PromptPath::free_base() {
+    if (!base_) return;
+    if (pieces_.empty()) {
+        cudaFree(base_);
+    } else {
+        uint8_t* va = static_cast<uint8_t*>(base_);
+        for (const Piece& p : pieces_) (void) core::vmm::unmap(va + p.off, p.bytes, p.handle);
+        pieces_.clear();
+        (void) core::vmm::release_range(va, range_bytes_);
+        range_bytes_ = 0;
+    }
+    base_ = nullptr;
 }
 
 bool PromptPath::unpark(std::string& err) {
@@ -222,11 +260,22 @@ bool PromptPath::unpark(std::string& err) {
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+    const cudaError_t rc = cudaMalloc(&base_, c.at);
+    if (rc != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
-        err = "out of memory for the prompt path's buffers";
-        return false;
+        if (rc != cudaErrorMemoryAllocation) {
+            err = std::string("prompt buffer allocation failed: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        // A card whose free memory is split into smaller holes than the block still holds it as mapped pieces of one range.
+        if (!map_pieces(c.at)) {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            err = "out of memory for the prompt path's buffers (" + std::to_string(c.at >> 20) + " MiB asked, " +
+                  std::to_string(free_b >> 20) + " MiB free)";
+            return false;
+        }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);

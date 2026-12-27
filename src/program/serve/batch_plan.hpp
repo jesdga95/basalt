@@ -1,4 +1,4 @@
-// src/program/serve/batch_plan.hpp - how a round's windows share a batch's rows (header-only, no GPU).
+// src/program/serve/batch_plan.hpp - how a round's windows share a batch's rows (no GPU).
 #pragma once
 
 #include "basalt/kernels/window_segs.hpp"
@@ -67,6 +67,19 @@ int pipeline_job_cap(int batch_rows, int job_slots, int total_slots, bool full_d
 /// The slots that share a job's rows (full_window_rows, and the drafts a job's slots may take): its own slots for a full
 /// draft model, else all the round's slots.
 int pipeline_share_slots(int job_slots, int total_slots, bool full_draft);
+
+/// The row budget and share slot count of one continuation microbatch (`job_slots` of `total_slots` in flight) under a
+/// per-window `batch_cap` and round budget `round_cap` (= max(batch_cap, round_rows(total_slots))).
+struct PipelineJobBudget {
+    int micro_cap = 0;
+    int share_slots = 0;
+};
+
+PipelineJobBudget pipeline_continuation_budget(int batch_cap, int round_cap, int job_slots, int total_slots, bool full_draft);
+
+/// Fair row shares for a full_draft_windows plan whose budget `cap` is already scoped to `rows` (a full round or one
+/// continuation microbatch), without scaling `cap` by `rows.size() / total_slots` a second time.
+std::vector<int> full_draft_window_shares(const std::vector<int>& rows, int cap);
 
 /// The windows of `rows` packed into groups of at most `cap` rows and at most `max_segs` segments, first fit in slot
 /// order: each group starts at the first window not yet taken and takes every later one that still fits. Any window

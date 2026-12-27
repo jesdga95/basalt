@@ -102,6 +102,16 @@ int pipeline_share_slots(int job_slots, int total_slots, bool full_draft) {
     return full_draft ? job_slots : total_slots;
 }
 
+PipelineJobBudget pipeline_continuation_budget(int batch_cap, int round_cap, int job_slots, int total_slots, bool full_draft) {
+    const int micro_cap = std::min(batch_cap, pipeline_job_cap(round_cap, job_slots, total_slots, full_draft));
+    const int share = round_cap >= 2 * batch_cap ? job_slots : pipeline_share_slots(job_slots, total_slots, full_draft);
+    return {micro_cap, share};
+}
+
+std::vector<int> full_draft_window_shares(const std::vector<int>& rows, int cap) {
+    return batch_fair_shares(rows, std::max((int) rows.size(), cap));
+}
+
 std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap,
                                               size_t max_segs) {
     std::vector<std::vector<size_t>> out;

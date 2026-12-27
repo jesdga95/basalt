@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/mtp_scratch.hpp"
 
 #include <numeric>
+#include <tuple>
 
 namespace basalt::core {
 

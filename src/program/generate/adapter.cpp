@@ -13,6 +13,7 @@
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
 #include "basalt/model/session_check.hpp"
@@ -48,29 +49,6 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 namespace cli = basalt::program::cli;
-
-// The name of the engine's expert profile for a model (data/profiles/<key>.prof).
-std::string profile_key(const basalt::core::Json& meta) {
-    using T = basalt::core::Json::Type;
-    const basalt::core::Json* kv = meta.get("gguf_kv");
-    const basalt::core::Json* arch = kv ? kv->get("general.architecture") : nullptr;
-    if (arch == nullptr || !arch->is_string() || arch->s.empty()) return {};
-    // the counts under the architecture's own prefix, or under the one other prefix a converter wrote them with
-    std::string prefix = arch->s;
-    if (kv->get(prefix + ".block_count") == nullptr) {
-        prefix.clear();
-        for (const auto& [name, v] : kv->members) {
-            const size_t at = name.size() > 12 ? name.size() - 12 : std::string::npos;
-            if (at == std::string::npos || name.compare(at, 12, ".block_count") != 0) continue;
-            if (!prefix.empty()) return {};
-            prefix = name.substr(0, at);
-        }
-    }
-    const basalt::core::Json* nl = kv->get(prefix + ".block_count");
-    const basalt::core::Json* ne = kv->get(prefix + ".expert_count");
-    if (nl == nullptr || ne == nullptr || nl->type != T::Int || ne->type != T::Int || nl->neg || ne->neg) return {};
-    return arch->s + "-" + std::to_string(nl->u64()) + "x" + std::to_string(ne->u64());
-}
 
 int fatal_start_error(const std::string& text) {
     basalt::log::error("basalt", "%s", text.c_str());
@@ -422,23 +400,9 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
         if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
             lreq.expert_profile = o.expert_profile_save;
     }
-    const std::string key = profile_key(model_file.meta());
-    {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
-        std::vector<std::string> need;
-        for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
-        }
-        const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
-        if (!miss.empty()) {
-            err = miss;
-            return false;
-        }
-    }
-    if (lreq.expert_profile.empty()) {   // the engine's own for this model, when it ships one
-        const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
-        uint64_t bytes = 0;
-        if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
-    }
+    if (!basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
+                                                lreq.expert_profile, err))
+        return false;
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.pool_workers = o.pool_workers;

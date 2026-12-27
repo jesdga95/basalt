@@ -16,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
 
 namespace basalt::models::mistral5 {
 

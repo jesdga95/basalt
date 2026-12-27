@@ -441,7 +441,39 @@ int main() {
                   "split streamed int8 keeps batch elastic floor (4096)");
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, false) == 0, "missing VMM forces eager KV");
             split_int8.kv_disk = "cache";
-            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "disk KV stays eager");
+            split_int8.batch = 0;
+            check(generate::elastic_kv_floor_cells(split_int8, 32768, false, true) == 0,
+                  "solo disk KV at 32768 fits solo floor (0)");
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBase,
+                  "solo disk KV past 32768 uses solo elastic floor (32768)");
+            split_int8.batch = 1;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBaseBatch,
+                  "single-slot disk KV uses batch elastic floor (4096)");
+            {
+                core::qsa_set_kv_int8(true);
+                core::qsa_set_kv_resident(20480);
+                core::qsa_set_kv_disk_dir("cache");
+                model::CardMemory disk_card{};
+                const int64_t disk_ctx = 524288;
+                const uint64_t gran_disk = core::KvArena::map_granularity();
+                const int64_t disk_floor = generate::elastic_kv_floor_cells(split_int8, disk_ctx, false, true);
+                const uint64_t disk_fixed = core::session_bytes(g, disk_ctx, g.n_expert_used, 0, g.n_layers, true);
+                const uint64_t disk_floor_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_floor);
+                const uint64_t disk_full_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_ctx);
+                const uint64_t disk_tail =
+                    generate::size_sessions(disk_card, split_int8, g, nullptr, 8, disk_ctx, disk_floor, 0);
+                check(disk_floor == core::kElasticKvBaseBatch && disk_card.kv == disk_fixed + disk_floor_b &&
+                          disk_card.kv_full == disk_fixed + disk_full_b && disk_tail == disk_full_b - disk_floor_b &&
+                          disk_tail > 0,
+                      "512K disk KV elastic size_sessions matches elastic floor/full/tail bytes");
+                core::qsa_set_kv_disk_dir("");
+            }
+            split_int8.vram_elastic = true;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0,
+                  "disk KV with --vram-elastic forces eager KV");
+            split_int8.vram_elastic = false;
             split_int8.kv_disk.clear();
             split_int8.gpus.mode = program::GpuMode::Tensor;
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "TP forces eager KV");

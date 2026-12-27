@@ -3,6 +3,7 @@
 // allocations, the page size.
 #include "memory_internal.hpp"
 
+#include <exception>
 #include <fstream>
 #include <sstream>
 #if defined(_WIN32)

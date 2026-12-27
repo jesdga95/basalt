@@ -329,6 +329,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (prefillp::stq_file_reader_allowed(cards(), s.gpus.mode != program::GpuMode::One, all_stq) && s.share_stride) {
         s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
         s.keep_direct = core::current_device_integrated();
+        s.shared_direct = s.keep_direct && sessions() == 1 && s.expert_cache > 0;
+        if (s.shared_direct) s.prompt_admit_margin = 1;
     }
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.

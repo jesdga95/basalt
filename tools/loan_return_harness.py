@@ -41,10 +41,26 @@ Modes:
              baseline pays each read's loan-return copies on the prompt
              path; the candidate overlaps them with the next queued
              read. Prints aggregate phase wall time and reads/s.
+  beside     Every expert on the card, so a prompt chunk is read beside
+             the running slot's windows (Engine::slot_read_beside), and
+             beside_loan=1 makes it borrow cache slots all the same.
+             First without the injection: the client leaves the measured
+             read at --stops moments spread over it while another slot
+             decodes. Asserts: the decoding request ends once and without
+             an error, no request stays in the engine, the engine is the
+             same process, loans were returned, and the same prompt sent
+             again gets the text it got alone. Then with batch 1 of the
+             return failing (needs a -DBASALT_TEST_INJECTION=ON build):
+             the measured and the decoding request each end once, with an
+             error, the engine that failed exits, and a short request on
+             the next one gets the text it got without the injection.
 
 Usage:
     loan_return_harness.py failure --bin BIN --model PACK --gpu 2
     loan_return_harness.py latency --bin BIN --model PACK --gpu 2 --label A
+    loan_return_harness.py beside --bin BIN --model PACK --gpu 0 --prompt-tokens 120000
+
+(--prompt-tokens counts four characters a token; these words come to about half as many real ones.)
 """
 import argparse
 import http.client
@@ -86,7 +102,7 @@ def free_port():
 
 class Server:
     def __init__(self, engine_bin, model, gpu, port, workdir, fail_batch=None,
-                 expert_cache=3072):
+                 expert_cache=3072, flags=None):
         self.engine_bin = str(engine_bin)
         self.port = port
         self.log_path = workdir / f"server-{port}.log"
@@ -110,6 +126,9 @@ class Server:
             "engine": {"resident-experts": True},
             "server": {"host": "127.0.0.1", "port": port},
         }
+        entry = config["models"][0]
+        entry.update(flags or {})
+        config["models"][0] = {k: v for k, v in entry.items() if v is not None}   # None: the engine's default
         self.config_path = workdir / f"config-{port}.json"
         self.config_path.write_text(json.dumps(config), encoding="utf-8")
         env = dict(os.environ)
@@ -140,6 +159,13 @@ class Server:
                 pass
             time.sleep(3)
         raise RuntimeError(f"server not ready in {timeout}s; see {self.log_path}")
+
+    def follow_engine_log(self):
+        """`engine_text` starts here: the engine's log is one per model, and every run appends to it."""
+        mark = "engine log: "
+        lines = self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        self.engine_log = pathlib.Path(next(ln.split(mark, 1)[1].strip() for ln in lines if mark in ln))
+        self.engine_from = self.engine_log.stat().st_size
 
     def engine_pids(self):
         """Live engine-process pids under this server (serve.server's children running the engine bin)."""
@@ -224,6 +250,64 @@ class Server:
             result["error"] = f"{type(e).__name__}: {e}"
             result["total_s"] = time.time() - start
         return result
+
+    def ask(self, prompt, max_tokens, leave_after=None, timeout=300):
+        """One streaming request read to the end of its stream: its text and how often it ended (`ends`: finish reasons
+        and errors). `leave_after`: the client closes the connection that many seconds after it asked (`left`)."""
+        r = {"text": "", "ends": 0, "error": None, "left": False, "first": None, "start": time.time(), "end": None}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        leave = None
+        try:
+            conn.request("POST", "/v1/chat/completions", headers={"Content-Type": "application/json"},
+                         body=json.dumps({"model": "Qwen4-35B-A3B-NVFP4", "max_tokens": max_tokens, "temperature": 0,
+                                          "stream": True, "reasoning_effort": "none",
+                                          "messages": [{"role": "user", "content": prompt}]}).encode())
+            if leave_after is not None:
+                def close(sock=conn.sock):   # the response takes the socket from `conn`
+                    r["left"] = True
+                    sock.shutdown(socket.SHUT_RDWR)
+                leave = threading.Timer(leave_after, close)
+                leave.start()
+            resp = conn.getresponse()
+            if resp.status != 200:
+                r["ends"], r["error"] = 1, f"http {resp.status}: {resp.read()[:300]!r}"
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:") or line.endswith("[DONE]"):
+                    continue
+                chunk = json.loads(line[5:])
+                if "error" in chunk:
+                    r["ends"] += 1
+                    r["error"] = str(chunk["error"])[:300]
+                for choice in chunk.get("choices") or []:
+                    text = (choice.get("delta") or {}).get("content") or ""
+                    if text and r["first"] is None:
+                        r["first"] = time.time()
+                    r["text"] += text
+                    r["ends"] += choice.get("finish_reason") is not None
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
+            if not r["left"]:
+                r["error"] = f"{type(e).__name__}: {e}"
+        finally:
+            if leave is not None:
+                leave.cancel()
+            conn.close()
+        r["end"] = time.time()
+        return r
+
+    def running(self):
+        """The requests in the engine's slots now, and those that wait for one."""
+        live = json.loads(self.request("GET", "/metrics")[1])["live"]
+        return live["slots"]["active"] + live["queued"]
+
+    def engine_text(self):
+        """What the engine wrote to its own log since `follow_engine_log`: the server repeats only warnings and errors."""
+        path = self.engine_log
+        if path.stat().st_size < self.engine_from:   # a new engine rotated it
+            self.engine_from = 0
+        with path.open("rb") as f:
+            f.seek(self.engine_from)
+            return f.read().decode("utf-8", "replace")
 
 
 def run_workload(server, measured_tokens=12288, background_tokens=20480,
@@ -417,10 +501,106 @@ def mode_queue(args):
         server.stop()
 
 
+def mode_beside(args):
+    workdir = pathlib.Path(args.workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    checks = []
+
+    def check(name, ok, detail=""):
+        checks.append(bool(ok))
+        print(f"{'PASS' if ok else 'FAIL'} {name} {detail}", flush=True)
+
+    # no expert cache size: every expert is on the card. The decoding slot's own prompt is short enough for the decode windows,
+    # so the only loan is the measured read's.
+    flags = {"expert-cache": None, "short-read": 512}
+    long_prompt = (f"Code one is 7f3a91c2.\n\n{prompt_text(args.prompt_tokens, 7)}\n\nCode two is 0be54d18.\n"
+                   "Reply with code one and code two only.")
+    short_prompt = "Write the numbers from one to thirty in words, separated by commas."
+    decode_prompt = "Write about 2500 words on how bridges work."
+    begun, beside = "async loan return: ", "prompt read: beside the running slots"
+
+    def decoding(server, results):
+        """Another slot that decodes: returns once its first token is out."""
+        def go():
+            results.append(server.ask(decode_prompt, 3000))
+        size = len(server.engine_text())
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        deadline = time.time() + 60
+        while time.time() < deadline and t.is_alive() and server.running() < 1:
+            time.sleep(0.05)
+        time.sleep(0.3)   # past its short prompt
+        return t, size
+
+    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, flags=flags)
+    try:
+        server.wait_ready()
+        server.follow_engine_log()
+        pid = server.engine_pids()
+        short_alone = server.ask(short_prompt, 200)
+        alone = server.ask(long_prompt, 40)
+        check("the prompt alone is answered", alone["error"] is None and alone["ends"] == 1 and "7f3a91c2" in alone["text"]
+              and "0be54d18" in alone["text"], f"error={alone['error']} text={alone['text'][:80]!r}")
+        read_s = (alone["first"] or alone["end"]) - alone["start"]
+        for k in range(args.stops):
+            results = []
+            thread, size = decoding(server, results)
+            stopped = server.ask(long_prompt, 40, leave_after=read_s * (k + 1) / (args.stops + 1))
+            thread.join(timeout=300)
+            bg = results[0] if results else {"ends": 0, "error": "still running", "end": 0}
+            check(f"stop {k + 1}: the client left during the read, another slot decoding",
+                  stopped["left"] and stopped["first"] is None and bg["end"] > stopped["end"],
+                  f"after {stopped['end'] - stopped['start']:.2f} s of {read_s:.2f} s")
+            check(f"stop {k + 1}: the read's loan went back", begun in server.engine_text()[size:])
+            check(f"stop {k + 1}: the decoding request ended once, without an error", bg["ends"] == 1 and bg["error"] is None,
+                  f"ends={bg['ends']} error={bg['error']}")
+            deadline = time.time() + 30
+            while time.time() < deadline and server.running() > 0:
+                time.sleep(0.2)
+            check(f"stop {k + 1}: no request is left in the engine", server.running() == 0)
+        again = server.ask(long_prompt, 40)
+        check("the same prompt again gets the text it got alone", again["error"] is None and again["text"] == alone["text"],
+              f"error={again['error']} text={again['text'][:80]!r}")
+        check("the engine is the same process", pid and server.engine_pids() == pid, f"pid={pid}")
+        log = server.engine_text()
+        check("a chunk was read beside the running slot", beside in log)
+        check("no copy of a return failed", "slots landed" not in log)
+    finally:
+        server.stop()
+
+    server = Server(args.bin, args.model, args.gpu, free_port(), workdir, fail_batch=1, flags=flags)
+    try:
+        server.wait_ready()
+        server.follow_engine_log()
+        pid = server.engine_pids()
+        results = []
+        thread, size = decoding(server, results)
+        check("no loan before the measured read", begun not in server.engine_text()[size:])
+        read = server.ask(long_prompt, 40)
+        thread.join(timeout=300)
+        bg = results[0] if results else {"ends": 0, "error": None}
+        log = server.engine_text()[size:]
+        check("a chunk was read beside the running slot, and a copy of its loan's return failed",
+              beside in log and "injected loan copy failure" in log, "" if "injected" in log else "(a -DBASALT_TEST_INJECTION=ON build?)")
+        check("the read ended once, with an error and no text", read["ends"] == 1 and read["error"] and not read["text"],
+              f"ends={read['ends']} error={read['error']}")
+        check("the decoding request ended once, with an error", bg["ends"] == 1 and bg["error"], f"ends={bg['ends']} error={bg['error']}")
+        check("one of them names the failed copy", "injected loan copy failure" in f"{read['error']} {bg['error']}")
+        fresh = server.ask(short_prompt, 200)
+        check("a short request on the next engine gets the text it got without the injection",
+              fresh["error"] is None and fresh["ends"] == 1 and fresh["text"] == short_alone["text"],
+              f"error={fresh['error']} text={fresh['text'][:60]!r}")
+        check("the engine that failed exited", pid and server.engine_pids() != pid, f"pid={pid} -> {server.engine_pids()}")
+    finally:
+        server.stop()
+    print(f"beside mode: {sum(checks)}/{len(checks)} checks passed")
+    return 0 if all(checks) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="mode", required=True)
-    for name in ("failure", "latency", "sustained", "queue"):
+    for name in ("failure", "latency", "sustained", "queue", "beside"):
         p = sub.add_parser(name)
         p.add_argument("--bin", required=True)
         p.add_argument("--model", required=True)
@@ -430,6 +610,7 @@ def main():
         p.add_argument("--prompt-tokens", type=int, default=16384)
         p.add_argument("--concurrency", type=int, default=8)
         p.add_argument("--expert-cache", type=int, default=3072)
+        p.add_argument("--stops", type=int, default=4)
         p.add_argument("--workdir", default="/tmp/loan-return-harness")
     args = parser.parse_args()
     args.gpu = int(args.gpu)
@@ -439,6 +620,8 @@ def main():
         return mode_sustained(args)
     if args.mode == "queue":
         return mode_queue(args)
+    if args.mode == "beside":
+        return mode_beside(args)
     return mode_latency(args)
 
 

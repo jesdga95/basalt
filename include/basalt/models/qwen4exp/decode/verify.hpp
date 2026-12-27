@@ -101,8 +101,8 @@ public:
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
     /// drains instead of staying resident, then wait up to `timeout_ms` for its streams.  For the paths that give up on
     /// the engine (a timed-out window, the serve watchdog): the window then ran on whatever the flags guarded, so this
-    /// verifier refuses every later window.  True when the streams finished.
-    bool release_gpu_waits(int timeout_ms);
+    /// verifier refuses every later window.  Returns cudaSuccess on completion, cudaErrorNotReady on timeout or the stream query error.
+    cudaError_t release_gpu_waits(int timeout_ms);
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,

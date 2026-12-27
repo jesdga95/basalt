@@ -3,6 +3,7 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace basalt::models::mistral5 {

@@ -106,7 +106,7 @@ void test_attention() {
         const int DPh = Dh == 72 ? 80 : 64, W = H * Dh;
         std::printf("attention (fp16 q,k,v, 16 heads x %d, full, bf16 out)\n", Dh);
         const float scale_log2 = (1.0f / std::sqrt((float) Dh)) * 1.4426950408889634f;
-        for (int n : {1, 5, 64, 100, 1000, 4096}) {
+        for (int n : {1, 5, 63, 64, 65, 100, 129, 1000, 4096}) {
             std::vector<__half> q((size_t) H * n * DPh, to_half(0)), k = q, v = q;
             std::vector<double> qd((size_t) H * n * Dh), kd = qd, vd = qd;
             const std::vector<float> r = randn(3 * (size_t) H * n * Dh, 1.5f);

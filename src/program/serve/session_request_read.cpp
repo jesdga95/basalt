@@ -5,7 +5,9 @@
 #include "prompt_window.hpp"
 
 #include <array>
+#include <exception>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -283,6 +285,7 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
+    rt_.session().prefill_from(at, !blocks_.empty());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1. A read also parks
     // at a chunk's end on a model that cannot yield inside one (yield_admission); it resumes on the terms of a fresh read.
@@ -461,6 +464,7 @@ Flow SessionRequest::read_to(int64_t to) {
             bool consumed = false;
             if (rt_.session().prefill_image_groups()) {
                 std::array<basalt::model::PrefillImageSpan, 3> group;
+                std::optional<basalt::model::PrefillTextSpan> text;
                 int grouped = 0;
                 size_t after = next_block_;
                 int64_t group_end = at;
@@ -473,9 +477,26 @@ Flow SessionRequest::read_to(int64_t to) {
                     group_end += b.n_rows;
                     ++after;
                 }
+                // A single complete text span may ride between two complete pictures, but never across this read's
+                // checkpoint interval. The model performs the width/resource admission and otherwise leaves these as
+                // the original image, text, image calls.
+                if (grouped == 1 && after < blocks_.size()) {
+                    const Block& b = blocks_[after];
+                    const int gap = image_gap_tokens(group_end, b.at, b.n_rows, to);
+                    const basalt::model::PrefillImageSpan following{b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid};
+                    const bool stop_before_next = b.at == to;
+                    if (gap && b.rows && group[0].same_shape(following)) {
+                        text = basalt::model::PrefillTextSpan{group_end, ids32.data() + group_end, gap, stop_before_next};
+                        group[1] = following;
+                        group_end = stop_before_next ? b.at : b.at + b.n_rows;
+                        grouped = 2;
+                        if (!stop_before_next) ++after;
+                    }
+                }
                 if (grouped >= 2) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    r = rt_.session().prefill_image_group(group.data(), grouped, pr);
+                    r = text ? rt_.session().prefill_image_text_pair(group.data(), *text, pr)
+                             : rt_.session().prefill_image_group(group.data(), grouped, pr);
                     mark_first_phase(FirstTokenTiming::Read);
                     consumed = r.status != basalt::model::Status::NotImplemented;
                     if (consumed && r.ok() && !runtime_.halted()) {
@@ -504,7 +525,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
+                rt_.session().prefill_running_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             on_grid = grid > 0;
@@ -704,30 +726,55 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     auto& need = basalt::model::beside_need();
     auto& unpaced = basalt::model::beside_unpaced();
     const auto share = [&, step = ses.beside_step_tokens()] { return basalt::model::step_tokens(rt_.last_round_rows, step); };
-    const bool ready0 = !failed && rt_.read_window_ready();
+    const bool paced = ses.prefill_beside_paced();
+    const bool ready0 = paced && !failed && rt_.read_window_ready();
     credit.store(basalt::model::beside_initial_credit(share(), ready0), std::memory_order_release);
     need.store(0, std::memory_order_release);
     unpaced.store(!ready0, std::memory_order_release);
     basalt::model::batch_capture_held().store(true, std::memory_order_release);
+    std::exception_ptr worker_error;
     struct BesideScope {
+        basalt::model::ModelSession& session;
+        std::atomic<bool>& finished;
         std::thread worker;
         ~BesideScope() {
             basalt::model::beside_unpaced().store(true, std::memory_order_release);
-            if (worker.joinable()) worker.join();
+            if (worker.joinable()) {
+                // If a window throws, the worker may still need the serving thread to return its loan.
+                while (!finished.load(std::memory_order_acquire)) {
+                    session.beside_service();
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));
+                }
+                worker.join();
+            }
             basalt::model::beside_unpaced().store(false, std::memory_order_release);
             basalt::model::beside_need().store(0, std::memory_order_release);
             basalt::model::beside_credit().store(0, std::memory_order_release);
             basalt::model::batch_capture_held().store(false, std::memory_order_release);
         }
-    } scope;
+    } scope{ses, done, {}};
     scope.worker = std::thread([&] {   // (a session makes its own card current for a prompt read, on any thread)
-        res = ses.prefill_chunk(req);
+        try {
+            res = ses.prefill_chunk(req);
+        } catch (...) {
+            worker_error = std::current_exception();
+        }
         done.store(true, std::memory_order_release);
     });
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     int64_t baseline_round_us = 0;
     auto last_round = Clock::now();
     while (!done.load(std::memory_order_acquire)) {
+        ses.beside_service();
+        if (!paced) {
+            if (!failed && rt_.beside_window_ready()) {
+                if (!rt_.next_batch_window()) failed = true;
+                basalt::core::progress_beat();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            continue;
+        }
         if (!failed && rt_.read_window_ready()) {
             unpaced.store(false, std::memory_order_release);
             const int64_t s = share();
@@ -752,6 +799,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         }
     }
     scope.worker.join();
+    if (worker_error) std::rethrow_exception(worker_error);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
 }
@@ -837,6 +885,15 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
+        if (join_read_tail(at, to, n, fw, max_new) && !req_decode_only && !batch_first && read_from == 0 &&
+            runtime_.o.prompt_cache == 0 && runtime_.o.batch == 1 && req_sp.greedy && req_logprobs < 0 &&
+            !ppl && req_score < 0 && !req_bias_present && runtime_.req_imgs.empty() && !script_guard.on && (!gguard || !gguard->on()) &&
+            s->fold_read_tail(ids32.data() + at, keep)) {
+            // The first decode window will commit these prompt rows and emit only its last pick.
+            fold_p0 = at;
+            at = to;
+            return Flow::proceed;
+        }
         basalt::model::DecodeRequest d;
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;

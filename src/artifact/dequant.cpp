@@ -3,6 +3,7 @@
 #include "basalt/artifact/dequant.hpp"
 
 #include <cstdio>
+#include <limits>
 #include <stdexcept>
 #include <string>
 

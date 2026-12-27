@@ -15,6 +15,8 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk_prefetch.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -68,6 +70,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // already applied it)
     bool pending = l > 0 && !steered(l - 1);
     if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
+    const bool had_pf = pf_open;
+    if (pf_open) {
+        cudaStreamWaitEvent(cs, v_.qev_[3], 0);   // L-1.5 prefetch finished before PLE, GDN(L-1) mid_chain & hc read
+        pf_open = false;
+    }
     if (l == 1 && ple_on) {
         if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
@@ -204,7 +211,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
         const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !steered(l - 1);
-        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
+        const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on) && !had_pf;
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
             HcFusedArgs h = hc_args(0, pending, v_.inj2_, v_.inj_);
@@ -352,6 +359,74 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     if (g.dense()) return dense_ffn(l, v);   // the feed-forward is a gated MLP: no router, experts or side branch
+    // Lossless R[L-1.5] async NVMe prefetch for multi-query verify windows (--kv-disk, n in [2, 8]): runs on qs_[2]
+    // beside MoE(L-2) using layer L's frozen hc_attn + indexer.q_proj + INT8 Tensor Core scan over flushed blocks,
+    // joining before GDN(L-1) so NVMe reads overlap across the full GDN(L-1) + MoE(L-1) + QSA(L) prelude window.
+    // Layer L still performs exact FP32 selection and CLOCK resolution, so outputs stay bit-for-bit identical.
+    if (!v_.batch_rec_ && !v_.prof_on_ && dec_hc && ss.kv_disk != nullptr && n >= 2 && n <= kKvDiskPfMaxRows &&
+        s.idx_dim == 128 && s.idx_n_head == 4 && v_.qs_[2] != nullptr && v_.head_mixed_ != nullptr &&
+        v_.scores_ != nullptr && !is_qsa_layer(g, l) && l + 2 < v_.le_ && is_qsa_layer(g, l + 2) && !steered(l) &&
+        !steered(l + 1)) {
+        const int64_t nl = l + 2;
+        const int64_t nqi = qsa_idx[(size_t) nl];
+        const QsaState& nst = ss.qsa_states[nqi];
+        if (nst.kv_mode == 1 && nst.kv_disk != nullptr && nst.kv_disk_layer >= 0 && nst.page_table != nullptr &&
+            nst.idx_pooled != nullptr && nst.map.n_blocks > nst.map.n_slots &&
+            nst.kv_disk->max_blocks() <= v_.max_blocks_) {
+            const LayerView nv(wt, nl);
+            const WeightRef *nwn = nv.get("hc_attn_norm.weight"), *nwd = nv.get("hc_attn_down.weight"),
+                            *nwu = nv.get("hc_attn_up.weight"), *nwiq = nv.get("indexer.q_proj.weight"),
+                            *nwiqn = nv.get("indexer.q_norm.weight");
+            if (nwn && nwd && nwu && nwiq && nwiqn) {
+                cudaStream_t pfs = v_.qs_[2];
+                cudaEventRecord(v_.qev_[0], cs);
+                cudaStreamWaitEvent(pfs, v_.qev_[0], 0);
+                {
+                    PdlScope ppf(pdl, /*first_plain=*/true);
+                    HcFusedArgs hp;
+                    hp.n_embd = (int) N;
+                    hp.T = n;
+                    hp.R = Rt(0);
+                    hp.R_out = Rt(0);
+                    hp.apply = false;
+                    hp.w_norm = (const float*) nwn->data;
+                    hp.w_down = (const uint16_t*) nwd->data;
+                    hp.w_up = (const uint16_t*) nwu->data;
+                    hp.eps = EPS;
+                    hp.lo = v_.lo_;
+                    hp.rs = v_.rs_;
+                    hp.mixed = v_.head_mixed_;
+                    hp.xn = v_.xn_;
+                    const auto after_i8 = [](const WeightRef* w) {
+                        return w->i8 != nullptr &&
+                               (const char*) w->i8_scales == (const char*) w->i8 + (size_t) w->ne0 * (size_t) w->ne1;
+                    };
+                    if (after_i8(nwd) && after_i8(nwu)) {
+                        hp.i8_down = (const int8_t*) nwd->i8;
+                        hp.i8_up = (const int8_t*) nwu->i8;
+                    }
+                    hc_fused_read(hp, pfs);
+                    bf16_gemv_fp32_mmvf_multi(v_.head_mixed_, N, (const uint16_t*) nwiq->data, v_.qidx_, IQ * ID, N,
+                                              IQ * ID, n, pfs);
+                    QsaDecQPost qp{};
+                    qp.q_idx = v_.qidx_;
+                    qp.pos_i = pos_i;
+                    qp.idx_q_norm = (const float*) nwiqn->data;
+                    qp.eps = EPS;
+                    qp.part = 2;
+                    qsa_dec_q_post(qp, n, s, rope_scaling(), pfs);
+                }
+                {
+                    PdlScope ppf2(false);
+                    kv_disk_prefetch_select(nst.page_table, v_.qidx_, v_.step_, n, s,
+                                            nst.kv_disk->prefetch_dev(nst.kv_disk_layer),
+                                            reinterpret_cast<uint8_t*>(v_.scores_), pfs);
+                    cudaEventRecord(v_.qev_[3], pfs);
+                }
+                pf_open = true;
+            }
+        }
+    }
     if (sh_fork) {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);

@@ -14,6 +14,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <cstdint>
 
 
 namespace basalt::models::mistral5 {
@@ -237,10 +238,10 @@ __device__ __forceinline__ void conv_taps(const float* __restrict__ w, int cols,
 }
 
 __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, int64_t ld, const float (&wt)[kMaxTaps],
-                                              const float* __restrict__ state, int cols, int taps, float* __restrict__ out,
+                                              float* state, int cols, int taps, float* __restrict__ out,
                                               float* __restrict__ in_copy, const float* ab_in, float* ab, int64_t ld_ab,
                                               const float* __restrict__ a_log, const float* __restrict__ dt_bias, int heads,
-                                              int n, int r, int vec, float* v) {
+                                              int n, int r, int vec, float* v, float* keep = nullptr) {
     const int t = threadIdx.x;
     const int nvec = cols / kGdpK;
     if (vec == nvec) {   // the decay and the betas
@@ -275,10 +276,14 @@ __device__ __forceinline__ void conv_prep_row(const float* __restrict__ proj, in
         y = y * v[0];
     }
     out[(size_t) r * cols + c] = y;
+    if (keep && taps > 1) {   // a window of one row (r == 0) leaves the history as gdp_conv_commit does: shifted, then the row
+        for (int i = 0; i + 2 < taps; ++i) keep[(size_t) i * cols + c] = keep[(size_t) (i + 1) * cols + c];
+        keep[(size_t) (taps - 2) * cols + c] = proj[(size_t) r * ld + c];
+    }
 }
 
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __restrict__ proj, int64_t ld,
-                                                              const float* __restrict__ w, const float* __restrict__ state,
+                                                              const float* __restrict__ w, float* state,
                                                               int cols, int taps, float* __restrict__ out,
                                                               float* __restrict__ in_copy, float* __restrict__ ab,
                                                               int64_t ld_ab, const float* __restrict__ a_log,
@@ -363,25 +368,71 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __rest
     }
 }
 
-// A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
-// its row's segment, then runs the row as its own window's.
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
-                                                                   const float* __restrict__ w, int cols, int taps,
-                                                                   const float* __restrict__ ab_in, int64_t ld_ab,
-                                                                   const float* __restrict__ a_log,
-                                                                   const float* __restrict__ dt_bias, int heads, int n,
-                                                                   const GdpSeg* __restrict__ segs, int nseg, GdpOff off) {
-    float wt[kMaxTaps];
-    conv_taps(w, cols, taps, blockIdx.x, wt);
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows4_kernel(float* __restrict__ proj, int64_t ld,
+                                                                    const float* __restrict__ w,
+                                                                    const float* __restrict__ history, int cols,
+                                                                    float* __restrict__ ab, int64_t ld_ab,
+                                                                    const float* __restrict__ a_log,
+                                                                    const float* __restrict__ dt_bias, int heads, int n,
+                                                                    int rows) {
     bk::pdl_wait();
-    __shared__ float v[kGdpK];
-    const int rg = blockIdx.y;
-    int k = 0;
-    while (k + 1 < nseg && rg >= segs[k + 1].row0) ++k;
-    const GdpSeg sg = segs[k];
-    conv_prep_row(proj + (size_t) sg.row0 * ld, ld, wt, sg.conv_state + off.conv_state, cols, taps, sg.rec_conv + off.rec,
-                  sg.rec_in + off.rec, ab_in + (size_t) sg.row0 * ld_ab, sg.rec_ab + off.ab, ld_ab, a_log, dt_bias, heads, n,
-                  rg - sg.row0, blockIdx.x, v);
+    const int tid = threadIdx.x;
+    const int nvec = cols / kGdpK;
+    const int vec_blocks = (nvec + 3) >> 2;
+    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
+    if ((int) blockIdx.x == vec_blocks) {   // the decays and the betas
+        for (int r = r0; r < r1; ++r) {
+            float* abr = ab + (size_t) r * ld_ab;
+            for (int i = tid; i < heads * (1 + n); i += kGdpK) {
+                const float x = abr[i];
+                abr[i] = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+            }
+        }
+        return;
+    }
+    const int wl = tid >> 5, lane = tid & 31;
+    const int vec = (int) blockIdx.x * 4 + wl;
+    if (vec >= nvec) return;
+    const int c0 = vec * kGdpK + lane;
+    float4 wt[4];
+    float xs[4][3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int c = c0 + 32 * i;
+        wt[i] = *reinterpret_cast<const float4*>(w + (size_t) c * 4);
+#pragma unroll
+        for (int j = 0; j < 3; ++j)
+            xs[i][j] = history[((size_t) blockIdx.y * 3 + j) * cols + c];
+    }
+    const bool norm = vec < heads * (1 + n);
+    for (int r = r0; r < r1; ++r) {
+        float* pr = proj + (size_t) r * ld;
+        float y[4];
+        float ss = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float cur = pr[c0 + 32 * i];
+            float acc = 0.f;
+            acc += wt[i].x * xs[i][0];
+            acc += wt[i].y * xs[i][1];
+            acc += wt[i].z * xs[i][2];
+            acc += wt[i].w * cur;
+            xs[i][0] = xs[i][1];
+            xs[i][1] = xs[i][2];
+            xs[i][2] = cur;
+            const float yi = acc / (1.0f + expf(-acc));
+            y[i] = yi;
+            if (norm) ss += yi * yi;
+        }
+        if (norm) {
+            ss = warp_sum(ss);
+            const float inv_s = __shfl_sync(0xffffffffu, 1.0f / sqrtf(ss + 1e-6f), 0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] *= inv_s;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) pr[c0 + 32 * i] = y[i];
+    }
 }
 
 #include "gdp_scan.cuh"
@@ -500,7 +551,7 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     if (s.conv < 2 || s.conv > 9) basalt::throw_runtime("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
     bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
+                   (cudaStream_t) stream, proj, ld, w, const_cast<float*>(state), cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
                    s.heads, s.n);
     check("gdp_conv_prep");
 }
@@ -520,7 +571,15 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     switch (s.conv) {
     case 2: go(gdp_conv_prep_rows_kernel<2>); break;
     case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-    case 4: go(gdp_conv_prep_rows_kernel<4>); break;
+    case 4:
+        if ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) {
+            const dim3 grid4((unsigned) (((cols / kGdpK) + 3) / 4 + 1), tiles);
+            bk::launch_pdl(gdp_conv_prep_rows4_kernel, grid4, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab,
+                           a_log, dt_bias, s.heads, s.n, rows);
+        } else {
+            go(gdp_conv_prep_rows_kernel<4>);
+        }
+        break;
     case 5: go(gdp_conv_prep_rows_kernel<5>); break;
     case 6: go(gdp_conv_prep_rows_kernel<6>); break;
     case 7: go(gdp_conv_prep_rows_kernel<7>); break;
@@ -528,17 +587,6 @@ void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int 
     default: go(gdp_conv_prep_rows_kernel<9>); break;
     }
     check("gdp_conv_prompt");
-}
-
-void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
-                        int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream) {
-    if (rows <= 0 || nseg <= 0) return;
-    if (s.conv < 2 || s.conv > 9) basalt::throw_runtime("mistral5 gdp_conv_prep: 2 to 9 taps");
-    const int cols = s.conv_cols();
-    bk::launch_pdl(gdp_conv_prep_segs_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                   (cudaStream_t) stream, proj, ld, w, cols, s.conv, ab_in, ld_ab, a_log, dt_bias, s.heads, s.n, segs, nseg, off);
-    check("gdp_conv_prep_segs");
 }
 
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream) {
@@ -666,5 +714,7 @@ void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w
                    (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, codes);
     check("gdp_gate_norm");
 }
+
+#include "gdp_conv_segs.cuh"
 
 }  // namespace basalt::models::mistral5

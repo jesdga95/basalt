@@ -272,7 +272,7 @@ int64_t ExpertCache::mapped_bytes() const {
 }
 
 int64_t ExpertCache::slots_within(int64_t bytes) const {
-    if (!segs_.empty() && !off_.empty()) bytes -= (int64_t) kReadPast;   // a kept slot keeps the bytes read past its end
+    if (!segs_.empty() && !off_.empty()) return sized_slots_within(off_, bytes);
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
@@ -407,7 +407,14 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
+    if (shared_requested_ && !seg_req_ && !tail_req_) {
+        base_ = vmm::alloc_host(want, shared_bytes_, false);
+        if (!base_) {
+            shared_bytes_ = 0;
+            err = "ExpertCache: shared slot allocation failed";
+            return false;
+        }
+    } else if (seg_req_ > 0 || tail_req_ > 0) {   // physical segments behind one address range (zeroed below)
         if (!open_segmented(want, err)) return false;
     } else if (cudaMalloc((void**) &base_, (size_t) want) != cudaSuccess) {
         base_ = nullptr;
@@ -491,7 +498,9 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (base_ != nullptr) {
-        cudaFree(base_);
+        if (shared()) vmm::free_host(base_, shared_bytes_);
+        else cudaFree(base_);
+        shared_bytes_ = 0;
         base_ = nullptr;
     }
     residency_.clear();
