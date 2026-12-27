@@ -683,13 +683,13 @@ class RawStreamPriming(RawApi):
                         for gen in kept_raw + kept_engine:
                             gen.close()
 
-                    self.assertEqual(spy_counts, ["close"])
                     self.assertTrue(was_closed, f"engine generator stayed open on {case}")
                     self.assertIsNone(raw_frame, f"run_raw generator stayed open on {case}")
                     self.assertIsNone(eng_frame, f"engine generator frame stayed live on {case}")
                     self.assertEqual(seen_cancel, [want_cancel])
                     self.assertFalse(busy)
                     self.assertTrue(got_fifo)
+                    self.assertEqual(spy_counts, ["close"])
                     if case == "normal":
                         marker = b"data: [DONE]\n\n" if path == "/v1/completions" else b'"finish_reason": "length"'
                         self.assertIn(marker, h.wfile.getvalue())
