@@ -525,6 +525,11 @@ ConversationStore::Cleared ConversationStore::clear() {
     DirLock dl(*this);
     if (!dl.held()) return out;   // nothing is dropped without the directory's lock
     std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& [name, count] : behind_held_)
+        if (auto it = parts_.find(name); it != parts_.end())
+            it->second.refs = std::max(0, it->second.refs - count);
+    behind_held_.clear();
+    known_blocks_.clear();
     const uint64_t before = counted_bytes_locked();
     for (size_t i = entries_.size(); i-- > 0;) {
         if (!entries_[i]->mine) continue;

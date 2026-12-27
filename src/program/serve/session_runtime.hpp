@@ -107,6 +107,7 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
+    bool park_idle_eager() override;
     double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
@@ -140,6 +141,8 @@ public:
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
+    bool write_behind_block(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, int64_t block_end,
+                            std::string& e);
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,

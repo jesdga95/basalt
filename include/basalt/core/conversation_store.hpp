@@ -142,6 +142,11 @@ public:
     /// at once.  `progress` is called while it waits for the writer thread, about once a second, and for every piece
     /// it copies from `src`.
     bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    /// Writes the block file of block `block` (kBlockCells tokens; 0-based) ahead of the conversation snapshot, from
+    /// a source whose K/V holds at least that prefix.  The file is registered against GC and its prefix key remembered,
+    /// so a later write() of the same conversation reuses it without reading or hashing those K/V bytes again.
+    /// False with `error` when it cannot be written; the caller leaves the normal turn-end write to store everything.
+    bool write_block(const ConversationSource& src, int64_t block, std::string& error);
     /// Whether a write() runs on the calling thread (its `progress` is running): a write() from there is refused at
     /// once, and a flush() from there would wait for that write's own end.
     bool writing_here() const;
@@ -271,6 +276,9 @@ private:
     std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
+    struct KnownBlock { uint64_t key = 0, bytes = 0; };
+    std::map<uint64_t, KnownBlock> known_blocks_;   ///< block prefix key -> its written block file
+    std::map<std::string, int> behind_held_;        ///< block files written ahead, held from GC until a snapshot takes them
     std::deque<std::shared_ptr<Job>> queue_;
     Job* active_write_ = nullptr;           ///< whose remaining on-disk reservation is held under mu_
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;

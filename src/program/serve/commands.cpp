@@ -228,6 +228,10 @@ Flow Runtime::dispatch() {
         // waits
         bool got = try_next_line(line), parking = true;
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
+        if (!got && !asleep) {   // hot-slot release: park one idle conversation to disk, then come back to check input first
+            const BusyScope busy_scope("park release");
+            if (park_idle_eager()) { stats_tick(true); return Flow::next; }
+        }
         if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;

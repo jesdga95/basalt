@@ -124,6 +124,26 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
     }
 }
 
+// Write ahead one complete 4096-token K/V block of a conversation being prefilled, so the turn-end park only has to
+// store the tail and the running state.  Reads the block from the slot's K/V where it is and hands it to the store's
+// content-addressed block writer; the block's content and prefix are fixed once the prompt read has passed it.
+bool SessionRuntime::write_behind_block(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                                        int64_t block_end, std::string& e) {
+    if (!disk.enabled() || b < 0 || (size_t) b >= sessions_.size()) return false;
+    if (block_end <= 0 || block_end % 4096 != 0) return false;
+    std::vector<basalt::core::ConversationKvSource> kv;
+    if (const basalt::model::Result r = slot_session(b).cells_source(kv, block_end); !r.ok()) {
+        e = r.message;
+        return false;
+    }
+    basalt::core::ConversationSource src;
+    src.adapter = adapter_cached;
+    src.ids = &ids;
+    src.imgs = &imgs;
+    src.kv = std::move(kv);
+    return disk.write_block(src, block_end / 4096 - 1, e);
+}
+
 /// Whether the batch slots can decode beside a write of the active session's `src`: some run, none of them is that
 /// session, and no layer of it reads a buffer their windows write.
 bool SessionRuntime::writes_beside(const basalt::core::ConversationSource& src) const {

@@ -333,6 +333,13 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         why = "cannot replace " + job.name;
     }
     if (ok) {
+        // the snapshot's references now own the block files; the write-ahead holds can go
+        for (const std::string& name : job.held) {
+            auto bit = behind_held_.find(name);
+            if (bit == behind_held_.end()) continue;
+            if (auto pit = parts_.find(name); pit != parts_.end() && pit->second.refs > 0) --pit->second.refs;
+            if (--bit->second <= 0) behind_held_.erase(bit);
+        }
         fresh->refs = std::move(job.held);
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
@@ -352,6 +359,127 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     if (!ok) error = "conversation store: " + why;
     return ok;
+} catch (const std::bad_alloc&) {
+    error = "conversation store: allocation failed";
+    return false;
+}
+
+bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error) try {
+    if (!open_ || !img.ids || !img.imgs) { error = "conversation store: nothing to write"; return false; }
+    if (img.kv.empty() || block < 0) { error = "conversation store: no such block"; return false; }
+    const std::vector<int32_t>& ids = *img.ids;
+    const std::vector<ConversationImageKey>& imgs = *img.imgs;
+    const int64_t n_ids = (int64_t) ids.size();
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t need_cells = (block + 1) * kBlockCells;
+    std::vector<Rate> rates(img.kv.size());
+    bool blocky = kBlockCells % ib == 0;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& kv = img.kv[i];
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t size = kv.parts[(size_t) k].size;
+            rates[i].cell[k] = kv.cells > 0 ? size / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || size % (uint64_t) kv.cells) blocky = false;
+        }
+        const uint64_t pooled = kv.parts[4].size;
+        rates[i].row = kv.pooled_rows > 0 ? pooled / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && pooled % (uint64_t) kv.pooled_rows) || (kv.pooled_rows == 0 && pooled != 0))
+            blocky = false;
+        if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < need_cells ||
+            (kv.pooled_rows > 0 && kv.pooled_rows < need_cells / ib))
+            blocky = false;
+    }
+    const int64_t c0 = block * kBlockCells;
+    if (!blocky || need_cells > n_ids) { error = "conversation store: the block is not complete"; return false; }
+    Xxh64Stream prefix_stream(adapter_seed(img.adapter));
+    prefix_stream.update(ids.data(), (size_t) (c0 + kBlockCells) * sizeof(int32_t));
+    const uint64_t prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto kb = known_blocks_.find(prefix_key);
+        if (kb != known_blocks_.end()) {
+            const std::string name = part_name(identity_, 'b', kb->second.key);
+            auto pit = parts_.find(name);
+            if (pit != parts_.end()) {
+                ++pit->second.refs;
+                ++behind_held_[name];
+                return true;
+            }
+        }
+    }
+    Srcs srcs;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& kv = img.kv[i];
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t rate = k < 4 ? rates[i].cell[k] : rates[i].row;
+            const uint64_t base = rate * (uint64_t) (k < 4 ? c0 : c0 / ib);
+            const uint64_t n = rate * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+            add(srcs, kK + (uint32_t) k, (uint32_t) i, n, kv.parts[(size_t) k], base);
+        }
+    }
+    Header h;
+    std::memset(&h, 0, sizeof h);
+    h.file_kind = kBlockFile;
+    h.prefix_key = prefix_key;
+    h.n_kv = (int64_t) img.kv.size();
+    h.block_cells = kBlockCells;
+    h.position = block;
+    std::unique_lock<std::timed_mutex> wl(write_mu_, std::try_to_lock);
+    if (!wl.owns_lock()) { error = "conversation store: writer busy"; return false; }
+    Aligned stage(kStage);
+    if (!stage.p) { error = "conversation store: no write buffer"; return false; }
+    basalt::platform::FileLock taken;
+    if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
+        error = "conversation store: cannot lock the store for writing";
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        DirLock dl(*this);
+        refresh_locked();
+    }
+    number_blocks(srcs);
+    std::vector<uint64_t> hashes;
+    if (!hash_srcs(srcs, stage, hashes)) {
+        basalt::platform::unlock_file(taken);
+        error = "conversation store: cannot read the block to write";
+        return false;
+    }
+    const uint64_t key = content_key(table_of(srcs), hashes, prefix_key);
+    const std::string name = part_name(identity_, 'b', key);
+    uint64_t file_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto pit = parts_.find(name);
+        if (pit != parts_.end()) {
+            ++pit->second.refs;
+            ++behind_held_[name];
+            known_blocks_[prefix_key] = {key, pit->second.bytes};
+            basalt::platform::unlock_file(taken);
+            return true;
+        }
+    }
+    h.identity = identity_;
+    h.key = key;
+    std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
+    h.layer_lo = img.layer_lo;
+    h.layer_hi = img.layer_hi;
+    const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+    if (!(write_container(tmp, h, srcs, &hashes, stage, file_bytes, error) && place(tmp, path, error))) {
+        basalt::platform::unlock_file(taken);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        PartFile& pf = parts_[name];
+        pf.bytes = file_bytes;
+        ++pf.refs;
+        pf.mtime = basalt::platform::file_time_now();
+        ++behind_held_[name];
+        known_blocks_[prefix_key] = {key, file_bytes};
+    }
+    basalt::platform::unlock_file(taken);
+    return true;
 } catch (const std::bad_alloc&) {
     error = "conversation store: allocation failed";
     return false;
@@ -586,6 +714,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             if (it != parts_.end()) {   // there (or being written by this job): one more reference
                 ++it->second.refs;
                 whole += it->second.bytes;
+                if (kind == 'b') known_blocks_[h.prefix_key] = {key, it->second.bytes};
                 return true;
             }
             PartFile& p = parts_[name];
@@ -619,6 +748,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
         parts_[name].bytes = file_bytes;
+        if (kind == 'b') known_blocks_[h.prefix_key] = {key, file_bytes};
         return true;
     };
     // the K/V blocks below the tail
@@ -646,7 +776,20 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.block_cells = kBlockCells;
         h.position = b;
         uint64_t key = 0;
-        if (!part('b', srcs, h, key)) return false;
+        bool reused = false;
+        if (auto kb = known_blocks_.find(h.prefix_key); kb != known_blocks_.end()) {
+            const std::string name = part_name(identity_, 'b', kb->second.key);
+            std::lock_guard<std::mutex> lk(mu_);
+            auto pit = parts_.find(name);
+            if (pit != parts_.end()) {   // written ahead (or by an earlier snapshot): no read or hash needed
+                ++pit->second.refs;
+                job.held.push_back(name);
+                whole += pit->second.bytes;
+                key = kb->second.key;
+                reused = true;
+            }
+        }
+        if (!reused && !part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
     }
     // the checkpoints' states

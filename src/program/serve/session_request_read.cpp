@@ -277,6 +277,23 @@ void SessionRequest::limit_parts() {
 Flow SessionRequest::read_to(int64_t to) {
     const bool as_text = rt_.session().prefill_pictures_as_text();
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    // Write-behind: each complete 4096-token K/V block is persisted to the disk conversation store as soon as the
+    // prompt read passes it.  The turn-end park then stores only the tail and the running state.
+    const auto persist_blocks = [&](int64_t upto) {
+        if (behind_failed || ppl != nullptr || !runtime_.disk.enabled() || slot_b < 0 || upto <= 0 || ids32.empty()) return;
+        if (behind_next_block < 0) behind_next_block = read_from / 4096;
+        const int64_t done = upto / 4096;
+        while (behind_next_block < done) {
+            std::string be;
+            if (!rt_.write_behind_block(slot_b, ids32, runtime_.req_imgs, (behind_next_block + 1) * 4096, be)) {
+                behind_failed = true;
+                basalt::log::info("basalt serve", "write-behind: K/V block %lld not persisted ahead (%s); the turn-end park writes it",
+                                  (long long) behind_next_block, be.c_str());
+                break;
+            }
+            ++behind_next_block;
+        }
+    };
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
@@ -512,6 +529,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 mark_first_phase(FirstTokenTiming::Read);
                 at += b.n_rows;
             }
+            persist_blocks(at);
         } else {
             const int64_t text_end = !as_text && next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
@@ -600,6 +618,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
+                persist_blocks(at);
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
@@ -607,6 +626,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 if (as_text) pass_blocks(true);
                 resumed_chunk = 0;
+                persist_blocks(at);
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
@@ -656,6 +676,7 @@ Flow SessionRequest::read_to(int64_t to) {
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
+    persist_blocks(at);
     mark_first_phase(FirstTokenTiming::Other);
     // A model with a retained prompt window can save the preceding grid boundary without
     // interrupting the read. An explicit interval owns all periodic checkpoints when set.
