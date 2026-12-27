@@ -850,9 +850,9 @@ std::string ExpertTier::peer_main() const {
 }
 
 int ExpertTier::peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
-                          int tokens, double pre_route_cycles) const {
+                          int tokens, double pre_route_cycles, double main_macs) const {
     if (rates_.empty()) return 0;
-    const prefill::ShareRates& r = rates_[(size_t) layer];
+    const prefill::ShareRates r = prefill::main_kernel_rates(rates_[(size_t) layer], main_macs);
     const double lead = r.sm_hz0 > 0 ? (double) tokens * pre_route_cycles / r.sm_hz0 : 0;
     const double in_row = (double) (prefill::mmq::q8_bytes(2, s_.n_embd) - prefill::mmq::q8_bytes(1, s_.n_embd));
     const double out_row = 4.0 * (double) s_.n_embd;

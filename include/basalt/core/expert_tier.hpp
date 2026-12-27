@@ -480,9 +480,10 @@ public:
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
     /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at
     /// the layer's prices (prefill::peer_take). In a ringed chunk of `tokens` rows the main card's link reads ahead while
-    /// the layer's attention runs, `pre_route_cycles` main card SM-cycles a row.
+    /// the layer's attention runs, `pre_route_cycles` main card SM-cycles a row. `main_macs`: multiply-adds an SM
+    /// retires per cycle in the kernel that runs this layer's experts on the main card.
     int peer_take(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
-                  int tokens, double pre_route_cycles) const;
+                  int tokens, double pre_route_cycles, double main_macs = prefill::kMmqMacsPerSmCycle) const;
     kernels::cpu::ExpertPool* pool() const { return pool_.get(); }
     /// The pool itself, shared: a second tier opens with ExpertTierSpec::shared_pool set to this and joins it (the
     /// split's two cards run one CPU worker budget).

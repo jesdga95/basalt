@@ -57,7 +57,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats and multi-card peer/split paths). Against decode they change numerics:
+Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats, the second card's share and split mode). Against decode they change numerics:
 
 | Part | Change |
 |---|---|
@@ -68,9 +68,10 @@ Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activatio
 | Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
 | Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
-With a second card, each layer's experts split between the cards, both on MMQ. An expert gives the same bits on either card for
-the same launch, but MMQ's stream-k split depends on how many experts share a launch, so moving experts between launches moves the
-rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM tier pinned:
+With a second card, each layer's experts split between the cards. The main card runs `moe_iq` on the layers it covers and MMQ on
+the rest. The second card runs MMQ, so on a `moe_iq` layer the split also decides which kernel computes an expert. Where both
+cards run MMQ, an expert gives the same bits on either card for the same launch, but MMQ's stream-k split depends on how many
+experts share a launch, so moving experts between launches moves the rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM tier pinned:
 
 | Prompt | Split across the cards vs the main card's launches | Main card's launches halved vs whole |
 |---|---:|---:|

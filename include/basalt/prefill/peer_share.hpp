@@ -159,6 +159,11 @@ inline ShareRates share_rates(double link0, double sm_hz0, double link1, double 
     r.rows1 = sm_hz1 * kMmqMacsPerSmCycle / macs;
     return r;
 }
+/// The rates with the main card's products on a kernel that retires `macs` multiply-adds per SM-cycle in place of MMQ's.
+inline ShareRates main_kernel_rates(ShareRates r, double macs) {
+    r.rows0 *= macs / kMmqMacsPerSmCycle;
+    return r;
+}
 /// `ram_rows[i]`: the rows of the i-th expert from pinned host memory that the second card may take, in the order it
 /// takes them; `main_rows`, `main_bytes`: the rows and bus bytes the main card has anyway; `peer_rows`: the rows of the
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
