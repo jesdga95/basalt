@@ -351,7 +351,7 @@ int main() {
         available = 64 * GiB;
         Geometry lg;
         lg.blocks.assign(8, Block{});
-        for (Block& b : lg.blocks) b.kind = Kind::Sdsa;
+        for (Block& b : lg.blocks) b.kind = basalt::models::mistral5::Kind::Sdsa;
         const TpKvSizing dev_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, false);
         const TpKvSizing host_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, true);
         const TpKvSizing host_mtp = tp_kv_sizing(lg, KvFmt::Fp8, true, 32768, true);
