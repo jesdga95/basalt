@@ -536,6 +536,9 @@ gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative s
 tokenizer.flag = {default = "{root}/pack/full/tokenizer", path = true, by_hand = true}
 tokenizer.help = "tokenizer directory for the mock engine (a byte tokenizer if absent)"
 tokenizer.doc = {type = "directory", default = "`pack/full/tokenizer`", text = "The mock engine's tokenizer (a byte tokenizer if absent)."}
+chat-template-file.flag = {value = "FILE", scope = "entry", path = true, by_hand = true}
+chat-template-file.help = "render this model's conversations with the Jinja in this file, in place of the pack's\n`tokenizer/chat_template.jinja` (or the bundled template); how the reply is read back stays the model's"
+chat-template-file.doc = {type = "path", default = "the pack's template", text = "A chat template on disk used instead of the pack's `tokenizer/chat_template.jinja`, or the bundled one when the pack has none. The dialect stays the pack's: the file has to write the markers the model's own template writes (thinking, tool calls, turn ends) for the reply to be parsed. Refused on a model whose chat is written by its own encoder rather than Jinja (`deepseek41`, `mistral5`, `ernie55`, Qwen4)."}
 open.flag = {action = "switch"}
 open.help = "open the local page in the browser once the model is ready"
 open.doc = {type = "switch", default = "off", text = "Open the web page when ready."}

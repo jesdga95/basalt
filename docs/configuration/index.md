@@ -127,6 +127,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `mock-engine` | server | switch | off | Run a scripted engine instead of a model, for clients and tests; `model` is not needed. |
 | `script` | server | string, repeatable | a short greeting | The mock engine's answers, in turn; the last one repeats. |
 | `tokenizer` | server | directory | `pack/full/tokenizer` | The mock engine's tokenizer (a byte tokenizer if absent). |
+| `chat-template-file` | entry or engine | path | the pack's template | A chat template on disk used instead of the pack's `tokenizer/chat_template.jinja`, or the bundled one when the pack has none. The dialect stays the pack's: the file has to write the markers the model's own template writes (thinking, tool calls, turn ends) for the reply to be parsed. Refused on a model whose chat is written by its own encoder rather than Jinja (`deepseek41`, `mistral5`, `ernie55`, Qwen4). |
 
 ### JSON Schema patterns
 
