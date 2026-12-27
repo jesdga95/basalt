@@ -13,6 +13,7 @@ struct TpPrompt {
     bool fp8_ag = false;        // P2P: the residual's all-gathers in FP8 (the host link: BF16)
     bool sp_layout = false;     // this arena holds own-row streams + SP planes (FP8-wire P2P prompts)
     bool warmed = false;        // the sliced / SP exchange kernels are loaded (warm_tp_exchange)
+    bool multi_pass_capped = false;   // active arena was memory-capped below requested pass count
     bool hold[2] = {false, false};
 };
 
