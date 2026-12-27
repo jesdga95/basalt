@@ -371,7 +371,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
         constexpr int64_t kWindowScoreBytes = 24ll << 20;
@@ -387,6 +388,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
+        if (bf_ready && active > 16384 && IDXQ == 512 && IDXD == 128 && !tp_check &&
+            basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
+                                                m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
+                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
