@@ -47,6 +47,10 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 /// arithmetic. False (nothing launched) on another geometry or a card without tensor cores.
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
+/// Select directly from streaming BF16 scores. A declined shape launches nothing.
+bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, const int32_t* steps, const int32_t* host,
+                       int64_t rows, int64_t pitch, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
+                       void* scratch, uint64_t bytes, void* stream);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
 
