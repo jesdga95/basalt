@@ -8,6 +8,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
+#include "../../../kernels/cuda/sm_count_cache.hpp"
 #include "q8_1_put.cuh"
 
 #include <cooperative_groups.h>
@@ -15,6 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -522,11 +524,51 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     else if (use_rows)   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
-        auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
-        bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+        // A cluster a row has the lower latency until its blocks outnumber the card's SMs about twice over, then they queue and
+        // a block a row (the same sums in the same order, so the same bits) is the faster.
+        int dev = 0;
+        const bool have_dev = cudaGetDevice(&dev) == cudaSuccess;
+        static bk::SmCountCache<> sms_cache;
+        const int sms = have_dev ? sms_cache.get(dev, [](int d, int& out) {
+            return cudaDeviceGetAttribute(&out, cudaDevAttrMultiProcessorCount, d) == cudaSuccess;
+        }) : 0;
+        const bool rows_sat = sms > 1 ? (int64_t) rows * kSplit > 2 * (int64_t) sms : rows >= 256;
+        if (rows_sat)
+            bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+        else {
+            auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
+            bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+        }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
+}
+
+namespace {
+
+__global__ void __launch_bounds__(256) copy_rows_to_ptrs_kernel(const float* __restrict__ src,
+                                                                float* const* __restrict__ dsts, int width) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const float* s = src + (size_t) r * width;
+    float* d = dsts[r];
+    if ((width & 3) == 0 && (((uintptr_t) s | (uintptr_t) d) & 15) == 0) {
+        const int w4 = width >> 2;
+        const float4* s4 = reinterpret_cast<const float4*>(s);
+        float4* d4 = reinterpret_cast<float4*>(d);
+        for (int i = threadIdx.x; i < w4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < width; i += blockDim.x) d[i] = s[i];
+    }
+}
+
+}  // namespace
+
+void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width, void* stream) {
+    if (rows <= 0 || width <= 0) return;
+    bk::launch_pdl(copy_rows_to_ptrs_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, src, dsts, width);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 copy_rows_to_ptrs: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5
