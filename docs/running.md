@@ -102,6 +102,7 @@ A request without a session that takes an owned slot clears its previous session
 If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
 With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
 If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
+The server warns at startup when more than one conversation runs and the cache is off.
 
 ### Prompts beside decoding slots
 

@@ -443,6 +443,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
+        ram_mib = flag_int(engine_args(cfg), "--conversation-cache-mib") or 0
+        slots = sum(cfg["max_running_cards"]) if isinstance(cfg.get("max_running_cards"), list) else (a.max_running or 1)
+        if slots > 1 and not ram_mib:      # more conversations than slots re-read whole prompts without a cache
+            print(tagged("warning", "conversation cache is off and more than one conversation runs at a time: "
+                         "turns re-read whole prompts; --conversation-cache-mib parks them"), flush=True)
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)

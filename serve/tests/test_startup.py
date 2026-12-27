@@ -580,5 +580,39 @@ class ListFlags(unittest.TestCase):
         self.assertNotIn("--python", known)
 
 
+class CacheHint(unittest.TestCase):
+    """With more than one running conversation and no RAM conversation cache, the server says so at startup."""
+    def a(self, **kw):
+        base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=False, debug=False,
+                    lazy=False, more_samplers="off", gbnf_grammar="off", sampling_launch={}, fit_max_tokens=False,
+                    video_max_tokens=None, idle_unload=0)
+        return mock.Mock(**{**base, **kw})
+
+    def cfg(self, args, **kw):
+        return {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "args": args, "items": [],
+                "start_lines": [], "engine_bin": "/e/basalt", "arch": "qwen4exp", "model_name": "My model",
+                "chat_protocol": None, **kw}
+
+    def build(self, args, cfg_kw=None, **kw):
+        with mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()), mock.patch("builtins.print") as out:
+            server.build_model(self.a(**kw), self.cfg(args, **(cfg_kw or {})), None, False, set())
+        return [str(c) for c in out.call_args_list]
+
+    def test_two_slots_without_a_cache_warn_at_startup(self):
+        self.assertTrue(any("conversation cache is off" in line for line in self.build([], max_running=2)))
+
+    def test_per_card_slots_count_too(self):
+        self.assertTrue(any("conversation cache is off" in line
+                            for line in self.build([], cfg_kw={"max_running_cards": [1, 1]}, max_running=None)))
+
+    def test_one_slot_is_quiet(self):
+        self.assertFalse(any("conversation cache is off" in line for line in self.build([], max_running=1)))
+
+    def test_a_ram_cache_silences_it(self):
+        self.assertFalse(any("conversation cache is off" in line
+                             for line in self.build(["--conversation-cache-mib", "1024"], max_running=4)))
+
+
 if __name__ == "__main__":
     unittest.main()
