@@ -293,7 +293,7 @@ class ChatStreamCleanup(unittest.TestCase):
         from pathlib import Path
         from serve.engine.mock import MockEngine
         from serve.frontend import ChatTemplate
-        from serve.handler import serve
+        from serve.handler import make_handler
         from serve.service import Service
         from serve.tests.test_lifecycle import ResidentEngine
         from serve.util.text import ByteTokenizer
@@ -305,15 +305,14 @@ class ChatStreamCleanup(unittest.TestCase):
         self.engine.reply = MockEngine(self.tok, "hello world", max_context=4096)
         template = ChatTemplate.from_file(root / "serve/chat_template.jinja")
         self.svc = Service(self.engine, self.tok, template)
-        self.httpd = serve(self.svc, port=0)
+        self.handler_cls = make_handler(self.svc)
 
     def tearDown(self):
-        self.httpd.shutdown()
-        self.httpd.server_close()
         self.engine.close()
 
     def test_chat_routes_close_stream_wrappers_on_completion_and_errors(self):
         from unittest import mock
+        from serve.live import LiveRequest
         from serve.prompt import PromptText, primed as real_primed
 
         class _CloseSpy:
@@ -353,6 +352,7 @@ class ChatStreamCleanup(unittest.TestCase):
             ("runtime_error", "runtime", False),
             ("write_broken_pipe", "write_os", True),
             ("header_broken_pipe", "header", True),
+            ("header_value_error", "header_val", False),
             ("non_stream", "non_stream", False),
             ("non_stream_error", "non_stream_error", False),
         )
@@ -360,9 +360,15 @@ class ChatStreamCleanup(unittest.TestCase):
             for path, base_body, method_name, prefix, marker, gen_attr, collect_attr in endpoints:
                 with self.subTest(case=case, path=path):
                     body = {**base_body, "stream": fail_mode not in ("non_stream", "non_stream_error")}
-                    injected_exc = RuntimeError("write failed") if fail_mode in ("runtime", "non_stream_error") else None
+                    injected_exc = (
+                        ValueError("bad header") if fail_mode == "header_val" else
+                        RuntimeError("write failed") if fail_mode in ("runtime", "non_stream_error") else None
+                    )
                     write_exc = BrokenPipeError("client gone") if fail_mode == "write_os" else (
                         injected_exc if fail_mode == "runtime" else None
+                    )
+                    header_exc = BrokenPipeError("client gone") if fail_mode == "header" else (
+                        injected_exc if fail_mode == "header_val" else None
                     )
                     closed = threading.Event()
                     seen_cancel = []
@@ -421,7 +427,7 @@ class ChatStreamCleanup(unittest.TestCase):
                         raise injected_exc
 
                     self.engine.reply.generate = tracked_engine_gen
-                    h = object.__new__(self.httpd.RequestHandlerClass)
+                    h = object.__new__(self.handler_cls)
                     h.svc = self.svc
                     h.path = path
                     h.headers = {}
@@ -430,9 +436,9 @@ class ChatStreamCleanup(unittest.TestCase):
                     h.wfile = _FailWriter(write_exc, prefix)
                     h.send_response = mock.Mock()
                     h.send_header = mock.Mock()
-                    h.end_headers = mock.Mock(side_effect=BrokenPipeError("client gone") if fail_mode == "header" else None)
+                    h.end_headers = mock.Mock(side_effect=header_exc)
                     h.live = None
-                    h._open_live = lambda rid, req, *a: setattr(h, "live", mock.Mock(id=rid, state="", thinking=False))
+                    h._open_live = lambda rid, req, *a: setattr(h, "live", LiveRequest(rid, None, None))
                     h._take_turn = lambda *a, **k: None
                     h._client_cancel = threading.Event
                     h._session_id = lambda req: None
@@ -450,7 +456,7 @@ class ChatStreamCleanup(unittest.TestCase):
                                 mock.patch.object(handler_chat_mod, collect_attr, collect_target), \
                                 mock.patch("serve.handler_chat.primed", spy_primed):
                             if injected_exc is not None:
-                                with self.assertRaises(RuntimeError) as ctx:
+                                with self.assertRaises(type(injected_exc)) as ctx:
                                     getattr(h, method_name)(body)
                                 self.assertIs(ctx.exception, injected_exc)
                             else:
@@ -481,11 +487,18 @@ class ChatStreamCleanup(unittest.TestCase):
                     self.assertTrue(got_fifo)
                     self.assertEqual(spy_counts, ["close"])
                     if case == "normal":
-                        self.assertIn(marker, h.wfile.getvalue())
+                        wire = h.wfile.getvalue()
+                        self.assertIn(marker, wire)
+                        self.assertIn(b"c", wire)
+                    elif case == "header_value_error":
+                        self.assertEqual(json_replies, [])
                     elif case == "non_stream":
                         self.assertEqual(len(json_replies), 1)
                         self.assertEqual(json_replies[0][0], 200)
                         self.assertEqual(json_replies[0][2], ["close"])
+                        reply = json_replies[0][1]
+                        text = reply["choices"][0]["message"]["content"] if path == "/v1/chat/completions" else reply["content"][0]["text"]
+                        self.assertEqual(text, "abc")
 
 
 if __name__ == "__main__":

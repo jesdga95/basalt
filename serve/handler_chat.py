@@ -68,9 +68,13 @@ class ChatRoutes:
                 if not req.get("stream"):
                     result = openai_collect(chunks)
                 else:
-                    more = getattr(self.svc.engine, "has_buffered_token", None)
                     try:
                         self._sse()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
                         for c in chunks:
                             if c is None:
                                 self.wfile.write(b": keep-alive\n\n")      # SSE comment
@@ -312,9 +316,13 @@ class ChatRoutes:
                 if not req.get("stream"):
                     result = anthropic_collect(events)
                 else:
-                    more = getattr(self.svc.engine, "has_buffered_token", None)
                     try:
                         self._sse()
+                    except OSError:
+                        cancel.set()
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
                         for item in events:
                             if item is None:
                                 self.wfile.write(b": keep-alive\n\n")
