@@ -5,6 +5,7 @@
 #include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -327,6 +328,46 @@ int main(int argc, char** argv) {
         const Walk wh = walk(file, kBatch);
         check(wh.fits && wh.launches == std::vector<int64_t>{32768, 1, 40000, 10},
               "stq launches: a full launch closes, a hot expert runs alone");
+
+        constexpr int64_t kFused = 24;
+        rest = make("rpvprr", 20);
+        const auto run = next_stq_staged_small(rest, 0, rest.size(), kBatch, kRows, kFused);
+        const auto through_limit = next_stq_staged_small(rest, 3, rest.size(), kBatch, kRows, kFused);
+        check(run.end == 2 && run.rows == 41 && through_limit.end == 5 && through_limit.rows == 47,
+              "stq staged: stop at resident or oversized experts, include the fused limit");
+        const auto resident = next_stq_staged_small(rest, 2, rest.size(), kBatch, kRows, kFused);
+        const auto too_big = next_stq_staged_small(rest, 5, rest.size(), kBatch, kRows, kFused);
+        check(resident.end == 2 && resident.rows == 0 && too_big.end == 5 && too_big.rows == 0,
+              "stq staged: an ineligible first expert stays on its own path");
+        std::stable_partition(rest.begin(), rest.end(), [](const Exp& x) { return stq_staged_small(x, kFused); });
+        const auto exact = next_stq_staged_small(rest, 0, rest.size(), kBatch, 64, kFused);
+        const auto short_run = next_stq_staged_small(rest, 0, rest.size(), kBatch, 63, kFused);
+        check(walk(rest, kBatch).ids == std::vector<int>{0, 1, 3, 4, 2, 5} && exact.end == 3 && exact.rows == 64 &&
+                  short_run.end == 2 && short_run.rows == 41,
+              "stq staged: partition mixed homes and respect the scratch row cap");
+        file = make(std::string(kBatch + 1, 'f'), 1);
+        const auto full = next_stq_staged_small(file, 0, file.size(), kBatch, kRows, kFused);
+        const auto edge = next_stq_staged_small(file, 14, kBatch, kBatch, kRows, kFused);
+        const auto tail = next_stq_staged_small(file, kBatch, file.size(), kBatch, kRows, kFused);
+        check(full.end == kBatch && full.rows == 136 && edge.end == kBatch && edge.rows == 31 &&
+                  tail.end == file.size() && tail.rows == 17,
+              "stq staged: limit experts, stay within the read batch and keep the singleton tail");
+    }
+    // Persistent scratch sizing: all-STQ cards skip MMQ blob staging and size xq1/xq2 to the FP16 slice alone.
+    {
+        const size_t stride = kBlobRate64;
+        const size_t stq_slice = 2048ull * 1536ull * 2ull;
+        const size_t mmq_xq = 32768ull * 1536ull * 144ull / 128ull + 18432ull;
+        check(scratch_stage_blob_bytes(true, stride, 16, 16) == 0,
+              "stq scratch: all-STQ skips MMQ staging blobs");
+        check(scratch_stage_blob_bytes(false, stride, 16, 16) == stride * 16 + 16,
+              "stq scratch: mixed/MMQ keeps staging blobs");
+        check(scratch_xq_bytes(true, mmq_xq, stq_slice) == stq_slice,
+              "stq scratch: all-STQ sizes xq to FP16 slice");
+        check(scratch_xq_bytes(false, mmq_xq, stq_slice) == mmq_xq,
+              "stq scratch: mixed/MMQ keeps full MMQ xq buffer");
+        check(scratch_xq_bytes(false, 1024, stq_slice) == stq_slice,
+              "stq scratch: mixed/MMQ respects larger STQ slice");
     }
     // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
     for (int i = 1; i < argc; ++i) {

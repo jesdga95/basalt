@@ -11,6 +11,7 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "expert_tier_loan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -921,6 +922,8 @@ int main() {
             platform::close_fd(mfd);
         }
     }
+
+#include "expert_tier_grow_test_segmented.inc"
 
     // 9. Mixed-home weighted elastic ext_, explicit cap uniformity, backing_epoch monotonicity, and cold-tie copy preference.
     {

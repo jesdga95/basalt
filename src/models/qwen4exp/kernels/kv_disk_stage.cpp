@@ -145,6 +145,7 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
                                     std::string& err, int64_t first_block) {
     if (!wait_async_flush(err)) return false;
     if (n_blocks <= first_block) return true;
+    drain_prefetch();
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in stage_to_device";
         return false;
@@ -222,6 +223,7 @@ bool KvDiskBacking::stage_selected(int layer, const QsaAttnPools& stage, const Q
                                    const int32_t* steps, uint32_t* block_mask, void* stream, std::string& err) {
     if (!wait_async_flush(err)) return false;
     if (n_blocks <= 0) return true;
+    drain_prefetch();
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_ ||
         !layers_[(size_t) layer].registered || n_blocks > layers_[(size_t) layer].flushed_blocks) {
         err = "kv_disk: invalid layer or range in stage_selected";

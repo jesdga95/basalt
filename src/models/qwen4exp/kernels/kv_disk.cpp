@@ -22,8 +22,8 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
-constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;    // bounded async DirectFile read queue depth
-constexpr uint32_t kMaxCoalesceBlocks = 64;                      // 256 KiB cap per contiguous DirectFile read
+constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;
+constexpr uint32_t kMaxCoalesceBlocks = 64;
 constexpr int kDirectWorkers = 4;
 
 template <typename T>
@@ -226,6 +226,11 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
+    if (n_slots_ == 1 && !init_prefetch(err)) {
+        cleanup_on_fail();
+        return false;
+    }
+
     miss_scratch_.reserve((size_t) staging_blocks_);
     run_scratch_.reserve((size_t) staging_blocks_);
 
@@ -245,14 +250,21 @@ void KvDiskBacking::release() {
     }
     if (initialized_.exchange(false, std::memory_order_acq_rel)) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
+        drain_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
     } else if (worker_.joinable()) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
+        drain_cv_.notify_all();
         worker_.join();
     }
+    drain_pending_.store(false, std::memory_order_relaxed);
 
     file_.close();
     file_path_.clear();
+
+    release_prefetch();
 
     platform::DirectFile::free_aligned(h_flush_buf_);
     h_flush_buf_ = nullptr;
@@ -428,6 +440,7 @@ bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t pa
         err = "kv_disk: invalid slot_id in prepare_slot_decode_pos";
         return false;
     }
+    drain_prefetch();
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
     const int lo = slot_id * n_qsa_layers_;
@@ -457,6 +470,7 @@ bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t pa
             counters_.read_batches += 1;
         }
         publish_flushed(l, blk);
+        reset_prefetch_device(l, (int32_t) blk);
     }
     return true;
 }
@@ -470,6 +484,7 @@ void KvDiskBacking::reset_state() {
         std::string ignored;
         (void) wait_async_flush(ignored);
     }
+    drain_prefetch();
     error_latched_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(err_mu_);
@@ -481,8 +496,10 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->ring_count = 0;
         h_doorbell_->failed = 0;
         h_doorbell_->multi_owner = 0;
+        h_doorbell_->pf_count = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
+    reset_prefetch_device(-1, 0);
 }
 
 void KvDiskBacking::reset_slot(int slot_id) {
@@ -491,9 +508,13 @@ void KvDiskBacking::reset_slot(int slot_id) {
         (void) wait_async_flush(ignored);
     }
     if (slot_id < 0 || slot_id >= n_slots_) return;
+    drain_prefetch();
     const int lo = slot_id * n_qsa_layers_;
     const int hi = lo + n_qsa_layers_;
-    for (int l = lo; l < hi && l < (int) layers_.size(); ++l) publish_flushed(l, 0);
+    for (int l = lo; l < hi && l < (int) layers_.size(); ++l) {
+        publish_flushed(l, 0);
+        reset_prefetch_device(l, 0);
+    }
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
@@ -501,8 +522,12 @@ void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
         std::string ignored;
         (void) wait_async_flush(ignored);
     }
-    if (layer >= 0 && layer < (int) layers_.size())
-        publish_flushed(layer, std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks)));
+    if (layer >= 0 && layer < (int) layers_.size()) {
+        drain_prefetch();
+        const int64_t clamped = std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks));
+        publish_flushed(layer, clamped);
+        reset_prefetch_device(layer, (int32_t) clamped);
+    }
 }
 
 KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
@@ -592,40 +617,89 @@ void KvDiskBacking::worker_loop() {
     constexpr auto kYieldEvery = std::chrono::microseconds(50);
     constexpr auto kSpinBeforeSleep = std::chrono::milliseconds(200);
     uint64_t handled_seq = 0;
+    uint64_t handled_pf_seq = 0;
     uint32_t idle_spins = 0;
     auto idle_since = std::chrono::steady_clock::now();
     auto yield_at = idle_since + kYieldEvery;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const uint64_t req = h_doorbell_->req_seq;
-        if (req == handled_seq) {
-            platform::cpu_relax();
-            if ((++idle_spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (now - idle_since < kSpinBeforeSleep) {
-                if (now >= yield_at) {
-                    std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
-                }
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+        if (req != handled_seq) {
+            idle_spins = 0;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t layer = h_doorbell_->layer;
+            const uint32_t count = h_doorbell_->miss_count;
+            const bool multi_owner = h_doorbell_->multi_owner != 0;
+            const uint64_t pf_req = h_doorbell_->pf_req_seq;
+            if (pf_req != handled_pf_seq && !multi_owner && h_doorbell_->pf_layer == layer) handled_pf_seq = pf_req;
+            handle_read_batch(layer, count, multi_owner);
+            handled_seq = req;
+            std::atomic_thread_fence(std::memory_order_release);
+            h_doorbell_->done_seq = req;
+            idle_since = std::chrono::steady_clock::now();
+            yield_at = idle_since + kYieldEvery;
             continue;
         }
-        idle_spins = 0;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t layer = h_doorbell_->layer;
-        const uint32_t count = h_doorbell_->miss_count;
-        const bool multi_owner = h_doorbell_->multi_owner != 0;
-        handle_read_batch(layer, count, multi_owner);
-        handled_seq = req;
-        std::atomic_thread_fence(std::memory_order_release);
-        h_doorbell_->done_seq = req;
-        idle_since = std::chrono::steady_clock::now();
-        yield_at = idle_since + kYieldEvery;
+        const uint64_t pf_req = h_doorbell_->pf_req_seq;
+        if (pf_req != handled_pf_seq) {
+            idle_spins = 0;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t pf_layer = h_doorbell_->pf_layer;
+            const uint32_t pf_count = h_doorbell_->pf_count;
+            handled_pf_seq = pf_req;
+            if (prefetch_enabled()) handle_prefetch_request(pf_layer, pf_count);
+            idle_since = std::chrono::steady_clock::now();
+            yield_at = idle_since + kYieldEvery;
+            continue;
+        }
+        if (pf_has_inflight()) {
+            pump_prefetch_cqes(false);
+            platform::cpu_relax();
+            continue;
+        }
+        if (drain_pending_.load(std::memory_order_relaxed)) {
+            std::unique_lock<std::mutex> lk(drain_mu_);
+            if (drain_req_ > drain_ack_) {
+                const uint64_t target = drain_req_;
+                lk.unlock();
+                handled_pf_seq = h_doorbell_->pf_req_seq;
+                if (pf_has_inflight()) pump_prefetch_cqes(true);
+                pf_.active_layer = -1;
+                pf_.count = 0;
+                {
+                    std::lock_guard<std::mutex> lk2(drain_mu_);
+                    drain_ack_ = target;
+                    if (drain_ack_ >= drain_req_) drain_pending_.store(false, std::memory_order_release);
+                }
+                drain_cv_.notify_all();
+                continue;
+            }
+            drain_pending_.store(false, std::memory_order_release);
+        }
+        platform::cpu_relax();
+        if ((++idle_spins & 63u) != 0) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - idle_since < kSpinBeforeSleep) {
+            if (now >= yield_at) {
+                std::this_thread::yield();
+                yield_at = now + kYieldEvery;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
+    if (pf_has_inflight()) pump_prefetch_cqes(true);
+    {
+        std::lock_guard<std::mutex> lk(drain_mu_);
+        drain_ack_ = drain_req_;
+    }
+    drain_cv_.notify_all();
 }
 
 void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner) {
+    if (!multi_owner && prefetch_enabled()) {
+        resolve_with_prefetch(layer, count);
+        return;
+    }
     if (error_latched_.load(std::memory_order_acquire)) {
         h_doorbell_->failed = 1;
         return;
