@@ -90,7 +90,13 @@ inline constexpr int64_t kPredictMinSamples = 4;
 /// window-size bucket for window-terminal drains) and of recent wake costs.  A ring is a window, not a decision
 /// threshold: every quantile, spread and mean is computed over its live contents, so the estimator follows a
 /// regime shift within one window and cannot absorb a level change the way a lifetime average does.
-inline constexpr int kPredictRingN = 32;
+/// Depth is set by the catch cap's tail resolution: the cap reads the ring's q_cap ~ 0.995 quantile, and a ring
+/// of depth N can only resolve that tail to ~1/N.  At N=32 the 0.995 quantile is effectively the single largest
+/// sample (noise); N=512 resolves it to the ~3rd-largest, which is what holds the mispredict rate at <=1% across
+/// drain distributions (validated in scratch/predictor_regime_sim.py: ring 256 under-resolves and runs ~1.3-1.5%,
+/// ring 512 holds 0.8%).  The quantile read is an O(n) partial selection (ring_quantile), not a full sort, so the
+/// deeper ring stays cheap on the hot path.
+inline constexpr int kPredictRingN = 512;
 
 /// The minimum samples in both rings before the variance regime check (regime_skip) is trusted: below it the
 /// spreads are noise and the wait predicts rather than declines.
@@ -107,15 +113,18 @@ inline constexpr double kWakeQuantileDown = 0.05;
 inline constexpr double kWakeQuantileUp   = 0.01;
 
 /// The cap-quantile estimator: its starting point, its bounds, and its gradient.  The catch-spin cap is the
-/// drain ring's q_cap quantile past the spin's own start.  A mispredict (the drain outran the cap) steps q_cap UP
-/// - a miss widens the window that missed - while a catch trims it back down.  This is the lock-breaker: under
-/// the old fixed-divisor cap a bad streak shrank the window toward ~0, no drain could be caught, and the streak
-/// could never reset; here a burst of misses stretches the window instead, so later drains get caught again.
-inline constexpr double kCapQuantileInit = 0.90;
-inline constexpr double kCapQuantileMin  = 0.30;
-inline constexpr double kCapQuantileMax  = 0.97;
-inline constexpr double kCapQuantileUp   = 0.06;
-inline constexpr double kCapQuantileDown = 0.005;
+/// drain ring's q_cap quantile past the spin's own start.  The target is a hard coverage floor, not a free
+/// gradient: q_cap is pinned near 1 so the cap covers ~the slowest drains in the ring, holding the mispredict
+/// rate (the drain outran the cap) at <=1% across distributions.  A mispredict steps q_cap UP toward the max,
+/// a catch trims it back toward the floor - inside the [0.995, 0.999] band the gradient only wobbles the cap,
+/// the floor is what guarantees coverage.  This is the lock-breaker: under the old fixed-divisor cap a bad
+/// streak shrank the window toward ~0, no drain could be caught, and the streak could never reset; flooring
+/// q_cap near 1 keeps the window wide enough that later drains get caught again.
+inline constexpr double kCapQuantileInit = 0.995;
+inline constexpr double kCapQuantileMin  = 0.995;  // floor: the cap never covers less than the ~0.995 quantile
+inline constexpr double kCapQuantileMax  = 0.999;
+inline constexpr double kCapQuantileUp   = 0.03;
+inline constexpr double kCapQuantileDown = 0.01;
 
 /// How far past the reference ring's median a drain may run before observe_drain treats it as a stall, not a
 /// drain (see observe_drain).  A drain wildly longer than the ring's median is a stalled wait - the stream wedged,
@@ -241,15 +250,26 @@ inline double quantile_sorted(const int64_t* sorted_vals, int64_t n, double q) {
          + static_cast<double>(sorted_vals[hi]) * frac;
 }
 
-/// The ring's q quantile: a stack copy sorted in place (std::sort on a fixed array allocates nothing), so the
-/// hot path stays allocation-free.
+/// The ring's q quantile, matching quantile_sorted's linear-interpolation result exactly but in O(n) instead of
+/// O(n log n): nth_element places the lower order statistic, and the adjacent upper one is the minimum of the
+/// upper part (everything past `lo` is >= sorted[lo], so its smallest is the next order statistic).  A stack copy
+/// keeps the hot path allocation-free; the deep ring (kPredictRingN=512) makes the full sort it replaces costly.
 inline double ring_quantile(const PredictRing& r, double q) {
     const int64_t n = r.count;
     if (n <= 0) return 0.0;
+    if (n == 1) return static_cast<double>(r.vals[0]);
     int64_t sorted[kPredictRingN];
     for (int64_t i = 0; i < n; ++i) sorted[i] = r.vals[i];
-    std::sort(sorted, sorted + n);
-    return quantile_sorted(sorted, n, q);
+    const double pos = q * static_cast<double>(n - 1);
+    const int64_t lo = static_cast<int64_t>(std::floor(pos));
+    const int64_t hi = (lo + 1 < n) ? lo + 1 : n - 1;
+    const double frac = pos - static_cast<double>(lo);
+    std::nth_element(sorted, sorted + lo, sorted + n);
+    const double lo_val = static_cast<double>(sorted[lo]);
+    if (hi == lo || frac == 0.0) return lo_val;
+    int64_t hi_val = sorted[lo + 1];
+    for (int64_t i = lo + 2; i < n; ++i) if (sorted[i] < hi_val) hi_val = sorted[i];
+    return lo_val * (1.0 - frac) + static_cast<double>(hi_val) * frac;
 }
 
 inline double ring_mean(const PredictRing& r) {
@@ -454,6 +474,26 @@ inline void note_predict_mispredict(WaitKind kind) {
     detail::ensure_predict_quantiles(k);
     detail::predict_q_cap[k] = std::min(kCapQuantileMax, detail::predict_q_cap[k] + kCapQuantileUp);
 }
+
+// ==================== Exploration: unbiased win-drain sampling ====================
+// The predictive path cannot observe a fast drain's true duration: an overshooting wait returns at the wake, so
+// observe_overshoot never feeds the ring and the ring fills with only the slow (caught) drains.  Its low quantile
+// then sits above the true fast drains, which keep overshooting and are never observed - a self-reinforcing bias
+// (the measured win-overshoot ran ~55% with q_wake pinned at its floor).  Exploration breaks it: every
+// kExploreDiv-th window-terminal wait is measured by polling its TRUE drain directly (sync_yield.hpp) and fed into
+// the ring via observe_drain, so the ring sees the fast tail too and its q_wake quantile tracks the real
+// distribution.  The explored wait IS the measurement: it skips the predictive path and the gradient (it must not
+// adapt the quantiles it is sampling) and is left out of the caught/overshoot/mispredict counts, which keep
+// describing the predictive path alone.
+// Rate: the ring's low quantile only tracks the true fast tail while exploration supplies enough below-wake samples
+// (E x overshoot must clear ~q_wake, E = exploration share of ring feed).  1-in-16 (E~9%) left overshoot stuck near
+// 40% with q_wake pinned at its floor; 1-in-4 (E~29%) reaches the ~17% gradient equilibrium.  Set from the measured
+// win-overshoot re-bias (23% -> 40% at 1-in-16).
+inline constexpr int kExploreDiv = 4;
+inline thread_local int64_t explore_sample_counter = 0;
+
+inline bool explore_sample() { return (++explore_sample_counter % kExploreDiv) == 0; }
+// ==================== end exploration ====================
 
 /// The live regime check (the validated sim's regime_skip): predict only while wake timing is MORE precise than
 /// drain timing - when the wake costs spread as wide as or wider than the drain durations, the predictive sleep's

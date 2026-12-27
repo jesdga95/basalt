@@ -182,6 +182,25 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
     const bool stats = wait_stats::enabled();
     const auto t_start = std::chrono::steady_clock::now();   // always read: the drain predictor and the predictive
                                            // wait time from it, not only the opt-in collector
+    // Exploration (wait_stats.hpp's kExploreDiv): every kExploreDiv-th window-terminal wait is measured by polling
+    // its true drain and fed into the ring, de-biasing it (wait_stats.hpp).  The explored wait IS the measurement:
+    // it polls to the drain's landing instead of predicting, feeds observe_drain the true duration, and skips the
+    // predictive path, the gradient, and the caught/overshoot/mispredict counts.
+    if (kind == wait_stats::WaitKind::kWindowTerminal && wait_stats::explore_sample()) {
+        cudaError_t q = cudaErrorNotReady;
+        for (;;) {
+            q = cudaStreamQuery(s);
+            if (q == cudaSuccess || q != cudaErrorNotReady) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+        if (q == cudaSuccess) {
+            const int64_t true_drain = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now() - t_start).count();
+            wait_stats::observe_drain(true_drain, kind);
+        }
+        wait_stats::clear_window_hints();
+        return q;
+    }
     int64_t spin_queries = 0, sleep_checks = 0;
     bool mispredicted = false;   // one failed predictive tail: the rest of this wait uses prompt slivers
     bool predictive_overshot = false;   // the predictive sleep ran long: correct the estimate down, not up
