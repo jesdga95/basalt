@@ -71,7 +71,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     qg_ = c.take<float>(C * (2 * qd + 2 * kd));
     att_ = c.take<float>(C * qd);
     const size_t attn_pool_bytes = c.at - qp_at;
-    ad_z_ = g.adapter_rank > 0 ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
+    ad_z_ = g.adapter_rank > 0 && !empty_cut_ ? c.take<float>(bk::adapter::scratch_floats(bk::adapter::kMaxDests, (int64_t) C, g.adapter_rank)) : nullptr;
     a4_ = a4d_ = mxa_ = mxh_ = nullptr, gs_ = gsd_ = nullptr, h16_ = nullptr, plan_ = nullptr;
     if (mx8) {
         mxa_ = c.take<uint8_t>(mx::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
@@ -163,8 +163,10 @@ PromptPath::~PromptPath() {
     free_base();
 }
 
-bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
+bool PromptPath::init(const MuseGlimmerModel& m, std::string& err, int card) {
     m_ = &m;
+    cudaGetDevice(&device_);   // every init site runs under OnDevice for this path's card
+    empty_cut_ = card >= 0 && m.cut().begin(card) == m.cut().end(card);
     const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
         (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
@@ -356,7 +358,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
         const adapter::Bank& bank = *m.adapters();
         embed_tokens(m, io_, rows, tmp_, st, false);
-        bk::adapter::embed_chunk(io_, g.n_vocab, {bank.slots(at, m.device()) + (size_t) adapter * bank.stride(), tmp_, g.n_embd, g.n_embd}, rows, st);
+        bk::adapter::embed_chunk(io_, g.n_vocab, {bank.slots(at, device_) + (size_t) adapter * bank.stride(), tmp_, g.n_embd, g.n_embd}, rows, st);
         bk::rms_norm_rows(tmp_, m.ones(), x_, rows, g.n_embd, g.rms_eps, st);
     } else {
         embed_tokens(m, io_, rows, x_, st);
@@ -414,10 +416,10 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
             stq_prompt_gemm(dense_of(w.stq_gate), tmp_, false, gate, F, n, lsc, st);
             stq_prompt_gemm(dense_of(w.stq_up), tmp_, false, up, F, n, lsc, st);
             const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
-            adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
+            adapter::chunk(*m.adapters(), device_, adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
             bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
             stq_prompt_gemm(dense_of(w.stq_down), gate, false, y, E, n, lsc, st);
-            adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+            adapter::chunk(*m.adapters(), device_, adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
         }
         return;
     }
@@ -433,11 +435,11 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         fp4d::product(w.up.w, w.up.scale, F, E, a4_, gs_, n, up, F, false, st);
         stq_rms_norm_f32(x, w.ffn_norm, g.rms_eps, n, (int) E, tmp_, st);
         const adapter::Step gu[] = {{place_of(l, At::MlpGate), gate, F}, {place_of(l, At::MlpUp), up, F}}, dn{place_of(l, At::Down), y, E};
-        adapter::chunk(*m.adapters(), m.device(), adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
+        adapter::chunk(*m.adapters(), device_, adapter, gu, tmp_, Num::F32, Num::F32, n, ad_z_, st);
         bk::swiglu_scaled(gate, up, nullptr, nullptr, gate, n, F, F, st);
         fp4d::quantize_static(gate, n, F, F, w.in_down, a4d_, gsd_, st);
         fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, n, y, E, false, st);
-        adapter::chunk(*m.adapters(), m.device(), adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
+        adapter::chunk(*m.adapters(), device_, adapter, {&dn, 1}, gate, Num::F32, Num::F32, n, ad_z_, st);
     }
 }
 
@@ -478,7 +480,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const auto adapt = [&](int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const float* x) {
         std::vector<adapter::Step> steps;
         for (const auto& [at, y] : to) steps.push_back({place_of(l, at), y, ld});
-        adapter::chunk(*m.adapters(), m.device(), adapter, steps, x, adapter::Num::F32, adapter::Num::F32, rows, ad_z_, st);
+        adapter::chunk(*m.adapters(), device_, adapter, steps, x, adapter::Num::F32, adapter::Num::F32, rows, ad_z_, st);
     };
     // Async DMA prefetch of `[0 .. pos0)` raw host-VMM global KV behind intervening layers/GEMMs.
     const bool use_kv_prefetch = m.kv_host_vmm() && pos0 > 0 && !m.cut().split();

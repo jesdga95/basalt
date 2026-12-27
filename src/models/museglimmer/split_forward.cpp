@@ -129,7 +129,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
             return false;
         }
         cd.sh = std::make_unique<Shared>();
-        if (!cd.sh->init(m, rows, Shared::Role::Later, err) || !cd.sh->prompt.init(m, err)) {
+        if (!cd.sh->init(m, rows, Shared::Role::Later, err, c) || !cd.sh->prompt.init(m, err, c)) {
             err = "CUDA" + std::to_string(cd.dev) + ": " + err;
             return false;
         }
@@ -248,9 +248,17 @@ void Session::split_main_body(int rows, bool tree, int64_t dma_prefix, SplitGrap
     const int64_t n = (int64_t) rows * E;
     {
         bk::PdlScope pdl(true, true);
-        embed_tokens(m_, x.io, rows, x.x, stream_);
+        if (adapted_ && m_.adapters()->touches(embed_place(g_))) {   // the step comes before the rows' norm
+            const adapter::Bank& bank = *m_.adapters();
+            embed_tokens(m_, x.io, rows, x.tmp, stream_, false);
+            bk::adapter::embed_window(x.io, g_.n_vocab, {bank.slots(embed_place(g_), m_.device_of(0)), x.tmp, E, E}, rows,
+                                      {x.io + 2 * x.R, 1, bank.stride()}, stream_);
+            bk::rms_norm_rows(x.tmp, m_.ones(), x.x, rows, E, g_.rms_eps, stream_);
+        } else {
+            embed_tokens(m_, x.io, rows, x.x, stream_);
+        }
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
-        layers(x, 0, m_.cut().end(0), rows, stream_, tree, dma_prefix, share);
+        layers(x, m_.device_of(0), 0, m_.cut().end(0), rows, stream_, tree, dma_prefix, share);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
@@ -289,7 +297,7 @@ void Session::split_card_body(int card, int rows, bool tree, int64_t dma_prefix,
     bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
         bk::PdlScope pdl(true, true);
-        layers(x, m_.cut().begin(card), m_.cut().end(card), rows, st, tree, dma_prefix, share);
+        layers(x, m_.device_of(card), m_.cut().begin(card), m_.cut().end(card), rows, st, tree, dma_prefix, share);
     }
     if (card + 1 < m_.cut().cards()) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
@@ -406,7 +414,7 @@ bool Session::batch_forward_stage0(const model::BatchView& v, std::string& err) 
         bk::PdlScope pdl(true, true);
         embed_tokens(m_, pc.io0, pc.rows, x.x, st0);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, pc.rows, x.act, nullptr, st0);
-        layers(x, 0, m_.cut().end(0), pc.rows, st0, false, 0, nullptr, pc.io0 + x.R, pc.dacc, pc.tap.data(), pc.commit);
+        layers(x, m_.device_of(0), 0, m_.cut().end(0), pc.rows, st0, false, 0, nullptr, pc.io0 + x.R, pc.dacc, pc.tap.data(), pc.commit);
     }
     bk::copy_from_mapped(pc.into.x, x.x, n, st0);
     bk::copy_from_mapped(pc.into.act, static_cast<const float*>(x.act), n / 2, st0);
@@ -447,7 +455,7 @@ bool Session::batch_forward_stage1(const model::BatchView& v, std::string& err) 
         bk::copy_from_mapped(static_cast<float*>(x.act), pc.into.act, n / 2, st1);
         {
             bk::PdlScope pdl(true, true);
-            layers(x, m_.cut().begin(1), m_.cut().end(1), pc.rows, st1, false, 0, nullptr, nullptr, nullptr, pc.tap.data(),
+            layers(x, cd1.dev, m_.cut().begin(1), m_.cut().end(1), pc.rows, st1, false, 0, nullptr, nullptr, nullptr, pc.tap.data(),
                    pc.commit);
         }
         bk::copy_from_mapped(pc.ret, x.xn, n, st1);
