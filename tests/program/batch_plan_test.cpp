@@ -759,6 +759,54 @@ int run_batch_plan_test() {
         check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
     }
+    {   // DraftCost::shares lookahead bias when causal=false vs exact P=0.50 when causal=true.
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(384, 6);
+        for (int i = 0; i < 300; ++i) {
+            const int r = 1 + (i % 48);
+            dc.observe(r, 24.3 + 0.35 * r + 0.35 * dc.uniq(r));
+        }
+        dc.observe_draft(2.0);
+        Joint j_good(2), j_bad(2);
+        const double c0 = 0.226;
+        double xg = c0, xb = c0;
+        j_good[0].push_back(c0);
+        j_bad[0].push_back(c0);
+        for (int k = 0; k < 4; ++k) {
+            j_good[0].push_back(xg *= 0.99);
+            j_bad[0].push_back(xb *= 0.05);
+        }
+        j_good[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        j_bad[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        const auto exact_p0 = [](bool t0, bool t1) {
+            const double p[2] = {0.5, 0.5}, q[2] = {0.9, 0.1};
+            const bool t[2] = {t0, t1};
+            const double r0 = std::max(0.0, p[0] - q[0]), r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = (r0 + r1 > 0.0) ? r0 / (r0 + r1) : p[0];
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (t[d]) {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                } else {
+                    out += q[d] * p[0];
+                }
+            }
+            return out;
+        };
+        const Rows s_good_old = dc.shares(j_good, 11, 64, {}, false);
+        const Rows s_bad_old = dc.shares(j_bad, 11, 64, {}, false);
+        check(s_good_old[0] >= 2 && s_bad_old[0] == 1 &&
+                  std::fabs(exact_p0(s_good_old[0] >= 2, s_bad_old[0] >= 2) - 0.55) < 1e-12,
+              "DraftCost::shares lookahead skews P=0.55");
+        const Rows s_good_new = dc.shares(j_good, 11, 64, {}, true);
+        const Rows s_bad_new = dc.shares(j_bad, 11, 64, {}, true);
+        check(s_good_new[0] == 1 && s_bad_new[0] == 1 &&
+                  std::fabs(exact_p0(s_good_new[0] >= 2, s_bad_new[0] >= 2) - 0.50) < 1e-12,
+              "causal DraftCost::shares gives P=0.50");
+        check(dc.shares(j_good, 11, 64, {}, false) == dc.shares(j_good, 11, 64),
+              "greedy DraftCost::shares unchanged");
+    }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

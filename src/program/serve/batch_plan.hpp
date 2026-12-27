@@ -172,8 +172,10 @@ public:
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
     /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
+    /// When `causal` is true (any slot in the round is sampled), stops at the first marginal row that fails `exec_ok`
+    /// or does not improve tokens per ms so later drafts never rescue earlier ones.
     std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap,
-                            const std::function<int(int)>& trim_rows = {});
+                            const std::function<int(int)>& trim_rows = {}, bool causal = false);
     std::string describe() const;
 private:
     static constexpr double kKeep = 0.995;   // an old window's weight fades by this a window

@@ -346,7 +346,7 @@ void DraftCost::observe_draft(double ms) {
 }
 
 std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint, int most, int cap,
-                                   const std::function<int(int)>& trim_rows) {
+                                   const std::function<int(int)>& trim_rows, bool causal) {
     const int n = (int) joint.size();
     if (n == 0) return {};
     std::vector<int> out((size_t) n, 1);
@@ -379,11 +379,16 @@ std::vector<int> DraftCost::shares(const std::vector<std::vector<double>>& joint
         take = 0;
         for (int m = 1; m <= room; ++m) {
             tok += marg[(size_t) m - 1].first;
-            if (!exec_ok(n + m)) continue;
+            if (!exec_ok(n + m)) {
+                if (causal) break;
+                continue;
+            }
             const double v = tok / (predict(n + m) + draft_ms_);
             if (v > best) {
                 best = v;
                 take = m;
+            } else if (causal) {
+                break;
             }
         }
     }

@@ -680,8 +680,7 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
+    registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
                          for m, _, file_engine, cli_engine in settings])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
@@ -777,6 +776,7 @@ def main() -> int:
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
                 try:
+                    registry.check_name(i, s.model)
                     adapted = adapted_services(s, m, cfgs[i])
                 except ValueError as e:
                     raise ModelError(str(e)) from None
