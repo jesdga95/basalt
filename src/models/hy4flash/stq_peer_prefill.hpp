@@ -201,6 +201,8 @@ public:
     void close();
     bool is_open() const;
     bool has_p2p() const;
+    int64_t chunk_rows() const;
+    int peer_device() const;
     /// Current online peer speed scale from StqPeerTuner (1.0 when tuning is disabled or before first completed layer).
     double peer_scale() const;
 

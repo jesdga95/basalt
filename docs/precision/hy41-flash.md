@@ -239,22 +239,24 @@ All-STQ prompt chunks use the same 16K/32K chunk ladder above `--max-context 262
 NVFP4 layers). Under `--gpu-mode peer`, `StqPeerPrefill` batches peer-resident small experts (`<= 24` rows) with
 `exl3_expert_grouped_v8`, runs larger experts through the same FP16-dequant GEMM path as the primary card, and returns FP32
 outputs through the weighted sum (staged via double-buffered pinned host memory when direct P2P is unavailable). Both primary
-and peer STQ GEMM handles run with a zero cuBLAS workspace (`split-K = 1`) and `>= 16`-row sub-chunk slices
-(`stq_gemm_slice_rows`), so FP16 TensorCore reduction order stays bitwise identical across heterogeneous SM counts, peer chunk
-budgets, and online `StqPeerTuner` assignments (`StqPeerTuner` is disabled under `--reproducible`).
+and peer/split STQ FP16 expert GEMMs execute through `cublasLtMatmul` (`stq_gemm_lt.{hpp,cpp}`) with explicit zero workspace
+(`split-K = 1`, `REDUCTION_SCHEME = NONE`), matching sub-chunk slicing (`std::min(kStqChunkRows, sp->chunk_rows())`), and
+per-bucket `cublasLtMatmulAlgo_t` selected once on the primary card within a single `algoId` family and checked on both cards
+via `cublasLtMatmulAlgoCheck` (`StqPeerTuner` is disabled under `--reproducible`).
 
 - **Paired WikiText-2 check (`hy41flash-bf16-base.kld`, 100 chunks / 25,500 predictions, `T 1`, `--kv fp16`):** on an asymmetric
   peer setup (RTX 5090 + RTX 5060 Ti, matched `4,920` primary slots and `1,025` peer experts, zero spill), moving experts
-  between cards before the `split-K = 1` fix moved K-reduction order without moving quality: mean KLD `−0.00217 ± 0.00449`,
+  between cards before the `cublasLt` pinning fix moved K-reduction order without moving quality: mean KLD `−0.00217 ± 0.00449`,
   top-1 `+0.071 ± 0.158` percentage points, PPL/BF16 `−0.00179 ± 0.00674` (all within 1 paired bootstrap standard error).
 - **Long-prompt, peer-tuner, and chunk-budget invariance (`Hy4.1-Flash-STQ-4.000bpw-exp.basalt`, `14,151`-token prompt, `256`
-  greedy tokens, two RTX 5070 Ti cards, matched placement):** with zero cuBLAS workspace (`split-K = 1`), `peer` (`--kv int8`,
-  `1,271` primary copies + `4,100` peer experts) produces **0 / 30,932,992** differing logit floats (`sha256` `69a4c460f7b48678`,
-  `256 / 256` identical greedy tokens) across `--max-context 262144` (`--reproducible`), `--max-context 524288` (`--reproducible`),
-  and `--max-context 524288` with `StqPeerTuner` active (`34,039` expert rows shifted between cards). `split` (`--kv fp16`,
-  matched `191 + 118` copies/layer) likewise produces **0 / 30,932,992** differing logit floats (`sha256` `964fbec439224031`)
-  between `--max-context 262144` and `524288`. Exhaustive Blackwell cuBLAS/cuBLASLt probes (`3072×1536` and `1536×1536`) confirm
-  **0** differing bits across all `N = 2..2048` and across `SM_COUNT_TARGET ∈ {16, 24, 36, 48, 70}` (vs. `71` Gate/Up and `97`
-  Down `split-K = 3` widths under cuBLAS's default 32 MiB workspace), with flat ABBA throughput (`pp65536` `2,040.5 → 2,040.0`
-  t/s, `pp16384` `2,023.5 → 2,019.0` t/s, `conv` `63.30 → 63.45` ms/window at 250 W).
+  greedy tokens, two RTX 5070 Ti cards, CUDA 13.1, matched placement):** with pinned zero-workspace `cublasLtMatmul`, `peer`
+  (`--kv int8`, `1,271` primary copies + `4,100` peer experts) produces **0 / 30,932,992** differing logit floats (`sha256`
+  `69a4c460f7b48678`, `256 / 256` identical greedy tokens) across `--max-context 262144` (`--reproducible`), `--max-context 524288`
+  (`--reproducible`), and `--max-context 524288` with `StqPeerTuner` active (`23,742` expert rows / `213` experts shifted between
+  cards), matching `98e36aad2` bit-for-bit. `split` (`--kv fp16`, matched `191 + 118` copies/layer) likewise produces **0 / 30,932,992**
+  differing logit floats (`sha256` `964fbec439224031`) between `--max-context 262144` and `524288`. Standalone multi-GPU
+  `stq_gemm_lt` checks confirm 0 differing bits across `N = 1..2048`, cross-GPU execution, `600` vs. `256+256+88` slicing, and
+  concurrent two-thread dispatch, with flat same-session ABBA throughput vs. `98e36aad2` (`pp65536` `2,055.0 → 2,053.5` t/s,
+  `−0.07%`; `pp16384` `2,037.6 → 2,033.8` t/s, `−0.19%`; `conv` `63.26 → 62.11` ms/window at `300 W`). Unlike-SM-count
+  verification (e.g. RTX 5090 + RTX 5060 Ti on CUDA 13.3) requires testing on heterogeneous hardware.
 

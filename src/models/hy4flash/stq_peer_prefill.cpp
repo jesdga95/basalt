@@ -7,13 +7,15 @@
 // Lightweight same-device timing events feed StqPeerTuner to self-balance main vs. peer across arbitrary hardware.
 #include "models/hy4flash/stq_peer_prefill.hpp"
 
+#include "models/hy4flash/stq_gemm_lt.hpp"
+
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 
-#include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -96,7 +98,7 @@ struct StqPeerPrefill::Impl {
 
     cudaStream_t copy_st_ = nullptr, dq_st_ = nullptr, comp_st_ = nullptr, out_st_ = nullptr;
     cudaStream_t main_tx_st_ = nullptr, main_rx_st_ = nullptr;   // on main_device when !has_p2p_
-    cublasHandle_t blas_ = nullptr;
+    cublasLtHandle_t lt_ = nullptr;
 
     float* d_x_ = nullptr;
     int32_t *d_tok_ = nullptr, *d_ident_ = nullptr;
@@ -312,7 +314,7 @@ struct StqPeerPrefill::Impl {
                 }
             }
         }
-        if (ok) ok = cublasCreate(&blas_) == CUBLAS_STATUS_SUCCESS;
+        if (ok) ok = cublasLtCreate(&lt_) == CUBLAS_STATUS_SUCCESS;
         if (!ok) {
             destroy_all();
             err = "hy4flash: stq peer prefill: peer-card allocation failed";
@@ -409,8 +411,8 @@ struct StqPeerPrefill::Impl {
         if (comp_st_) cudaStreamDestroy(comp_st_);
         if (out_st_) cudaStreamDestroy(out_st_);
         copy_st_ = dq_st_ = comp_st_ = out_st_ = nullptr;
-        if (blas_) cublasDestroy(blas_);
-        blas_ = nullptr;
+        if (lt_) cublasLtDestroy(lt_);
+        lt_ = nullptr;
         for (void* p : dev_) cudaFree(p);
         for (void* p : pin_) cudaFreeHost(p);
         dev_.clear();
@@ -658,7 +660,6 @@ struct StqPeerPrefill::Impl {
 
     bool queue_large(const StqPeerPrefill::Expert& e, const Job& job, int64_t tok_off) {
         const int n = d.n_embd, ff = d.n_ff;
-        const float one = 1.0f, zero = 0.0f;
         const void* blob_dev = e.blob;
         int blob_slot = -1;
         if (!e.on_peer) {
@@ -694,16 +695,14 @@ struct StqPeerPrefill::Impl {
                 gather_f16_to_f16((const uint16_t*) d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
             else
                 gather_f32_to_f16(d_x_, d_tok_ + tok_off + r0, d_xq1_, nc, n, comp_st_);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * ff, nc, n, &one, dq_gu_[dq], CUDA_R_16F, n, d_xq1_,
-                             CUDA_R_16F, n, &zero, d_gu_, CUDA_R_32F, 2 * ff, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+            if (!stq_lt_gemm_f16(lt_, peer_device, main_device, peer_device, 2 * ff, nc, n, dq_gu_[dq], d_xq1_,
+                                 d_gu_, comp_st_)) {
                 failc("gate/up GEMM");
                 return false;
             }
             swiglu_interleaved_clamped_f16(d_gu_, d_xq2_, nc, ff, job.swiglu_limit, comp_st_);
-            if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, n, nc, ff, &one, dq_dn_[dq], CUDA_R_16F, ff, d_xq2_,
-                             CUDA_R_16F, ff, &zero, d_out_[ob], CUDA_R_32F, n, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+            if (!stq_lt_gemm_f16(lt_, peer_device, main_device, peer_device, n, nc, ff, dq_dn_[dq], d_xq2_,
+                                 d_out_[ob], comp_st_)) {
                 failc("down GEMM");
                 return false;
             }
@@ -748,13 +747,6 @@ struct StqPeerPrefill::Impl {
         if (!ck(cudaEventRecord(x_on_peer_ev_, copy_st_), "record x_on_peer")) return;
         if (!ck(cudaEventRecord(tok_safe_ev_[tslot], copy_st_), "record tok_safe")) return;
         if (!ck(cudaStreamWaitEvent(comp_st_, x_on_peer_ev_, 0), "comp wait x_on_peer")) return;
-        // Zero workspace keeps cuBLAS FP16 expert GEMMs single-pass (split-K = 1) matching the main card across
-        // asymmetric SM counts and chunk budgets. Must follow cublasSetStream, which resets the workspace pool.
-        if (cublasSetStream(blas_, comp_st_) != CUBLAS_STATUS_SUCCESS ||
-            cublasSetWorkspace(blas_, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
-            failc("cublasSetStream/Workspace");
-            return;
-        }
         bool any_fused = false;
         for (const StqPeerPrefill::Expert& e : job.experts)
             if (e.n <= kFusedRows) {
@@ -833,6 +825,10 @@ StqPeerPrefill::~StqPeerPrefill() {
 bool StqPeerPrefill::is_open() const { return m_ && m_->open_; }
 
 bool StqPeerPrefill::has_p2p() const { return m_ && m_->open_ && m_->has_p2p_; }
+
+int64_t StqPeerPrefill::chunk_rows() const { return m_ && m_->open_ ? m_->chunk_rows_ : 0; }
+
+int StqPeerPrefill::peer_device() const { return m_ && m_->open_ ? m_->peer_device : -1; }
 
 double StqPeerPrefill::peer_scale() const { return m_ ? m_->tuner_.scale() : 1.0; }
 
