@@ -187,6 +187,12 @@ inline int win_hint_index() {
     return (win_hint0 < 0 || win_hint0 >= kMaxHint) ? -1 : static_cast<int>(win_hint0);
 }
 
+/// The outcome-counter bucket a wait of this kind belongs to: the window-size bucket its hint names, or -1 when
+/// the kind is not window-terminal or no usable hint is set (see the predict_*_win_hint counters below).
+inline int outcome_hint_bucket(WaitKind kind) {
+    return kind == WaitKind::kWindowTerminal ? win_hint_index() : -1;
+}
+
 inline int64_t wall_seconds() {
     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
 }
@@ -328,6 +334,13 @@ inline const PredictRing& ref_drain_ring(WaitKind kind) {
 inline thread_local int64_t predict_caught[kNumPredictKinds] = {};
 inline thread_local int64_t predict_overshoot[kNumPredictKinds] = {};
 inline thread_local int64_t predict_mispredict[kNumPredictKinds] = {};
+// The same outcomes split by window-size class: a window-terminal wait counts into the bucket its hint names
+// (outcome_hint_bucket), so the hint dump can tell whether misses concentrate in one row-count class or spread
+// across all of them.  A window wait with no usable hint (none set, or past the table) counts nowhere here -
+// the per-kind totals above still carry it.  Generic waits never split.
+inline thread_local int64_t predict_caught_win_hint[kMaxHint] = {};
+inline thread_local int64_t predict_overshoot_win_hint[kMaxHint] = {};
+inline thread_local int64_t predict_mispredict_win_hint[kMaxHint] = {};
 // Catch-spin burn: how long the predictive wait spun after waking before the drain landed (or the cap expired).
 // Accumulated across kinds - it measures the core time the wake-before-the-drain strategy spends spinning.
 inline thread_local int64_t predict_spin_sum_ns = 0;
@@ -454,6 +467,8 @@ inline void observe_drain(int64_t dur_ns, WaitKind kind) {
 inline void observe_overshoot(WaitKind kind, int64_t dur_ns) {
     const int k = static_cast<int>(kind);
     ++detail::predict_overshoot[k];
+    const int h = detail::outcome_hint_bucket(kind);
+    if (h >= 0) ++detail::predict_overshoot_win_hint[h];
     detail::ensure_predict_quantiles(k);
     detail::predict_q_wake[k] = std::max(kWakeQuantileMin, detail::predict_q_wake[k] - kWakeQuantileDown);
     observe_drain(dur_ns / kCensoredFeedDiv, kind);
@@ -493,6 +508,8 @@ inline void note_predict_spin(int64_t spin_ns) {
 inline void note_predict_caught(WaitKind kind) {
     const int k = static_cast<int>(kind);
     ++detail::predict_caught[k];
+    const int h = detail::outcome_hint_bucket(kind);
+    if (h >= 0) ++detail::predict_caught_win_hint[h];
     detail::ensure_predict_quantiles(k);
     detail::predict_q_wake[k] = std::min(kWakeQuantileMax, detail::predict_q_wake[k] + kWakeQuantileUp);
     detail::predict_q_cap[k] = std::max(kCapQuantileMin, detail::predict_q_cap[k] - kCapQuantileDown);
@@ -500,6 +517,8 @@ inline void note_predict_caught(WaitKind kind) {
 inline void note_predict_mispredict(WaitKind kind) {
     const int k = static_cast<int>(kind);
     ++detail::predict_mispredict[k];
+    const int h = detail::outcome_hint_bucket(kind);
+    if (h >= 0) ++detail::predict_mispredict_win_hint[h];
     detail::ensure_predict_quantiles(k);
     detail::predict_q_cap[k] = std::min(kCapQuantileMax, detail::predict_q_cap[k] + kCapQuantileUp);
 }
@@ -576,6 +595,9 @@ struct Snapshot {
     double predict_q_cap[detail::kNumPredictKinds];
     int64_t predict_caught[detail::kNumPredictKinds], predict_overshoot[detail::kNumPredictKinds];
     int64_t predict_mispredict[detail::kNumPredictKinds];
+    // The window-terminal outcomes split by row-count class (index 0..kMaxHint-1; the catch-all bucket has none).
+    int64_t predict_caught_win_hint[kMaxHint], predict_overshoot_win_hint[kMaxHint];
+    int64_t predict_mispredict_win_hint[kMaxHint];
     int64_t wall_s;
 };
 
@@ -619,6 +641,11 @@ inline Snapshot read() {
         s.predict_caught[i] = predict_caught[i];
         s.predict_overshoot[i] = predict_overshoot[i];
         s.predict_mispredict[i] = predict_mispredict[i];
+    }
+    for (int i = 0; i < kMaxHint; ++i) {
+        s.predict_caught_win_hint[i] = predict_caught_win_hint[i];
+        s.predict_overshoot_win_hint[i] = predict_overshoot_win_hint[i];
+        s.predict_mispredict_win_hint[i] = predict_mispredict_win_hint[i];
     }
     s.wall_s = wall_seconds();
     return s;
@@ -713,9 +740,15 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                          + " mean_us=" + std::to_string(static_cast<double>(win_hint_dur_sum_ns[i]) / static_cast<double>(win_hint_n[i]) / 1e3)
                          + " min_us=" + std::to_string(static_cast<double>(win_hint_dur_min_ns[i]) / 1e3)
                          + " max_us=" + std::to_string(static_cast<double>(win_hint_dur_max_ns[i]) / 1e3);
-                if (i < kMaxHint) {   // the predictor's per-size ring for this bucket (bucket kMaxHint has none)
+                // The predictor's view of this bucket: its ring, plus its all-time predictive misses (ov =
+                // overshoots, mp = mispredicts; the catches and late wakes stay in the per-kind totals).  A
+                // spike in one bucket with a quiet rest is a size-class problem; spikes everywhere are a load
+                // problem.
+                if (i < kMaxHint) {   // the catch-all bucket kMaxHint has neither ring nor split
                     by_hint += " ring_n=" + std::to_string(static_cast<long long>(drain_ring_win_hint[i].count))
-                             + " ring_med_us=" + std::to_string(ring_quantile(drain_ring_win_hint[i], 0.5) / 1e3);
+                             + " ring_med_us=" + std::to_string(ring_quantile(drain_ring_win_hint[i], 0.5) / 1e3)
+                             + " ov=" + std::to_string(static_cast<long long>(predict_overshoot_win_hint[i]))
+                             + " mp=" + std::to_string(static_cast<long long>(predict_mispredict_win_hint[i]));
                 }
             }
             log::info("basalt wait-stats-hint", "wall=%lld %s",

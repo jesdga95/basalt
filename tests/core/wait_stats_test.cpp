@@ -395,6 +395,44 @@ int main() {
     ws::observe_overshoot(ws::WaitKind::kWindowTerminal, 20000000);
     CHECK_EQ(ws::predict_wake_target_ns(ws::WaitKind::kWindowTerminal), 10000000);
 
+    // Per-class outcome counters: a window-terminal wait counts into its hint's bucket, so the hint dump can
+    // attribute misses to a row-count class.  Bucket 20 is untouched elsewhere; the split is additive on the
+    // per-kind totals, and generic waits plus hint-less (or past-table) window waits never split.
+    {
+        const int64_t caught0 = ws::read().predict_caught[1];
+        const int64_t ov0 = ws::read().predict_overshoot[1];
+        const int64_t mp0 = ws::read().predict_mispredict[1];
+        ws::set_window_hints(20, 0);
+        ws::note_predict_caught(ws::WaitKind::kWindowTerminal);
+        ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);
+        ws::observe_overshoot(ws::WaitKind::kWindowTerminal, 20000000);
+        ws::Snapshot c1 = ws::read();
+        CHECK_EQ(c1.predict_caught_win_hint[20], 1);
+        CHECK_EQ(c1.predict_mispredict_win_hint[20], 1);
+        CHECK_EQ(c1.predict_overshoot_win_hint[20], 1);
+        CHECK_EQ(c1.predict_caught[1], caught0 + 1);        // the per-kind totals moved in tandem ...
+        CHECK_EQ(c1.predict_overshoot[1], ov0 + 1);
+        CHECK_EQ(c1.predict_mispredict[1], mp0 + 1);
+        // A generic wait never splits, even with a hint set.
+        ws::note_predict_caught(ws::WaitKind::kGeneric);
+        CHECK_EQ(ws::read().predict_caught_win_hint[20], 1);
+        // A window wait with no usable hint counts nowhere in the split ...
+        ws::clear_window_hints();
+        ws::note_predict_mispredict(ws::WaitKind::kWindowTerminal);
+        ws::observe_overshoot(ws::WaitKind::kWindowTerminal, 20000000);
+        CHECK_EQ(ws::read().predict_mispredict_win_hint[20], 1);
+        CHECK_EQ(ws::read().predict_overshoot_win_hint[20], 1);
+        // ... nor does one whose hint is past the table.
+        ws::set_window_hints(ws::kMaxHint, 0);
+        ws::note_predict_caught(ws::WaitKind::kWindowTerminal);
+        CHECK_EQ(ws::read().predict_caught_win_hint[20], 1);
+        ws::clear_window_hints();
+        // Buckets that never saw an outcome stay zero (5 and 7 were used by record()/ring scenarios only).
+        CHECK_EQ(ws::read().predict_caught_win_hint[5], 0);
+        CHECK_EQ(ws::read().predict_caught_win_hint[7], 0);
+        CHECK_EQ(ws::read().predict_overshoot_win_hint[7], 0);
+    }
+
     // ring_quantile (the O(n) partial-selection read the hot path uses) must match quantile_sorted (the O(n log n)
     // reference) exactly - including on duplicate-heavy fills (production rings repeat values) and at the bounds.
     {
