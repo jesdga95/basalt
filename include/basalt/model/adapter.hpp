@@ -188,6 +188,16 @@ struct PrefillImageSpan {
     }
 };
 
+/// One complete text span between pictures accepted by a grouped image prefill. Its tokens remain the canonical prompt
+/// tokens; this only lets a model share the surrounding pictures' prompt pass without changing their order or positions.
+struct PrefillTextSpan {
+    int64_t pos = 0;
+    const int32_t* tokens = nullptr;
+    int n_tokens = 0;
+    /// The next image delimits this complete span but belongs to the next checkpoint interval.
+    bool stop_before_next_image = false;
+};
+
 /// Counts are relative to the current text or image span. Callbacks live only for that call.
 struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
@@ -262,7 +272,7 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
-    /// True when the session may accept complete adjacent pictures through prefill_image_group.
+    /// True when the session may accept groups of complete pictures. Each kind of group may decline independently.
     virtual bool prefill_image_groups() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
@@ -686,6 +696,11 @@ public:
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {}) {
         (void) images; (void) n_images;
         return {Status::NotImplemented, "this model does not group picture prefills"};
+    }
+    /// Two complete pictures with one complete text span between them. A stop before the second picture leaves its
+    /// rows for the next read. As with adjacent images, a decline leaves the original serial calls to the caller.
+    virtual Result prefill_image_text_pair(const PrefillImageSpan*, const PrefillTextSpan&, const PrefillCallbacks& = {}) {
+        return {Status::NotImplemented, "this model does not group text between pictures"};
     }
 };
 
