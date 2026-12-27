@@ -12,6 +12,32 @@ struct TpSlotSplit {
     int64_t short_of[2] = {-1, -1};
 };
 
+// Free VRAM staging slots reserved at the head of cache[r] per card for deferred-publication async promotions.
+constexpr int kAsyncStageSlots = 8;
+
+inline int64_t tp_async_stage_slots(int64_t avail, int n_moe, int n_expert, bool mtp, int rank, bool dynamic) {
+    if (!dynamic || n_moe <= 0) return 0;
+    const int64_t mtp_est = mtp ? (rank == 0 ? n_expert / 2 : n_expert - n_expert / 2) : 0;
+    const int64_t main_est = avail - mtp_est;
+    return main_est >= (int64_t) n_moe + 2 * kAsyncStageSlots ? kAsyncStageSlots : 0;
+}
+
+// Reserves head staging slots from `avail[2]` before slot planning when dynamic promotions are enabled.
+// Falls back to zero staging slots if an explicit `--expert-cache` count requires the unreserved total.
+inline void tp_reserve_stage_slots(const int64_t avail[2], int n_moe, int n_expert, bool mtp, bool dynamic,
+                                   int expert_cache, int64_t plan_avail[2], int64_t stage_out[2]) {
+    for (int r = 0; r < 2; ++r) {
+        stage_out[r] = tp_async_stage_slots(avail[r], n_moe, n_expert, mtp, r, dynamic);
+        plan_avail[r] = avail[r] - stage_out[r];
+    }
+    if (expert_cache > 0 && plan_avail[0] + plan_avail[1] < expert_cache) {
+        for (int r = 0; r < 2; ++r) {
+            stage_out[r] = 0;
+            plan_avail[r] = avail[r];
+        }
+    }
+}
+
 // An explicit count covers both cards and all active layers. Spread each rank's slots in layer
 // order, starting the second rank where the first left off so their remainders never stack.
 inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, int experts, bool mtp, int count,

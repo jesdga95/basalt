@@ -261,20 +261,25 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
                                  : ImageEncoder::staged_bytes_ring(g);
     const bool store_mtp = layers == g.n_moe + 1;
+    int64_t plan_avail[2] = {0, 0}, stage_n[2] = {0, 0}, plan_full[2] = {0, 0}, stage_full[2] = {0, 0};
+    tp_reserve_stage_slots(avail, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                           plan_avail, stage_n);
+    tp_reserve_stage_slots(avail_full, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                           plan_full, stage_full);
     TpSlotSplit sp, sp_full;
     std::string reason;
     if (p.why.empty() && !tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
         p.why = "mistral5: " + reason;
     if (p.why.empty() && req.expert_cache > 0) {
         const uint64_t free = p.cards[0].free + p.cards[1].free;
-        if (!tp_exact_slots(sp, avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
+        if (!tp_exact_slots(sp, plan_avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
                             free, reserve.mib, reason))
             p.why = "mistral5: " + reason;
         sp_full = sp;   // an explicit count never borrows the KV tail
     } else if (p.why.empty()) {
         const auto w = tp_layer_slot_weights(layers);
-        sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
-        sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+        sp = tp_split_slots(plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+        sp_full = tp_split_slots(plan_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
     }
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
@@ -283,7 +288,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.experts += sp.mtp_n[r];
         for (int64_t n : sp_full.counts[r]) c.experts_full += n;
         c.experts_full += sp_full.mtp_n[r];
-        c.expert_bytes = (uint64_t) c.experts * slot;
+        c.expert_bytes = (uint64_t) (c.experts + stage_n[r]) * slot;
         held += c.experts;
     }
     p.host.experts = std::max<int64_t>(0, p.experts_total - held);
