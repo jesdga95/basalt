@@ -29,20 +29,14 @@ void PrefillImpl::open_split_shares(int total_tokens, bool allow_skip) {
     }
     const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
     const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
-    // Resolve each device's link before assigning either direction: the
-    // driver reports no link for integrated cards, and patching only
-    // link1 left link0 at 0 (planner rejects) when dev_[1] was integrated.
-    double link[2];
+    // Either direction may have an integrated card with no reported link.
+    double link[2] = {r[0].link_bytes, r[1].link_bytes};
     for (int i = 0; i < 2; ++i) {
-        link[i] = r[i].link_bytes;
-        if (link[i] <= 0.0) {
-            const double measured = core::calibrate_link_bytes(dev_[i]);
-            if (measured > 0.0) {
-                basalt::log::info("basalt deepseek41", "card %d: no driver link rate; measured host<->device %.1f GB/s",
-                                  dev_[i], measured / 1e9);
-                link[i] = prefill::resolve_link(link[i], measured);
-            }
-        }
+        if (!(link[i] <= 0.0)) continue;
+        const double measured = core::calibrate_link_bytes(dev_[i]);
+        if (!(measured > 0.0)) continue;
+        basalt::log::info("basalt deepseek41", "card %d: measured host<->device %.1f GB/s", dev_[i], measured / 1e9);
+        link[i] = prefill::resolve_link(link[i], measured);
     }
     prefill::ShareRates rates[2]{};
     for (int c = 0; c < 2; ++c) {
