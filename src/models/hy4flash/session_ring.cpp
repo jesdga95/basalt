@@ -46,7 +46,8 @@ int Session::ring_target_cap(int R) const {
 bool Session::ring_open(int want_cap, bool allow_shrink) {
     const size_t past = expert_past();
     int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
-    if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
+    // a paging driver grants a ring the card cannot hold, so its room is read first (vram_fits)
+    if (!vram_fits(expert_ring_bytes(cap)) || cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
         cudaGetLastError();
         ring_ = nullptr;
         if (!allow_shrink) return false;
@@ -57,7 +58,7 @@ bool Session::ring_open(int want_cap, bool allow_shrink) {
         int fit = (int) ((free_b - floor - past) / (2 * stride_));
         fit = std::min(fit, cap) / kStageExperts * kStageExperts;
         while (fit >= kRingMinExperts) {
-            if (cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
+            if (vram_fits(expert_ring_bytes(fit)) && cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
                 cap = fit;
                 break;
             }
