@@ -12,7 +12,8 @@ struct Nvfp4PlanTiming {
 };
 
 inline bool profile_nvfp4_plan() {
-    static const bool enabled = std::getenv("BASALT_PROFILE_NVFP4_PLAN") != nullptr;
+    const char* value = std::getenv("BASALT_PROFILE_NVFP4_PLAN");
+    static const bool enabled = value && value[0] == '1' && value[1] == '\0';
     return enabled;
 }
 inline double us_since(std::chrono::steady_clock::time_point t) {
@@ -645,7 +646,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     const bool warm = warm_routes_ && graphs_ && bsegs_.empty() && tl > 0;
     if (warm && !warm_experts(tl, G, err)) return false;
-    const bool profile = !exl3 && profile_nvfp4_plan();
+    const bool profile = !exl3 && el.gu_type == 40 && el.d_type == 40 && profile_nvfp4_plan();
     const auto await_at = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool ready = await_ids(err);
     const double await_us = profile ? us_since(await_at) : 0;
