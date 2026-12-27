@@ -18,7 +18,7 @@
 //
 // Hot-path rules follow window_clock.hpp and wait_stats.hpp: thread-local plain adds, no locks, no allocations, no
 // per-window syscall.  The window path pays one bool check per recorded sample while the collector is off; the clock
-// reads, the event records and the dump only run when BASALT_SEND_STATS is set.  Each owning thread accumulates and
+// reads, the event records and the dump only run when --send-stats is set.  Each owning thread accumulates and
 // dumps its own samples (log lines never interleave, so several threads' lines stay readable).
 #pragma once
 
@@ -26,16 +26,15 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::core::send_stats {
 
-/// Opt-in: set BASALT_SEND_STATS to any value.  Read once; off costs the window path one bool check per sample.
+/// Opt-in: --send-stats, applied before any work starts.  Off costs the window path one bool check per sample.
 inline bool enabled() {
-    static const bool on = std::getenv("BASALT_SEND_STATS") != nullptr;
-    return on;
+    return basalt::core::diagnostics().send_stats;
 }
 
 /// The opening windows are dropped: first touches and pipeline fill, not steady state (same reasoning as wait_stats).

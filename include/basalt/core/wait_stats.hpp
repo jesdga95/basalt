@@ -12,7 +12,7 @@
 //
 // Hot-path rules follow window_clock.hpp: thread-local plain adds, no locks, no allocations, no per-wait syscall.
 // The wait loop pays one bool check per wait while the collector is off; the clock reads and the record only run
-// when BASALT_WAIT_STATS is set.  Each owning thread accumulates and dumps its own waits (log lines never
+// when --wait-stats is set.  Each owning thread accumulates and dumps its own waits (log lines never
 // interleave, so several threads' lines stay readable).
 #pragma once
 
@@ -21,17 +21,16 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
 #include <string>
 
+#include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::core::wait_stats {
 
-/// Opt-in: set BASALT_WAIT_STATS to any value.  Read once; off costs the wait loop one bool check per wait.
+/// Opt-in: --wait-stats, applied before any work starts.  Off costs the wait loop one bool check per wait.
 inline bool enabled() {
-    static const bool on = std::getenv("BASALT_WAIT_STATS") != nullptr;
-    return on;
+    return basalt::core::diagnostics().wait_stats;
 }
 
 /// What a recorded drain is.  kWindowTerminal: the long window-terminal drain (the ~millisecond window drains),

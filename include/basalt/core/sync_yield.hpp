@@ -187,7 +187,7 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
 /// Wait for `s` to finish: the spin-then-sleep query loop.  Returns the wait's error (a query error mid-loop is
 /// returned as-is so the caller sees it exactly as the synchronize would have).  `kind` tags the drain for the
 /// per-kind wait stats (wait_stats.hpp); it costs nothing while the collector is off - it is only consumed inside
-/// the record/enabled gate.  With BASALT_WAIT_STATS set, the wait's real duration and its spin/sleep phase counts
+/// the record/enabled gate.  With --wait-stats set, the wait's real duration and its spin/sleep phase counts
 /// are recorded for pacing tuning (wait_stats.hpp); the opening waits are dropped there, and with the collector
 /// off the loop pays only this one hoisted bool check.
 inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_stats::WaitKind::kGeneric) {
@@ -294,7 +294,7 @@ inline cudaError_t stream_sync_window(cudaStream_t s) {
 }
 
 /// Wait for event `e` to complete: the same wait for the per-window boundary waits (the commit and the draft
-/// readback).  Same contract as stream_sync, same BASALT_WAIT_STATS recording.
+/// readback).  Same contract as stream_sync, same --wait-stats recording.
 inline cudaError_t event_sync(cudaEvent_t e) {
     SpinWait sw;
     const bool stats = wait_stats::enabled();
