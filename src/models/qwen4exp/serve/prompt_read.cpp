@@ -391,7 +391,7 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
                 const int64_t keep = std::max<int64_t>(0, (mapped + delta) / gran * gran);
                 return sd.cache->slots_after_shrink(keep);
             }
-            return sd.cache->slots_within(std::min<int64_t>(full_b, mapped + delta));
+            return sd.cache->slots_within(mapped + delta);
         };
         const int64_t gain_i = (int64_t) std::min<uint64_t>(gain, (uint64_t) (std::numeric_limits<int64_t>::max() / 4));
         const int64_t slots_after = project_slots(room - add);
