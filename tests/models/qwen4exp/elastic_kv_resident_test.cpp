@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/serve/slot_back.hpp"
 
