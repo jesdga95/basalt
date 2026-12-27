@@ -103,6 +103,9 @@ norms, vision tower, and DFlash 2 drafter unchanged:
   same stacked `[q, gate, k, v]` row layout as the NVFP4 pack.
 - **Verification:** `tools/convert/verify_museglimmer_stq.py` checks section hashes, tensor shapes, `STQ_PAIR1` byte
   lengths, and optional dequantization against a BF16 checkpoint (`tools/convert/test_verify_museglimmer_stq.py`).
+- **Drafter:** a drafter layer's MLP (`dflash.blk.L.ffn_gate`, `ffn_up`, `ffn_down`) may be `STQ_PAIR1` too, all three or
+  none; the rest of the drafter stays as the release stores it. `tools/convert/museglimmer_stq_drafter.py` writes such a
+  pack from an STQ pack and one blob per matrix.
 - **Rate maps:** The published 4-tier lineup on
   [Hugging Face](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) replaces all 260 projections
   (`52` layers × `attn_qgkv`, `attn_output`, `ffn_gate`, `ffn_up`, `ffn_down`) with adaptive mixed-bitrate allocation

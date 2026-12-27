@@ -33,6 +33,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    StqMat stq_gate, stq_up, stq_down;                   ///< the MLP as STQ_PAIR1 instead (all three or none)
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -166,6 +167,7 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    const StqDecodeScratch* stq = nullptr;   // the model's, idle during a drafter pass (an STQ MLP's)
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -189,6 +191,10 @@ struct DraftOps {
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (k == spec::dflash2::Kind::Down && L.stq_down.blob) {
+            stq_dense_gemm(dense_of(L.stq_down), a, true, y, L.stq_down.rows, R, *stq, s);
+            return;
+        }
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
             const int64_t dyn = ld_dyn();
@@ -216,6 +222,10 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.stq_gate.blob) {
+            stq_dense_swiglu(dense_of(L.stq_gate), dense_of(L.stq_up), a, true, static_cast<uint16_t*>(hbuf), nullptr, R, *stq, s);
+            return;
+        }
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;

@@ -1,6 +1,6 @@
 // src/models/museglimmer/drafter_load.cpp - the drafter's weights to the main card (drafter.hpp): its NVFP4 projections as
-// the release stores them, the convolutions' kernel projections and the selector BF16 as stored, the norms' and base
-// kernels' BF16 values as fp32 (exact).
+// the release stores them (its MLPs as STQ_PAIR1 where the pack holds them so), the convolutions' kernel projections and the
+// selector BF16 as stored, the norms' and base kernels' BF16 values as fp32 (exact).
 #include "models/museglimmer/drafter.hpp"
 
 #include "basalt/core/device_copy.hpp"
@@ -78,10 +78,16 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
         if (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
-            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err) ||
-            !mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
-            !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err))
+            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err))
             return false;
+        if (!proj_mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, L.stq_gate, err) ||
+            !proj_mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, L.stq_up, err) ||
+            !proj_mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, L.stq_down, err))
+            return false;
+        if (const int n = (L.stq_gate.blob != nullptr) + (L.stq_up.blob != nullptr) + (L.stq_down.blob != nullptr); n != 0 && n != 3) {
+            err = b + "ffn_*: an MLP is STQ_PAIR1 or NVFP4 as a whole";
+            return false;
+        }
         if (!(L.conv_a = bf16_as_stored(b + "attn_conv.weight", dyn, E, reads, file, err)) ||
             !(L.conv_f = bf16_as_stored(b + "ffn_conv.weight", dyn, E, reads, file, err)) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
@@ -90,8 +96,9 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return false;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
-                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
+    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card%s",
+                      d.layers, d.block, (double) w->bytes / (double) (1ull << 30),
+                      w->layers.front().stq_gate.blob ? ", its MLPs STQ_PAIR1" : " as the release stores it");
     draft_ = std::move(w);
     return true;
 }

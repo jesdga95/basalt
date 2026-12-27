@@ -19,7 +19,7 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
     spec::dflash2::Scratch<float> sc;
     sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
     sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = bpos;
-    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h};
+    DraftOps ops{w, g_, d.act, d.xn, sh_->ws, s, d.act_h, &sh_->stq};
     spec::dflash2::block_layers(ops, w.g.layers, draft_shape(g_), sc, seg, S, r0, R, d.att_cells, s);
 }
 
