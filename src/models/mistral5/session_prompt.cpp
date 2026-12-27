@@ -43,6 +43,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
+        if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -210,8 +211,9 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
     const int want = (int) std::min<int64_t>(
         kHomeChunk, (std::max<int64_t>(tokens, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const uint64_t own = work_bytes(want) + kMargin;
-    int most = 0;
-    for (int l = 0; l < g.n_moe; ++l) {
+    // Slots beside homes count as free below, so their experts count as off the card: the homes alone stay for sure.
+    int most = tier->partial_lend() ? 0 : tier->most_off_without_ext(g.n_moe);
+    for (int l = 0; l < g.n_moe && tier->partial_lend(); ++l) {
         int off = 0;
         for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
         most = std::max(most, off);
