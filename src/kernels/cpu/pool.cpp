@@ -61,7 +61,14 @@ int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, d
     return std::max(1, n);
 }
 
-int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus) {
+int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, int cpus,
+                          bool guest_topology) {
+    // A guest can expose one logical CPU per core and no performance classes. Compare a smaller
+    // pool with the full pool in case memory bandwidth saturates before all workers are busy.
+    if (guest_topology && !hybrid && cpus == worker_cores + 1 && worker_cores >= 12) {
+        const int high = auto_pool_workers(worker_cores, p_cores, e_cores, false, cpu_quota, PoolAffinity::Auto, cpus);
+        return high == worker_cores ? 2 * high / 3 : 0;
+    }
     const int low = auto_pool_workers(worker_cores, p_cores, e_cores / 2, hybrid, cpu_quota, PoolAffinity::Auto, 0);
     return low < auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, PoolAffinity::Auto, cpus) ? low : 0;
 }
@@ -76,7 +83,7 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
     const double quota = cgroup_cpu_quota();
     const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick, topo.cpus);
     if (affinity_given) return {n};
-    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, topo.cpus)};
+    return {n, auto_pool_low_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, topo.cpus, topo.guest_topology)};
 }
 
 namespace {

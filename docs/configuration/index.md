@@ -54,6 +54,10 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
 
+On WSL2, a guest can expose all CPUs as one class with one thread per core. When at least 12 workers
+fit and the CPU quota does not reduce the count, the automatic pool also measures two thirds of that
+count rounded down. Setting either pool option skips this comparison.
+
 On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
 windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. Beside the host thread the
 second count leaves an eighth of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower (20 on 8
