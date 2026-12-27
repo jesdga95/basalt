@@ -3,7 +3,9 @@
 // No device: the bank's per-card upload follows these two functions and nothing else.
 #include "basalt/adapter/cuts.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -103,6 +105,53 @@ int main() {
           "an interior card takes its layers");
     check(!place_on_card(embedding_place(), 1, 3, 2, 4) && !place_on_card(head_place(), 1, 3, 2, 4),
           "an interior card takes no non-layer place");
+
+    // -- fuzz: random cuts (empty and asymmetric included) and place shapes (expert counts, dims) -> every place on
+    // exactly one card, the layer ranges disjoint and covering [0, n_layers), the embedding on card 0 and a head on
+    // the last. Placement is by layer and kind only, so no rank/expert shape may move a place.
+    {
+        std::mt19937_64 rng(20261227);
+        bool tiling = true, exactly_once = true, boundaries = true, disjoint = true;
+        for (int iter = 0; iter < 2000; ++iter) {
+            const int64_t n_layers = (int64_t) (rng() % 41);              // 0..40 layers
+            const int cards = 1 + (int) (rng() % 4);                      // 1..4 cards
+            std::vector<int64_t> bounds;
+            for (int c = 1; c < cards; ++c) bounds.push_back((int64_t) (rng() % (uint64_t) (n_layers + 1)));
+            std::sort(bounds.begin(), bounds.end());                      // duplicates: empty cuts
+            std::vector<CardRange> cuts;
+            int64_t first = 0;
+            for (int c = 0; c < cards; ++c) {
+                const int64_t last = c + 1 < cards ? bounds[(size_t) c] : n_layers;
+                cuts.push_back({c, first, last});
+                first = last;
+            }
+            if (!valid(cuts, n_layers)) tiling = false;
+            int64_t covered = 0;
+            for (const CardRange& cut : cuts) covered += cut.last - cut.first;
+            if (covered != n_layers) disjoint = false;                    // ranges tile, so no overlap or gap
+            for (int64_t l = 0; l < n_layers; ++l) {
+                for (int experts : {0, 1, 4, 16}) {
+                    Place p = layer_place((int) l, experts);
+                    p.in = 1 + (int) (rng() % 4096);                      // dims/rank shapes must not move a place
+                    p.out = 1 + (int) (rng() % 4096);
+                    if (owners(p, cuts) != 1) exactly_once = false;
+                    int owner = -1;
+                    for (size_t c = 0; c < cuts.size(); ++c)
+                        if (place_on_card(p, (int) c, (int) cuts.size(), cuts[c].first, cuts[c].last)) owner = (int) c;
+                    if (owner < 0 || l < cuts[(size_t) owner].first || l >= cuts[(size_t) owner].last) exactly_once = false;
+                }
+            }
+            if (owners(embedding_place(), cuts) != 1 || !place_on_card(embedding_place(), 0, cards, cuts[0].first, cuts[0].last))
+                boundaries = false;
+            if (owners(head_place(), cuts) != 1 ||
+                !place_on_card(head_place(), cards - 1, cards, cuts.back().first, cuts.back().last))
+                boundaries = false;
+        }
+        check(tiling, "fuzz: 2000 random cuts (empty and asymmetric) all tile their layer count");
+        check(disjoint, "fuzz: cut ranges are disjoint and cover every layer");
+        check(exactly_once, "fuzz: every layer place, any expert count or dims, on exactly one card");
+        check(boundaries, "fuzz: the embedding on card 0 and a head on the last card, always");
+    }
 
     if (failures != 0) {
         std::printf("%d check(s) failed\n", failures);

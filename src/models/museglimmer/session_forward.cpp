@@ -424,7 +424,7 @@ void Session::layers(Shared& x, int device, int l0, int l1, int rows, cudaStream
         ffn_end(fe, rows, E, st);
         if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
             const adapter::Step on{place_of(l, At::Stream), x.x, E};
-            adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+            adapter::window(*m_.adapters(), device, {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
             if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
             else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
         }
