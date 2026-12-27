@@ -144,6 +144,15 @@ struct EarlyExperts {
     }
 };
 
+/// The order RAM experts are offered to the second card. Its link carries rows as well as weights, so the experts with the
+/// fewest rows come first, and last of all those whose copy to the main card is already under way.
+inline void sort_peer_offers(std::vector<int>& ram, const std::vector<std::vector<int32_t>>& by, const std::vector<uint8_t>& early) {
+    std::stable_sort(ram.begin(), ram.end(), [&](int a, int b) {
+        if (early[(size_t) a] != early[(size_t) b]) return early[(size_t) a] < early[(size_t) b];
+        return by[(size_t) a].size() < by[(size_t) b].size();
+    });
+}
+
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;

@@ -93,8 +93,20 @@ static void early_experts() {
     CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
+static void peer_offers() {
+    std::vector<std::vector<int32_t>> by(6);
+    const int rows[] = {5, 2, 9, 2, 1, 7};
+    for (int e = 0; e < 6; ++e) by[(size_t) e].resize((size_t) rows[e]);
+    std::vector<int> ram = {0, 1, 2, 3, 4, 5};
+    sort_peer_offers(ram, by, {0, 0, 0, 0, 0, 0});
+    CHECK((ram == std::vector<int>{4, 1, 3, 0, 5, 2}));   // equal rows keep their order
+    sort_peer_offers(ram, by, {0, 1, 0, 0, 1, 0});
+    CHECK((ram == std::vector<int>{3, 0, 5, 2, 4, 1}));   // copies under way last, however few their rows
+}
+
 int main() {
     early_experts();
+    peer_offers();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.

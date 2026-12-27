@@ -154,7 +154,7 @@ void PrefillFfnImpl::prepare_peer(int il) {
     if (!ex.empty()) sh->prepare(share_layer(il), ex);
 }
 
-// Of the RAM experts `ram` (highest ids first, `rows` each), how many the second card takes beside its own experts. In a
+// Of the RAM experts `ram` (in the order offered, `rows` each), how many the second card takes beside its own experts. In a
 // long chunk (`use_lead` true) the main card's link reads ahead while the layer's attention runs. `layer` is the tier's.
 int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes, int64_t peer_rows,
                int tokens, bool use_lead) const {
@@ -228,7 +228,8 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                           prefillp::adaptive_cpu_allowed(m_.cards(), tier_->peer() != nullptr, has_stq_,
                                                         m_.tiers().reproducible, m_.tiers().pool_workers) &&
                           !active_share(tl) && ensure_cpu_rates(il, rates);
-    if (adaptive) {
+    // the used experts whose early copies the first two launch groups can take over
+    const auto early_window = [&] {
         int first_nb = 0;
         int64_t first_rows = 0;
         while ((size_t) first_nb < used.size() && first_nb < kStageExperts) {
@@ -237,7 +238,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
             first_rows += c;
             ++first_nb;
         }
-        const size_t early_win = prefillp::EarlyExperts::window(used.size(), first_nb);
+        return prefillp::EarlyExperts::window(used.size(), first_nb);
+    };
+    if (adaptive) {
+        const size_t early_win = early_window();
         std::vector<int> ram;
         int64_t main_rows = 0;
         double main_bytes = 0;
@@ -300,6 +304,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
     if (active_share(tl)) {
         const ExpertLayer& el = m_.pack().experts[(size_t) il];
         std::vector<int> ram;
+        std::vector<uint8_t> early((size_t) g_.n_expert, 0);
+        if (il == early_layer_)
+            for (size_t i = 0, end = early_window(); i < end; ++i)
+                early[(size_t) used[i]] = early_.staged(used[i], tier_->locate(tl, used[i]).pinned);
         int64_t main_rows = 0, peer_rows = 0;
         double main_bytes = 0;
         for (int e : used) {
@@ -316,10 +324,11 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }
-        std::reverse(ram.begin(), ram.end());   // the main card walks ids upward, the second card takes from the top
+        prefillp::sort_peer_offers(ram, by, early);
         std::vector<int64_t> ram_rows;
         for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
+        std::sort(ram.begin(), ram.begin() + take, std::greater<int>());   // it still computes them from the top id down
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
     }
