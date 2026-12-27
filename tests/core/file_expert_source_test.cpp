@@ -716,6 +716,7 @@ int main() {
         test_shared_complement_pool();
         test_shared_complement_heterogeneous();
         test_shared_canonical_adaptive_backing();
+        test_shared_canonical_logical_parity();
         test_shared_packed_gate();
         test_shared_canonical_clears_victim_quota();
         test_shared_packed_fallback_sharing();

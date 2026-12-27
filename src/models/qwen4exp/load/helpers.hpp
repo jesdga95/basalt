@@ -74,7 +74,7 @@ bool resident_stage_swaps(basalt::core::FileExpertSource& src, const std::vector
     kept.reserve(swaps.size());
     const auto& lay = basalt::kernels::cpu::expert_layout();
     for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        if (!src.has_resident_logical(s.layer, s.in) || src.has_resident_logical(s.layer, s.out)) { kept.push_back(s); continue; }
         if (lay.has_per_expert(s.layer) && lay.blob_size(s.layer, s.out) > lay.blob_size(s.layer, s.in)) continue;
         const int64_t q = (int64_t) staged.size();
         if (q >= src.exchange_capacity()) continue;

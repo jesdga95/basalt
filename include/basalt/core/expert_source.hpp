@@ -179,6 +179,8 @@ public:
     /// Whether `blob(layer, expert)` lies in page-locked, CUDA-registered memory, so an asynchronous host-to-device
     /// copy can DMA it directly (no staging copy on the CPU).
     virtual bool pinned(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return false; }
+    /// pinned() through the caller's policy mirror (canonical logical mode); defaults to pinned().
+    virtual bool pinned_logical(int64_t layer, int64_t expert) const { return pinned(layer, expert); }
 
     /// The DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const { (void) layer; (void) expert; return nullptr; }
@@ -195,11 +197,18 @@ public:
     /// checked with `pinned`).  The arena answers per layer through its expert 0; the resident RAM mode's compact
     /// copy has no expert 0 when the GPU cache holds it, so it answers for the whole copy.
     virtual bool pcie_layer(int64_t layer) const { return device_alias(layer, 0) != nullptr; }
+    /// pcie_layer() through the policy mirror; defaults to pcie_layer().
+    virtual bool pcie_layer_logical(int64_t layer) const { return pcie_layer(layer); }
 
     /// Whether `blob(layer, expert)` is served from the mapped model file (not from a RAM copy): its bytes are at
     /// `offset` of the open file `fd`, so they can be read with pread.  False by default.
     virtual bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
         (void) layer; (void) expert; (void) fd; (void) offset; return false;
+    }
+    /// file_extent() through the policy mirror: in logical mode an expert the mirror does not hold
+    /// counts as file-served, matching the private packed plan. Defaults to file_extent().
+    virtual bool file_extent_logical(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+        return file_extent(layer, expert, fd, offset);
     }
 
     /// The blob's bytes into `dst` (blob_bytes(layer) of them).
@@ -365,6 +374,16 @@ public:
     // `in`'s place, so the copy keeps holding exactly the experts the GPU does not - with no read of the file.
     /// Whether the compact copy holds `(layer, expert)`.
     bool has_resident(int64_t layer, int64_t expert) const;
+    /// Policy view of the same question for adaptive decisions (swap planning, loans, refills): in canonical
+    /// mode with adaptive swaps this is the replica-local logical packed membership (see logical_mode_),
+    /// otherwise the physical answer. Payload reads keep using has_resident()/resident_blob().
+    bool has_resident_logical(int64_t layer, int64_t expert) const;
+    bool logical_mode() const { return logical_mode_; }
+    /// pinned() through the logical mirror: a logical member counts as pinned only under a whole-arena
+    /// pin (partial pins prefix the packed and canonical layouts differently and report unpinned).
+    bool pinned_logical(int64_t layer, int64_t expert) const override;
+    bool pcie_layer_logical(int64_t layer) const override;
+    uint64_t pinned_bytes_logical() const;
     /// Whether `(layer, expert)` sits in the region added after the load (the RAM top-up) rather than the loaded copy.
     bool resident_in_top_up(int64_t layer, int64_t expert) const;
     /// Host room for `n` evicted blobs (page-locked when possible).  Idempotent for the same or a smaller `n`.
@@ -449,6 +468,7 @@ public:
     void advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const override;
     bool pinned(int64_t layer, int64_t expert) const override;
     bool file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
+    bool file_extent_logical(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
@@ -562,6 +582,19 @@ private:
     int64_t spares_want_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
+    // Canonical mode with adaptive swaps: a replica-local logical copy of the private packed allocator
+    // (membership, spare places and capacities, recycling on exchange). Policy reads it through
+    // has_resident_logical() and the spare_* methods dispatch to it; payload bytes still resolve
+    // through complement_offsets_ (the canonical places), so the shared region stays immutable.
+    bool logical_mode_ = false;
+    std::vector<uint64_t> logi_off_;                              // expert index -> logical place id (0 = none)
+    std::vector<std::pair<uint64_t, uint64_t>> logi_free_;        // (place id, capacity) free logical places
+    std::unordered_map<uint64_t, uint64_t> logi_cap_;             // place id -> capacity while taken or landed
+    std::unordered_map<uint64_t, uint64_t> logi_home_region_;     // place id -> home region base (homes only)
+    std::unordered_map<uint64_t, uint64_t> logi_home_off_;        // home place id -> physical offset in its region
+    std::vector<uint64_t> canonical_offsets_;                     // canonical layout offsets (shared mode only)
+    uint64_t logi_next_id_ = 1;
+    uint8_t* logi_scratch_ = nullptr;                             // one max-blob buffer receiving logical copy-backs
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};
     std::shared_ptr<const platform::OpenedFile> file_;

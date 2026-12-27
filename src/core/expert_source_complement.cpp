@@ -729,6 +729,9 @@ bool FileExpertSource::plan_cache_complement(
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = region_bytes;
+    canonical_offsets_ = (shared_canonical && complement_shared_.valid())
+                             ? offsets
+                             : std::vector<uint64_t>{};
     complement_offsets_ = std::move(offsets);
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
@@ -737,17 +740,44 @@ bool FileExpertSource::plan_cache_complement(
     complement_lock_off_ = 0;
     // Canonical sharing backs every lendable slot, whatever the packed plan kept; a fallback keeps the packed counts.
     // Budget ranking may have cleared lend_from_slot: the requested range still counts when canonical backs it.
-    complement_lent_slots_ = shared_canonical && complement_shared_.valid()
+    // Logical mode (canonical with adaptive swaps): lent/quota policy values keep the packed plan's,
+    // matching a private replica; only the physical backing is canonical (shadow built below).
+    // A deferred-room plan (room_short) keeps the legacy canonical policy instead: the private
+    // retry under RAM pressure settles a different packed plan than this attach snapshot took.
+    bool logical = shared_canonical && complement_shared_.valid() && spares_want_ > 0 && !room_short;
+    if (logical) {
+        std::free(logi_scratch_);
+        logi_scratch_ = nullptr;
+        uint64_t scratch_bytes = 0;
+        for (const uint64_t b : layer_blob_bytes_) scratch_bytes = std::max(scratch_bytes, b);
+        logi_scratch_ = scratch_bytes ? (uint8_t*) std::malloc((size_t) scratch_bytes) : nullptr;
+        if (logi_scratch_ == nullptr) logical = false;   // no scratch for logical copy-backs: canonical behavior
+    }
+    complement_lent_slots_ = shared_canonical && complement_shared_.valid() && !logical
                                  ? (lend ? n_slots - lend_from_slot
                                          : (lend_requested ? n_slots - lend_from_requested : 0))
                                  : (lend ? (backed_suffix >= 0 ? backed_suffix : n_slots - keep_from) : 0);
     // Canonical sharing backs every lendable slot, so a packed-plan victim quota no longer applies:
     // nothing it reserved is left unbacked (the quota floor and the reserved marks go with it).
-    const bool canonical_backed = shared_canonical && complement_shared_.valid();
+    // Logical mode keeps the packed quota for policy, as a private replica would.
+    const bool canonical_backed = shared_canonical && complement_shared_.valid() && !logical;
     complement_quota_reserved_ = canonical_backed ? 0 : quota_reserved;
     complement_quota_hi_ = canonical_backed ? 0 : quota_hi;
     complement_backed_top_ = complement_quota_reserved_ > 0 ? n_slots - quota_hi : complement_lent_slots_;
     if (canonical_backed) complement_reserved_.clear();
+    logical_mode_ = logical;
+    if (logical) {
+        logi_off_.assign((size_t) n_layers_ * (size_t) n_expert_, 0);
+        logi_free_.clear();
+        logi_cap_.clear();
+        logi_home_region_.clear();
+        logi_home_off_.clear();
+        logi_next_id_ = 1;
+        for (size_t i = 0; i < packed_offsets.size() && i < logi_off_.size(); ++i)
+            if (packed_offsets[i] != kNoComplement) logi_off_[i] = logi_next_id_++;
+        for (const auto& [b, n] : packed_spare_sizes)
+            for (int64_t i = 0; i < n; ++i) logi_free_.emplace_back(logi_next_id_++, b);
+    }
     spare_free_.clear();
     spare_cap_.clear();
     {

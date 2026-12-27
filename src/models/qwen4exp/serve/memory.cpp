@@ -64,7 +64,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
     std::vector<int32_t> slots;
     for (size_t i = 0; i < host_res.size(); ++i) {
         const int64_t layer = (int64_t) i / g.n_expert, ex = (int64_t) i % g.n_expert;
-        if (host_res[i] >= from && !src.has_resident(layer, ex)) {
+        if (host_res[i] >= from && !src.has_resident_logical(layer, ex)) {
             give.emplace_back((int32_t) layer, (int32_t) ex);
             slots.push_back(host_res[i]);
         }
@@ -202,7 +202,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || filled[j] || (src.complement_ready() && !src.has_resident(layer, ex)) ||
+                    if (host_res[j] >= 0 || filled[j] ||
+                        (src.complement_ready() && !src.has_resident_logical(layer, ex)) ||
                         !fits_slot(slot, layer, ex)) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }

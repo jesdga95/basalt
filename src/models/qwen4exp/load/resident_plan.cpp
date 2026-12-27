@@ -87,7 +87,7 @@ int resident_plan(Context& context) {
             for (int64_t e = 0; e < g.n_expert; ++e) {
                 const uint64_t b = lay.blob_size(l, e);
                 total += b;
-                if (srcp->pinned(l, e)) pinned += b;
+                if (srcp->pinned_logical(l, e)) pinned += b;
             }
         basalt::prefill::Prefill::set_pinned_share(total ? (double) pinned / (double) total : 1.0);
     };

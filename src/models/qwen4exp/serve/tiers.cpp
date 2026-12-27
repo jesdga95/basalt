@@ -62,7 +62,7 @@ bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector
     std::vector<Swap> kept;
     kept.reserve(swaps.size());
     for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+        if (!src.has_resident_logical(s.layer, s.in) || src.has_resident_logical(s.layer, s.out)) { kept.push_back(s); continue; }
         const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
         if (slot < 0) continue;
         uint64_t off = 0;
@@ -363,15 +363,15 @@ bool Engine::xq_round() {
     }
     auto plan = [&](Swap s) -> bool {
         // an expert only the peer holds is copied from its VRAM; it needs a RAM place for the one it replaces
-        const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident(s.layer, s.in);
-        if (p2p && src.has_resident(s.layer, s.out)) {
+        const bool p2p = peer_excl && peer.has(s.layer, s.in) && !src.has_resident_logical(s.layer, s.in);
+        if (p2p && src.has_resident_logical(s.layer, s.out)) {
             // a lent slot's expert keeps its RAM place, which the incoming one would not have: the layer's
             // least-routed expert without one goes instead, if that is still a gain
             const float* u = drive.d.usage.data() + (size_t) s.layer * g.n_expert;
             int32_t best = -1;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const size_t k = (size_t) s.layer * g.n_expert + e;
-                if (host_res[k] < 0 || src.has_resident(s.layer, e) || xq_taken_[k]) continue;
+                if (host_res[k] < 0 || src.has_resident_logical(s.layer, e) || xq_taken_[k]) continue;
                 if (best < 0 || u[e] < u[best]) best = e;
             }
             if (best < 0) { ++n_novictim; return true; }
@@ -386,8 +386,8 @@ bool Engine::xq_round() {
             const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
             if (lay.blob_size(s.layer, s.in) > cap) return true;
         }
-        const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
-                          !src.has_resident(s.lout, s.out);
+        const bool xchg = src.complement_ready() && (p2p || src.has_resident_logical(s.layer, s.in)) &&
+                          !src.has_resident_logical(s.lout, s.out);
         uint64_t off = 0;
         if (xchg) {
             uint8_t* dst = src.spare_take(s.lout, off, s.out);
@@ -485,7 +485,7 @@ bool Engine::xq_advance(bool wait) {
             const XSwap& x = xq[i];
             // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
             // victim is in RAM then, and the place taken for it goes back
-            if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.lout, x.off);
+            if (x.xchg && src.has_resident_logical(x.lout, x.out)) src.spare_return(x.lout, x.off);
             else if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
                 basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
                              (int) x.lout, (int) x.out);
@@ -578,7 +578,8 @@ bool Engine::xq_advance(bool wait) {
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
+            if (std::all_of(xq.begin(), xq.end(),
+                            [&](const XSwap& x) { return x.p2p || srcp->pinned_logical(x.layer, x.in); }))
                 ver.set_post_launch(std::move(copies));
             else
                 copies();

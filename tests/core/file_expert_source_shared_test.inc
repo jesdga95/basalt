@@ -63,8 +63,7 @@ void test_shared_complement_pool() {
     require(sl == 0 && cache.fill_slot(sl, owner.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
             "ExpertCache::fill_slot failed: " + err);
 
-    // Owner creates shared complement; spares must be cleared to keep shared memory immutable.
-    owner.set_spares(1);
+    // Owner creates the shared complement (no adaptive spares requested: static sharing).
     require(owner.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, 0),
             "owner pin_cache_complement failed: " + err);
     require(owner.complement_shared() && !owner.complement_shared_attached(),
@@ -75,7 +74,6 @@ void test_shared_complement_pool() {
     require(!owner.spare_release(0, 1), "spare_release must refuse shared read-only complement slot");
 
     // Attacher attaches to the same shared complement without re-reading the file.
-    attacher.set_spares(1);
     require(attacher.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, 0),
             "attacher pin_cache_complement failed: " + err);
     require(attacher.complement_shared() && attacher.complement_shared_attached(),
@@ -149,13 +147,11 @@ void test_shared_complement_heterogeneous() {
     require(as0 == 0 && attacher_cache.fill_slot(as0, attacher.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
             "attacher cache fill failed: " + err);
 
-    owner.set_spares(1);
     require(owner.pin_cache_complement(owner_cache, err, /*pin=*/false, {}, -1, 0),
             "owner pin_cache_complement failed: " + err);
     require(owner.complement_shared() && !owner.complement_shared_attached(),
             "expected owner to create the canonical shared complement");
 
-    attacher.set_spares(1);
     require(attacher.pin_cache_complement(attacher_cache, err, /*pin=*/false, {}, -1, 0),
             "attacher pin_cache_complement failed: " + err);
     require(attacher.complement_shared() && attacher.complement_shared_attached(),
@@ -164,8 +160,8 @@ void test_shared_complement_heterogeneous() {
     require(attacher.blob(0, 1)[0] == 'B' && attacher.blob(0, 2)[0] == 'C',
             "attacher canonical complement bytes mismatch (expert 1 is owner-core, attacher-backed)");
     // The canonical layout backs every expert in both replicas' offset tables, the owner's core
-    // expert 1 included: its bytes are in the shared region, and the adaptive tier must find them
-    // (see test_shared_canonical_adaptive_backing).
+    // expert 1 included: its bytes resolve through the canonical complement (physical backing;
+    // adaptive policy membership is the logical mirror, see test_shared_canonical_adaptive_backing).
     require(owner.resident_blob(0, 1) != nullptr && owner.resident_blob(0, 1)[0] == 'B',
             "owner core expert 1 must resolve through the canonical shared complement");
     const uint8_t* attacher_b = attacher.resident_blob(0, 1);
@@ -178,14 +174,12 @@ void test_shared_complement_heterogeneous() {
     owner_cache.close();
 }
 
-// Canonical adaptive backing: with the shared canonical layout every expert resolves through
-// has_resident() in every replica -- including experts a replica holds GPU-only (core), which the
-// packed plan leaves at kNoComplement. has_resident is the predicate the adaptive tier consults on
-// both sides of a swap (tiers.cpp resident_spare_swaps / helpers.hpp resident_stage_swaps keep a
-// swap whose victim is already backed, skipping only the eviction copy; peer_experts.cpp takes the
-// backed-victim path likewise), so this is the contract demote/re-promote with zero spare places
-// stands on. Before the canonical offset population, owner.has_resident(0, 1) and
-// attacher.has_resident(0, 0) were false here and a swap demoting a core expert stalled.
+// Canonical adaptive backing + logical mirror: physical backing resolves every expert through
+// has_resident() in every replica (core experts included), while adaptive policy reads
+// has_resident_logical(): the replica-local packed membership and spare allocator, evolving
+// exactly like a private replica's (spare_land/spare_release with recycling), so swap decisions
+// under sharing match private ones. Physical spare places stay zero (the region is immutable);
+// logical places are bookkeeping whose payloads resolve through the canonical places.
 void test_shared_canonical_adaptive_backing() {
     if constexpr (!basalt::platform::kX86) return;
     int devices = 0;
@@ -253,20 +247,43 @@ void test_shared_canonical_adaptive_backing() {
     require(owner.complement_shared() && attacher.complement_shared_attached(),
             "expected canonical owner + attacher");
 
-    // Zero spare places in both replicas: a demote must not need one, because every victim's
-    // bytes are already in the shared region.
+    // Physical backing: every expert resolves in both replicas, core experts included, and the
+    // physical complement carries no mutable spare places.
     require(owner.spares_free() == 0 && attacher.spares_free() == 0,
             "canonical shared complement must carry zero mutable spare places");
-    uint64_t off = 0;
-    require(owner.spare_take(0, off, 1) == nullptr && attacher.spare_take(0, off, 0) == nullptr,
-            "spare_take must refuse: the canonical complement has no free places to hand out");
-
-    // Every expert is resident-backed in both replicas, core experts included.
     for (int64_t e = 0; e < experts; ++e) {
         require(owner.has_resident(0, e), "owner must back expert " + std::to_string(e) + " in the canonical layout");
         require(attacher.has_resident(0, e),
                 "attacher must back expert " + std::to_string(e) + " in the canonical layout");
     }
+
+    // Logical mirror: packed subsets per replica (owner cache {0, 1} -> {2}; attacher {0} -> {1, 2}),
+    // evolving through spare_take/spare_land/spare_release exactly like the private packed allocator.
+    require(owner.logical_mode() && attacher.logical_mode(),
+            "adaptive canonical replicas must run the logical mirror");
+    require(!owner.has_resident_logical(0, 0) && !owner.has_resident_logical(0, 1) &&
+                owner.has_resident_logical(0, 2),
+            "owner logical membership must be its packed complement {2}");
+    require(!attacher.has_resident_logical(0, 0) && attacher.has_resident_logical(0, 1) &&
+                attacher.has_resident_logical(0, 2),
+            "attacher logical membership must be its packed complement {1, 2}");
+    require(!owner.pinned_logical(0, 2) && !attacher.pinned_logical(0, 2),
+            "unpinned test arena: logical pin must report unpinned");
+    uint64_t off = 0;
+    require(owner.spare_take(0, off, 1) != nullptr, "owner logical spare take must succeed");
+    require(owner.spare_land(0, 1, off), "owner logical spare land must succeed");
+    require(owner.has_resident_logical(0, 1), "owner logical membership must gain expert 1 on land");
+    require(owner.spare_release(0, 2), "owner logical release of packed expert 2 must succeed");
+    require(!owner.has_resident_logical(0, 2), "owner logical membership must lose expert 2 on release");
+    require(owner.spare_take(0, off, 2) != nullptr, "owner logical take must reuse the recycled place");
+    owner.spare_return(0, off);
+    require(attacher.spare_take(0, off, 0) != nullptr, "attacher logical spare take must succeed");
+    require(attacher.spare_land(0, 0, off), "attacher logical spare land must succeed");
+    require(attacher.has_resident_logical(0, 0), "attacher logical membership must gain expert 0 on land");
+    require(attacher.spare_release(0, 0), "attacher logical release must succeed");
+    require(!attacher.has_resident_logical(0, 0), "attacher logical membership must lose expert 0 on release");
+    require(owner.has_resident(0, 1) && attacher.has_resident(0, 0),
+            "physical canonical backing must be unaffected by logical transitions");
     const char want[3] = {'A', 'B', 'C'};
     for (int64_t e = 0; e < experts; ++e) {
         require(owner.resident_blob(0, e) != nullptr && owner.resident_blob(0, e)[0] == want[e],
@@ -291,6 +308,137 @@ void test_shared_canonical_adaptive_backing() {
     owner.close();
     attacher_cache.close();
     owner_cache.close();
+}
+
+// Logical parity: a canonical replica with adaptive spares requested must track a private packed
+// replica transition-for-transition -- spare_take success/failure, spare_land, spare_release and
+// recycling of the incoming expert's packed slot -- so swap decisions under sharing match private.
+void test_shared_canonical_logical_parity() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 3;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t24 = kStqPairTypeBase;
+    NativeFmt f24;
+    std::string err;
+    require(native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for logical parity test: " + err);
+    const uint64_t total = (uint64_t) f24.bytes * (uint64_t) experts;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t24 << ' ' << t24 << " 0 " << f24.bytes << ' ' << t24 << '\n';
+    for (int64_t e = 0; e < experts; ++e)
+        os << "e 0 " << e << ' ' << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    require(expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward),
+            "could not load synthetic v8 layout for logical parity test: " + err);
+    create_experts(dir.path, total, {{0, 'A'}, {f24.bytes, 'B'}, {2 * f24.bytes, 'C'}});
+
+    // Private control first (no share group in the environment yet): cache {0}, spares requested.
+    FileExpertSource priv;
+    require(priv.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "parity private FileExpertSource::open failed: " + err);
+    ExpertCache priv_cache;
+    require(priv_cache.open(1, layers, experts, (int64_t) f24.bytes, err), "parity private cache open failed: " + err);
+    const int32_t ps0 = priv_cache.admit(0, 0);
+    require(ps0 == 0 && priv_cache.fill_slot(ps0, priv.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
+            "parity private cache fill failed: " + err);
+    priv.set_spares(1);
+    require(priv.pin_cache_complement(priv_cache, err, /*pin=*/false, {}, -1, 0),
+            "parity private pin_cache_complement failed: " + err);
+    require(priv.arena_kind() == ArenaKind::PrivatePacked && !priv.logical_mode(),
+            "control must be a private packed replica without the logical mirror");
+
+    const std::string group = "fes_logical_parity_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    ScopedShareEnv env_guard(group);
+    FileExpertSource shar;
+    require(shar.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "parity shared FileExpertSource::open failed: " + err);
+    ExpertCache shar_cache;
+    require(shar_cache.open(1, layers, experts, (int64_t) f24.bytes, err), "parity shared cache open failed: " + err);
+    const int32_t ss0 = shar_cache.admit(0, 0);
+    require(ss0 == 0 && shar_cache.fill_slot(ss0, shar.blob(0, 0), nullptr, err, (int64_t) f24.bytes),
+            "parity shared cache fill failed: " + err);
+    shar.set_spares(1);
+    require(shar.pin_cache_complement(shar_cache, err, /*pin=*/false, {}, -1, 0),
+            "parity shared pin_cache_complement failed: " + err);
+    require(shar.arena_kind() == ArenaKind::SharedCanonical && shar.logical_mode(),
+            "shared replica with spares requested must run the logical mirror");
+
+    const auto in_sync = [&]() {
+        for (int64_t e = 0; e < experts; ++e)
+            require(shar.has_resident_logical(0, e) == priv.has_resident(0, e),
+                    "logical membership diverged from private at expert " + std::to_string(e));
+    };
+    in_sync();
+    uint64_t off_p = 0, off_s = 0;
+    const auto take_both = [&](int64_t expert) {
+        const bool p = priv.spare_take(0, off_p, expert) != nullptr;
+        const bool s = shar.spare_take(0, off_s, expert) != nullptr;
+        require(p == s, "spare_take success diverged for expert " + std::to_string(expert));
+        return p;
+    };
+    require(take_both(0), "parity take for expert 0 must succeed");
+    require(priv.spare_land(0, 0, off_p) && shar.spare_land(0, 0, off_s), "parity land of expert 0 must succeed");
+    in_sync();
+    int exhausted = 0;
+    while (take_both(0) && exhausted < 64) ++exhausted;   // drain the spare inventory on both replicas together
+    require(exhausted >= 1, "parity spare inventory must hold more than the first take");
+    in_sync();
+    require(priv.spare_release(0, 1) && shar.spare_release(0, 1), "parity release of expert 1 must succeed");
+    in_sync();
+    require(take_both(2), "parity take must reuse the recycled packed slot");
+    require(priv.spare_land(0, 1, off_p) && shar.spare_land(0, 1, off_s), "parity land of expert 1 must succeed");
+    in_sync();
+    require(priv.spare_release(0, 0) && shar.spare_release(0, 0), "parity release of expert 0 must succeed");
+    in_sync();
+    require(take_both(0), "parity take must reuse the landed spare place");
+    priv.spare_return(0, off_p);
+    shar.spare_return(0, off_s);
+    in_sync();
+    require(take_both(0), "parity take after spare_return must succeed");
+    priv.spare_return(0, off_p);
+    shar.spare_return(0, off_s);
+    in_sync();
+    // Homes on both replicas: give experts 0 and 1 homes, release 0's home, reclaim frees the same
+    // bytes on both (the region stays live for expert 1), membership in sync throughout.
+    std::vector<uint8_t*> dst_p, dst_s;
+    require(priv.homes_take({{0, 0}, {0, 1}}, err, dst_p), "parity private homes_take failed: " + err);
+    require(shar.homes_take({{0, 0}, {0, 1}}, err, dst_s), "parity shared homes_take failed: " + err);
+    priv.homes_commit();
+    shar.homes_commit();
+    in_sync();
+    require(priv.home_release(0, 0) && shar.home_release(0, 0), "parity home_release must succeed");
+    in_sync();
+    require(priv.homes_reclaim() == shar.homes_reclaim(), "parity homes_reclaim must free the same bytes");
+    in_sync();
+    // Re-land on a freed place (possibly a home place), then reclaim/compact must still agree.
+    require(priv.home_release(0, 1) && shar.home_release(0, 1), "parity home_release of expert 1 must succeed");
+    in_sync();
+    require(take_both(0), "parity take must succeed with home places free");
+    require(priv.spare_land(0, 0, off_p) && shar.spare_land(0, 0, off_s),
+            "parity land back onto a freed place must succeed");
+    in_sync();
+    require(priv.homes_reclaim() == shar.homes_reclaim(), "parity reclaim after re-land must match");
+    in_sync();
+    require(priv.homes_compact() == shar.homes_compact(), "parity homes_compact must match");
+    in_sync();
+
+    shar.close();
+    priv.close();
+    shar_cache.close();
+    priv_cache.close();
 }
 
 // Packed-sharing gate (the upstream narrowing): with an explicit resident budget the shared packed
@@ -437,7 +585,6 @@ void test_shared_canonical_clears_victim_quota() {
         require(sl >= 0 && cache.fill_slot(sl, src.blob(0, (int32_t) e), nullptr, err, (int64_t) f24.bytes),
                 "canonical quota cache fill failed: " + err);
     }
-    src.set_spares(1);
     const std::vector<int64_t> quota{2};
     LoadPlan reads;
     require(src.plan_cache_complement(reads, cache, err, /*pin=*/false, {}, /*lend_from_slot=*/4,

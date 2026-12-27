@@ -401,6 +401,14 @@ void FileExpertSource::close() {
     exchanges_ = 0;
     spare_free_.clear();
     spare_cap_.clear();
+    std::free(logi_scratch_);
+    logi_scratch_ = nullptr;
+    logical_mode_ = false;
+    logi_off_.clear();
+    logi_free_.clear();
+    logi_cap_.clear();
+    logi_home_region_.clear();
+    logi_home_off_.clear();
     file_reads_.store(0);
     complement_arena_ = nullptr;
     complement_host_ = nullptr;
@@ -571,6 +579,14 @@ bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint6
     return true;
 }
 
+bool FileExpertSource::file_extent_logical(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
+    if (!logical_mode_) return file_extent(layer, expert, fd, offset);
+    if (layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
+    // The mirror holds no place: counts as file-served, as a private replica's packed plan would.
+    // (fd/offset are left untouched; policy callers consult this only as the served-from predicate.)
+    return !has_resident_logical(layer, expert);
+}
+
 const uint8_t* FileExpertSource::mapped_blob(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return nullptr;
     const size_t i = (size_t) layer;
@@ -702,6 +718,40 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[index] + bytes <= complement_pin_limit_;
+}
+
+bool FileExpertSource::pinned_logical(int64_t layer, int64_t expert) const {
+    if (!logical_mode_) return pinned(layer, expert);
+    // The private packed place is pinned only under a whole-arena pin (pin limit covering the
+    // arena; complement_partial_ merely marks that some pinning is present). Partial pins prefix
+    // the packed and canonical layouts differently, so they report unpinned: the conservative
+    // answer wherever this gates a DMA (post-launch copies, async loan returns, PCIe eligibility).
+    if (unpinned_ || !complement_pinned_ || complement_pin_limit_ < complement_bytes_ ||
+        complement_host_ == nullptr)
+        return false;
+    // Membership alone must not authorize a DMA: the actual backing place (canonical, home or
+    // top-up) has to be pinned too, exactly as pinned() checks the private place.
+    return has_resident_logical(layer, expert) && pinned(layer, expert);
+}
+
+bool FileExpertSource::pcie_layer_logical(int64_t layer) const {
+    if (!logical_mode_) return pcie_layer(layer);
+    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
+        return layer >= 0 && layer < n_layers_;
+    return pinned_logical(layer, 0) && device_alias(layer, 0) != nullptr;
+}
+
+uint64_t FileExpertSource::pinned_bytes_logical() const {
+    if (!logical_mode_) return pinned_bytes();
+    // Whole-pin: the private gate compares arena spans (pinned span vs resident span), padding
+    // included, so answer with the canonical arena span; partial pins pin nothing logically.
+    if (complement_pinned_ && !unpinned_ && complement_pin_limit_ >= complement_bytes_)
+        return resident_bytes();
+    uint64_t total = 0;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e)
+            if (pinned_logical(l, e)) total += blob_bytes_at(l, e);
+    return total;
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {

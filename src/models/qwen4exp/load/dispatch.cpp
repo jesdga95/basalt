@@ -88,6 +88,7 @@ int dispatch(Context& context) {
     basalt::program::ExpertSpill tier_spill;   // the experts only the file holds, once the tiers are final
     auto report_expert_tiers = [&]() {
         uint64_t b_vram = 0, b_peer = 0, b_ram = 0, b_top = 0, b_file = 0;
+        uint64_t b_ram_logi = 0;   // logical RAM bytes (the draft threshold's numerator; buckets report physical)
         int64_t n_file = 0, n_ram = 0;
         const bool ram_ok = srcp == &src && src.complement_ready();
         // the arena holds every expert in RAM (opening it fails when it cannot), so nothing it serves is file-backed
@@ -101,6 +102,8 @@ int dispatch(Context& context) {
                 if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(l, e) >= 0;
                 bool on_peer = peer.valid() && peer.has(l, e);
                 for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
+                if (!on_gpu && !on_peer && (arena_ok || (ram_ok && src.has_resident_logical(l, e))))
+                    b_ram_logi += blob;
                 if (on_gpu) b_vram += blob;
                 else if (on_peer) b_peer += blob;
                 else if (arena_ok || (ram_ok && src.has_resident(l, e))) {
@@ -115,7 +118,7 @@ int dispatch(Context& context) {
         tier_spill = {n_file, g.n_layers * g.n_expert, b_file};
         const double total = (double) (b_vram + b_peer + b_ram + b_top + b_file);
         if (total <= 0.0) return;
-        basalt::core::draft_cum_cpu_mb() = (float) ((double) (b_ram + b_top) / (double) (g.n_layers * g.n_expert) / 1e6);
+        basalt::core::draft_cum_cpu_mb() = (float) ((double) b_ram_logi / (double) (g.n_layers * g.n_expert) / 1e6);
         constexpr double kGiB = 1073741824.0;
         auto pct = [&](uint64_t b) { return 100.0 * (double) b / total; };
         // RAM is the loaded copy (the bytes the loader reports); the top-up added after the load is shown beside it
