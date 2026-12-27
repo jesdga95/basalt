@@ -121,10 +121,14 @@ struct SegRecSmem {
     float red_kv[2][RG][32], red_o[2][RG][32];
     float g[MAXT], b[MAXT], gt[MAXT];
 };
-template<int MAXT>
+
+// FOLD: before the window's rows, the segment's pending rows (GdnFoldSeg) replayed on the state (fold_rows) and the
+// state written back.
+template<int MAXT, bool FOLD = false>
 __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                              const SegDst* dst, size_t off_c, size_t off_hv,
-                                                             const float* gates, int n_tok) {
+                                                             const float* gates, int n_tok, const GdnFoldSeg* fold,
+                                                             size_t fold_off) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     __shared__ SegRecSmem<MAXT> sm;
@@ -138,6 +142,16 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
     for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    if constexpr (FOLD) {
+        const GdnFoldSeg f = fold[blockIdx.y];
+        if (f.k > 0) {
+            __shared__ FoldSmem fs;
+            fold_rows(s, f.p + fold_off, min(f.k, kFoldMaxK), a.h_k, a.h_v, qh, gh, col, tid, rg, lane, fs);
+            float* sb = const_cast<float*>(base);
+#pragma unroll
+            for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+        }
+    }
     if (a.early_trigger) pdl_launch_dependents();   // the norm may launch
     pdl_wait();
     const float* ga = gates + (size_t) r.row0 * a.h_v;

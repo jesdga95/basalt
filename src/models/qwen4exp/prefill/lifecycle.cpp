@@ -189,18 +189,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
     }
     if (const auto& qs0 = ss.qsa_states[ss.qsa_primary()]; qs0.kv_mode == 1) {   // KV streaming: staging identity table & async copy stream
-        if (qs0.kv_disk == nullptr) {
-            if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-            for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
-                if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
-            m.history_busy = false;
-            const core::DeviceRates rates = core::device_rates(m.device);
-            if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
-                constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
-                m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
-            }
-            m.card_bw_gbps = rates.mem_bytes / 1e9;
+        if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
+            if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        m.history_busy = false;
+        const core::DeviceRates rates = core::device_rates(m.device);
+        if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
+            constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
+            m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
         }
+        m.card_bw_gbps = rates.mem_bytes / 1e9;
         const int64_t pages = qs0.n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;

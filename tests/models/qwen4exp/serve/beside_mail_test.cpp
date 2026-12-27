@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <new>
 #include <thread>
 
 namespace {
@@ -23,6 +24,30 @@ void serve_until(BesideMail& m, const std::atomic<bool>& done) {
         m.service();
         std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
+}
+
+void test_throw_returns_to_worker() {
+    BesideMail m;
+    std::atomic<bool> done{false};
+    bool caught = false, reused = false;
+    std::thread worker([&] {
+        m.enter();
+        try {
+            m.run([] { throw std::bad_alloc(); });
+        } catch (const std::bad_alloc&) {
+            caught = true;
+        }
+        m.run([&] { reused = true; });
+        m.leave();
+        done = true;
+    });
+    try {
+        serve_until(m, done);
+    } catch (...) {
+        check(false, "a posted exception escaped service");
+    }
+    worker.join();
+    check(caught && reused, "a failed job wakes the worker and the next job succeeds");
 }
 
 void test_posted_work_runs_on_server() {
@@ -121,6 +146,7 @@ void test_busy_from_the_job_on() {
 
 int main() {
     test_posted_work_runs_on_server();
+    test_throw_returns_to_worker();
     test_inline_off_worker();
     test_drain_serves_until_layers_done();
     test_busy_from_the_job_on();

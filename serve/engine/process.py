@@ -267,13 +267,17 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 except OSError:
                     self.log_ready_pos = 0
         if failure is not None:
-            self._abort_start(kill=bool(failure))
+            status = self._abort_start(kill=bool(failure))
             if failure:
                 reason = failure
             elif errors := start_errors(log, log_start):
                 reason = "; ".join(dict.fromkeys(errors))
+            elif last := start_last_line(log, log_start):
+                reason = last
+            elif status is not None:
+                reason = f"{self._format_exit_status(status)} before it was ready"
             else:
-                reason = start_last_line(log, log_start) or "the engine exited before it was ready"
+                reason = "the engine closed its output before it was ready (no exit status)"
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
         try:
             self._activate(args)
@@ -338,8 +342,9 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 self.batch = slots
                 return None
 
-    def _abort_start(self, *, kill):
+    def _abort_start(self, *, kill) -> int | None:
         self.ended = True
+        status = None
         if self.proc is not None:
             if kill:
                 try:
@@ -347,10 +352,11 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                 except OSError:
                     pass
             try:
-                self.proc.wait(timeout=5)
+                status = self.proc.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
         self._run.release()
+        return status
 
     def _activate(self, args):
         proc = self.proc

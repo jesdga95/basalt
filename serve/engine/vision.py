@@ -459,7 +459,7 @@ class Vision:
         _, tokens, _, digest = self.cache[key]
         known = self.seen.get(key)
         return Media(key, known.name if known else digest, self.videos.get(key, tokens), blob,
-                     getattr(self, "_fits", {}).get(key))
+                     getattr(self, "_fits", {}).get(key), digest)
 
     def _video_references(self) -> bool:
         return getattr(getattr(self, "engine", None), "info", {}).get("media_references") == 1

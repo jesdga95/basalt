@@ -60,6 +60,131 @@ std::vector<int32_t> cpu_cells(const float* scores, const int32_t* step, int64_t
     return selected;
 }
 
+// Small integer operands make the dot products exactly representable. Independent
+// double accumulation can then check the selected cells without a tolerance at ties.
+std::vector<int32_t> reference_row(const float* keys, const float* query, const int32_t* step, int stride) {
+    const int blocks = step[k::kStepNBid];
+    std::vector<float> scores(blocks + 1);
+    for (int b = 0; b < blocks; ++b) {
+        double sum = 0;
+        for (int h = 0; h < 4; ++h) {
+            double dot = 0;
+            for (int i = 0; i < 128; ++i) dot += (double) keys[b * stride + i] * query[h * 128 + i];
+            sum += std::max(dot, 0.0);
+        }
+        scores[b] = (float) sum;
+    }
+    scores[blocks] = 1.e9f;
+    return cpu_cells(scores.data(), step, 4);
+}
+
+// Match the complete ordered selection, including ties that force full replay.
+bool streaming_case(bool bench = false) {
+    const auto s = k::qsa_real_shapes();
+    if (!k::qsa_block_scores_bf16_ready(s)) return true;
+    constexpr int n = 256, blocks = 32768, pitch = blocks + 2, stride = 1280, width = 2051;
+    constexpr size_t bytes = 12ull << 20;
+    std::vector<int32_t> steps(n * k::kStepCount);
+    for (int i = 0; i < n; ++i) {
+        const int cells = blocks * 4 - n + i + 1;
+        auto* row = steps.data() + k::kStepCount * i;
+        row[k::kStepPos] = cells - 1;
+        row[k::kStepNKv] = cells;
+        row[k::kStepNBid] = cells / 4;
+        row[k::kStepWidth] = width;
+    }
+    float *keys, *q, *scores, *dead;
+    int32_t *dev, *ref, *got;
+    void* scratch;
+    ck(cudaMalloc(&keys, blocks * stride * 4), "keys");
+    ck(cudaMalloc(&q, n * 512 * 4), "query");
+    ck(cudaMalloc(&scores, n * pitch * 4), "scores");
+    ck(cudaMalloc(&dead, 128 * 4), "tail");
+    ck(cudaMemset(dead, 0, 128 * 4), "zero");
+    ck(cudaMalloc(&dev, steps.size() * 4), "steps");
+    ck(cudaMemcpy(dev, steps.data(), steps.size() * 4, cudaMemcpyHostToDevice), "steps");
+    ck(cudaMalloc(&ref, n * width * 4), "reference");
+    ck(cudaMalloc(&got, n * width * 4), "stream");
+    ck(cudaMalloc(&scratch, bytes), "scratch");
+    std::mt19937 rng(147);
+    std::normal_distribution<float> normal;
+    std::vector<float> h(blocks * stride), query(n * 512);
+    for (int b = 0; b < blocks; ++b)
+        for (int i = 0; i < 128; ++i) h[b * stride + i] = normal(rng);
+    for (auto& x : query) x = normal(rng);
+    ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "keys");
+    bool ok = true;
+    for (int pass = 0; pass < 3; ++pass) {
+        const int count = pass == 1 ? 129 : n;
+        if (pass == 2) {
+            for (auto& x : query) x = (float) ((int) (rng() % 15) - 7);
+            for (int b = 0; b < blocks; ++b)
+                for (int i = 0; i < 128; ++i) h[b * stride + i] = (float) ((int) (rng() % 15) - 7);
+            ck(cudaMemcpy(keys, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "integer keys");
+        }
+        ck(cudaMemcpy(q, query.data(), query.size() * 4, cudaMemcpyHostToDevice), "queries");
+        const auto active = steps[(count - 1) * k::kStepCount + k::kStepNBid] + 1;
+        if (!k::qsa_block_scores_bf16(keys, stride, dead, q, dev, count, pitch, s, scores, nullptr, active) ||
+            !k::qsa_block_topk_part(scores, dev, count, pitch, width, s, ref, scratch, bytes, nullptr, active)) { ok = false; break; }
+        ck(cudaMemset(scores, 0xff, n * pitch * 4), "poison");
+        if (!k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), count, pitch, width, s, scores, got, scratch, bytes, nullptr)) {
+            ok = false;
+            break;
+        }
+        std::vector<int32_t> a(count * width), b(count * width);
+        ck(cudaMemcpy(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost), "reference");
+        ck(cudaMemcpy(b.data(), got, b.size() * 4, cudaMemcpyDeviceToHost), "stream");
+        ok = ok && a == b;
+        if (bench && pass == 0) {
+            cudaEvent_t begin, end;
+            ck(cudaEventCreate(&begin), "start");
+            ck(cudaEventCreate(&end), "end");
+            constexpr int repeats = 20;
+            for (int leg = 0; leg < 8; ++leg) {
+                const bool stream = leg % 4 == 1 || leg % 4 == 2;
+                ck(cudaEventRecord(begin), "start");
+                for (int j = 0; j < repeats; ++j) {
+                    if (stream) {
+                        ok &= k::qsa_prompt_stream(keys, stride, q, dev, steps.data(), n, pitch, width, s, scores, got,
+                                                   scratch, bytes, nullptr);
+                    } else {
+                        ok &= k::qsa_block_scores_bf16(keys, stride, dead, q, dev, n, pitch, s, scores, nullptr, active);
+                        ok &= k::qsa_block_topk_part(scores, dev, n, pitch, width, s, ref, scratch, bytes, nullptr, active);
+                    }
+                }
+                ck(cudaEventRecord(end), "end");
+                ck(cudaEventSynchronize(end), "wait");
+                float ms = 0;
+                ck(cudaEventElapsedTime(&ms, begin, end), "elapsed");
+                std::printf("prefill %s %.3f us\n", stream ? "stream" : "partitioned", 1000 * ms / repeats);
+            }
+            cudaEventDestroy(begin);
+            cudaEventDestroy(end);
+        }
+        if (pass == 0) {
+            // Repeat a subwindow at a different CTA offset without changing the positions.
+            constexpr int offset = 37, sub = 192;
+            if (!k::qsa_prompt_stream(keys, stride, q + offset * 512, dev + offset * k::kStepCount,
+                                      steps.data() + offset * k::kStepCount, sub, pitch, width, s, scores, got,
+                                      scratch, bytes, nullptr)) { ok = false; break; }
+            std::vector<int32_t> slice(sub * width);
+            ck(cudaMemcpy(slice.data(), got, slice.size() * 4, cudaMemcpyDeviceToHost), "subwindow");
+            ok = ok && std::equal(slice.begin(), slice.end(), a.begin() + offset * width);
+        }
+        if (pass == 2) {
+            for (int r : {0, 1, 2, 3, 252, 253, 254, 255}) {
+                const auto cells = reference_row(h.data(), query.data() + 512 * r, steps.data() + k::kStepCount * r, stride);
+                ok = ok && std::equal(cells.begin(), cells.end(), b.begin() + r * width);
+            }
+        }
+        std::fill(query.begin(), query.end(), 0.f);
+    }
+    std::printf("streaming prefill: ordered selection, shifted subwindow, ties and double reference: %s\n", ok ? "ok" : "FAIL");
+    cudaFree(keys); cudaFree(q); cudaFree(dead); cudaFree(scores);
+    cudaFree(dev); cudaFree(ref); cudaFree(got); cudaFree(scratch);
+    return ok;
+}
+
 bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted, bool require_cluster = false) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t max_blocks = capacity / s.idx_block + 2, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
@@ -252,6 +377,7 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted,
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--stream") == 0) return streaming_case(true) ? 0 : 1;
     if (argc > 1 && std::strcmp(argv[1], "--cluster-512k") == 0) {
         bool ok = true;
         for (const int64_t context : {9000, 262144, 524288}) {
@@ -269,7 +395,7 @@ int main(int argc, char** argv) {
                                     {9000, 262144},   {32768, 262144},  {262100, 262144},   {262144, 262144},
                                     {262160, 524288}, {300001, 524288}, {327720, 1048576},  {524288, 524288},
                                     {9000, 1048576},  {800003, 1048576}, {1048576, 1048576}};
-        bool ok = true;
+        bool ok = streaming_case();
         for (const auto& c : cases) {
             ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
             ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's

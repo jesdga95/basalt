@@ -36,13 +36,14 @@ void CUDART_CB report_live(void* arg) {
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                            const model::PrefillCallbacks& callbacks, int base,
-                           const model::PrefillImageSpan* images, int n_images) {
+                           const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
+        if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
         rows = std::min(kRows, rows);
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
@@ -56,16 +57,28 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     // (a window-sized tail uses the window kernels)
     const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
-    const int S = grouped ? n_images : whole_rest(rows, R, fits, chunk_from());
+    const int S = grouped ? n_images + (text ? 1 : 0) : whole_rest(rows, R, fits, chunk_from());
     rows = grouped ? rows : std::min(rows, S * R);
     Work& w = prompt_->work();
-    const auto n_of = [&](int s) { return grouped ? images[s].n_rows : std::min(R, rows - s * R); };
-    const auto at = [&](int s) { return grouped ? images[s].pos : pos0 + (int64_t) s * R; };
+    const auto text_stream = [&](int s) { return text && s == 1; };
+    const auto image_index = [&](int s) { return text && s > 1 ? s - 1 : s; };
+    const auto n_of = [&](int s) {
+        return grouped ? (text_stream(s) ? text->n_tokens : images[image_index(s)].n_rows)
+                       : std::min(R, rows - s * R);
+    };
+    const auto at = [&](int s) {
+        return grouped ? (text_stream(s) ? text->pos : images[image_index(s)].pos) : pos0 + (int64_t) s * R;
+    };
+    const auto tokens_of = [&](int s) -> const int32_t* {
+        if (grouped) return text_stream(s) ? text->tokens : nullptr;
+        return tokens ? tokens + (size_t) s * R : nullptr;
+    };
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
-            prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
-            const float* source = grouped ? images[s].rows : embeds ? embeds + (size_t) s * R * E : nullptr;
+            prompt_->stage(tokens_of(s), n_of(s), at(s), stream_);
+            const float* source = grouped ? (text_stream(s) ? nullptr : images[image_index(s)].rows)
+                                          : embeds ? embeds + (size_t) s * R * E : nullptr;
             if (source) {
                 if (cudaMemcpyAsync(w.hn, source, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
                     throw std::runtime_error("cannot copy the picture's rows");
@@ -127,7 +140,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             prompt_->use(s);
             const int n = n_of(s);
             const int64_t p0 = at(s);
-            const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
+            const int32_t* tk = tokens_of(s);
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
@@ -198,8 +211,9 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
     const int want = (int) std::min<int64_t>(
         kHomeChunk, (std::max<int64_t>(tokens, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const uint64_t own = work_bytes(want) + kMargin;
-    int most = 0;
-    for (int l = 0; l < g.n_moe; ++l) {
+    // Slots beside homes count as free below, so their experts count as off the card: the homes alone stay for sure.
+    int most = tier->partial_lend() ? 0 : tier->most_off_without_ext(g.n_moe);
+    for (int l = 0; l < g.n_moe && tier->partial_lend(); ++l) {
         int off = 0;
         for (int e = 0; e < g.n_expert; ++e) off += tier->locate(l, e).dev == nullptr;
         most = std::max(most, off);
@@ -209,11 +223,11 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
     const uint64_t lent_b = tier->lent_bytes();
     const uint64_t free_total = free_bytes + lent_b;
     const uint64_t free_above = free_total > floor ? free_total - floor : 0;
-    const auto card_slots = tier->slots_by_card();
+    const uint64_t ext_b = (uint64_t) std::max<int64_t>(0, tier->mapped_ext());
     const uint64_t base_b = (uint64_t) std::max<int64_t>(0, tier->mapped_base());
-    const uint64_t main_b = card_slots.empty() ? 0 : card_slots[0].bytes + lent_b;
-    const uint64_t ext_bytes = main_b > base_b ? main_b - base_b : 0;
-    const uint64_t arena_bytes = tier->partial_lend() ? base_b : 0;
+    const bool copies_only = tier->main_card_homes() == 0;
+    const uint64_t ext_bytes = copies_only && tier->partial_lend() ? 0 : ext_b;
+    const uint64_t arena_bytes = copies_only && tier->partial_lend() ? base_b : 0;
     const bool direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes,
                                  direct, direct ? layout_savings(want) : 0);
@@ -398,6 +412,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 if (free_b >= required || !lent) break;
                 if (tier->mapped_base() >= mapped && tier->slots() >= slots) break;
             }
+            if (tier_ok && boundary < 0 && free_b < required && tier->main_card_homes() > 0 && tier->mapped_ext() > 0)
+                tier->shrink();
         } else if (tier->main_card_homes() > 0) {
             tier->shrink();
         } else {

@@ -268,9 +268,9 @@ int sessions(Context& context) {
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server backs only the first core::kElasticKvBase cells of each session's elastic arenas at
     // start (K/V pools, pooled keys and rope in whole-VRAM mode; pooled keys, rope and lazy extra slots under
-    // --kv-resident, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to the expert cache
-    // as its tail, and a request that needs more cells takes them back from that tail (kv_fit below), so a short request
-    // decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
+    // --kv-resident and --kv-disk, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to
+    // the expert cache as its tail, and a request that needs more cells takes them back from that tail (kv_fit below),
+    // so a short request decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -509,7 +509,10 @@ int sessions(Context& context) {
                         stage_ss.qsa_states[stage_ss.qsa_primary()].max_cells, rows) : 0;
                     spc.verify_copies = (*context.pipe_batch_want && k == 1) ? 2 : 1;
                     if (slot_windows)
-                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, stage_ss.k, n_slots, rows);
+                        spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(
+                            g, stage_ss.k, n_slots, rows,
+                            basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
+                                                              mtp_drafts_alone(o), o.vision, o.spec));
                     spc.start_runtime = serve::kStartRuntimeBytes;
                     if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
                     spc.prompt_own = own_pf_b;
