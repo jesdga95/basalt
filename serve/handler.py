@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from serve.adapted import base_of, on_replica
 from serve.api.logs import stream_logs
 from serve.api.responses import error_body as responses_error_body
-from serve import ROOT
+from serve import web_files
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
                                  ModelUnavailable, QueueFull, QueueTimeout, ServerPaused, ServerStarting)
@@ -27,7 +27,7 @@ from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
-from serve.handler_body import BadBody, _json_object, body_reading
+from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
@@ -94,6 +94,8 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body. The request line and
 # headers, which come before any authentication, also have a total deadline (handler_body.HTTP_HEAD_S).
 HTTP_BODY_S = 60.0
+# A static answer (a page, a web file, a font) keeps its connection for the next request, which may come this long later.
+KEEP_ALIVE_S = 5.0
 # A refusal's drain holds the connection this long for a body that stops arriving, as _control_body does.
 DRAIN_BODY_S = 2.0
 # Anthropic clients add /v1/messages to their base URL themselves, so a base URL that already ends in /v1 makes them
@@ -212,7 +214,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def parse_request(self):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
-            self._image_session = None
+            self._new_request()
             if not super().parse_request():
                 return False
             host = self.headers.get("Host")
@@ -226,6 +228,55 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                              f"name on purpose? Start the server with --allowed-host NAME, "
                              f"or with --api-key KEY, which turns this check off"}})
             return False
+
+        def _new_request(self) -> None:
+            """A connection's next request starts as a first one: HTTP/1.0 that closes, unless a static answer keeps
+            it open; the handler's own timeout per read (the class attribute, 60 s by default); no image session
+            of the last request. Its request line is read before this runs, under the deadline that _static set
+            (or setup's, for a first request)."""
+            self.protocol_version = "HTTP/1.0"
+            self.close_connection = True
+            self.connection.settimeout(self.timeout)
+            self._image_session = None
+
+        def _static(self, asset, ctype: str, cache: str, headers=None) -> None:
+            """A file or page of the console: 304 when the client has this version, else the body, gzip when the
+            client takes it. Its connection stays open for the next request when the request was HTTP/1.1 with
+            no body and no Connection: close; its next request line gets KEEP_ALIVE_S of idle time, and HTTP_HEAD_S
+            in all."""
+            gz = asset.gz is not None and web_files.accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            etag = f'"{asset.hash}-gz"' if gz else f'"{asset.hash}"'
+            wants = [t.strip().lower() for t in (self.headers.get("Connection") or "").split(",")]
+            # header text the parser left over (a stray CR, a colon-less line) may hold a length it did not read
+            keep = (self.request_version == "HTTP/1.1" and "close" not in wants and not self.headers.defects
+                    and not self.headers.get_payload()
+                    and self.headers.get("Content-Length") is None and self.headers.get("Transfer-Encoding") is None)
+            if keep:
+                self.protocol_version = "HTTP/1.1"
+            body = asset.gz if gz else asset.body
+            not_mod = web_files.not_modified(self.headers.get("If-None-Match"), etag)
+            self.send_response(304 if not_mod else 200)
+            if not not_mod:                             # a 304 has no body, and no length or type of its own (RFC 9110)
+                self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", cache)
+            self.send_header("ETag", etag)
+            self.send_header("Vary", "Accept-Encoding")
+            if gz and not not_mod:
+                self.send_header("Content-Encoding", "gzip")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            if not not_mod:
+                self.send_header("Content-Length", str(len(body)))
+            if keep:
+                self.send_header("Connection", "keep-alive")
+                self.send_header("Keep-Alive", f"timeout={KEEP_ALIVE_S - 1:g}")  # a second under the real idle wait
+            self.end_headers()
+            if not not_mod:
+                self.wfile.write(body)
+            self.close_connection = not keep
+            if keep:
+                self.connection.settimeout(KEEP_ALIVE_S)
+                self.rfile.raw.deadline = time.monotonic() + HTTP_HEAD_S
 
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 or MODEL_PATHS POST from another site's page: its Origin must be
@@ -418,45 +469,34 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return self._json(404, {"error": {"message": "not found"}})
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
-                f = ROOT / "serve" / "web" / "fonts" / name
-                if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
+                asset = web_files.load(web_files.WEB / "fonts" / name) if "/" not in name and "\\" not in name and name.endswith(".woff2") else None
+                if asset is None:
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", "font/woff2")
-                self.send_header("Cache-Control", "max-age=86400")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                return self._static(asset, "font/woff2", "max-age=86400")
             if path.startswith("/web/"):
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml", ".png": "image/png", ".webp": "image/webp"}
-                f = ROOT / "serve" / "web" / name
                 ext = os.path.splitext(name)[1]
-                if "/" in name or "\\" in name or ext not in types or not f.is_file():
+                asset = web_files.load(web_files.WEB / name) if "/" not in name and "\\" not in name and ext in types else None
+                if asset is None:
                     self._json(404, {"error": {"message": "not found"}})
                     return
-                body = f.read_bytes()
-                self.send_response(200)
-                self.send_header("Content-Type", types[ext])
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
+                v = parse_qs(urlsplit(self.path).query).get("v", [""])[0]
+                cache = "max-age=31536000, immutable" if v and v == asset.hash else "no-cache"
+                return self._static(asset, types[ext], cache)
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
                 build = router.build()
                 return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
-                body = (ROOT / "serve" / "web" / "index.html").read_bytes()
-                if api_script:                              # split ports: before any script, where the client APIs are
-                    body = body.replace(b"<script", api_script + b"<script", 1)
-                return self._html(body)
+                asset = web_files.page(api_script)          # api_script: split ports, before any script, where the client APIs are
+                if asset is None:
+                    return self._json(404, {"error": {"message": "not found"}})
+                return self._static(asset, "text/html; charset=utf-8", "no-cache",
+                                    {"Content-Security-Policy": frame_ancestors(shared.trusted_origins)})
             if path == "/api/monitor":
                 if not self._authorized():
                     return
