@@ -614,6 +614,36 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(image1.follow_reply == cold.follow_reply);
 }
 
+void test_oversized_park_keeps_superseded_prefix() {
+    EngineCfg cfg;
+    cfg.disk_mib = 0;
+    cfg.run_bytes = 4097;
+    EngineInstance e(cfg);
+    e.rt->o.conversation_cache_min_tokens = 0;
+    e.rt->conversations.emplace(4096, 4);
+    e.rt->bs.resize(1);
+
+    basalt::core::SavedConversation prefix;
+    prefix.live.ids = {1, 2, 3, 4};
+    e.rt->conversations->put_slot(std::move(prefix), 4);
+
+    basalt::core::SavedConversation other;
+    other.live.ids = {9, 8, 7};
+    e.rt->conversations->put_slot(std::move(other), 4);
+
+    basalt::core::ConversationCheckpoint cp;
+    cp.ids = {1, 2, 3, 4};
+    e.rt->live = {1, 2, 3, 4, 5};
+    e.rt->live_ok = true;
+    e.rt->checks = {cp};
+
+    CHECK(!e.rt->park_idle_slot(-1));
+    CHECK(e.rt->conversations->superseded() == 0);
+    CHECK(e.rt->conversations->best({1, 2, 3, 4}, {}, 0).tokens == 4);
+    CHECK(e.rt->conversations->best({9, 8, 7}, {}, 0).tokens == 3);
+    CHECK(e.rt->live.size() == 5);
+}
+
 }  // namespace
 
 int main() {
@@ -624,6 +654,7 @@ int main() {
 
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    test_oversized_park_keeps_superseded_prefix();
     for (bool pool : {false, true}) {
         const auto dir = base_dir + "-idle";
         test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);
