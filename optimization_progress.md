@@ -209,3 +209,16 @@ Latest local Nsight result (recorded above): GU and down together 57.6% of recor
 
 - Orthogonal dependent-launch check (same new kernels, PDL off/on): every geometry favored on by 0.0-0.7 us; representative totals were G=2/m=2 10.4/9.7 us (-0.7 us, -6.7%), G=8/m=1 18.1/17.6 us (-0.5 us, -2.8%), and G=10/m=3 34.0/33.6 us (-0.4 us, -1.2%). Raw log: `/var/tmp/iq1536-pdl-20261227.log`.
 - PDL is already the active default on this path, so this result is confirmation, not a candidate patch. It removes disabling PDL or a PDL-only dispatch change from the optimization set.
+
+## HY4.1 1536 NVFP4 GU unroll candidate
+
+- Added `native_gu_multi_kernel<40, false, 96>` for NVFP4 rows with `n_embd == 1536`. NVFP4 has 64 values/block and 4 calls/block, so 1536 is exactly 24 blocks / 96 calls. The existing 2304 and 2048 specializations use the same mechanism.
+- The branch is geometry-specific in the host launch only: all formats and widths except NVFP4 1536 remain on their prior paths. No arithmetic or reduction order changes; the unrolled row preserves the same call/lane sequence.
+- Rejected the adjacent Down-96 experiment: Down improved in several cases but regressed at G=3/m=3 (6.6 to 7.2 us) and G=10/m=3 (13.3 to 14.3 us). Its code was removed before qualification.
+- Final `iq_multi_parity --bench`: 0 failures. Raw log: `/var/tmp/iq1536-gu96-final-20261227.log` in the VM.
+  - G=4/m=2 GU: 10.0 to 8.6 us (-1.4 us, -14.0%); total 14.8 to 12.6 us (-14.9%).
+  - G=8/m=2 GU: 15.0 to 12.3 us (-2.7 us, -18.0%); total 22.4 to 18.6 us (-16.9%).
+  - G=10/m=2 GU: 17.3 to 14.2 us (-3.1 us, -17.9%); total 26.3 to 21.8 us (-17.1%).
+  - Across the 15 measured G=2/3/4/8/10 and m=1/2/3 cases, GU was neutral or faster. Total is not monotonic only because the unchanged Down phase varies between runs.
+- Real pack parity, layers 20 and 40: `native_expert_parity: 0 failures`, gate/up decode-once output equals per-entry output, GPU dequant differs in 0 of 7,077,888 values. Raw log: `/var/tmp/native-expert-gu96-final-20261227.log`.
+- Qualification status: isolated kernel candidate only. Full native A1/B1/B2/A2 conv/struct/prose, C1/C4/C8/C12, greedy/quality, reviewer gates, and whole-engine correctness remain open.
