@@ -339,4 +339,34 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
 }
 
+void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn,
+                             void* stream) {
+    if (L.gu_type != L.d_type) {
+        exl3_dequant_gu_f16(L, blob, dst_gu, stream);
+        exl3_dequant_down_f16(L, blob, dst_dn, stream);
+        return;
+    }
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const uint8_t* b = (const uint8_t*) blob;
+    const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+    DqArgs a{};
+    for (int mat = 0; mat < 2; ++mat) {
+        DqMat& M = a.m[mat];
+        M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
+        M.suh = vec + (mat ? ne + nf : 0);
+        M.svh = vec + ne + (mat ? ne + nf : 0);
+        M.dst = dst_gu;
+        M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
+    }
+    {
+        const __half* dvec = vec + 2 * (ne + nf);
+        DqMat& M = a.m[2];
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = dvec; M.svh = dvec + nf;
+        M.dst = dst_dn;
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
+    }
+    dequant_matrices(L.gu_type, a, 3, (cudaStream_t) stream);
+}
+
 }  // namespace basalt::kernels
