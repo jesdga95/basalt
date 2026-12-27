@@ -84,6 +84,11 @@ public:
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
     void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
+    /// Single-card fused merge and latent_combine (k = 10, width = 768) with L2 warming of critical-path ranges.
+    void merge_combine(int l, int rows, const float* weights, const float* card_rows, const float* norm, float eps,
+                       float* out, cudaStream_t stream, const WarmRanges& warm);
+    /// L2 prefetch budget for merge-time warming (7/12 of device L2).
+    size_t l2_warm_bytes() const;
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its group's event or a later merge.
     void issue_copies();
