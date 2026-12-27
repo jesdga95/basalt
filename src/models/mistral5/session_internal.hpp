@@ -297,7 +297,13 @@ public:
                                      const model::PrefillCallbacks&) override;
     bool prefill_image_groups() const override;
     model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
-                                      const model::PrefillCallbacks&) override;
+                                      const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, n_images, callbacks, nullptr);
+    }
+    model::Result prefill_image_text_pair(const model::PrefillImageSpan* images, const model::PrefillTextSpan& text,
+                                          const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, 2, callbacks, &text);
+    }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -376,10 +382,13 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
+                                   const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                       const model::PrefillCallbacks& callbacks, int base,
-                      const model::PrefillImageSpan* images = nullptr, int n_images = 0);
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0,
+                      const model::PrefillTextSpan* text = nullptr);
     bool prompt_end(std::string& err);
     bool can_resize() const;
     bool sync_experts(std::string& err);
