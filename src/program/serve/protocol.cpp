@@ -615,6 +615,8 @@ int Runtime::announce() {
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
                                          "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());
+                    basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
+                                                             basalt::core::kStallHardDeadlineMs);
                     stall_report(basalt::log::stream(), p.ticks.load() - ticks_at);
                     basalt::core::end_engine(basalt::core::kStallExit);   // its last look first (last_look -> the
                         // recorder's own thread, at most 2 s), then: no spin kernel outlives the process, and no

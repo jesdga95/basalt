@@ -118,6 +118,23 @@ int main(int argc, char** argv) {
         basalt::core::release_gpu_fn().store([](std::FILE* f) { std::fputs("released-waits\n", f); });
         basalt::core::end_engine(basalt::core::kStallExit);
     }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-release") == 0) {
+        basalt::core::release_gpu_fn().store([](std::FILE* f) {
+            std::fputs("entered-release\n", f);
+            std::fflush(f);
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        basalt::core::end_engine(basalt::core::kStallExit, 200);
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--hard-exit-blocked-last-look") == 0) {
+        basalt::core::last_look_fn().store([](const char*) {
+            for (;;) std::this_thread::sleep_for(std::chrono::seconds(60));
+        });
+        basalt::platform::arm_hard_exit_deadline(1, 200);
+        // Second call after arming must be a no-op and keep exit code 1.
+        basalt::platform::arm_hard_exit_deadline(99, 50);
+        basalt::core::end_engine(1, 50);
+    }
     using namespace basalt::platform;
     const std::string self = module_path();
     check(!self.empty(), "the program knows its own path");
@@ -265,5 +282,49 @@ int main(int argc, char** argv) {
         check(all.find("atexit-ran") == std::string::npos, "end_engine bypasses atexit and DLL teardown");
     }
     std::remove(hard_log.c_str());
+    {
+        const std::string blk_log = temp_dir() + "/basalt_process_pipe_blocked_release.err";
+        PipedChild blk;
+        std::string blk_err;
+        check(spawn_piped({self, "--hard-exit-blocked-release"}, blk_log, blk, blk_err),
+              "blocked-release child starts: " + blk_err);
+        if (blk.in_fd >= 0) {
+            const int rc = child_wait(blk.child, 5000);
+            if (rc == -1) {
+                child_terminate(blk.child);
+                child_wait(blk.child, -1);
+            }
+            check(rc == basalt::core::kStallExit,
+                  "end_engine deadline exits with kStallExit (70) even when release_gpu_fn blocks");
+            close_fd(blk.in_fd);
+            close_fd(blk.out_fd);
+            child_close(blk.child);
+            std::ifstream bf(blk_log);
+            std::string all((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+            check(all.find("entered-release") != std::string::npos,
+                  "release_gpu_fn still runs before the hard-exit deadline fires");
+        }
+        std::remove(blk_log.c_str());
+    }
+    {
+        const std::string ll_log = temp_dir() + "/basalt_process_pipe_blocked_last_look.err";
+        PipedChild ll;
+        std::string ll_err;
+        check(spawn_piped({self, "--hard-exit-blocked-last-look"}, ll_log, ll, ll_err),
+              "blocked-last-look child starts: " + ll_err);
+        if (ll.in_fd >= 0) {
+            const int rc = child_wait(ll.child, 5000);
+            if (rc == -1) {
+                child_terminate(ll.child);
+                child_wait(ll.child, -1);
+            }
+            check(rc == 1,
+                  "hard-exit deadline fires on blocked last_look_fn and keeps first armed exit code");
+            close_fd(ll.in_fd);
+            close_fd(ll.out_fd);
+            child_close(ll.child);
+        }
+        std::remove(ll_log.c_str());
+    }
     return failures ? 1 : 0;
 }
