@@ -214,9 +214,10 @@ bool PromptPath::map_pieces(size_t bytes) {
     const uint64_t g = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (g == 0) return false;
     const uint64_t total = (bytes + g - 1) / g * g;
+    const uint64_t step = std::max<uint64_t>(g, kPieceBytes / g * g);
+    pieces_.reserve((total + step - 1) / step);
     uint8_t* va = core::vmm::reserve(total);
     if (va == nullptr) return false;
-    const uint64_t step = std::max<uint64_t>(g, kPieceBytes / g * g);
     for (uint64_t off = 0; off < total; off += step) {
         const uint64_t n = std::min(step, total - off);
         const unsigned long long h = core::vmm::map(va + off, n);
@@ -259,9 +260,14 @@ bool PromptPath::unpark(std::string& err) {
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
-    if (cudaMalloc(&base_, c.at) != cudaSuccess) {
+    const cudaError_t rc = cudaMalloc(&base_, c.at);
+    if (rc != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
+        if (rc != cudaErrorMemoryAllocation) {
+            err = std::string("prompt buffer allocation failed: ") + cudaGetErrorString(rc);
+            return false;
+        }
         // A card whose free memory is split into smaller holes than the block still holds it as mapped pieces of one range.
         if (!map_pieces(c.at)) {
             size_t free_b = 0, total_b = 0;
