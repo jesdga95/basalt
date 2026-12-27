@@ -137,6 +137,27 @@ inline uint64_t pin_left(uint64_t budget, uint64_t limit, uint64_t pinned) {
 /// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
                          const std::vector<int>* devices = nullptr);
+/// Remaining host VMM allocation budget in bytes for a single allocation with the same scope as
+/// `RamAllocation::allocate()`, bounded by both the adapter's non-local pin budget and mapped VRAM headroom.
+/// Returns false when host VMM is unavailable or unbounded.
+bool host_vmm_available_budget(uint64_t& limit, std::string& why, bool all_devices = true,
+                               const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
+
+/// Margin held below a known host-VMM budget when sizing a single auto-derived complement arena,
+/// absorbing small concurrent driver usage fluctuations and granule rounding between planning and allocation.
+inline constexpr uint64_t kPinnedArenaVmmMargin = 64ull << 20;
+
+/// Bounds an auto-derived page-locked complement roof `room` by a known host VMM allowance `vmm_limit`
+/// (0 = unknown/unbounded), reserving `margin` and rounding down to `granularity` (0 = no rounding).
+/// If `vmm_limit` cannot cover `margin` plus one granularity unit, keeps `room` unchanged so the caller
+/// falls back to a pageable RAM complement instead of refusing all experts.
+inline uint64_t pinned_arena_vmm_bound(uint64_t room, uint64_t vmm_limit, uint64_t granularity,
+                                       uint64_t margin = kPinnedArenaVmmMargin) {
+    if (vmm_limit == 0 || vmm_limit <= margin) return room;
+    uint64_t avail = vmm_limit - margin;
+    if (granularity > 0) avail -= avail % granularity;
+    return avail > 0 ? std::min(room, avail) : room;
+}
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);

@@ -8,6 +8,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -152,18 +153,33 @@ bool FileExpertSource::plan_cache_complement(
             uint64_t room = ram_tier_room(hm, ram_res, pin, extra_headroom);
             const uint64_t total = basalt::platform::total_physical_memory();
             room = detail::pinned_arena_roof(room, total);
+            uint64_t vmm_limit = 0;
+            std::string vmm_why;
+            bool vmm_bounded = false;
+            if constexpr (platform::kBoundHostRegistration) {
+                const uint64_t card_slots = (uint64_t) cache.mapped_bytes();
+                if (host_vmm_available_budget(vmm_limit, vmm_why, complement_all_devices_, nullptr, card_slots)) {
+                    const uint64_t bounded = pinned_arena_vmm_bound(room, vmm_limit, vmm::host_granularity());
+                    vmm_bounded = bounded < room;
+                    room = bounded;
+                }
+            }
+            char vmm_note[64] = "";
+            if (vmm_bounded)
+                std::snprintf(vmm_note, sizeof vmm_note, ", host VMM limit %.2f GiB",
+                              (double) vmm_limit / 1073741824.0);
             if (total > 0)
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
-                                  "%.2f GiB total RAM, %.2f GiB pinnable",
+                                  "%.2f GiB total RAM, %.2f GiB pinnable%s",
                                   (double) room / 1073741824.0,
                                   (unsigned long long) detail::kPinnedArenaRoofPercent,
-                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
+                                  (double) total / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             else
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
-                                  "(no total RAM reading, no roof)",
-                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
+                                  "(no total RAM reading, no roof)%s",
+                                  (double) room / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             budget_bytes = room;
             synthesized_budget = true;
             budget_hm = hm;

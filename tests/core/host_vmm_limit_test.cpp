@@ -73,6 +73,29 @@ int run_host_vmm_limit_test() {
     check(settled_pin_limit(gib(30), gib(43), gib(60)) == gib(30), "a limit lowered after a rollback");
     check(settled_pin_limit(none, none, none) == none && settled_pin_limit(0, 0, 0) == 0, "nothing known, nothing allowed");
 
+    // Auto-derived complement roof bounded by a known host VMM limit (#5029):
+    // stays below the VMM cap with margin and granule alignment instead of tripping an all-or-nothing pageable fallback.
+    constexpr uint64_t gran = 2ull << 20;
+    constexpr uint64_t margin = basalt::core::kPinnedArenaVmmMargin;
+    check(pinned_arena_vmm_bound(gib(14.12), 0, gran) == gib(14.12),
+          "unbounded VMM limit leaves the auto roof unchanged");
+    check(pinned_arena_vmm_bound(gib(14.12), margin, gran) == gib(14.12),
+          "exhausted VMM limit at margin falls back to existing roof");
+    check(pinned_arena_vmm_bound(gib(14.12), margin + gran - 1, gran) == gib(14.12),
+          "VMM limit below margin plus one granule falls back to existing roof");
+    {
+        const uint64_t vmm_cap = gib(12.11);
+        const uint64_t bounded = pinned_arena_vmm_bound(gib(14.12), vmm_cap, gran);
+        check(bounded < gib(14.12), "auto roof above VMM cap is shrunk below the cap");
+        check(bounded <= vmm_cap - margin, "bounded roof leaves the full VMM margin");
+        check(bounded % gran == 0, "bounded roof is aligned to host VMM granularity");
+        check(vmm_cap - margin - bounded < gran, "granule rounding loses less than one granule");
+    }
+    check(pinned_arena_vmm_bound(gib(7.2), gib(12.11), gran) == gib(7.2),
+          "auto roof already below VMM cap stays unchanged");
+    check(pinned_arena_vmm_bound(gib(28.51), gib(23.72), 0) == gib(23.72) - margin,
+          "zero granularity skips alignment while keeping the VMM margin");
+
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
     return 0;
 }
