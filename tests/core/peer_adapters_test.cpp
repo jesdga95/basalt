@@ -7,10 +7,10 @@
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>

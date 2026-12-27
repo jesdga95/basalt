@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -14,6 +13,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"

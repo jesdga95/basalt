@@ -3,6 +3,8 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
 
+#include "basalt/core/deferred_restore.hpp"
+
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -30,9 +32,6 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
 namespace {
-
-constexpr int kTypeMxfp4 = 39;
-constexpr uint64_t kMiB = 1ull << 20;
 
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
@@ -342,11 +341,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     core::ExpertTier* tier = m_.tier();
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
-    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
+    if (cudaStreamSynchronize(st) != cudaSuccess || !m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
         if (err.empty()) err = "the session stream failed";
         return false;
     }
-    tier->settle();
+    tier->settle(/*drain_restore=*/false);
     bool shrunk = false;
     bool ext_lent = false;
     struct ExtLoanGuard {
@@ -494,7 +494,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ext_guard.active = false;
             }
             tier->shrink();
-            tier->settle();
+            tier->settle(/*drain_restore=*/false);
             most = most_off();
             round = -1;
             continue;
@@ -549,7 +549,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                               (unsigned long long) (short_b >> 20), round, most);
             return fallback();
         }
-        tier->settle();
+        tier->settle(/*drain_restore=*/false);
         most = most_off();
     }
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
@@ -569,7 +569,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         free_b += tier->lent_bytes();
         pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
-    if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
+    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/false) || cudaStreamSynchronize(st) != cudaSuccess) return false;
     bufs_.base = tier->lent_data();
     // If sharing saves the entire loan (and, with direct peer staging, outside VRAM holds staging, work, and pass
     // streams above the floor), the allocations fit outside it. Protect even its last slot.
@@ -713,8 +713,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     return true;
 }
 
-bool PromptPath::end(cudaStream_t st, std::string& err) {
-    if (!began_) return true;
+bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
+    if (!began_) {
+        const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
+        return core::drain_deferred_on_end(began_, defer_peer, has_def,
+                                           [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
+    }
     began_ = aged_ = false;
     tier_epoch_ = 0;
     routed_end();
@@ -726,7 +730,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
               cudaGetErrorString(se != cudaSuccess ? se : ce);
         return false;
     }
-    return restore_tier(st, err, boundary_);
+    return restore_tier(st, err, boundary_, defer_peer);
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -734,15 +738,16 @@ uint64_t PromptPath::held_bytes() const {
     return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
 }
 
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary, bool defer_peer) {
     if (!m_.experts()->release_copies(st, err)) return false;
     core::ExpertTier* tier = m_.tier();
     if (boundary >= 0) {
         if (!tier->reclaim_to(boundary, err)) return false;
+        defer_peer = false;
     } else {
         // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
         bool no_room = false;
-        if (!tier->reclaim(err, true, &no_room)) {
+        if (!tier->reclaim(err, true, &no_room, defer_peer)) {
             if (!no_room) return false;
             basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
             err.clear();
@@ -752,7 +757,7 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundar
             return false;
         }
     }
-    if (!m_.experts()->prompt_begin(st, err)) return false;
+    if (!m_.experts()->prompt_begin(st, err, /*drain_restore=*/!defer_peer)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
     return false;

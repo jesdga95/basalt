@@ -10,10 +10,10 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

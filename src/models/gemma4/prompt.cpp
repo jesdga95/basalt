@@ -26,8 +26,6 @@ namespace fp4 = basalt::prefill::fp4;
 namespace mx8 = basalt::prefill::mxfp8;
 namespace fp4d = basalt::prefill::fp4_dense;
 
-constexpr int kTypeMxfp8 = 46;
-
 // One allocation carved into the chunk\x27s buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
     uint8_t* base = nullptr;

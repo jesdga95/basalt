@@ -1,10 +1,10 @@
 // Hyper-connections without a cross-stream mix (identity connections): the mixing coefficients of a sublayer
 // (projection and sigmoids, no softmax and no Sinkhorn) and of the final head.
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -90,7 +90,7 @@ __global__ void plain_coef_kernel(const float* __restrict__ ws, const float* __r
 void hc_mixes_plain(const float* x, const float* hc_fn, const float* hc_scale, const float* hc_base, int n_tokens,
                     int n_mix, const HcPlainArgs& a, float* workspace, float* coef, void* stream) {
     const int flat = kHcMult * a.n_embd;
-    if (flat % (kHcSplits * 4) || (n_mix != 8 && n_mix != 4)) throw std::invalid_argument("hc_mixes_plain: geometry");
+    if (flat % (kHcSplits * 4) || (n_mix != 8 && n_mix != 4)) basalt::throw_invalid("hc_mixes_plain: geometry");
     cudaStream_t st = (cudaStream_t) stream;
     if (n_mix == 8) plain_partial_kernel<8><<<dim3(kHcSplits, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
     else plain_partial_kernel<4><<<dim3(kHcSplits, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, workspace);

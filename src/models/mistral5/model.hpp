@@ -26,6 +26,8 @@
 
 namespace basalt::models::mistral5 {
 
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
 // The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.

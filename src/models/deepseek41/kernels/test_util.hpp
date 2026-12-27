@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -64,13 +65,19 @@ struct Err {
     size_t worst = 0;
 };
 
+/// |got - ref|, infinity when that is not finite: a comparison with NaN is false, so a maximum would skip it.
+inline double abs_diff(double got, double ref) {
+    const double d = std::fabs(got - ref);
+    return std::isfinite(d) ? d : std::numeric_limits<double>::infinity();
+}
+
 /// Compares `got` with `ref`: max abs error, max error relative to max(|ref|, floor), and sqrt(sum err^2 / sum ref^2).
 template <class A, class B>
 Err compare(const std::vector<A>& got, const std::vector<B>& ref, double floor = 1e-3) {
     Err r;
     double se = 0, sr = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
-        const double d = std::fabs((double) got[i] - (double) ref[i]);
+        const double d = abs_diff((double) got[i], (double) ref[i]);
         const double rel = d / std::fmax(std::fabs((double) ref[i]), floor);
         if (d > r.max_abs) { r.max_abs = d; r.worst = i; }
         r.max_rel = std::fmax(r.max_rel, rel);

@@ -99,9 +99,9 @@ session and its parallel subagents (Claude Code's `x-claude-code-session-id`, Op
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
 A request without a session that takes an owned slot clears its previous session binding.
-If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
-slot from an older session first. That session must be entirely idle and have another slot left. Returning
-to its displaced conversation can require a restore or reread.
+If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
+With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
+If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
 
 ### Prompts beside decoding slots
 
@@ -268,6 +268,10 @@ locked total follows the parked set. A range the OS refuses (`RLIMIT_MEMLOCK`, o
 pageable: the conversation parks identically, only slower to bring back, and the park line names the tier's page-locked
 total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more. Use `--conversation-cache-page-lock off` to leave parked K/V pageable without disabling the RAM cache.
+
+A parked conversation destroyed to make room is logged with its size and what ran short: the tier's conversation count
+(`--conversation-cache-slots`, or the slots' own limit for an idle slot's), its byte budget (`--conversation-cache-mib`) or the host's free RAM. With no tier
+on, the one kept is logged when a newer one replaces it. Its next turn may read the whole prompt again. One handed to the disk tier prints no such line.
 
 ## Conversations on disk: `--conversation-cache-disk-mib`
 

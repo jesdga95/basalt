@@ -5,6 +5,8 @@
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
 
+#include <future>
+
 namespace basalt::models::qwen4exp::serve {
 
 PromptRead::SplitPlan PromptRead::split_plan(int64_t a0, int64_t b0, const char* no_split) {

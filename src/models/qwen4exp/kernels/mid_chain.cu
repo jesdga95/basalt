@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/mid_chain.cu - see include/basalt/models/qwen4exp/kernels/mid_chain.hpp.
 //
-// Its own translation unit: the device code of dense_tc.cu / gdn_window.cu / hc_fused.cu (and the helpers of
+// Its own translation unit: the device code of dense_tc.cu / gdn_window.cuh / hc_fused.cu (and the helpers of
 // attn_chain_kernel.cuh's phase code) without their host sides.  Built WITHOUT fast math, like them.
 #define FZ_DEV_ONLY
 #include "hc_fused.cu"
@@ -8,10 +8,11 @@
 #include "dense_tc.cu"
 #undef smem
 #define div_approx_ftz div_approx_ftz_rec
-#include "../../../kernels/cuda/gdn_window.cu"
+#include "../../../kernels/cuda/gdn_window.cuh"
 #undef div_approx_ftz
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -621,9 +622,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
 
 }  // namespace mkc
 
-#if defined(MID_VARIANT) && MID_VARIANT == 2
-#define MID_FN(x) x##_a3b_tp2
-#elif defined(MID_VARIANT)
+#ifdef MID_VARIANT
 #define MID_FN(x) x##_a3b
 #else
 #define MID_FN(x) x
@@ -635,9 +634,6 @@ void mid_chain_init_a3b();
 void mid_chain_ready_a3b(int n_embd, int type_q, int type_z, int type_o, bool stamps);
 bool mid_chain_supported_a3b(const MidChainArgs& a);
 void mid_chain_a3b(const MidChainArgs& a, void* stream);
-void mid_chain_init_a3b_tp2();
-bool mid_chain_supported_a3b_tp2(const MidChainArgs& a);
-void mid_chain_a3b_tp2(const MidChainArgs& a, void* stream);
 #endif
 namespace {
 using namespace MID_NS;
@@ -664,6 +660,7 @@ using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 // Q8_0 has its own instance: all three types Q8_0, not the stamping build; so has the int8-row form
 bool types_ok(int q, int z, int o, bool st) {
+    if (st && !kKernelStamps) return false;
     if (q == kNativeI8Row && z == kNativeI8Row && o == kNativeI8Row) return I8ROW_FITS && !st;
     if (!type_ok(q) || !type_ok(z) || !type_ok(o)) return false;
     const int n8 = (q == 8) + (z == 8) + (o == 8);
@@ -680,28 +677,30 @@ bool is_ready(const MidDev& d, int q, int z, int o, bool st) {
 #define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8) X(kNativeI8Row, kNativeI8Row, kNativeI8Row)
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
-#define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
+#define X(a, b, c)                                                                    \
+    if constexpr (a != kNativeI8Row || I8ROW_FITS)                                    \
+        if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
     MID_TRIPLES
 #undef X
     return k_mid<T, 0, 0, 0, false>;
 }
-// the stamping instances (bench only): (14, 14, 14) and the generic one
-template <int T>
+// the stamping instances (stamps.hpp): (14, 14, 14) and the generic one; types_ok refuses them in a build without
+template <int T, bool STAMPS = kKernelStamps>
 MFn mid_pick_st(int q, int z, int o) {
-    if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
-    return k_mid<T, 0, 0, 0, true>;
+    if constexpr (STAMPS) {
+        if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
+        return k_mid<T, 0, 0, 0, true>;
+    } else {
+        return nullptr;
+    }
 }
 // one instance per window width (the loops over the rows unroll) and type triple
 MFn mid_pick(int T, int q, int z, int o, bool st = false) {
     static_assert(XT == 8, "a case per window width");
     switch (T) {
-        case 1: return st ? mid_pick_st<1>(q, z, o) : mid_pick_t<1>(q, z, o);
-        case 2: return st ? mid_pick_st<2>(q, z, o) : mid_pick_t<2>(q, z, o);
-        case 3: return st ? mid_pick_st<3>(q, z, o) : mid_pick_t<3>(q, z, o);
-        case 4: return st ? mid_pick_st<4>(q, z, o) : mid_pick_t<4>(q, z, o);
-        case 5: return st ? mid_pick_st<5>(q, z, o) : mid_pick_t<5>(q, z, o);
-        case 6: return st ? mid_pick_st<6>(q, z, o) : mid_pick_t<6>(q, z, o);
-        case 7: return st ? mid_pick_st<7>(q, z, o) : mid_pick_t<7>(q, z, o);
+#define X(T) case T: return st ? mid_pick_st<T>(q, z, o) : mid_pick_t<T>(q, z, o);
+        X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#undef X
         default: return st ? mid_pick_st<XT>(q, z, o) : mid_pick_t<XT>(q, z, o);
     }
 }
@@ -710,7 +709,6 @@ MFn mid_pick(int T, int q, int z, int o, bool st = false) {
 void MID_FN(mid_chain_init)() {
 #ifndef MID_VARIANT
     mid_chain_init_a3b();
-    mid_chain_init_a3b_tp2();
 #endif
     MidDev& d = mid_dev();
     if (d.checked) return;
@@ -772,7 +770,7 @@ bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 #ifndef MID_VARIANT
-    if (a.rec.n_embd == 2048) return a.rec.h_v == 16 ? mid_chain_supported_a3b_tp2(a) : mid_chain_supported_a3b(a);
+    if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
     const MidDev& d = mid_dev();
     return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT &&
@@ -785,11 +783,7 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT
-    if (a.rec.n_embd == 2048) {
-        if (a.rec.h_v == 16) mid_chain_a3b_tp2(a, stream);
-        else mid_chain_a3b(a, stream);
-        return;
-    }
+    if (a.rec.n_embd == 2048) { mid_chain_a3b(a, stream); return; }
 #endif
     MidDev& d = mid_dev();
     if (!MID_FN(mid_chain_supported)(a)) {
