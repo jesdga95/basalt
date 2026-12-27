@@ -141,7 +141,7 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
 // ..) and so bit for bit the one-row sample_tokens call of that row: `host_params` (copied to the stream; it must stay readable until the call returns) is one entry per row, row t
 // reads logits[t], history[t] (a row whose params carry penalty_last_n 0 ignores it) and writes out[t].  A greedy row (or
 // temperature <= 0) is left to the caller.  sample_rows_supported says (from the host copy of the params) whether the
-// launch can take these rows: no more than the split's rows, a list of 32 or fewer, no drawn drafts, the stream not
+// launch can take these rows: no more than the split's rows, a list of 64 or fewer, no drawn drafts, the stream not
 // capturing; when false the caller samples row by row.
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream);
 void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int* history, int history_len,

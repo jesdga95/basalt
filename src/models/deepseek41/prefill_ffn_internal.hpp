@@ -52,7 +52,7 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
+using prefillp::kSharedRows;
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)

@@ -646,6 +646,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
     check("idx_topk");
 }
 
+#include "sdsa_segs.cuh"
+
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     (void) heads;
     const size_t slice = (size_t) std::min(rows, kAttnSlice);

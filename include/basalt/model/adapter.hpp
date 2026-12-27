@@ -188,6 +188,16 @@ struct PrefillImageSpan {
     }
 };
 
+/// One complete text span between pictures accepted by a grouped image prefill. Its tokens remain the canonical prompt
+/// tokens; this only lets a model share the surrounding pictures' prompt pass without changing their order or positions.
+struct PrefillTextSpan {
+    int64_t pos = 0;
+    const int32_t* tokens = nullptr;
+    int n_tokens = 0;
+    /// The next image delimits this complete span but belongs to the next checkpoint interval.
+    bool stop_before_next_image = false;
+};
+
 /// Counts are relative to the current text or image span. Callbacks live only for that call.
 struct PrefillCallbacks {
     std::function<void(int)> progress;   ///< called at the end of each chunk
@@ -236,9 +246,21 @@ public:
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
+    /// The fewest rows a chunk of a longer read holds while other slots decode; with one, the cuts lie multiples of 256 rows
+    /// from the read's start, off the grid. Under half of prefill_window_rows. 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_running_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The position the next chunks read from (what the slot holds past it is replaced) and whether the request brings
+    /// pictures: told before the read is planned.
+    virtual void prefill_from(int64_t pos, bool pictures) { (void) pos; (void) pictures; }
+    /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
+    /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
+    virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
+    /// that must not run beside a window (state the windows also use) runs it here.
+    virtual void beside_service() {}
     /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
     /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
     virtual int64_t beside_step_tokens() const { return kStepTokens; }
@@ -262,7 +284,7 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
-    /// True when the session may accept complete adjacent pictures through prefill_image_group.
+    /// True when the session may accept groups of complete pictures. Each kind of group may decline independently.
     virtual bool prefill_image_groups() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
@@ -689,6 +711,11 @@ public:
     virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {}) {
         (void) images; (void) n_images;
         return {Status::NotImplemented, "this model does not group picture prefills"};
+    }
+    /// Two complete pictures with one complete text span between them. A stop before the second picture leaves its
+    /// rows for the next read. As with adjacent images, a decline leaves the original serial calls to the caller.
+    virtual Result prefill_image_text_pair(const PrefillImageSpan*, const PrefillTextSpan&, const PrefillCallbacks& = {}) {
+        return {Status::NotImplemented, "this model does not group text between pictures"};
     }
 };
 

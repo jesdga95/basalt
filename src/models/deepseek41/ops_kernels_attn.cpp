@@ -254,7 +254,7 @@ bool KernelOps::ensure_staging(std::string& err) {
         c.has_gguf = st.gguf;
         c.has_v8 = st.v8;
         c.share_g.assign((size_t) g_.n_layers * (kMaxK + 1), nullptr);
-        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || (c.has_exl3 && !c.alloc(&c.ex_xf32, st.xf32)) || !c.alloc(&c.ex_scr, st.scr) ||
+        if ((c.has_gguf && !c.alloc(&c.ex_xq, st.xq)) || !c.alloc(&c.ex_scr, st.scr) ||
             !c.alloc((void**) &c.ex_rows, st.rows) || !c.alloc(&c.ex_plan, st.plan) || !c.alloc(&c.ex_plan2, st.plan))
             return oom(err);
         // the hits plan of a token and the CPU's rows are mapped host memory read by kernels (a captured launch reads
@@ -278,7 +278,6 @@ bool KernelOps::ensure_staging(std::string& err) {
         c.experts = true;
     }
     ex_xq_ = sc_->ex_xq;
-    ex_xf32_ = sc_->ex_xf32;
     ex_scr_ = sc_->ex_scr;
     ex_rows_ = sc_->ex_rows;
     ex_plan_ = sc_->ex_plan;
@@ -340,33 +339,43 @@ bool KernelOps::ensure_tier(std::string& err) {
     return true;
 }
 
-// Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
-void KernelOps::stage_rows(int T, const float* x, void* stream) {
-    if (ex_xq_ && !ex_xf32_) {
+// GGUF packs write mapped host rows and Q8_1 activations with a kernel so no copy-engine job queues behind expert
+// copies. STQ packs read the device input directly and copy host rows via D2H cudaMemcpyAsync (out_stream_ only runs
+// when experts spill to the file tier).
+bool KernelOps::stage_rows(int T, const float* x, void* stream, std::string& err) {
+    if (ex_xq_ && !sc_->has_exl3) {
         stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
-        return;
+        return true;
     }
-    copy_rows(x, d_x_host_, T * g_.n_embd, stream);
+    staged_x_ = x;
+    const size_t bytes = (size_t) T * (size_t) g_.n_embd * sizeof(float);
+    if (bytes > 0) {
+        const cudaError_t rc = cudaMemcpyAsync(h_x_, x, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        if (rc != cudaSuccess) {
+            err = std::string("deepseek41: stage expert rows: ") + cudaGetErrorString(rc);
+            return false;
+        }
+    }
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
-    if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);
+    return true;
 }
 
 bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                     std::string& err) {
     if (!ensure_tier(err)) return false;
-    stage_rows(1, x, stream);
+    if (!stage_rows(1, x, stream, err)) return false;
     stage_ids(1, ids, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }
 
-bool KernelOps::routed_experts_staged(int il, const float*, const int32_t*, const float* w, float* out, void* stream,
+bool KernelOps::routed_experts_staged(int il, const float* x, const int32_t*, const float* w, float* out, void* stream,
                            std::string& err) {
-    return routed_run(il, w, out, nullptr, stream, err);
+    return routed_run(il, w, out, nullptr, stream, err, x);
 }
 
-bool KernelOps::routed_and_shared_staged(int il, const float*, const int32_t*, const float* w, float* out, float* shared_out,
+bool KernelOps::routed_and_shared_staged(int il, const float* x, const int32_t*, const float* w, float* out, float* shared_out,
                               void* stream, std::string& err) {
-    return routed_run(il, w, out, shared_out, stream, err);
+    return routed_run(il, w, out, shared_out, stream, err, x);
 }
 
 }  // namespace basalt::models::deepseek41
