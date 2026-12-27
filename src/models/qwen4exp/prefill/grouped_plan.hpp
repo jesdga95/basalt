@@ -55,13 +55,10 @@ inline int64_t tap_write_layer(int target_layer, int64_t n_layers, bool hc_mean)
 /// Leaves at least 4 GiB system headroom and uses at most 25% of the remaining available RAM, capped at 8 GiB.
 inline uint64_t grouped_host_budget_bytes(uint64_t avail_mib) {
     constexpr uint64_t kHeadroomMib = 4096;
-    constexpr uint64_t kMinMib = 256;
     constexpr uint64_t kMaxMib = 8192;
-    constexpr uint64_t kUnknownFallbackMib = 1024;
-    if (avail_mib == 0) return kUnknownFallbackMib << 20;
     if (avail_mib <= kHeadroomMib) return 0;
     const uint64_t share = (avail_mib - kHeadroomMib) / 4;
-    return std::clamp<uint64_t>(share, kMinMib, kMaxMib) << 20;
+    return std::min(share, kMaxMib) << 20;
 }
 
 /// One super-chunk window [chunk_begin, chunk_end) over the prompt's chunk sequence.

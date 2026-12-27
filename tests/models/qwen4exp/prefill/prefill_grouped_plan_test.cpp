@@ -66,13 +66,13 @@ int test_tap_write_layer() {
 }
 
 int test_host_budget() {
-    CHECK(grouped_host_budget_bytes(0) == (1024ull << 20));
+    CHECK(grouped_host_budget_bytes(0) == 0);
     CHECK(grouped_host_budget_bytes(4096) == 0);
     CHECK(grouped_host_budget_bytes(2048) == 0);
     // 16 GiB free -> (16384 - 4096) / 4 = 3072 MiB
     CHECK(grouped_host_budget_bytes(16384) == (3072ull << 20));
-    // Tight above headroom -> clamped to 256 MiB floor
-    CHECK(grouped_host_budget_bytes(4200) == (256ull << 20));
+    // Tight above headroom: take at most a quarter of the remaining 104 MiB.
+    CHECK(grouped_host_budget_bytes(4200) == (26ull << 20));
     // Large host -> capped at 8 GiB
     CHECK(grouped_host_budget_bytes(92160) == (8192ull << 20));
     return 0;

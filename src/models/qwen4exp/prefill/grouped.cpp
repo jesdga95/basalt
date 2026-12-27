@@ -2,7 +2,6 @@
 #include "run.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -96,23 +95,24 @@ struct TempStageSlab {
     size_t bytes = 0;
     std::vector<basalt::kernels::KvHostPools> pools;
 
-    void allocate(int dev, cudaStream_t compute_s, cudaStream_t hist_s, basalt::kernels::KvDiskBacking* disk,
-                  const core::QsaState& q0, const basalt::kernels::QsaShapes& s, int64_t n_pages, int64_t max_extra) {
+    bool allocate(int dev, cudaStream_t compute_s, cudaStream_t hist_s, basalt::kernels::KvDiskBacking* disk,
+                  const core::QsaState& q0, const basalt::kernels::QsaShapes& s, int64_t n_pages, int64_t max_extra, size_t reserve, std::string& err) {
         device = dev;
         cs = compute_s;
         history_copy = hist_s;
         kv_disk = disk;
-        if (max_extra <= 0 || n_pages <= 0) return;
+        if (max_extra <= 0 || n_pages <= 0) return true;
 
         basalt::kernels::KvHostPools dummy;
         const size_t one_bytes = carve_stage_pool(nullptr, 0, q0, s, n_pages, dummy);
-        if (one_bytes == 0) return;
+        if (one_bytes == 0) return true;
 
-        constexpr size_t kVramReserve = size_t(1024) << 20;  // keep at least 1 GiB free headroom untouched
+        reserve = std::max(reserve, size_t(1024) << 20);
         size_t avail_vram = 0, total_vram = 0;
-        if (basalt::core::gpu_mem_info_after_reserve(kVramReserve, &avail_vram, &total_vram) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return;
+        const cudaError_t info = basalt::core::gpu_mem_info_after_reserve(reserve, &avail_vram, &total_vram);
+        if (info != cudaSuccess) {
+            err = std::string("prefill: querying disk stage memory: ") + cudaGetErrorString(info);
+            return false;
         }
         // Spend at most half of post-reserve free VRAM so concurrent allocations and driver pools stay comfortable.
         const size_t budget = avail_vram / 2;
@@ -120,18 +120,24 @@ struct TempStageSlab {
         while (extra > 0) {
             const size_t need = (size_t) extra * one_bytes;
             void* raw = nullptr;
-            if (cudaMalloc(&raw, need) == cudaSuccess && raw != nullptr) {
+            const cudaError_t rc = cudaMalloc(&raw, need);
+            if (rc == cudaSuccess) {
                 ptr = static_cast<uint8_t*>(raw);
                 bytes = need;
                 pools.resize((size_t) extra);
                 size_t off = 0;
                 for (int64_t i = 0; i < extra; ++i)
                     off = carve_stage_pool(ptr, off, q0, s, n_pages, pools[(size_t) i]);
-                return;
+                return true;
+            }
+            if (rc != cudaErrorMemoryAllocation) {
+                err = std::string("prefill: allocating disk stages: ") + cudaGetErrorString(rc);
+                return false;
             }
             (void) cudaGetLastError();
             extra /= 2;
         }
+        return true;
     }
 
     ~TempStageSlab() {
@@ -455,9 +461,6 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     if (q0.kv_mode != 1) return true;
     if (n <= chunk_len(0)) return true;
 
-    static const int force_mode = (int) basalt::core::exp_flag("kv_layer_grouped", 0);
-    if (force_mode < 0) return true;
-
     std::vector<int64_t> chunk_c0;
     std::vector<int64_t> chunk_lens;
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
@@ -478,11 +481,14 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     // Optionally spend spare post-reserve VRAM (never touching expert-cache slots) on temporary per-layer staging pools
     // sized only to this prompt's blocks. Fewer groups mean proportionally less host Rb traffic; when all QSA layers fit
     // (qsa_per_group == total_qsa), the prompt runs in 1 group with zero host Rb traffic and zero disk re-reads.
-    // `--exp kv_layer_grouped=1` forces S=1 (zero extra VRAM) so tight-VRAM behavior stays directly testable.
     TempStageSlab temp_slab;
-    if (disk_kv && force_mode == 0 && total_qsa > 1) {
+    if (disk_kv && total_qsa > 1) {
         const int64_t prompt_pages = std::min<int64_t>(q0.n_pages, (pos0 + n + s.page_size - 1) / s.page_size);
-        temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, total_qsa - 1);
+        if (!temp_slab.allocate(m.device, m.cs, m.history_copy, ss.kv_disk, q0, s, prompt_pages, total_qsa - 1,
+                                owner.stage_reserve_bytes, err)) {
+            handled = true;
+            return false;
+        }
     }
     const int64_t qsa_per_group = 1 + (int64_t) temp_slab.pools.size();
     const std::vector<LayerGroup> groups = build_layer_groups(LB, LE, g.qsa_interval, qsa_per_group);
@@ -529,7 +535,6 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     pin.host_budget_bytes = budget;
 
     GroupedPlan plan = plan_layer_grouped(pin);
-    if (force_mode > 0 && !plan.use_grouped && !plan.windows.empty()) plan.use_grouped = true;
     if (!plan.use_grouped) return true;
 
     HostBuf host_rb;
@@ -548,7 +553,6 @@ bool Prefill::Run::execute_grouped(bool& handled) {
             }
             pin.host_budget_bytes = budget;
             plan = plan_layer_grouped(pin);
-            if (force_mode > 0 && !plan.use_grouped && !plan.windows.empty()) plan.use_grouped = true;
             if (!plan.use_grouped || plan.windows.empty()) return true;
         }
     }
