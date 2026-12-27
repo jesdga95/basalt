@@ -27,6 +27,10 @@ extern const HostPin kCheckpointPin;
 
 /// Whether the host range is page-locked.
 bool host_range_pinned(const void* p);
+/// Before a device writes all of [host, host + bytes): with an integrated GPU, ordinary memory gets its pages now.  Such a
+/// GPU writes it through this process's page tables and takes a fault for every page that is not there yet.  Nothing is
+/// done for memory the driver knows (page-locked, on the device) or without an integrated GPU.
+void map_copy_target(void* host, size_t bytes);
 
 /// The regions of every segment into its host bytes; returns when they have landed.  The regions are read as they are
 /// now: the caller has the stream idle of writes to them.

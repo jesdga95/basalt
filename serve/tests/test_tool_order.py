@@ -71,6 +71,16 @@ class ToolOrder(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"tools\[13\]"):
             openai_to_messages({"tools": tools})
 
+    def test_responses_mixed_mcp_tools_keep_their_input_schema(self):
+        schema = {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}
+        tools = rs([f"business_{i}" for i in range(12)]) + [
+            {"type": "function", "name": f"filesystem_{i}", "inputSchema": schema} for i in range(9)]
+        for req in ({"tools": tools}, {"input": [{"type": "additional_tools", "tools": tools}]}):
+            functions, _, _ = request_tools(req)
+            self.assertEqual([f["name"] for f in functions], [t["name"] for t in tools])
+            self.assertEqual(functions[13]["parameters"], schema)
+            self.assertNotIn("parameters", tools[13])
+
     def test_reordered_list_renders_identical_prompt(self):
         first = prompt_oa(NAMES)
         self.assertEqual(prompt_oa(self.shuffled(NAMES)), first)

@@ -3,8 +3,9 @@
 ## DeepSeek pack
 
 - `dense`: F32 and BF16 tensors. `gguf`: quantized non-expert tensors. `experts`: routed experts per layer.
-- `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, Q5_K rows of 176, Q6_K rows of 210, MXFP4 rows of 136
-  in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3 codes per 32 values), 2 MiB aligned.
+- `engram`: the Engram table alone (IQ4_NL rows of 144 bytes, Q2_0 rows of 72, Q4_K rows of 144, Q5_K rows of 176,
+  Q6_K rows of 210, MXFP4 rows of 136 in the NVFP4 pack, or MXFP8 rows of 264: type 43, one E8M0 scale then 32 E4M3
+  codes per 32 values), 2 MiB aligned.
 - `vision/mmproj`: present only when built with `--mmproj`; the engine and `basalt-vision --model FILE.basalt` read it in place.
 - `dspark/gguf`: DeepSeek's DSpark drafter. Attach it to an existing pack without copying weights:
 
@@ -13,6 +14,21 @@ python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo
 ```
 
 `--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
+
+## Separate Engram GGUF input
+
+For a backbone split into N GGUF shards and an architecture-owned Engram companion declaring itself shard N+1 of N+1,
+pass every backbone shard in order with repeated `--gguf` arguments, followed by the companion. For example:
+
+```sh
+python3 tools/convert/convert.py \
+    --gguf backbone-00001-of-00002.gguf --gguf backbone-00002-of-00002.gguf \
+    --gguf engram.gguf --out model.basalt
+```
+
+The converter validates the backbone's split metadata separately, accepts only architecture-owned tensors in the companion,
+and checks its combined tensor count. The table is copied into the pack's existing `engram` section; this does not add an
+external-table runtime option or change its row values.
 
 ## DeepSeek native pack
 

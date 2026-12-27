@@ -108,8 +108,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+                const bool parts = is_tree && !std::equal(sl.sbuf.begin(), sl.sbuf.begin() + std::min(k, sl.n_dr), sl.dr);
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree
-                    ? bpolicy->choose(w.T, k, w.match, sampled)
+                    ? bpolicy->choose(w.T, k, w.match, sampled, parts)
                     : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match, sampled);
                 if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);

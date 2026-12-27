@@ -40,6 +40,11 @@ inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
 }
 
+/// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
+inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
+    return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {
@@ -358,6 +363,24 @@ inline Place place_of_rank(const Homes& h, int copies, int r, double peer_share 
     return r < h.main + h.peer + h.ram ? Place::Ram : Place::File;
 }
 
+/// Distinct expert sizes found among both the start's main-card homes and its RAM experts of a per-expert layer
+/// (ordered by first appearance in RAM), following `place_of_rank(h, 0, r)` so peer-card homes are skipped.
+template <class SizeAtRank>
+inline std::vector<uint64_t> swap_sizes_of_ranks(const Homes& h, int n_expert, SizeAtRank size_at_rank) {
+    std::vector<uint64_t> homes, both;
+    if (h.main <= 0 || h.ram <= 0) return both;
+    for (int r = 0; r < n_expert; ++r)
+        if (place_of_rank(h, 0, r) == Place::Main) homes.push_back(size_at_rank(r));
+    for (int r = 0; r < n_expert; ++r) {
+        if (place_of_rank(h, 0, r) != Place::Ram) continue;
+        const uint64_t b = size_at_rank(r);
+        if (std::find(homes.begin(), homes.end(), b) != homes.end() &&
+            std::find(both.begin(), both.end(), b) == both.end())
+            both.push_back(b);
+    }
+    return both;
+}
+
 /// Several second cards: card c holds the second-card homes of layers [lo[c], hi[c]) and of no other layer, so each layer
 /// still has exactly one second card. Blocks are contiguous and differ by at most one layer, the larger ones first.
 struct PeerBlocks {
@@ -652,6 +675,21 @@ inline int adaptive_bus_count(int pinned, int file, float share) {
     const int cpu = std::max(file, m - want_bus);
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
+}
+
+struct BusSplit {
+    int copies;
+    bool observe;
+};
+
+/// The pool keeps the experts it warmed. Split the remaining cold reads, rounding to the nearest copy on a probe.
+/// If the admission rule prevents that split, an early bus finish does not say to increase the share.
+inline BusSplit cold_bus_split(int copyable, int cpu_only, float share, bool probe) {
+    const int n = copyable + cpu_only;
+    const int want = (int) (n * share + (probe || share > 0.55f ? 0.5f : 0.0f));
+    const bool observe = probe && want > 0 && want <= copyable && n >= 2;
+    const int copies = observe && want == n ? n - 1 : std::min(copyable, want);
+    return {copies, observe};
 }
 
 /// One fetch observation (the CPU share joined, the bus not awaited): the share shrinks when the bus was still busy,
