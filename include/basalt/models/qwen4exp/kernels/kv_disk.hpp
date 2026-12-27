@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <future>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -158,6 +159,16 @@ public:
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                           std::string& err);
 
+    /// Packs `[b0, b0 + count)` from identity-layout GPU staging `stage` (starting at block `b0`) on `copy_stream`
+    /// after `compute_stream` reaches `ready_ev`, then writes them to disk on a host thread while `compute_stream`
+    /// continues. Call `wait_async_flush` before reusing staging buffers or switching layers.
+    bool begin_flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count,
+                                void* compute_stream, void* copy_stream, void* ready_ev, void* pack_ev,
+                                std::string& err);
+
+    /// Waits for any in-flight `begin_flush_from_stage` operation to finish. Safe to call when idle.
+    bool wait_async_flush(std::string& err);
+
     /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
     /// prefill.
     bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err,
@@ -222,6 +233,7 @@ private:
     };
 
     void publish_flushed(int layer, int64_t blocks);
+    bool write_staged_blocks(int layer, int64_t blk0, int64_t n, std::string& err);
     uint64_t file_offset(int layer, int64_t block_id) const;
     void worker_loop();
     void handle_read_batch(uint32_t layer, uint32_t count);
@@ -269,6 +281,8 @@ private:
     std::atomic<bool> initialized_{false};
     std::atomic<bool> stop_requested_{false};
     std::thread worker_;
+    std::future<bool> async_flush_fut_;
+    std::string async_flush_err_;
 
     std::atomic<bool> error_latched_{false};
     mutable std::mutex err_mu_;

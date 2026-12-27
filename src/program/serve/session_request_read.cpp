@@ -888,6 +888,15 @@ Flow SessionRequest::read_windows(int64_t to, int fw) {
     mark_first_phase(FirstTokenTiming::PromptEnd);
     while (at < to) {
         int keep = (int) std::min<int64_t>(fw, to - at);
+        if (join_read_tail(at, to, n, fw, max_new) && !req_decode_only && !batch_first && read_from == 0 &&
+            runtime_.o.prompt_cache == 0 && runtime_.o.batch == 1 && req_sp.greedy && req_logprobs < 0 &&
+            !ppl && req_score < 0 && !req_bias_present && runtime_.req_imgs.empty() && !script_guard.on && (!gguard || !gguard->on()) &&
+            s->fold_read_tail(ids32.data() + at, keep)) {
+            // The first decode window will commit these prompt rows and emit only its last pick.
+            fold_p0 = at;
+            at = to;
+            return Flow::proceed;
+        }
         basalt::model::DecodeRequest d;
         d.tokens = ids32.data() + at;
         d.n_tokens = keep;

@@ -197,6 +197,19 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+    using basalt::program::serve::join_read_tail;
+    for (int width : {2, 4, 8, 16}) {
+        for (int len = 1; len <= width * 3; ++len) {
+            int calls = 0, at = 0;
+            while (at < len - 1 && !join_read_tail(at, len - 1, len, width, 1)) {
+                at += std::min(width, len - 1 - at);
+                ++calls;
+            }
+            check(len - at <= width && calls + 1 == (len + width - 1) / width, "read: minimal passes including reply");
+        }
+    }
+    check(!join_read_tail(8, 9, 12, 8, 1), "read: no fold at intermediate checkpoint");
+    check(!join_read_tail(8, 9, 10, 8, 0), "read: no reply window");
 
     using basalt::program::serve::window_counter;
     bool counters = true;
