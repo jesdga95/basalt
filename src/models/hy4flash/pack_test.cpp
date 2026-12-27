@@ -328,6 +328,22 @@ int main(int argc, char** argv) {
         check(wh.fits && wh.launches == std::vector<int64_t>{32768, 1, 40000, 10},
               "stq launches: a full launch closes, a hot expert runs alone");
     }
+    // Persistent scratch sizing: all-STQ cards skip MMQ blob staging and size xq1/xq2 to the FP16 slice alone.
+    {
+        const size_t stride = kBlobRate64;
+        const size_t stq_slice = 2048ull * 1536ull * 2ull;
+        const size_t mmq_xq = 32768ull * 1536ull * 144ull / 128ull + 18432ull;
+        check(scratch_stage_blob_bytes(true, stride, 16, 16) == 0,
+              "stq scratch: all-STQ skips MMQ staging blobs");
+        check(scratch_stage_blob_bytes(false, stride, 16, 16) == stride * 16 + 16,
+              "stq scratch: mixed/MMQ keeps staging blobs");
+        check(scratch_xq_bytes(true, mmq_xq, stq_slice) == stq_slice,
+              "stq scratch: all-STQ sizes xq to FP16 slice");
+        check(scratch_xq_bytes(false, mmq_xq, stq_slice) == mmq_xq,
+              "stq scratch: mixed/MMQ keeps full MMQ xq buffer");
+        check(scratch_xq_bytes(false, 1024, stq_slice) == stq_slice,
+              "stq scratch: mixed/MMQ respects larger STQ slice");
+    }
     // Optional real packs exercise the same offsets and per-expert formats used by the RAM tier.
     for (int i = 1; i < argc; ++i) {
         Pack pack;

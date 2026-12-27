@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -130,6 +131,9 @@ public:
     void close();
 
     bool valid() const { return base_ != nullptr; }
+    /// Fixed arenas only. The same addresses must be readable by the host and the device.
+    void request_shared(bool on) { shared_requested_ = on; }
+    bool shared() const { return shared_bytes_ != 0; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back - then the ones wholly inside the
     /// VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report follow this;
     /// `full_slots()` is what `open` allocated.
@@ -194,6 +198,13 @@ public:
     bool grow(int64_t want_bytes, std::string& err);
     /// The number of leading slots that fit wholly inside the first `bytes` mapped bytes, a sized slot with kReadPast after it.
     int64_t slots_within(int64_t bytes) const;
+    /// Leading sized slots (cumulative ends `off[1..n]`) that retain `kReadPast` mapped bytes inside `bytes`.
+    static int64_t sized_slots_within(const std::vector<uint64_t>& off, int64_t bytes) {
+        if (bytes <= (int64_t) kReadPast || off.size() < 2) return 0;
+        const uint64_t limit = (uint64_t) bytes - kReadPast;
+        if (limit >= off.back()) return (int64_t) off.size() - 1;
+        return (int64_t) (std::upper_bound(off.begin() + 1, off.end(), limit) - (off.begin() + 1));
+    }
     /// The bytes the first `n` slots span.
     int64_t bytes_of(int64_t n) const { return slot_end(n < 0 ? 0 : n > slots_ ? slots_ : n); }
 
@@ -274,6 +285,8 @@ private:
     int bounce_used_ = 0;
     bool bounce_failed_ = false;
     uint8_t* base_ = nullptr;
+    bool shared_requested_ = false;
+    uint64_t shared_bytes_ = 0;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
