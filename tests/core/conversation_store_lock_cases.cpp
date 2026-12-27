@@ -209,4 +209,30 @@ void permanent_blockers_after_open(const std::string& dir, uint64_t id) {
     }
     remove_dir(dir);
 }
+
+// Indexing a conversation another process placed leaves the loads' read buffers alone: the writer thread indexes while
+// the serving thread may be loading, and a load checks a piece's hash in its buffer before it copies the piece out.
+void index_leaves_the_loads_buffers(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids(8192), other(8192), mine(4096);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3), other[i] = (int32_t) (i * 5 + 1);
+    for (size_t i = 0; i < mine.size(); ++i) mine[i] = (int32_t) (i * 3 + 2);
+    {
+        Store a, b;
+        CHECK(b.open(dir, id, 1ull << 30, err) && b.put(image(ids, {}), 1ull << 30));
+        b.flush();
+        CHECK(a.open(dir, id, 1ull << 30, err) && a.holds(ids, {}, 0));
+        CHECK(b.put(image(other, {}), 1ull << 30));
+        b.flush();
+        CHECK(a.put(image(mine, {}), 1ull << 30));   // its write looks at what the other store placed
+        a.flush();
+        CHECK(a.holds(other, {}, 0));
+        CHECK(ConversationStoreFixture::read_buffers(a) == 0);   // no load has run
+        const std::vector<int32_t> p = prompt_at(other, other.size());
+        SavedConversation got;
+        CHECK(a.load(a.best(p.data(), p.size(), {}, 0), got, err));
+        CHECK(ConversationStoreFixture::read_buffers(a) > 0);
+    }
+    remove_dir(dir);
+}
 }  // namespace conversation_store_test

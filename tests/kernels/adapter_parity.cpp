@@ -22,6 +22,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace ka = basalt::kernels::adapter;
@@ -97,7 +98,9 @@ struct Pair {
         for (float& x : bias) x = gauss(0.1f);
         if (with_bias) dbias.put(bias);
     }
-    ka::Factors factors() const { return {da.p, db.p, bias.empty() ? nullptr : dbias.at<float>(), scale, rank, a.type, 0}; }
+    ka::Factors factors() const {
+        return {rank ? da.p : nullptr, rank ? db.p : nullptr, bias.empty() ? nullptr : dbias.at<float>(), scale, rank, a.type, 0};
+    }
 };
 
 struct Error { double abs = 0, rel = 0; };   // rel: over the sum of the terms' sizes
@@ -140,11 +143,11 @@ bool same(const std::vector<uint8_t>& a, size_t i, const std::vector<uint8_t>& b
 }
 
 /// 1 and 2: `rows` rows of one adapter at the places `outs`.
-void widths(const char* what, int in, const std::vector<int>& outs, int rank, Num xt, Num yt, bool bias) {
+void widths(const char* what, int in, const std::vector<int>& outs, int rank, Num xt, Num yt, bool bias, Num ft = Num::F32) {
     constexpr int kRows = 19, kGap = 3;
     std::vector<std::unique_ptr<Pair>> pairs;
     std::vector<ka::Factors> table;
-    for (int o : outs) { pairs.push_back(std::make_unique<Pair>(in, o, rank, Num::F32, bias)); table.push_back(pairs.back()->factors()); }
+    for (int o : outs) { pairs.push_back(std::make_unique<Pair>(in, o, rank, ft, bias)); table.push_back(pairs.back()->factors()); }
     const Vals x((size_t) kRows * in, xt, 1.0f);
     const Dev dx(x.raw), dt(table), map(std::vector<int32_t>(kRows, 0));
     std::vector<Vals> base;
@@ -186,15 +189,16 @@ void widths(const char* what, int in, const std::vector<int>& outs, int rank, Nu
             gaps &= same(part[k], 0, base[k].raw, 0, first * row) && same(part[k], (first + n) * row, base[k].raw, (first + n) * row, (kRows - first - n) * row);
         }
     }
-    const std::string id = std::string(what) + " r" + std::to_string(rank) + " " + name(xt) + ">" + name(yt) + (bias ? " + b" : "");
+    const std::string id = std::string(what) + " r" + std::to_string(rank) + " " + name(xt) + ">" + name(yt) +
+                           (ft == Num::F32 ? "" : std::string(" [") + name(ft) + "]") + (bias ? " + b" : "");
     check(ok, id + told(worst));
     if (!bits) check(false, id + ": the same bits alone, in company, in a chunk");
     if (!gaps) check(false, id + ": nothing written beside the rows");
 }
 
-void mixed() {   // 3 and 5
-    constexpr int kIn = 512, kOut = 2048, kRows = 13, kPlaces = 2;
-    const Pair a(kIn, kOut, 3), b(kIn, kOut, 40, Num::F32, true), constant(kIn, kOut, 0, Num::F32, true);
+void mixed(int kOut = 2048) {   // 3 and 5
+    constexpr int kIn = 512, kRows = 13, kPlaces = 2;
+    const Pair a(kIn, kOut, 3, Num::F16), b(kIn, kOut, 40, Num::BF16, true), constant(kIn, kOut, 0, Num::F32, true);
     std::vector<ka::Factors> table(4 * kPlaces);
     table[0 * kPlaces + 1] = a.factors();
     table[1 * kPlaces + 1] = b.factors();
@@ -231,11 +235,55 @@ void mixed() {   // 3 and 5
                               [&](int j) { return base.v[at + j]; }, worst);
         }
     }
-    check(ok, "a captured window, its rows' adapters changed between replays" + told(worst));
-    check(still, "the base's rows and a place the adapter leaves alone keep their bits");
+    const std::string tag = kOut >= 32768 ? " (wide R=8)" : "";
+    check(ok, "a captured window, its rows' adapters changed between replays" + tag + told(worst));
+    check(still, "the base's rows and a place the adapter leaves alone keep their bits" + tag);
     ck(cudaGraphExecDestroy(exec));
     ck(cudaGraphDestroy(g));
     ck(cudaStreamDestroy(s));
+}
+
+/// Bitwise parity: native 16-bit factors match the exact same values pre-widened to FP32 across step, z/y, wide, chunk, and embed.
+void widened_exact(Num ft) {
+    constexpr int kRows = 19;
+    const auto run_dense = [&](int in, int out, int rank, Num xt, Num yt) {
+        const Pair p(in, out, rank, ft, true);
+        const Dev da32(p.a.v), db32(p.b.v);
+        const ka::Factors f16 = p.factors();
+        const ka::Factors f32{da32.p, db32.p, f16.bias, f16.scale, f16.rank, Num::F32, 0};
+        const Vals x((size_t) kRows * in, xt, 1.0f), base((size_t) kRows * out, yt, 1.0f);
+        const Dev dx(x.raw), t16(std::vector<ka::Factors>{f16}), t32(std::vector<ka::Factors>{f32});
+        const Dev map(std::vector<int32_t>(kRows, 0)), dz(ka::scratch_floats(1, kRows, rank) * 4);
+        Dev y16(base.raw), y32(base.raw), c16(base.raw), c32(base.raw);
+        const ka::Dest d16{t16.at<ka::Factors>(), y16.p, out, out}, d32{t32.at<ka::Factors>(), y32.p, out, out};
+        const ka::Dest cd16{t16.at<ka::Factors>(), c16.p, out, out}, cd32{t32.at<ka::Factors>(), c32.p, out, out};
+        ka::window(dx.p, xt, in, in, &d16, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
+        ka::window(dx.p, xt, in, in, &d32, 1, yt, kRows, {map.at<int32_t>(), 1, 0}, {dz.at<float>(), rank}, nullptr);
+        ka::chunk(dx.p, xt, in, in, &cd16, 1, yt, kRows, {dz.at<float>(), rank}, nullptr);
+        ka::chunk(dx.p, xt, in, in, &cd32, 1, yt, kRows, {dz.at<float>(), rank}, nullptr);
+        const auto g16 = y16.get(), g32 = y32.get(), gc16 = c16.get(), gc32 = c32.get();
+        return g16 == g32 && gc16 == gc32 && g16 == gc16;
+    };
+    bool ok = run_dense(2048, 2048, 8, Num::F32, Num::F32) &&
+              run_dense(2048, 4096, 64, Num::F16, Num::BF16) &&
+              run_dense(1024, 32768, 37, Num::BF16, Num::F32);
+    // one-hot embedding
+    {
+        constexpr int kVocab = 2048, kN = 1024;
+        const Pair p(kVocab, kN, 5, ft);
+        const Dev da32(p.a.v), db32(p.b.v);
+        const ka::Factors f16 = p.factors();
+        const ka::Factors f32{da32.p, db32.p, nullptr, f16.scale, f16.rank, Num::F32, 0};
+        std::vector<int32_t> ids(kRows);
+        for (int32_t& id : ids) id = (int32_t) (rng() % kVocab);
+        const Vals base((size_t) kRows * kN, Num::F32, 1.0f);
+        const Dev di(ids), t16(std::vector<ka::Factors>{f16}), t32(std::vector<ka::Factors>{f32}), dm(std::vector<int32_t>(kRows, 0));
+        Dev y16(base.raw), y32(base.raw);
+        ka::embed_window(di.at<int32_t>(), kVocab, {t16.at<ka::Factors>(), y16.p, kN, kN}, kRows, {dm.at<int32_t>(), 1, 0}, nullptr);
+        ka::embed_window(di.at<int32_t>(), kVocab, {t32.at<ka::Factors>(), y32.p, kN, kN}, kRows, {dm.at<int32_t>(), 1, 0}, nullptr);
+        ok &= y16.get() == y32.get();
+    }
+    check(ok, std::string("native ") + name(ft) + " factors bit-identical to pre-widened F32");
 }
 
 void residual() {   // 4: four streams a token, x and y the same rows
@@ -277,22 +325,25 @@ void residual() {   // 4: four streams a token, x and y the same rows
 
 void embedding() {
     constexpr int kVocab = 5000, kN = 2304, kRows = 21;
-    const Pair p(kVocab, kN, 5);
-    std::vector<int32_t> ids((size_t) kRows);
-    for (int32_t& i : ids) i = (int32_t) (rng() % kVocab);
-    ids[3] = kVocab - 1;
-    const Vals base((size_t) kRows * kN, Num::F32, 1.0f);
-    const Dev di(ids), dt(std::vector<ka::Factors>{p.factors()}), dm(std::vector<int32_t>((size_t) kRows, 0));
-    Dev dy(base.raw), dc(base.raw);
-    ka::embed_window(di.at<int32_t>(), kVocab, {dt.at<ka::Factors>(), dy.p, kN, kN}, kRows, {dm.at<int32_t>(), 1, 0}, nullptr);
-    ka::embed_chunk(di.at<int32_t>(), kVocab, {dt.at<ka::Factors>(), dc.p, kN, kN}, kRows, nullptr);
-    const auto got = dy.get();
-    bool ok = got == dc.get();
-    Error worst;
-    for (int t = 0; t < kRows; ++t)
-        ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return i == ids[(size_t) t] ? 1.0f : 0.0f; }, [&](int j) { return read(got, Num::F32, (size_t) t * kN + j); },
-                     [&](int j) { return base.v[(size_t) t * kN + j]; }, worst);
-    check(ok, "one-hot inputs" + told(worst));
+    for (Num ft : {Num::F32, Num::BF16, Num::F16}) {
+        const Pair p(kVocab, kN, 5, ft);
+        std::vector<int32_t> ids((size_t) kRows);
+        for (int32_t& i : ids) i = (int32_t) (rng() % kVocab);
+        ids[3] = kVocab - 1;
+        const Vals base((size_t) kRows * kN, Num::F32, 1.0f);
+        const Dev di(ids), dt(std::vector<ka::Factors>{p.factors()}), dm(std::vector<int32_t>((size_t) kRows, 0));
+        Dev dy(base.raw), dc(base.raw);
+        ka::embed_window(di.at<int32_t>(), kVocab, {dt.at<ka::Factors>(), dy.p, kN, kN}, kRows, {dm.at<int32_t>(), 1, 0}, nullptr);
+        ka::embed_chunk(di.at<int32_t>(), kVocab, {dt.at<ka::Factors>(), dc.p, kN, kN}, kRows, nullptr);
+        const auto got = dy.get();
+        bool ok = got == dc.get();
+        Error worst;
+        for (int t = 0; t < kRows; ++t)
+            ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return i == ids[(size_t) t] ? 1.0f : 0.0f; },
+                         [&](int j) { return read(got, Num::F32, (size_t) t * kN + j); },
+                         [&](int j) { return base.v[(size_t) t * kN + j]; }, worst);
+        check(ok, std::string("one-hot inputs [") + name(ft) + "]" + told(worst));
+    }
 }
 
 void experts(int in, int out, int count, int rank, Num ft) {   // 6
@@ -386,19 +437,238 @@ void experts(int in, int out, int count, int rank, Num ft) {   // 6
     }
 }
 
+void decode_tiling_parity() {   // 7: decode tiling across row/rank/width boundaries, solo and mixed, matches chunk bit-for-bit
+    constexpr int kIn = 1024, kRows = 19, kPlaces = 2;
+    for (const auto& [out, yt, bias] : std::vector<std::tuple<int, Num, bool>>{
+             {512, Num::F32, false}, {8192, Num::F32, true}, {515, Num::BF16, true}}) {
+        const Pair r16(kIn, out, 16, Num::F32, bias), r17(kIn, out, 17, Num::F32, bias);
+        const Pair r96(kIn, out, 96, Num::F32, bias), c0(kIn, out, 0, Num::F32, true);
+        std::vector<ka::Factors> table(4 * kPlaces);
+        table[0 * kPlaces + 1] = r16.factors();
+        table[1 * kPlaces + 1] = r17.factors();
+        table[2 * kPlaces + 1] = r96.factors();
+        table[3 * kPlaces + 1] = c0.factors();
+        const Pair* of[] = {&r16, &r17, &r96, &c0};
+        const Vals x((size_t) kRows * kIn, Num::F32, 1.0f), base((size_t) kRows * out, yt, 1.0f);
+        const size_t u = size_of(yt), row_b = (size_t) out * u;
+        const Dev dx(x.raw), dt(table);
+        const Dev dz(ka::scratch_floats(1, kRows, 96) * 4);
+        const auto run_solo = [&](int ad, int max_r, int n, bool chunk) {
+            std::vector<int32_t> map((size_t) n, ad);
+            const Dev dm(map);
+            Dev dy(base.raw);
+            const ka::Dest d{dt.at<ka::Factors>(chunk ? (size_t) ad * kPlaces + 1 : 1), dy.p, out, out};
+            if (chunk) ka::chunk(dx.p, Num::F32, kIn, kIn, &d, 1, yt, n, {dz.at<float>(), max_r}, nullptr);
+            else ka::window(dx.p, Num::F32, kIn, kIn, &d, 1, yt, n, {dm.at<int32_t>(), 1, kPlaces}, {dz.at<float>(), max_r}, nullptr);
+            return dy.get();
+        };
+        const auto solo16_w = run_solo(0, 16, kRows, false), solo16_c = run_solo(0, 16, kRows, true);
+        const auto solo17_w = run_solo(1, 17, kRows, false), solo17_c = run_solo(1, 17, kRows, true);
+        const auto solo96_w = run_solo(2, 96, kRows, false), solo96_c = run_solo(2, 96, kRows, true);
+        const auto solo96_1 = run_solo(2, 96, 1, false), solo0_w = run_solo(3, 0, kRows, false);
+        std::vector<int32_t> mix_map((size_t) kRows);
+        for (int t = 0; t < kRows; ++t) mix_map[(size_t) t] = (t % 5) - 1;   // -1, r16, r17, r96, bias-only
+        const Dev dm(mix_map);
+        Dev dy(base.raw);
+        const ka::Dest dm_dest{dt.at<ka::Factors>(1), dy.p, out, out};
+        ka::window(dx.p, Num::F32, kIn, kIn, &dm_dest, 1, yt, kRows, {dm.at<int32_t>(), 1, kPlaces}, {dz.at<float>(), 96}, nullptr);
+        const auto mixed_got = dy.get();
+        bool ok = true, bits = (solo16_w == solo16_c) && (solo17_w == solo17_c) && (solo96_w == solo96_c) &&
+                               same(solo96_1, 0, solo96_w, 0, row_b);
+        Error worst;
+        for (int t = 0; t < kRows; ++t) {
+            const int ad = mix_map[(size_t) t];
+            const std::vector<uint8_t>& want = ad < 0 ? base.raw : (ad == 0 ? solo16_w : ad == 1 ? solo17_w : ad == 2 ? solo96_w : solo0_w);
+            bits &= same(mixed_got, (size_t) t * row_b, want, (size_t) t * row_b, row_b);
+            if (ad >= 0) {
+                const size_t at = (size_t) t * out;
+                ok &= row_ok(*of[ad], 0, of[ad]->scale, yt, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                             [&](int j) { return read(mixed_got, yt, at + j); }, [&](int j) { return base.v[at + j]; }, worst);
+            }
+        }
+        const std::string tag = "tiling out=" + std::to_string(out) + " " + name(yt) + (bias ? " + b" : "");
+        check(ok, tag + told(worst));
+        check(bits, "  " + tag + ": mixed r16/r17/r96/bias matches solo and chunk bit-for-bit");
+    }
+}
+
 }  // namespace
 
 int main() {
     std::printf("adapter_parity\n");
     for (Num x : {Num::F32, Num::F16, Num::BF16})
         for (Num y : {Num::F32, Num::BF16}) widths("q+k+v", 2048, {8192, 512, 512}, 8, x, y, false);
-    for (int r : {1, 2, 7, 16, 37, 64, 256}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
+    for (int r : {1, 2, 7, 16, 17, 37, 64, 96, 256}) widths("qkv+z+a+b", 2048, {8192, 4096, 32, 32}, r, Num::F32, Num::F32, false);
     widths("attention out", 4096, {2048}, 16, Num::F16, Num::F32, false);
+    widths("attention out", 4096, {2048}, 17, Num::F16, Num::F32, false);
     widths("attention out", 6144, {2560}, 32, Num::F32, Num::BF16, true);
     widths("MLP down", 19968, {6656}, 8, Num::BF16, Num::BF16, false);
     widths("shared gate+up", 2048, {512, 512}, 128, Num::F32, Num::F32, false);
+    widths("q+k+v", 2048, {8192, 512, 512}, 8, Num::F32, Num::F32, false, Num::BF16);
+    widths("q+k+v", 2048, {8192, 512, 512}, 8, Num::F16, Num::BF16, false, Num::F16);
+    widths("q+k+v", 2048, {8192, 512, 512}, 64, Num::F16, Num::BF16, false, Num::BF16);
+    widths("attention out", 4096, {2048}, 32, Num::BF16, Num::F32, true, Num::F16);
     widths("head", 2048, {200064}, 37, Num::F32, Num::F32, false);
-    mixed();
+    widths("head", 2048, {200064}, 37, Num::F32, Num::F32, false, Num::BF16);
+    widths("head", 2048, {200064}, 96, Num::F32, Num::F32, false);
+    // Unaligned input/output widths, tiny widths, misaligned pointers with canaries, multi-slab chunk, high-rank in-place,
+    // and full 32-row wide-head tile (35 rows = one full 32-row block + 3-row tail).
+    widths("odd widths", 387, {515, 131}, 37, Num::F32, Num::BF16, true, Num::BF16);
+    widths("odd widths", 387, {515}, 8, Num::BF16, Num::F32, true, Num::F16);
+    widths("tiny widths", 3, {1, 2, 3}, 5, Num::F32, Num::F32, true, Num::F32);
+    widths("tiny widths", 1, {3}, 17, Num::BF16, Num::BF16, true, Num::F16);
+    // Aligned widths/strides with +1 element misaligned X, Y, A, B, bias pointers and canary sentinels around Y.
+    {
+        constexpr int kIn = 512, kOut = 256, kRows = 19, kRank = 33, kPad = 1;
+        const Pair p(kIn, kOut, kRank, Num::BF16, true);
+        const Vals x((size_t) kRows * kIn, Num::BF16, 1.0f), base((size_t) kRows * kOut, Num::BF16, 1.0f);
+        auto shift = [](const std::vector<uint8_t>& src, size_t esz, uint8_t canary) {
+            std::vector<uint8_t> out(src.size() + 2 * esz, canary);
+            std::memcpy(out.data() + esz, src.data(), src.size());
+            return out;
+        };
+        std::vector<uint8_t> bias_raw(p.bias.size() * 4);
+        std::memcpy(bias_raw.data(), p.bias.data(), bias_raw.size());
+        const auto a_pad = shift(p.a.raw, 2, 0x5a), b_pad = shift(p.b.raw, 2, 0x5a);
+        const auto bias_pad = shift(bias_raw, 4, 0x5a), x_pad = shift(x.raw, 2, 0x5a);
+        const auto y_pad = shift(base.raw, 2, 0xa5);
+        const Dev da(a_pad), db(b_pad), dbias(bias_pad), dx(x_pad);
+        ka::Factors pf = p.factors();
+        pf.a = (const uint16_t*) da.p + kPad;
+        pf.b = (const uint16_t*) db.p + kPad;
+        pf.bias = (const float*) dbias.p + kPad;
+        const Dev dt(std::vector<ka::Factors>{pf}), dm(std::vector<int32_t>(kRows, 0));
+        const Dev dz(ka::scratch_floats(1, kRows, kRank) * 4);
+        Dev yw(y_pad), yc(y_pad);
+        const ka::Dest dw{dt.at<ka::Factors>(), (uint16_t*) yw.p + kPad, kOut, kOut};
+        const ka::Dest dc{dt.at<ka::Factors>(), (uint16_t*) yc.p + kPad, kOut, kOut};
+        ka::window((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dw, 1, Num::BF16, kRows, {dm.at<int32_t>(), 1, 0}, {dz.at<float>(), kRank}, nullptr);
+        ka::chunk((const uint16_t*) dx.p + kPad, Num::BF16, kIn, kIn, &dc, 1, Num::BF16, kRows, {dz.at<float>(), kRank}, nullptr);
+        const auto gw_pad = yw.get(), gc_pad = yc.get();
+        bool ok = gw_pad == gc_pad && gw_pad[0] == 0xa5 && gw_pad[1] == 0xa5 &&
+                  gw_pad[gw_pad.size() - 2] == 0xa5 && gw_pad[gw_pad.size() - 1] == 0xa5;
+        std::vector<uint8_t> gw(gw_pad.begin() + 2, gw_pad.end() - 2);
+        Error worst;
+        for (int t = 0; t < kRows; ++t)
+            ok &= row_ok(p, 0, p.scale, Num::BF16, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gw, Num::BF16, (size_t) t * kOut + j); },
+                         [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
+        check(ok, "misaligned +1 base pointers with canaries (BF16, r=33, 19 rows) match chunk bit-for-bit" + told(worst));
+    }
+    // Multi-dest fused output buffer with non-multiple-of-4 column offsets.
+    {
+        constexpr int kIn = 512, kOut0 = 257, kOut1 = 129, kLd = kOut0 + kOut1, kRows = 17, kRank = 33;
+        const Pair p0(kIn, kOut0, kRank, Num::F32, true), p1(kIn, kOut1, kRank, Num::BF16, false);
+        const Vals x((size_t) kRows * kIn, Num::F32, 1.0f), base((size_t) kRows * kLd, Num::F32, 1.0f);
+        const Dev dx(x.raw), dt(std::vector<ka::Factors>{p0.factors(), p1.factors()}), dm(std::vector<int32_t>(kRows, 0));
+        const Dev dz(ka::scratch_floats(2, kRows, kRank) * 4);
+        Dev yw(base.raw), yc(base.raw);
+        const ka::Dest dw[2] = {{dt.at<ka::Factors>(0), yw.p, kLd, kOut0}, {dt.at<ka::Factors>(1), (float*) yw.p + kOut0, kLd, kOut1}};
+        const ka::Dest dc[2] = {{dt.at<ka::Factors>(0), yc.p, kLd, kOut0}, {dt.at<ka::Factors>(1), (float*) yc.p + kOut0, kLd, kOut1}};
+        ka::window(dx.p, Num::F32, kIn, kIn, dw, 2, Num::F32, kRows, {dm.at<int32_t>(), 1, 2}, {dz.at<float>(), kRank}, nullptr);
+        ka::chunk(dx.p, Num::F32, kIn, kIn, dc, 2, Num::F32, kRows, {dz.at<float>(), kRank}, nullptr);
+        const auto gw = yw.get(), gc = yc.get();
+        Error worst;
+        bool ok = gw == gc;
+        for (int t : {0, 7, 16}) {
+            ok &= row_ok(p0, 0, p0.scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gw, Num::F32, (size_t) t * kLd + j); },
+                         [&](int j) { return base.v[(size_t) t * kLd + j]; }, worst);
+            ok &= row_ok(p1, 0, p1.scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gw, Num::F32, (size_t) t * kLd + kOut0 + j); },
+                         [&](int j) { return base.v[(size_t) t * kLd + kOut0 + j]; }, worst);
+        }
+        check(ok, "fused multi-dest with unaligned column offset (257+129, r=33, 17 rows) matches chunk bit-for-bit" + told(worst));
+    }
+    // Multi-slab prompt chunk (4097 rows > kSlab = 4096) and high-rank in-place (x == y, r = 17 and 64).
+    {
+        constexpr int kIn = 256, kOut = 256, kRows = 4097, kRank = 33;
+        const Pair p(kIn, kOut, kRank, Num::BF16, true);
+        const Vals x((size_t) kRows * kIn, Num::BF16, 1.0f), base((size_t) kRows * kOut, Num::F32, 1.0f);
+        const Dev dx(x.raw), dt(std::vector<ka::Factors>{p.factors()});
+        const Dev dz(ka::scratch_floats(1, kRows, kRank) * 4);
+        Dev yc(base.raw);
+        const ka::Dest dc{dt.at<ka::Factors>(), yc.p, kOut, kOut};
+        ka::chunk(dx.p, Num::BF16, kIn, kIn, &dc, 1, Num::F32, kRows, {dz.at<float>(), kRank}, nullptr);
+        const auto gc = yc.get();
+        Error worst;
+        bool ok = true;
+        for (int t : {0, 15, 4095, 4096})
+            ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gc, Num::F32, (size_t) t * kOut + j); },
+                         [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
+        check(ok, "multi-slab chunk 4097 rows (r=33, BF16->F32)" + told(worst));
+    }
+    for (int r : {17, 64}) {
+        constexpr int kD = 512, kRows = 17;
+        const Pair p(kD, kD, r, Num::F32, true);
+        const Vals base((size_t) kRows * kD, Num::F32, 1.0f);
+        const Dev dt(std::vector<ka::Factors>{p.factors()}), dm(std::vector<int32_t>(kRows, 0));
+        const Dev dz(ka::scratch_floats(1, kRows, r) * 4);
+        Dev yw(base.raw), yc(base.raw);
+        const ka::Dest dw{dt.at<ka::Factors>(), yw.p, kD, kD}, dc{dt.at<ka::Factors>(), yc.p, kD, kD};
+        ka::window(yw.p, Num::F32, kD, kD, &dw, 1, Num::F32, kRows, {dm.at<int32_t>(), 1, 0}, {dz.at<float>(), r}, nullptr);
+        ka::chunk(yc.p, Num::F32, kD, kD, &dc, 1, Num::F32, kRows, {dz.at<float>(), r}, nullptr);
+        const auto gw = yw.get(), gc = yc.get();
+        Error worst;
+        bool ok = gw == gc;
+        for (int t : {0, 8, 16})
+            ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return base.v[(size_t) t * kD + i]; },
+                         [&](int j) { return read(gw, Num::F32, (size_t) t * kD + j); },
+                         [&](int j) { return base.v[(size_t) t * kD + j]; }, worst);
+        check(ok, "high-rank in-place r=" + std::to_string(r) + " (17 rows) matches chunk bit-for-bit" + told(worst));
+    }
+    // Mixed ranks (0, 1, 33, 256) on wide head boundary out=32769 across 33 rows.
+    {
+        constexpr int kIn = 512, kOut = 32769, kRows = 33;
+        const Pair p0(kIn, kOut, 0, Num::F32, true), p1(kIn, kOut, 1, Num::BF16, false),
+                   p33(kIn, kOut, 33, Num::F16, true), p256(kIn, kOut, 256, Num::F32, false);
+        const Pair* ps[4] = {&p0, &p1, &p33, &p256};
+        const Vals x((size_t) kRows * kIn, Num::F32, 1.0f), base((size_t) kRows * kOut, Num::F32, 1.0f);
+        const Dev dx(x.raw), dt(std::vector<ka::Factors>{p0.factors(), p1.factors(), p33.factors(), p256.factors()});
+        std::vector<int32_t> map(kRows);
+        for (int t = 0; t < kRows; ++t) map[(size_t) t] = (t % 5) - 1;
+        const Dev dm(map), dz(ka::scratch_floats(1, kRows, 256) * 4);
+        Dev yw(base.raw);
+        const ka::Dest dw{dt.at<ka::Factors>(), yw.p, kOut, kOut};
+        ka::window(dx.p, Num::F32, kIn, kIn, &dw, 1, Num::F32, kRows, {dm.at<int32_t>(), 1, 1}, {dz.at<float>(), 256}, nullptr);
+        const auto gw = yw.get();
+        Error worst;
+        bool ok = true;
+        for (int t : {0, 1, 2, 3, 4, 31, 32}) {
+            const int ad = map[(size_t) t];
+            const size_t at = (size_t) t * kOut;
+            if (ad < 0) ok &= same(gw, at * 4, base.raw, at * 4, (size_t) kOut * 4);
+            else ok &= row_ok(*ps[ad], 0, ps[ad]->scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                              [&](int j) { return read(gw, Num::F32, at + j); },
+                              [&](int j) { return base.v[at + j]; }, worst);
+        }
+        check(ok, "wide head mixed ranks 0/1/33/256 (33 rows, out=32769)" + told(worst));
+    }
+    {
+        constexpr int kIn = 512, kOut = 32770, kRows = 35;
+        const Pair p(kIn, kOut, 64, Num::BF16, true);
+        const Vals x((size_t) kRows * kIn, Num::F32, 1.0f), base((size_t) kRows * kOut, Num::F32, 1.0f);
+        const Dev dx(x.raw), dt(std::vector<ka::Factors>{p.factors()}), dm(std::vector<int32_t>(kRows, 0));
+        const Dev dz(ka::scratch_floats(1, kRows, 64) * 4);
+        Dev yw(base.raw), yc(base.raw);
+        const ka::Dest dw{dt.at<ka::Factors>(), yw.p, kOut, kOut}, dc{dt.at<ka::Factors>(), yc.p, kOut, kOut};
+        ka::window(dx.p, Num::F32, kIn, kIn, &dw, 1, Num::F32, kRows, {dm.at<int32_t>(), 1, 0}, {dz.at<float>(), 64}, nullptr);
+        ka::chunk(dx.p, Num::F32, kIn, kIn, &dc, 1, Num::F32, kRows, {dz.at<float>(), 64}, nullptr);
+        const auto gw = yw.get(), gc = yc.get();
+        Error worst;
+        bool ok = gw == gc;
+        for (int t : {0, 15, 31, 32, 34})
+            ok &= row_ok(p, 0, p.scale, Num::F32, [&](int i) { return x.v[(size_t) t * kIn + i]; },
+                         [&](int j) { return read(gw, Num::F32, (size_t) t * kOut + j); },
+                         [&](int j) { return base.v[(size_t) t * kOut + j]; }, worst);
+        check(ok, "wide head 35 rows (full 32-row tile + tail, unaligned out) matches chunk bit-for-bit" + told(worst));
+    }
+    widened_exact(Num::BF16);
+    widened_exact(Num::F16);
+    mixed(2048);
+    mixed(32768);
+    decode_tiling_parity();
     residual();
     embedding();
     experts(512, 2048, 256, 2, Num::BF16);

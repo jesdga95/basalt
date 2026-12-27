@@ -63,7 +63,12 @@ int main(int argc, char** argv) {
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        check(mg::verify_rows(synthetic, one, false) == 2 * mg::kRows, "STQ checks two blocks of lookup");
+        check(mg::pool_fixed_bytes(g, true, 2 * mg::kRows) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) mg::kRows * g.n_vocab * sizeof(float), "STQ lookup reserves one more block of logits");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ batch slots keep the block width");
+        one.sessions = 1;
         synthetic.has_stq = false, synthetic.mx8 = true;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "an 8-bit pack keeps the block width");
         synthetic.mx8 = false;

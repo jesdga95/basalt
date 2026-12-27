@@ -213,11 +213,10 @@ class Parser(unittest.TestCase):
                 _, answer, calls, _ = parse(text, thinking=False)
                 self.assertEqual((answer, calls), ("", []))
 
-    def test_a_call_cut_off_after_an_argument_closes_streamed_json(self):
+    def test_a_call_cut_off_after_an_argument_stays_open(self):
         text = CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days"
         _, answer, calls, streamed = parse(text, thinking=False)
-        self.assertEqual((answer, calls), ("", []))
-        self.assertEqual(json.loads(streamed), {"city": "Paris"})
+        self.assertEqual((answer, calls, streamed), ("", [], '{"city": "Paris"'))
         parser = GlmParser(thinking=False, tools=TOOLS, stream_tools=False)
         parser.feed(text)
         self.assertEqual(parser.finish(), [])
@@ -329,6 +328,12 @@ class Template(unittest.TestCase):
 
     def test_the_generation_prompt_opens_the_think_block_the_server_closes(self):
         self.assertTrue(render(MESSAGES, add_generation_prompt=True).endswith(THINK))
+
+    def test_thinking_off_closes_the_block_the_generation_prompt_opens(self):
+        self.assertTrue(render(MESSAGES, enable_thinking=False).endswith(THINK + THINK_END))
+        self.assertTrue(render(MESSAGES, enable_thinking=True).endswith(THINK))
+        self.assertEqual(render(MESSAGES, add_generation_prompt=False, enable_thinking=False),
+                         render(MESSAGES, add_generation_prompt=False))
 
     def test_a_turn_is_its_role_token_and_text(self):
         prompt = render([{"role": "system", "content": "Be brief."},

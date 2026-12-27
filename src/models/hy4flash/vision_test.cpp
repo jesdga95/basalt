@@ -200,6 +200,27 @@ int main(int argc, char** argv) {
         vision::Image pic;
         std::string err;
         check(vision::decode_image(bytes.data(), bytes.size(), pic, err) && pic.w == 930 && pic.h == 262, "the picture decodes");
+        // Transformers 5.27.1 HYV4VLImageProcessorPil with Hy4.1's processor_config.json and Pillow 12.3.0.
+        // The processor always uses bicubic. Reorder its [16,58,768] rows into the encoder's 2x2 merge
+        // groups, then round (pixel + 1) * 127.5 to bytes to ignore float rescaling roundoff.
+        hy4::ImagePlan plan;
+        if (hy4::plan_image(pic.w, pic.h, plan, err)) {
+            std::vector<float> patches;
+            hy4::image_patches(pic, plan, patches);
+            std::vector<uint8_t> values;
+            values.reserve(patches.size());
+            for (float x : patches) {
+                if (!(x >= -1 && x <= 1)) break;
+                const long byte = std::lround((x + 1) * 127.5);
+                if (std::abs(x - (byte / 127.5 - 1)) > 1e-7) break;
+                values.push_back((uint8_t) byte);
+            }
+            check(plan.gy == 16 && plan.gx == 58 && patches.size() == 16 * 58 * 768 &&
+                  values.size() == patches.size() && fnv1a(values) == 0xd0e83a22f1f57ab3ull,
+                  "Hy4.1 normalized RGB patches in merge order");
+        } else {
+            check(false, "Hy4.1 image plan");
+        }
         struct Pillow { int w, h; uint64_t hash; };
         const Pillow cases[] = {
             {465, 131, 0x825c025a110a154full}, {1860, 524, 0xd748896413c7fabaull}, {640, 288, 0xdbbb9561afe16a22ull},

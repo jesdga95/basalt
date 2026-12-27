@@ -70,7 +70,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     if (g < n0 + n1) {
         const uint8_t* wr = wm + (size_t) row * K + (size_t) lane * 16;
 #pragma unroll
-        for (int c = 0; c < CH; ++c) wv[c] = __ldg(reinterpret_cast<const uint4*>(wr + (size_t) c * 512));
+        for (int c = 0; c < CH; ++c) wv[c] = __ldcs(reinterpret_cast<const uint4*>(wr + (size_t) c * 512));
     }
     const float rscale = g < n0 + n1 ? __ldg(reinterpret_cast<const float*>(wm + (size_t) n_out * K) + row) : 0.0f;
     pdl_wait();

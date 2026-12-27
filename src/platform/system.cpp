@@ -2,6 +2,7 @@
 #include "basalt/platform/system.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 
 #include <cctype>
@@ -17,6 +18,7 @@
 #include "basalt/platform/win.hpp"
 #include <fcntl.h>   // _O_BINARY
 #include <io.h>      // _fileno, _setmode
+#include <dwmapi.h>   // DwmSetWindowAttribute
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
@@ -207,6 +209,33 @@ bool leave_background_priority() {
     return raised;
 }
 
+namespace {
+
+DWORD WINAPI battery_window_thread(void*) {
+    HINSTANCE self = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = self;
+    wc.hIcon = LoadIconW(self, MAKEINTRESOURCEW(1));   // the program's icon (src/platform/basalt.rc.in)
+    wc.lpszClassName = L"BasaltBatteryUsage";
+    if (RegisterClassW(&wc) == 0) return 0;
+    HWND window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName, L"Basalt", WS_POPUP,
+                                  -32000, -32000, 1, 1, nullptr, nullptr, self, nullptr);
+    if (window == nullptr) return 0;
+    BOOL cloak = TRUE;   // DWM never draws it; it still counts as visible
+    (void) DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof cloak);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) DispatchMessageW(&msg);
+    return 0;
+}
+
+}  // namespace
+
+void show_in_battery_usage() {
+    if (HANDLE h = CreateThread(nullptr, 0, battery_window_thread, nullptr, 0, nullptr)) CloseHandle(h);
+}
+
 bool gpu_memory_pages() { return true; }
 
 bool StayAwake::supported() noexcept { return true; }
@@ -255,6 +284,7 @@ void set_stdio_binary() {
 }
 
 std::string meminfo_path() { return std::string(); }
+std::string arcstats_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 
@@ -309,6 +339,8 @@ void prefer_oom_victim() {
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
+void show_in_battery_usage() {}   // nothing to show on this OS
+
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
 
@@ -323,6 +355,7 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 void set_stdio_binary() {}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
+std::string arcstats_path() { return "/proc/spl/kstat/zfs/arcstats"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
 
@@ -351,7 +384,7 @@ ProcessMemory process_memory() {
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.footprint_mib = m.rss_mib;
     m.swap_mib = kb("/proc/self/status", "VmSwap:") >> 10;
-    m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
+    m.avail_mib = (kb("/proc/meminfo", "MemAvailable:") >> 10) + (arc_evictable_memory() >> 20);
     return m;
 }
 

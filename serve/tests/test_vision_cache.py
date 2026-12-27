@@ -546,9 +546,9 @@ class VisionCache(BothPaths):
             v.raw_keys = {}
             v.normalize = lambda raw: b"norm:" + raw
             with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
-                for i in range(300):
+                for i in range(600):
                     v.read([f"img-{i}"], allowed=True)
-            self.assertLessEqual(len(v.raw_keys), 256)
+            self.assertLessEqual(len(v.raw_keys), 512)
         finally:
             shutil.rmtree(v.dir, ignore_errors=True)
 
@@ -645,10 +645,10 @@ class ReadBefore(BothPaths):
                 request, counts = v.encode(v.read(["img"], allowed=True))
                 self.assertEqual((carried(request), counts, calls), ([None], [7], [b"img"]))
                 seen = handed(v)
-                v.raw_keys = {str(i): str(i) for i in range(256)}  # other pictures have pushed it out
+                v.raw_keys = {str(i): str(i) for i in range(512)}  # other pictures have pushed it out
                 self.assertTrue(request.supply("media rows needed 0"))
                 self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
-                self.assertLessEqual(len(v.raw_keys), 256)
+                self.assertLessEqual(len(v.raw_keys), 512)
 
     def test_a_video_is_named_whole(self):
         for v in self.each_path():

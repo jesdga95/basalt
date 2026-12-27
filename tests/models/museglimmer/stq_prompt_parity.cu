@@ -6,6 +6,8 @@
 //     and across 2048 vs (500 + 1548) chunk splits
 //   - fused stripped gate+up+SwiGLU+down prompt MLP parity and M-invariance
 //   - W18 (18-bit codeword window, rates 44..64): prompt GEMM in all three modes and a W16/W18 dual MLP
+//   - untied mixed-rate gate/up MLP (one fused n_mat = 2 GEMM across strips) at both GEMM tile paths,
+//     and a small-pool run exercising the n_mat = 2 -> 1 fallback
 //   - optional --bench microbenchmark (M = 64, 512, 2048, TFLOP/s)
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -368,6 +370,132 @@ void test_w18_prompt(const sk::StqPromptScratch& sc, cudaStream_t st) {
     cudaFree(d_ym);
 }
 
+// Untied mixed-rate gate/up (gate.rate_n != up.rate_n): the two dequantizations fill the two halves of one
+// n_mat = 2 strip and a single fused GEMM follows across strips at both GEMM tile paths: M <= kTmMinRows takes
+// the 128x128 tiles, M > kTmMinRows the TMA 128x256 tiles.
+void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
+    sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
+    constexpr int E = 512, F = 4608;   // F > kStripRows: exercises multiple strips across both GEMM paths
+    struct Case {
+        const char* name;
+        int gate_n, up_n, down_n;
+        int up_window = 16;
+    };
+    const Case cases[] = {
+        {"gate 36 / up 44 / down 48", 36, 44, 48},
+        {"gate 30 / up 38 / down 40", 30, 38, 40},
+        {"W16 gate 36 / W18 up 48 / down 40", 36, 48, 40, 18},
+    };
+    for (const Case& c : cases) {
+        HostStqMat mgate, mup, mdown;
+        mgate.fill_random(F, E, c.gate_n, (uint32_t) (8200 + c.gate_n));
+        mup.fill_random(F, E, c.up_n, (uint32_t) (8300 + c.up_n), c.up_window);
+        mdown.fill_random(E, F, c.down_n, (uint32_t) (8400 + c.down_n));
+        mgate.upload();
+        mup.upload();
+        mdown.upload();
+        const int tid_g = cpu::kStqPairTypeBase + (c.gate_n - 24) / 2;
+        const int tid_u = c.up_window == 18 ? cpu::kStqPairW18TypeBase + (c.up_n - 44) / 2
+                                           : cpu::kStqPairTypeBase + (c.up_n - 24) / 2;
+        const int tid_d = cpu::kStqPairTypeBase + (c.down_n - 24) / 2;
+        for (int M : {128, 256, 640}) {
+            const std::vector<float> x = make_inputs(M, E, (uint32_t) (8500 + M));
+            float *d_x = nullptr, *d_y = nullptr;
+            need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+            need_cuda(cudaMalloc(&d_y, (size_t) M * E * 4), "malloc y");
+            need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+
+            sk::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, M, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync mixed mlp");
+            std::vector<float> y_full((size_t) M * E);
+            need_cuda(cudaMemcpy(y_full.data(), d_y, y_full.size() * 4, cudaMemcpyDeviceToHost), "copy mixed mlp");
+
+            // CPU f64 reference on the first 2 rows.
+            std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
+            cpu::stq_dense_ref_f64(tid_g, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x.data(), E, 2,
+                                   g_ref.data(), F);
+            cpu::stq_dense_ref_f64(tid_u, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2,
+                                   u_ref.data(), F);
+            for (size_t i = 0; i < h_ref.size(); ++i)
+                h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+            cpu::stq_dense_ref_f64(tid_d, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(),
+                                   F, 2, y_ref.data(), E);
+            const double rel = agg_rel_err(y_full.data(), y_ref.data(), y_ref.size());
+            check(rel < tol, std::string("[") + tag + "] " + c.name + " M=" + std::to_string(M) +
+                                 ": parity vs f64 (agg_rel=" + std::to_string(rel) + ")");
+
+            // Chunk-split bitwise invariance: M vs 77 + (M - 77).
+            const int s0 = std::min(77, M);
+            std::vector<float> y_split((size_t) M * E);
+            sk::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, s0, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync mixed s0");
+            need_cuda(cudaMemcpy(y_split.data(), d_y, (size_t) s0 * E * 4, cudaMemcpyDeviceToHost), "copy mixed s0");
+            sk::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x + (size_t) s0 * E, false, d_y, E, M - s0, sc,
+                               st);
+            need_cuda(cudaStreamSynchronize(st), "sync mixed s1");
+            need_cuda(cudaMemcpy(y_split.data() + (size_t) s0 * E, d_y, (size_t) (M - s0) * E * 4,
+                                 cudaMemcpyDeviceToHost),
+                      "copy mixed s1");
+            check(std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0,
+                  std::string("[") + tag + "] " + c.name + " M=" + std::to_string(M) +
+                      ": bitwise chunk-split invariance");
+
+            cudaFree(d_x);
+            cudaFree(d_y);
+        }
+    }
+}
+
+// A small gate/up weight pool (128-row strip of two matrices) stays valid and matches the f64 reference.
+void test_small_pool_mlp(cudaStream_t st, const char* tag, double tol) {
+    sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
+    constexpr int E = 512, F = 512, M = 128;
+    const size_t sc_bytes = sk::stq_prompt_scratch_bytes(M, E, F);
+    void* sc_buf = nullptr;
+    need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc small scratch");
+    sk::StqPromptScratch sc;
+    sk::stq_prompt_scratch_init(sc, sc_buf, M, E, F);
+
+    HostStqMat mgate, mup, mdown;
+    mgate.fill_random(F, E, 36, 8601);
+    mup.fill_random(F, E, 44, 8602);
+    mdown.fill_random(E, F, 48, 8603);
+    mgate.upload();
+    mup.upload();
+    mdown.upload();
+
+    const std::vector<float> x = make_inputs(M, E, 8604);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+    need_cuda(cudaMalloc(&d_y, (size_t) M * E * 4), "malloc y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+
+    sk::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), d_x, false, d_y, E, M, sc, st);
+    need_cuda(cudaStreamSynchronize(st), "sync small pool mlp");
+    std::vector<float> y_gpu((size_t) M * E);
+    need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy small pool mlp");
+
+    const int tid_g = cpu::kStqPairTypeBase + (36 - 24) / 2;
+    const int tid_u = cpu::kStqPairTypeBase + (44 - 24) / 2;
+    const int tid_d = cpu::kStqPairTypeBase + (48 - 24) / 2;
+    std::vector<float> g_ref(2 * F), u_ref(2 * F), h_ref(2 * F), y_ref(2 * E);
+    cpu::stq_dense_ref_f64(tid_g, mgate.trellis.data(), mgate.suh.data(), mgate.svh.data(), E, F, x.data(), E, 2,
+                           g_ref.data(), F);
+    cpu::stq_dense_ref_f64(tid_u, mup.trellis.data(), mup.suh.data(), mup.svh.data(), E, F, x.data(), E, 2,
+                           u_ref.data(), F);
+    for (size_t i = 0; i < h_ref.size(); ++i)
+        h_ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+    cpu::stq_dense_ref_f64(tid_d, mdown.trellis.data(), mdown.suh.data(), mdown.svh.data(), F, E, h_ref.data(), F, 2,
+                           y_ref.data(), E);
+    const double rel = agg_rel_err(y_gpu.data(), y_ref.data(), y_ref.size());
+    check(rel < tol, std::string("[") + tag + "] small-pool single-buffered strips parity vs f64 (agg_rel=" +
+                         std::to_string(rel) + ")");
+
+    cudaFree(d_x);
+    cudaFree(d_y);
+    cudaFree(sc_buf);
+}
+
 void run_bench(const sk::StqPromptScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Prompt GEMM Microbenchmark (FP16->FP32 vs FP16->FP16 vs MXFP8 mxf8f6f4) ===\n");
     struct Case {
@@ -464,6 +592,8 @@ int main(int argc, char** argv) {
     test_prompt_mlp(sc, st, sk::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, sk::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
     test_w18_prompt(sc, st);
+    test_mixed_rate_mlp(sc, st, "mxfp8 mixed-rate", 0.08);
+    test_small_pool_mlp(st, "mxfp8 small pool", 0.08);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

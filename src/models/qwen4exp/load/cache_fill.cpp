@@ -310,7 +310,7 @@ int cache_fill(Context& context) {
         if (kv_floor > 0) {
             int64_t tail = 0;
             auto add = [&](const basalt::core::SessionState& s) {
-                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+                tail += (int64_t) basalt::core::session_kv_grow_bytes(s, s.max_cells);
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())
