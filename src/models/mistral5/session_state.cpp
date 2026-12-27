@@ -90,6 +90,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (!m_.experts()->release_copies(stream_, err)) return false;
             continue;
         }
+        // When elastic ext_ holds part of the prompt reserve, try dropping only the leftover soft prompt slack before
+        // shrinking and reloading the whole ext_ arena (still shrinking if free_floor itself is short).
+        if (has_homes && shrinkable_ext > 0 && st.keep_prompt && prompt_room > shrinkable_ext) {
+            st.keep_prompt = false;
+            continue;
+        }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
             st.keep_prompt = false;

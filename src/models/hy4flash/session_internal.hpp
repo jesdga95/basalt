@@ -53,12 +53,13 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_gemm_lt.hpp"
 #include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
+#include <cublasLt.h>
 
 #include <algorithm>
 #include <chrono>
@@ -653,7 +654,7 @@ private:
     // the L2 read-ahead during a MoE layer's wait (read_ahead): its stream, the event it starts behind, the mark it stops at
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
-    cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
+    cublasLtHandle_t stq_lt_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
     uint32_t* ra_mark_ = nullptr;
@@ -711,7 +712,7 @@ private:
     struct CardState {
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
-        cublasHandle_t blas = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
+        cublasLtHandle_t stq_lt = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
         uint64_t stq_stage_seq = 0, stq_dq_seq = 0;   // the staging and dequant ring slots' sequence counters
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;
