@@ -17,7 +17,5 @@
 #include <string>
 #include <type_traits>
 
-#define FZ_DEV_ONLY
-#include "../../../kernels/cuda/gdn_window.cu"   // the peer mixer item's recurrence (device code only)
-#undef FZ_DEV_ONLY
+#include "../../../kernels/cuda/gdn_window.cuh"   // the peer mixer item's recurrence
 #include "dec_moe.cuh"   // DEC_MOE: the decode MoE tail's device code, on the shared row dots
