@@ -869,6 +869,11 @@ add_executable(kv_stream_disk_parity tests/models/qwen4exp/kernels/kv_stream_dis
 target_include_directories(kv_stream_disk_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_disk_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_disk_parity COMMAND kv_stream_disk_parity)
+add_executable(kv_stream_warm_seed_test tests/models/qwen4exp/kernels/kv_stream_warm_seed_test.cpp)
+target_include_directories(kv_stream_warm_seed_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_stream_warm_seed_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_stream_warm_seed_test COMMAND kv_stream_warm_seed_test --selftest)
+
 add_executable(kv_disk_prefetch_test tests/models/qwen4exp/kernels/kv_disk_prefetch_test.cpp)
 target_include_directories(kv_disk_prefetch_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_disk_prefetch_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

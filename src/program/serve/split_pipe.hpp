@@ -25,6 +25,7 @@ struct SplitPipeJob {
     std::vector<basalt::model::ModelSession*> ss;
     std::vector<basalt::model::DecodeRequest> rq;
     Clock::time_point t0{};
+    int rows = 0;
     int spec_cap = 0;
     int per_slot_cap = 0;
     int n_act = 0;
