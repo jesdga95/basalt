@@ -92,6 +92,7 @@ public:
     bool build_scratch(Scratch& sc, std::string& err);
     void adopt(Scratch& sc);
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
+    static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
