@@ -245,6 +245,8 @@ uint64_t Session::release_idle_kv_locked() {
     if (!idle_kept_) return 0;
     const uint64_t had = pk_.backing();
     pk_.trim(0, m_.kv_pool());
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on idle release");
     idle_kept_ = false;
     backed_ = 0;
     const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
@@ -272,6 +274,8 @@ void Session::kv_trim(int64_t positions) {
             // Keep fixed state and the first cell granule mapped for immediate slot reuse;
             // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
             pk_.trim(1, m_.kv_pool());
+            if (!clear_tail_tags())
+                basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on idle trim");
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
@@ -284,9 +288,29 @@ void Session::kv_trim(int64_t positions) {
         idle_kept_ = false;
     }
     pk_.trim(positions, m_.kv_pool());
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on trim");
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
     if (pk_.backing() < had && m_.experts()) m_.experts()->rearm_copies();
+}
+
+bool Session::clear_tail_tags() {
+    bool has_any = mtp_cache_.tail_tags != nullptr;
+    for (const auto& c : caches_) has_any = has_any || c.tail_tags != nullptr;
+    if (!has_any) return true;
+    const core::OnDevice on(m_.device());
+    bool ok = true;
+    const auto clr = [&](int32_t* tags) {
+        if (!tags) return;
+        if (cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), stream_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ok = false;
+        }
+    };
+    for (const auto& c : caches_) clr(c.tail_tags);
+    clr(mtp_cache_.tail_tags);
+    return ok;
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {
@@ -590,6 +614,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                                            idx_cs_, "indexer cells");
                 !r.ok())
                 return r;
+        if (!clear_tail_tags())
+            return {model::Status::Error, "mistral5: clearing the host-VMM KV VRAM cache tags failed"};
         cells_valid_ = positions;
         return {};
     }

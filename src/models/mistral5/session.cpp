@@ -456,12 +456,39 @@ bool Session::init(std::string& err) {
         cs_ = kv_layer_cs_[0];
         cells_ = kv_layers_[0];
         idx_cells_ = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
+        // Pack all layers' host-VMM VRAM cache rows then tag arrays into one allocation and init all tags to 0xff.
+        const size_t tag_bytes = kv_tail_tag_bytes();
+        size_t data_bytes = 0;
+        for (int i = 0; i < n_kv; ++i) {
+            const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+            data_bytes += kv_tail_data_bytes(fmt);
+        }
+        const size_t all_tag_bytes = (size_t) n_kv * tag_bytes;
+        const size_t total_tail = data_bytes + all_tag_bytes;
+        uint8_t* tail_base = nullptr;
+        if (total_tail > 0) {
+            bool ok = true;
+            tail_base = (uint8_t*) alloc(total_tail, ok);
+            if (!ok || cudaMemsetAsync(tail_base + data_bytes, 0xff, all_tag_bytes, stream_) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "cannot allocate the host-VMM KV VRAM cache";
+                return false;
+            }
+        }
+        size_t data_off = 0;
         caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-        for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_};
-        if (mtp)
+        for (size_t i = 0; i < caches_.size(); ++i) {
+            uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+            int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + i * tag_bytes) : nullptr;
+            data_off += kv_tail_data_bytes(m_.kv_fmt());
+            caches_[i] = SdsaCache{kv_layers_[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs_[i], idx_cs_, td, tt};
+        }
+        if (mtp) {
+            uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+            int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + caches_.size() * tag_bytes) : nullptr;
             mtp_cache_ = SdsaCache{kv_layers_[caches_.size()], (uint8_t*) idx_at[caches_.size()],
-                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_};
+                                   KvFmt::Bf16, kv_layer_cs_[caches_.size()], idx_cs_, td, tt};
+        }
     } else {
         std::vector<void*> at;
         cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err, false);
