@@ -29,7 +29,6 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
-#include <numeric>
 #include <set>
 #include <string_view>
 
@@ -64,21 +63,9 @@ constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f,
 Hy4Model::Hy4Model() = default;
 
 size_t Hy4Model::expert_stride() const {
-    size_t blob = 0, unit = 16;
-    for (const ExpertLayer& el : pack_.experts) {
-        blob = std::max<size_t>(blob, el.blob_bytes);
-        if (!el.present) continue;
-        std::vector<int> types{el.gu_type, el.d_type};
-        for (size_t i = 0; i < el.expert_gu_type.size(); ++i) {   // v8: an expert's own types take part too
-            types.push_back(el.expert_gu_type[i]);
-            types.push_back(el.expert_d_type[i]);
-        }
-        for (int t : types) {
-            const size_t ts = ggml_type_size((ggml_type) t);
-            if (ts > 0) unit = std::lcm(unit, ts);
-        }
-    }
-    return (blob + unit - 1) / unit * unit;
+    size_t largest = 0;
+    for (const ExpertLayer& el : pack_.experts) largest = std::max(largest, el.stage_stride());
+    return largest;
 }
 
 bool Hy4Model::all_stq_layers() const {

@@ -80,6 +80,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
     namespace mmq = basalt::prefill::mmq;
     const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    const size_t stage_stride = el.stage_stride();
     if (layer_fp4_prompt(l, R)) {
         const bool ringed = ring_ && R >= kRingRows && tier_ && ring_ready(tl, R);
         const int slot = tl & 1;
@@ -91,7 +92,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         for (int e = 0; e < NE; ++e) {
             const uint8_t* p = tier_->locate(tl, e).dev;
             if (!p && ringed && (size_t) e < rpos.size() && rpos[(size_t) e] >= 0)
-                p = ring_base + (size_t) rpos[(size_t) e] * stride_;
+                p = ring_base + (size_t) rpos[(size_t) e] * stage_stride;
             if (!p) {
                 all_gpu = false;
                 break;
@@ -234,7 +235,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         p.type = el.gu_type;
         p.w_rows = 2 * (int64_t) F;
         p.w_cols = L;
-        p.expert_bytes = stride_;
+        p.expert_bytes = stage_stride;
         p.n = nb;
         p.xq = xq1_;
         p.bounds = B.bounds;
@@ -249,7 +250,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         if (el.gu_type == kTypeNvfp4) {
             tails.ptrs = (const uint8_t* const*) w_gu;
             tails.blobs = w_gu ? nullptr : blobs;
-            tails.stride = stride_;
+            tails.stride = stage_stride;
             tails.tail_off = (size_t) el.blob_bytes - 16;
             tails.bounds = B.bounds;
             tails.n = nb;
@@ -262,7 +263,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         d.type = el.d_type;
         d.w_rows = L;
         d.w_cols = F;
-        d.expert_bytes = stride_;
+        d.expert_bytes = stage_stride;
         d.n = nb;
         d.xq = xq2_;
         d.bounds = B.bounds;
@@ -328,7 +329,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
                 if (pinned_host) bnd_h[q + 1] = tok_n;
                 else bounds_buf_.push_back((int32_t) tok_buf_.size());
             }
-            launch(stage_[launch_++ & 1], base + (size_t) p0 * stride_, nullptr, nullptr, nb, rows, max_rows,
+            launch(stage_[launch_++ & 1], base + (size_t) p0 * stage_stride, nullptr, nullptr, nb, rows, max_rows,
                    pinned_host ? tok_h : tok_buf_.data(), pinned_host ? bnd_h : bounds_buf_.data());
             if (pinned_host) bnd_off += (size_t) (nb + 1);
             b0 = b1;
@@ -399,7 +400,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         std::vector<std::pair<int, uint8_t*>> file;   // only the pack holds them
         for (int q = 0; q < nb; ++q) {
             const int e = used[b0 + (size_t) q];
-            uint8_t* dst = B.blobs + stride_ * (size_t) q;
+            uint8_t* dst = B.blobs + stage_stride * (size_t) q;
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             if (src.dev) {
                 cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
@@ -447,7 +448,7 @@ bool Session::moe_prompt(int l, int tl, int R, const kernels::NativeExpertLayout
         // A short prompt keeps the card's slots. Retain copies already on the card before this stage is reused.
         if (warm_routes_ && !ring_ && !lent_ && R < kRingRows && !tier_->frozen()) {
             for (int q = 0; q < nb; ++q) {
-                if (!tier_->retain_staged(tl, used[b0 + (size_t) q], B.blobs + stride_ * (size_t) q, by_off_, st)) {
+                if (!tier_->retain_staged(tl, used[b0 + (size_t) q], B.blobs + stage_stride * (size_t) q, by_off_, st)) {
                     err = "could not retain a staged prompt expert";
                     return false;
                 }

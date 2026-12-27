@@ -63,6 +63,22 @@ int main(int argc, char** argv) {
     } else {
         check(false, "v6: parses (" + err + ")");
     }
+    // A mix of IQ blocks across layers must not turn a prompt slot into a common multiple of every format.
+    {
+        Geometry mix = g;
+        mix.n_layers = mix.n_dense + 6;
+        const std::string layers =
+            "4 42 16 0 1935360\n5 16 17 7741440 1898496\n6 22 17 15335424 2193408\n"
+            "7 18 22 24109056 2562048\n8 18 21 34357248 2820096\n9 21 21 45637632 3041280\n";
+        if (parse_experts_layout(layers, mix, section, out, err)) {
+            const size_t expected[] = {1935648, 1914528, 2208752, 2571520, 2845920, 3041280};
+            check(out[0].stage_stride() == 0, "dense layers need no staged experts");
+            for (int l = mix.n_dense; l < mix.n_layers; ++l)
+                check(out[l].stage_stride() == expected[l - mix.n_dense], "mixed IQ stage stride at " + std::to_string(l));
+        } else {
+            check(false, err);
+        }
+    }
     // v7 adds the up rows' type, which must equal gate's; a pack that differs is refused.
     check(parse_experts_layout("# experts v7\n4 8 8 0 1320960 8\n5 8 8 1320960 1320960 8\n", g, section, out, err) &&
               out[5].d_type == 8,
@@ -86,6 +102,7 @@ int main(int argc, char** argv) {
         const ExpertLayer& el = out[4];
         check(el.has_per_expert() && el.blob_bytes == kBlobRate36, "v8: per-expert lines parsed, slot is the widest blob");
         check(el.gu_type_of(2) == 196 && el.d_type_of(3) == 198, "v8: each expert keeps its own rate");
+        check(el.stage_stride() == kBlobRate36, "v8: the widest STQ blob sets the staging slot");
         check(el.blob_size(0) == kBlobRate24 && el.blob_size(1) == kBlobRate28 && el.blob_size(2) == kBlobRate32 &&
                   el.blob_size(3) == kBlobRate36,
               "v8: per-expert blob sizes");
