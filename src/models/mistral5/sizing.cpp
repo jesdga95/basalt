@@ -2,6 +2,7 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/prompt.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -16,6 +17,8 @@ namespace {
 
 // The expert hand-off and kernel modules loaded by the first window.
 constexpr uint64_t kModuleRoom = 256ull << 20;
+// Device memory taken by the tier's transfer streams between open_base and plan_ext.
+constexpr uint64_t kTierStreams = 2ull << 20;
 
 uint64_t remaining(uint64_t bytes, uint64_t used) { return bytes > used ? bytes - used : 0; }
 
@@ -92,13 +95,18 @@ bool place_floor(Sizing& z, const Layout& layout, const StartMemory& mem, uint64
     if (available < z.need + t.vram_floor) return false;
     const auto fit = model::plan_tier(t);
     if (!fit.satisfies(t)) return false;
-    // Only the base receives credit for held pages. The extension opens after loading and can use
-    // idle prompt space on a single card, just as in ExpertTier::plan_ext.
+    // Only the base receives credit for held pages. The extension can use idle prompt space on one card.
     const int64_t minimum = fit.main ? 1 : t.top_k;
     const int64_t base = std::max(minimum, std::min(t.exact, fit.base));
     const uint64_t beside = fit.main ? t.homes + (t.n_expert - base) * t.per_off : t.copies;
     uint64_t after = beside - credit + base * layout.one_each;
-    if (t.exact > fit.base) after = std::max(after, t.beside_homes + t.modules + t.exact * layout.one_each);
+    if (t.exact > fit.base) {
+        // plan_ext reads free VRAM after the homes and streams are live. The two open_sized arenas
+        // each have their own read-past guard and round separately (cudaMalloc homes, VMM copies).
+        const uint64_t homes = core::cuda_malloc_bytes(base * layout.one_each + core::ExpertCache::kReadPast);
+        const uint64_t copies = core::kv_pages((t.exact - base) * layout.one_each + core::ExpertCache::kReadPast, mem.gran);
+        after = std::max(after, t.beside_homes + t.modules + homes + kTierStreams + copies);
+    }
     z.floor.after = after + t.vram_floor + z.pin_map + z.vhead;
     return held <= remaining(free_b, z.floor.after);
 }

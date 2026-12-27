@@ -410,6 +410,19 @@ int main() {
     const auto extended = plan(elastic, full);
     expect(extended.why.empty() && extended.cards.front().experts == elastic.req.expert_cache &&
                extended.cards.front().kv == 3 * 488 * MiB, "a held floor must not double-charge the prompt workspace");
+    // 12 homes and 88 copies per layer: 1071 and 7854 MiB of payload. Each arena has a guard,
+    // so they map 1072 and 7856 MiB. The tier streams take another 2 MiB before the extension opens.
+    elastic.cards[0].free = base.cards.front().weights + (4 + 1464 + 1416 + 512 + 1072 + 7856 + 2) * MiB;
+    const auto split_fit = plan(elastic, full);
+    expect(split_fit.why.empty() && split_fit.cards.front().experts == elastic.req.expert_cache,
+           "an exact cache can fill the last page beside a full floor");
+    --elastic.cards[0].free;
+    constexpr int64_t last = 2 * 32768 + 166 * MiB / 5376;
+    const auto split_limit = plan(elastic, full);
+    const auto split_retry = plan(elastic, last);
+    expect(split_limit.why.find("limit is --kv-pool " + std::to_string(last)) != std::string::npos &&
+               split_retry.why.empty() && split_retry.cards.front().experts == elastic.req.expert_cache &&
+               !plan(elastic, last + 1).why.empty(), "the suggested floor must leave both expert arenas room to open");
 
     auto homes = pool;
     homes.req.sessions = 1;
