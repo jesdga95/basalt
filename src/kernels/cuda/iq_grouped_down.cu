@@ -18,11 +18,11 @@
 namespace basalt::kernels {
 namespace {
 
-// a down kernel that takes `dep`: as a programmatic dependent, or plain
+// a down kernel as a programmatic dependent (its DEP form), or plain
 template<typename... KArgs, typename... Args>
-void launch_down_kernel(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, bool dep, Args... args) {
-    if (dep) launch_dependent(kernel, grid, s, args..., true);
-    else kernel<<<grid, 256, 0, s>>>(args..., false);
+void launch_down_kernel(void (*dependent)(KArgs...), void (*plain)(KArgs...), dim3 grid, cudaStream_t s, bool dep, Args... args) {
+    if (dep) launch_dependent(dependent, grid, s, args...);
+    else plain<<<grid, 256, 0, s>>>(args...);
 }
 
 template<int TD>
@@ -35,19 +35,19 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         if constexpr (TD == 40) {
             if (L.n_ff == 512) {   // 32 calls a row
-                launch_down_kernel(native_down_sub8_kernel<40, 32>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                launch_down_kernel(native_down_sub8_kernel<40, true, 32>, native_down_sub8_kernel<40, false, 32>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                 return;
             }
         }
-        launch_down_kernel(native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        launch_down_kernel(native_down_sub8_kernel<TD, true>, native_down_sub8_kernel<TD>, g8, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
     else if constexpr (TD == 39) {   // the MXFP4 kernels of iq_kernels.cu come first (launch_down_mxfp4)
         if (!v1 && L.n_ff == 2048)
-            launch_down_kernel(native_down_multi_kernel<39, 128>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            launch_down_kernel(native_down_multi_kernel<39, true, 128>, native_down_multi_kernel<39, false, 128>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else
-            launch_down_kernel(native_down_multi_kernel<39>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            launch_down_kernel(native_down_multi_kernel<39, true>, native_down_multi_kernel<39>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
-    else launch_down_kernel(native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else launch_down_kernel(native_down_multi_kernel<TD, true>, native_down_multi_kernel<TD>, grid, s, dep, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
 }  // namespace
