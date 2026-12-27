@@ -267,8 +267,10 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         if (noted != since) {
             std::string reason;
             if (!try_ram) reason = "RAM not attempted";
-            else if (!ram_why) reason = "host admission refused: " + basalt::core::conversation_refusal(ram_why);
-            else if (capture_failed) reason = "RAM capture failed";
+            else if (!ram_why) {
+                reason = "host admission refused: " + basalt::core::conversation_refusal(ram_why);
+                if (tier_charge) reason += "; RAM tier charge " + std::to_string(*tier_charge) + " bytes including checkpoints";
+            } else if (capture_failed) reason = "RAM capture failed";
             else if (!tier_charge) reason = "checkpoint metadata allocation failed";
             else reason = "RAM tier budget refused " + std::to_string(*tier_charge) + " bytes including checkpoints";
             basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: %s; "
