@@ -45,7 +45,14 @@ public:
     /// caches (Geometry::kv_layers), their keys and values written to `caches` ([layer]); no head. Queued on `st`; `tokens`
     /// are host memory, staged before the call returns. `paced`: decode windows run beside it (PrefillRequest::beside): its
     /// layers go out a slice at a time against the step budget (model/beside.hpp), at most two slices in flight.
-    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    /// `pics`: the pictures, video frames and audio chunks (or their parts) lying among the tokens, whose embedding rows
+    /// stand in for those tokens'; their rows attend as the text's do.
+    struct PictureRows {
+        int at = 0, n = 0;              ///< the rows [at, at + n) of the chunk
+        const float* rows = nullptr;    ///< host [n][n_embd]
+    };
+    void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
+               const std::vector<PictureRows>& pics = {});
     /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads

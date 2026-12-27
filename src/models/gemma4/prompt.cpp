@@ -308,10 +308,19 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced) {
+void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced,
+                       const std::vector<PictureRows>& pics) {
     const Geometry& g = m_->geo();
+    std::vector<int32_t> ids;   // with per-layer inputs a picture's rows read the pad token's row, as picture() does
+    if (!pics.empty() && g.n_ple > 0) {
+        ids.assign(tokens, tokens + rows);
+        for (const PictureRows& p : pics) std::fill_n(ids.begin() + p.at, p.n, g.pad_token);
+        tokens = ids.data();
+    }
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    for (const PictureRows& p : pics)
+        cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
     if (g.n_ple > 0) ple_inputs(rows, st);
     layers(rows, pos0, false, caches, st, paced);
 }

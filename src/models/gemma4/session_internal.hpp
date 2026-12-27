@@ -143,6 +143,8 @@ public:
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     // video is verified on the towers whose pictures are causal; a bidirectional one has not been read with it
     bool reads_video() const override { return m_.encoder().staged() && !m_.geo().bidir_vision; }
+    // pictures that attend as text does lie inside the text's chunks; ones that attend both ways are read whole
+    bool prefill_pictures_as_text() const override { return !g_.bidir_vision; }
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
@@ -222,6 +224,8 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows);
     void product(const Mat& m, float* y, int64_t ld_y, int rows);
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
+    // the rows of r's pictures inside [at, at + n)
+    void picture_rows(const model::PrefillRequest& r, int64_t at, int n, std::vector<PromptPath::PictureRows>& out) const;
     void ple_inputs(int rows);
     FfnEnd ple_layer(int l, int rows);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);

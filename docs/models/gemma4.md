@@ -56,9 +56,9 @@ The `gemma4` architecture (code in `src/models/gemma4`):
 - **Vision:** a ViT on 16 x 16 patches (27 layers, 1,152 wide on 26B/31B; 16 layers, 768 wide with clipped linears on E4B;
   column and row position tables, RMS norms around attention and a gated MLP, queries and keys RMS-normed per head with 2D
   rotary positions); each cell of 3 x 3 patches is pooled to one row, standardised when configured and projected to the text
-  model's width. A picture's rows stand in for its `<|image|>` tokens and are read as one prompt chunk: 26B/31B window layers
-  let them attend to each other both ways (full layers causal), while the E4B keeps every layer causal with pad-0 per-layer
-  inputs.
+  model's width. A picture's rows stand in for its `<|image|>` tokens. On the 26B/31B they are read as one prompt chunk, whose
+  window layers let them attend to each other both ways (full layers causal). The E4B keeps every layer causal, so pictures,
+  video frames and audio lie inside the text's prompt chunks, with pad-0 per-layer inputs.
 - **Audio (E4B):** 16 kHz mono audio into 128-bin log-mel frames (20 ms window, 10 ms hop, 30 s chunks), two 2x strided
   subsampling convolutions, 12 clipped-linear Conformer layers (macaron FFNs, chunked local attention with relative positions
   and logit softcap, causal depthwise convolution) and an output projection into the text model's width (up to 750 tokens
