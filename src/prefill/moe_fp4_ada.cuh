@@ -856,21 +856,6 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
 
 bool tma_fits(int n_embd, int ff) { return ada8::width_ok(n_embd) && ada8::width_ok(ff); }
 bool batch_supported(int n_embd, int ff) { return tma_fits(n_embd, ff); }
-void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream) {
-    if (tokens <= 0) return;
-    if (gs) {
-        fill_ones_kernel<<<(unsigned) ((tokens + 255) / 256), 256, 0, (cudaStream_t) stream>>>(gs, tokens);
-        ck(cudaGetLastError(), "ada quantize_tokens_f16 scales");
-    }
-    if (ld == cols) {
-        ck(cudaMemcpyAsync(a4, x, (size_t) tokens * (size_t) cols * 2, cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
-           "ada quantize_tokens_f16 copy");
-    } else {
-        ck(cudaMemcpy2DAsync(a4, (size_t) cols * 2, x, (size_t) ld * 2, (size_t) cols * 2, (size_t) tokens,
-                             cudaMemcpyDeviceToDevice, (cudaStream_t) stream),
-           "ada quantize_tokens_f16 2d");
-    }
-}
 void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream) {
     if (tokens <= 0) return;
     if (!tma_fits(cols, ff)) {
