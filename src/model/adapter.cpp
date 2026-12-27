@@ -213,6 +213,11 @@ bool ModelAdapter::reads_beside(const program::CommonOptions& o) const {
     return true;
 }
 
+bool ModelAdapter::batch_waits_across(const program::CommonOptions& o) const {
+    (void) o;
+    return false;
+}
+
 std::vector<ModelAdapter::PreTokenizer> ModelAdapter::pretokenizers() const { return {pretokenizer()}; }
 
 program::grammar::ToolForm ModelAdapter::tool_form(const core::ModelFile& /*file*/) const { return tool_form(); }

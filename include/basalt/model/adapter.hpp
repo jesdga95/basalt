@@ -804,6 +804,10 @@ public:
     /// (a lazy load on that thread can wait on a window kernel that waits on the load); a model that reads between
     /// windows or alone keeps lazy loading, so its start loads what one slot's start loads.
     virtual bool reads_beside(const program::CommonOptions& o) const;
+    /// Whether a batched start with these flags runs windows whose kernels wait on another card's (a tensor split's
+    /// all-reduces): a lazy kernel load synchronizes the card while such a wait spins on it, so the start loads every
+    /// kernel up front, as for reads_beside.
+    virtual bool batch_waits_across(const program::CommonOptions& o) const;
     /// Whether every cuBLAS handle the model makes runs on a workspace of its own: cublasSetWorkspace after the handle's
     /// last cublasSetStream, which resets a handle to the default pool. The start then shrinks the default pool each
     /// handle allocates at creation, which such a model never uses.
