@@ -146,8 +146,11 @@ static bool scan_top_level(const std::string& pattern, std::vector<size_t>& bars
 std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, const std::string& name) {
     std::vector<size_t> bars, anchors;
     const bool scanned = scan_top_level(pattern, bars, anchors);
-    auto has_anchor = [&](size_t idx) { return std::binary_search(anchors.begin(), anchors.end(), idx); };
-    const bool outer_both = scanned && pattern.size() >= 2 && has_anchor(0) && has_anchor(pattern.size() - 1);
+    auto has_anchor = [&](size_t idx, char ch) {
+        return std::binary_search(anchors.begin(), anchors.end(), idx) && pattern[idx] == ch;
+    };
+    const bool outer_both = scanned && pattern.size() >= 2 && has_anchor(0, '^') &&
+                            has_anchor(pattern.size() - 1, '$');
     const bool has_internal_anchor =
         scanned && std::any_of(anchors.begin(), anchors.end(), [&](size_t a) { return a > 0 && a + 1 < pattern.size(); });
 
@@ -491,8 +494,8 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
         for (size_t n = 0; n < begins.size(); ++n) {
             const size_t begin = begins[n];
             const size_t end = n < bars.size() ? bars[n] : pattern.size();
-            const bool b_start = begin < end && has_anchor(begin);
-            const bool b_end = end > begin + (b_start ? 1u : 0u) && has_anchor(end - 1);
+            const bool b_start = begin < end && has_anchor(begin, '^');
+            const bool b_end = end > begin + (b_start ? 1u : 0u) && has_anchor(end - 1, '$');
             const size_t body_begin = begin + (b_start ? 1u : 0u);
             const size_t body_end = end - (b_end ? 1u : 0u);
             const std::string body = parse_sub(pattern.substr(body_begin, body_end - body_begin));
