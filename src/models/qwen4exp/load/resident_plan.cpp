@@ -268,6 +268,7 @@ int resident_plan(Context& context) {
         in.e_cores = topo.e_cores;
         in.cpus = topo.cpus;
         in.hybrid = topo.is_hybrid;
+        in.guest_topology = topo.guest_topology;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =
             (lend_from >= 0
