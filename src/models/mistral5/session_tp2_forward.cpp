@@ -9,7 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <iterator>
 #include <string>
 #include <utility>
