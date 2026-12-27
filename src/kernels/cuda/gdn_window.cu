@@ -25,14 +25,13 @@
 #include <type_traits>
 #include "basalt/log.hpp"
 
+// Keep the fold kernels in the same lazily loaded CUDA module as the window.
+#include "gdn_window_fold.cuh"
+
 namespace cg = cooperative_groups;
 
 namespace basalt::kernels {
 namespace {
-
-constexpr int S = 128;   // state size
-constexpr int RG = 4;    // row groups
-constexpr int RPG = S / RG;
 
 struct Q81 {
     half2 ds;
@@ -550,6 +549,7 @@ __global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(co
 }
 
 #include "gdn_segmented.cuh"
+
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
 template<int NJ, bool Add>
 __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
@@ -696,11 +696,13 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
 
-void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+template<bool FOLD>
+static void rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                          void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                          const GdnFoldSeg* fold, size_t fold_off, const char* what) {
     if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
-        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+        !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0 || (FOLD && !fold)) {
+        basalt::log::error("basalt", "%s: invalid arguments", what);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
@@ -708,14 +710,26 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
         launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
                    gates, n_tok);
         launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
-                   n_tok);
+                   n_tok, fold, fold_off);
     };
-    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
-    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
-    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
-    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
-    check_gdn(cudaGetLastError(), "dec_gdn_rec_seg_split");
+    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2, FOLD>);
+    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4, FOLD>);
+    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8, FOLD>);
+    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16, FOLD>);
+    check_gdn(cudaGetLastError(), what);
     dec_gdn_rec_norm(a, n_tok, stream);
+}
+
+void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    rec_seg_split<false>(a, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, gates, nullptr, 0,
+                         "dec_gdn_rec_seg_split");
+}
+
+void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                                void* stream, const float* gates, const GdnFoldSeg* fold, size_t fold_off) {
+    rec_seg_split<true>(a, rows, state_off, n_rows, max_n, n_tok, stream, nullptr, 0, 0, gates, fold, fold_off,
+                        "dec_gdn_rec_seg_split_fold");
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
