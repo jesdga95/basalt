@@ -252,8 +252,6 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
-    // When two full layers cannot fit, alternate pairs of bounded RAM tiles.
-    static constexpr int kTypeMxfp4 = 39;
     // Pinned routing boundaries and bank descriptors per chunk.
     static size_t tile_map_stride(int ne) { return (size_t) 4 * (ne + 1) + 2048; }
     int tile_ = 0;

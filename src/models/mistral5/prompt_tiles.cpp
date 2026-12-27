@@ -2,6 +2,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -174,7 +175,7 @@ void PromptPath::tiled_products(int l, const int32_t* ids, int rows, float* out,
         for (int s = 0; s < count; ++s) if (bounds(s)[a] != bounds(s)[b]) return true;
         return false;
     };
-    bk::NativeExpertLayout layout = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    bk::NativeExpertLayout layout = bk::native_expert_layout(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(layout, g.clamp);
     // The banks copy the tier's bytes as-is, including the down projection's layout.
     layout.colmajor_down = m_.tier()->fmt(l).sparse_down;
