@@ -136,9 +136,10 @@ int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, i
     const serve::CacheTail tail{total, [&sg, n](int64_t pos) { return sg.start_below(pos, n); },
                                 [&sg, n, slots, slot, &blobs](int64_t keep) {
                                     const int64_t kept = sg.kept_after_shrink(keep, n);
+                                    const int64_t past = blobs.empty() ? 0 : (int64_t) core::ExpertCache::kReadPast;   // as slots_within
                                     return kept < 0
                                                ? slots
-                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept, slot));
+                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept - past, slot));
                                 }};
     return serve::lowest_cut(tail, floor);
 }
