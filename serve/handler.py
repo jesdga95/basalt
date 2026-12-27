@@ -661,8 +661,20 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     build = router.build()
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
+                if path in ("/api/pricing", "/api/totals-reset"):
+                    # A model change since the dialog opened must not redirect an edit to another account.
+                    if "model" in req:
+                        name = req["model"]
+                        if not isinstance(name, str) or not name.strip():
+                            raise ValueError("model: a non-empty model name")
+                        router.await_model(name)
+                        shown = next((s for s in list(router.services) if s.model == name), None)
+                        if shown is None:
+                            self._json(404, {"error": {"message": "model not found"}})
+                            return
+                    else:
+                        shown = router.shown()
                 if path == "/api/pricing":
-                    shown = router.shown()
                     updates: dict[str, float | None] = {}
                     for field in ("cost_input_per_million", "cost_output_per_million",
                                   "cost_cache_write_per_million", "cost_cache_hit_per_million"):
@@ -688,7 +700,6 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     self._json(200, {"status": "ok", "changed": list(updates), "totals": totals})
                     return
                 if path == "/api/totals-reset":
-                    shown = router.shown()
                     if not shown.totals_path:
                         self._json(400, {"error": {"message": "no totals file configured"}})
                         return

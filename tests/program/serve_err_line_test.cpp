@@ -57,6 +57,8 @@ int main() {
                    [] { basalt::program::serve::emit_err("failure %d %s", 7, "x"); }) &&
         check_emit(out_path, err_path, "100% done",
                    [] { basalt::program::serve::emit_err("100%% done"); }) &&
+        check_emit(out_path, err_path, "engine_exit: read at 50% failed",
+                   [] { basalt::program::serve::emit_engine_exit("read at 50% failed"); }) &&
         check_emit(out_path, err_path, long_text,
                    [&] { basalt::program::serve::emit_err("%s", long_text.c_str()); });
 
