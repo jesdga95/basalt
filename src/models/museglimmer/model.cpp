@@ -346,6 +346,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!tensor_open(req.gpus, err)) return {model::Status::Error, err};
     } else if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
+        if (std::max(req.sessions, 1) > 1 && split_cards.cards.size() == 2) split_cards.main_first = false;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};

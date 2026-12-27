@@ -246,9 +246,21 @@ public:
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
+    /// The fewest rows a chunk of a longer read holds while other slots decode; with one, the cuts lie multiples of 256 rows
+    /// from the read's start, off the grid. Under half of prefill_window_rows. 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_running_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The position the next chunks read from (what the slot holds past it is replaced) and whether the request brings
+    /// pictures: told before the read is planned.
+    virtual void prefill_from(int64_t pos, bool pictures) { (void) pos; (void) pictures; }
+    /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
+    /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
+    virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
+    /// that must not run beside a window (state the windows also use) runs it here.
+    virtual void beside_service() {}
     /// The prompt tokens such a read may take between two rounds of the running slots (beside.hpp). A model whose chunk holds the
     /// card long for its tokens returns fewer than the default, so that the slots do not wait for it.
     virtual int64_t beside_step_tokens() const { return kStepTokens; }
@@ -330,6 +342,12 @@ public:
     /// True when the batch check may run its overlapped pass on these sessions: decode_batch_stage0 of one call on the
     /// calling thread while decode_batch_stage1 of the call before it (other sessions) runs on a second thread.
     virtual bool split_pipeline_overlap_check() const { return false; }
+    /// True when splitting `total_rows` across `n_slots` into two pipelined microbatches is faster than one serial window.
+    virtual bool split_pipeline_worthwhile(int n_slots, int total_rows) const {
+        (void) n_slots;
+        (void) total_rows;
+        return true;
+    }
     /// Stage 0 of a 2-card split-pipelined batch (card 0: reserve, stage, layers [0, cut), hand-off out) over n >= 1
     /// distinct sessions of this model (this one first).
     virtual Result decode_batch_stage0(ModelSession* const* sessions, const DecodeRequest* reqs, int n) {
@@ -417,6 +435,9 @@ public:
     /// Totals for adaptive copies into the devices that run layers, evictions to RAM, and the copy worker.
     virtual core::DecodeHostTiming::AdaptStats decode_adapt_stats() const { return {}; }
     virtual int prompt_fold_window() const { return 1; }
+    /// Accept a final, incomplete read as forced rows of the first reply window. A model that needs the
+    /// prompt tokens for its drafter records them here, just as on the separate read.
+    virtual bool fold_read_tail(const int32_t*, int) { return false; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
     /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
@@ -771,6 +792,8 @@ public:
     Result start(const LoadRequest& req, Started& out) const;
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
+    /// Optional override for the profile key derived from pack metadata (defaults to `base_key`).
+    virtual std::string profile_key_override(const core::Json& /*meta*/, const std::string& base_key) const { return base_key; }
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
     virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
     virtual TokenizerSpec tokenizer_spec() const = 0;
