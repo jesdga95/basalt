@@ -252,6 +252,55 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     session_release(ss);
     cudaFree(sb);
 }
+
+void run_staged_copy_invalid_devices(int n) {
+    const int dst_valid = n > 1 ? 1 : 0;
+    const std::vector<int> callers = n > 1 ? std::vector<int>{0, 1} : std::vector<int>{0};
+    for (int caller : callers) {
+        CHECK(cudaSetDevice(caller) == cudaSuccess);
+        for (int bad : {n, -1}) {
+            for (bool bad_source : {false, true}) {
+                StagedCopy copy;
+                std::string err;
+                (void) cudaGetLastError();
+                const int s = bad_source ? bad : 0;
+                const int d = bad_source ? 0 : bad;
+                const bool ok = copy.init(s, d, 4096, err);
+                const cudaError_t last = cudaGetLastError();
+                int after = -1;
+                CHECK(cudaGetDevice(&after) == cudaSuccess);
+                CHECK(!ok);
+                CHECK(!copy.ready());
+                CHECK(!err.empty());
+                CHECK(last == cudaSuccess);
+                CHECK(after == caller);
+
+                // Re-initializing the same object with valid devices must succeed and transfer bytes accurately.
+                err.clear();
+                CHECK(copy.init(0, dst_valid, 4096, err));
+                CHECK(copy.ready());
+                CHECK(err.empty());
+                constexpr size_t kBytes = 12288;
+                void* d_src = nullptr;
+                void* d_dst = nullptr;
+                CHECK(cudaSetDevice(0) == cudaSuccess && cudaMalloc(&d_src, kBytes) == cudaSuccess);
+                fill(d_src, kBytes);
+                const std::vector<uint8_t> want = get(d_src, kBytes);
+                CHECK(cudaSetDevice(dst_valid) == cudaSuccess && cudaMalloc(&d_dst, kBytes) == cudaSuccess);
+                CHECK(cudaMemset(d_dst, 0, kBytes) == cudaSuccess);
+                CHECK(cudaSetDevice(caller) == cudaSuccess);
+                CHECK(copy.copy(d_dst, d_src, kBytes, err) && copy.wait(err));
+                CHECK(cudaSetDevice(dst_valid) == cudaSuccess);
+                CHECK(get(d_dst, kBytes) == want);
+                CHECK(cudaFree(d_dst) == cudaSuccess);
+                CHECK(cudaSetDevice(0) == cudaSuccess && cudaFree(d_src) == cudaSuccess);
+                CHECK(cudaSetDevice(caller) == cudaSuccess);
+            }
+        }
+    }
+    CHECK(cudaSetDevice(0) == cudaSuccess);
+    std::printf("prompt_split_state_test: invalid StagedCopy device handling: %s\n", g_fail ? "FAILED" : "ok");
+}
 }  // namespace
 
 int main() {
@@ -260,6 +309,7 @@ int main() {
         std::printf("prompt_split_state_test: no GPU, skipped\n");
         return 77;
     }
+    run_staged_copy_invalid_devices(n);
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
