@@ -394,6 +394,63 @@ void check_aligned_iq3(int t, int K, int N, cudaStream_t s, std::mt19937& rng, b
     cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
 }
 
+// IQ2_XS on the tensor-core kernel (two m16n8k16 MMAs per 32-value sub-block, one per 16-value scale
+// half), against single-column iq_mmvq: bitwise, plus the CPU double reference.
+void check_aligned_iq2xs(int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int ld = N + 11, cols = 17;
+    auto w = random_rows(17, N, K, rng);
+    auto x = random_x(cols * K, rng);
+    std::copy_n(x.begin(), K, x.begin() + 9 * K);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * cols);
+    auto* dy = dalloc<float>(cols * ld);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "aligned weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "aligned inputs");
+    k::quantize_q8_1_rows(dx, cols, K, q, s);
+    std::vector<float> ref(cols * N), got(cols * ld);
+    for (int c = 0; c < cols; ++c) k::iq_mmvq(17, dw, q + c * stride, dy + c * N, K, N, 1, s);
+    ck(cudaStreamSynchronize(s), "aligned reference");
+    ck(cudaMemcpy(ref.data(), dy, ref.size() * 4, cudaMemcpyDeviceToHost), "aligned reference");
+    int bad = 0;
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17}) {
+        ck(cudaMemsetAsync(dy, 0, got.size() * 4, s), "aligned clear");
+        const bool ran = k::iq2xs_mmvq_aligned(dw, q, dy, K, N, nc, ld, s);
+        bad += ran != (nc > 1);
+        ck(cudaStreamSynchronize(s), "aligned sync");
+        ck(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "aligned result");
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < ld; ++r) {
+                const float expected = ran && c < nc && r < N ? ref[c * N + r] : 0.f;
+                bad += std::memcmp(&expected, &got[c * ld + r], 4) != 0 || !std::isfinite(expected);
+            }
+    }
+    // Sample rows across the matrix against independently dequantized CPU weights.
+    std::vector<uint8_t> q8(stride * cols);
+    ck(cudaMemcpy(q8.data(), q, q8.size(), cudaMemcpyDeviceToHost), "aligned q8");
+    if (!iq_reference::check_iq3("IQ2_XS", 17, K, N, cols, ld, w, q8, got)) ++bad;
+    bad += k::iq2xs_mmvq_aligned(dw + 2, q, dy, K, N, 8, ld, s);
+    bad += k::iq2xs_mmvq_aligned(dw, q + 4, dy, K, N, 8, ld, s);
+    bad += k::iq2xs_mmvq_aligned(dw, q, dy, K, N - 1, 8, ld, s);
+    bad += k::iq2xs_mmvq_aligned(dw, q, dy, K, N, 8, N - 1, s);
+    bad += k::iq2xs_mmvq_aligned(dw, q, dy, K - 256, N, 8, ld, s);
+    std::printf("IQ2_XS aligned %d x %d, strided vs single: %d discrepancies\n", N, K, bad);
+    if (bad) ++g_fail;
+    if (profile) {
+        for (int nc : {8, 16}) {
+            float base = 1e3f * time_ms(s, 100, [&] {
+                for (int c = 0; c < nc; c += 8) k::iq_mmvq(17, dw, q + c * stride, dy + c * N, K, N, 8, s);
+            });
+            float us = 1e3f * time_ms(s, 100, [&] { k::iq2xs_mmvq_aligned(dw, q, dy, K, N, nc, N, s); });
+            std::printf("IQ2_XS %d x %d, %d columns: %.2f / %.2f us, %.1f GB/s (unique weights)\n",
+                        N, K, nc, base, us, w.size() / (1e3 * us));
+        }
+    }
+    cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
+}
+
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, old (per-column decode) / new (decode once), idle GPU assumed\n");
     const int n_in = 2560, n_out = 8192, it = 200;
@@ -776,6 +833,9 @@ int main(int argc, char** argv) {
     }
     check_aligned_iq3(21, 19968, 6656, s, rng, do_bench);
     check_aligned_iq3(21, 4096, 6656, s, rng, do_bench);
+    check_aligned_iq2xs(5120, 2304, s, rng, do_bench);
+    check_aligned_iq2xs(512, 32, s, rng, do_bench);
+    check_aligned_iq2xs(6656, 19968, s, rng, do_bench);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

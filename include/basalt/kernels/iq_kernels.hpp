@@ -36,6 +36,8 @@ void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, voi
 void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 
 /// IQ3_S and IQ3_XXS on aligned tiles, output [ncols][ld]. False leaves y untouched for the generic path.
+bool iq2xs_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                        void* stream);
 bool iq3_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                       void* stream);
 

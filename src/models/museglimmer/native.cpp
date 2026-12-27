@@ -169,6 +169,7 @@ void native_product_impl(const Mat& m, const void* bf16, float* y, int64_t ld, i
     }
     if (!native_iq(m.type) && N == ld) return bk::native_mmvq(m.type, m.w, b.q8, y, K, N, rows, st);
     if (bk::iq3_mmvq_aligned(m.type, m.w, b.q8, y, K, N, rows, ld, st)) return;
+    if (m.type == 17 && bk::iq2xs_mmvq_aligned(m.w, b.q8, y, K, N, rows, ld, st)) return;
     // One call for all rows: mmvq_multi_kernel tiles internally (NC <= 8) and reuses the row from L1,
     // instead of re-reading the weight matrix from HBM for every 8-row chunk.
     float* dst = N == ld ? y : b.tmp;
