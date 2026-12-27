@@ -71,7 +71,7 @@ public:
     uint64_t read_only_end() const { return read_only_end_; }
     /// Bytes backed by physical pages currently shared with at least one other ElasticArray.
     uint64_t shared_bytes() const;
-    /// Physical bytes mapped by this array that are not yet recorded in `seen` (adds their handles to `seen`).
+    /// Physical bytes mapped by this array not yet recorded in `seen` (tracks shared handles; sole-owner pages skip `seen`).
     uint64_t unique_bytes(std::unordered_set<unsigned long long>& seen) const;
     /// Whether `[0, bytes)` shares every physical granule identically with `other` (aligned to `granule()`).
     uint64_t shared_prefix_with(const ElasticArray& other, uint64_t max_bytes) const;

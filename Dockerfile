@@ -6,10 +6,9 @@
 # Build from the repository root:
 #   docker build -t basalt .
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# The host needs the NVIDIA container runtime and a compatible driver to run the image.
+# CMake targets Blackwell sm_120 on x86-64 and integrated sm_121 on Arm64.
+# Building needs no GPU. See docs/platforms.md for driver requirements.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/, docs/ and .venv/ under one top directory. A

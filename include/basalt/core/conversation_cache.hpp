@@ -6,6 +6,7 @@
 
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_budget.hpp"
+#include "basalt/core/conversation_drop.hpp"
 #include "basalt/core/conversation_ids.hpp"
 
 #include <algorithm>
@@ -297,6 +298,8 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
+    /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
+    void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }
     size_t dropped() const { return dropped_; }   // of the evictions: those destroyed on the spot, not handed down
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
@@ -511,6 +514,7 @@ public:
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         SavedConversation gone = take(0);
+        drop_note_(gone, ConversationDrop::Replaced);
         drop_image(gone, recycle_limit, /*replace_pool=*/false);   // its replacement takes the room: the park is gone
         ++evictions_; ++dropped_;
         return true;
@@ -549,9 +553,12 @@ public:
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
         // K/V included - so a slot whose K/V was accounted at admission is counted when making room.
         if (over()) drop_reuse();
-        while (entries_.size() - slot_count_ >= slots_ || over()) {
-            if (evict_oldest(false)) continue;
-            if (evict_oldest(true)) continue;
+        for (;;) {
+            const bool over_budget = over();
+            if (!over_budget && entries_.size() - slot_count_ < slots_) break;
+            const auto cause = over_budget ? ConversationDrop::Budget : ConversationDrop::Count;
+            if (evict_oldest(false, cause)) continue;
+            if (evict_oldest(true, cause)) continue;
             break;
         }
         return true;
@@ -590,17 +597,17 @@ private:
             return {};
         }
         if (limit == 0) {   // the slot tier is not kept: the idle slots' own conversations leave, the incoming one with them
-            while (slot_count_ > 0 && evict_oldest(true, recycle_limit)) {}
+            while (slot_count_ > 0 && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
             if (spill_) spilled_.push_back(std::move(image));
             return {};
         }
         // Count limit evicts idle slots; global budget drops retained K/V first, then budgeted before slots.
-        while (slot_count_ >= limit && evict_oldest(true, recycle_limit)) {}
+        while (slot_count_ >= limit && evict_oldest(true, ConversationDrop::Count, recycle_limit)) {}
         const size_t room = enabled() ? budget_ - n - prefault_bytes() : 0;
         if (enabled() && accounted_bytes() > room) drop_reuse();
         while (enabled() && accounted_bytes() > room) {
-            if (evict_oldest(false, recycle_limit)) continue;
-            if (evict_oldest(true, recycle_limit)) continue;
+            if (evict_oldest(false, ConversationDrop::Budget, recycle_limit)) continue;
+            if (evict_oldest(true, ConversationDrop::Budget, recycle_limit)) continue;
             break;
         }
         image.parked_at = image.last_hit = conversation_monotonic_ns();
@@ -620,7 +627,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false) && !evict_oldest(true)) break;
+            if (!evict_oldest(false, ConversationDrop::HostRam) && !evict_oldest(true, ConversationDrop::HostRam)) break;
             ++n;
             if (spill_) drain();
         }
@@ -807,7 +814,7 @@ private:
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }
     // Evict the oldest (LRU) or lowest-value entry of the requested kind; false if none exists.
-    bool evict_oldest(bool from_slot, size_t recycle_limit = 0) {
+    bool evict_oldest(bool from_slot, ConversationDrop cause, size_t recycle_limit = 0) {
         size_t pick = entries_.size();
         double best = 0;
         if (value_eviction_) {
@@ -828,7 +835,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else { drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
+        else { drop_note_(gone, cause); drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
         ++evictions_;
         return true;
     }
@@ -848,6 +855,7 @@ private:
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     std::map<const ConversationPrefix*, size_t> prefix_users_;
     bool value_eviction_ = false;
+    std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;

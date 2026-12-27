@@ -26,6 +26,9 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
                                  !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
                                  free_place(layer, need_bytes) >= 0;
     const size_t base = (size_t) layer * n_expert_;
+    // beside size-classed RAM places a home of any size gives way that RAM can take
+    const bool ram_cls = homes_too && homes_.main > 0 && tiered_ram(layer);
+    const uint64_t max_out_cap = ram_cls ? max_home_place_cap(layer) : 0;
     auto scan = [&](int64_t lo, int64_t n, bool same_size) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
@@ -33,6 +36,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (need_bytes > 0 && cap < need_bytes) continue;
             const int32_t o = logical ? logical[s] : owner_[(size_t) s];
             if (same_size && (o < 0 || blob_bytes_at(layer, o) != need_bytes)) continue;
+            if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
@@ -70,7 +74,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && (direct_vram_ssd_ || free_place(layer, need_bytes) >= 0)))
+    if (homes_.main == 0 ||
+        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
         scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
     if (slot < 0 && !looks_.empty()) best = tick_;
@@ -96,7 +101,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
-    const int32_t place = home ? take_place(layer, home_bytes) : -1;
+    const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
     if (home && place < 0) return -1;   // nowhere for the home to go: it stays
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;

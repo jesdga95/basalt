@@ -192,7 +192,16 @@ int run_conv_cache_test() {
             return image;
         };
         const size_t one = branch(1).bytes(), budget = 2 * one - prefix->storage.size();
+        std::vector<ConversationDrop> causes;
+        const auto note = [&](const SavedConversation&, ConversationDrop cause) { causes.push_back(cause); };
+        ConversationCache single(budget, 1);
+        single.on_drop(note);
+        check(single.put(branch(1)) && single.put(branch(2)) &&
+                  causes == std::vector<ConversationDrop>{ConversationDrop::Count},
+              "two branches fit the byte budget when the prefix counts once, so only the count forces a drop");
+        causes.clear();
         ConversationCache cache(budget, 2);
+        cache.on_drop(note);
         check(cache.put(branch(1)) && cache.put(branch(2)) && cache.size() == 2 && cache.bytes() == budget,
               "only the immutable host payload is shared in the budget");
         const auto held = cache.take(0);
@@ -200,6 +209,8 @@ int run_conv_cache_test() {
               "taking one owner leaves the prefix charged, unrelated data still needs room");
         check(cache.put(branch(3), held.charge()) && cache.size() == 1 && cache.bytes() == one,
               "exchange evicts the old branch and accounts for the held prefix once");
+        check(causes == std::vector<ConversationDrop>{ConversationDrop::Budget},
+              "a held branch can force a budget drop while the count still fits");
         check(cache.clear() == one && cache.bytes() == 0, "the last cached owner releases its whole charge");
     }
     {
