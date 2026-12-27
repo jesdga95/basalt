@@ -330,6 +330,9 @@ public:
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_image_groups() const override;
+    model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
+                                      const model::PrefillCallbacks&) override;
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -411,7 +414,8 @@ private:
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                      const model::PrefillCallbacks& callbacks, int progress_base, const model::PrefillRequest* request = nullptr);
+                      const model::PrefillCallbacks& callbacks, int progress_base, const model::PrefillRequest* request = nullptr,
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0);
     void state_view(core::RunningState& view, float* state, float* conv, float* last) const;
     bool prompt_end(std::string& err);
     bool can_resize() const;

@@ -185,8 +185,6 @@ void PromptPath::free_all() {
     small_ = false;
 }
 
-int PromptPath::pass_limit() const { return kPassChunks; }
-
 int PromptPath::pass_rows(int offered) const {
     return prompt_pass_rows(offered, kMaxChunk, rows_, pass_cap(), joined_, tail_stream_rows() ? ride_ : 0);
 }
@@ -198,7 +196,7 @@ void PromptPath::use(int s) {
     w_->io = tail ? tail_io_ : pass_io_[(size_t) s];
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool text) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, bool text, int pass_chunks) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
@@ -206,9 +204,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int piece = std::clamp(rows, 1, kMaxChunk);
     const int want = std::min(fit_, (piece + kMinChunk - 1) / kMinChunk * kMinChunk);
-    // open buffers serve when they are wide enough and their pass was asked for as many chunks (it may hold fewer, for want of room),
-    // or inside an external loan, where every pass is one chunk
-    if (began_ && !aged_ && rows_ >= want && take_open(st, rows)) return true;
+    const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
+    if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
+        take_open(st, total_rows)) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -258,20 +256,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t normal = ordinary();
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
-    routed_ = !loan && most > 0 && rows <= rows_ && routed_pays(rows);
+    routed_ = !loan && most > 0 && total_rows <= rows_ && routed_pays(total_rows);
     bool shrunk = false;
     uint64_t spare_stage = 0;
     // Round the riding stream up for padded tile reads. Positions still start at io + rows_.
     const bool shared = !loan && most > 0;
     int tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     const auto tail_bytes = [&] { return tail_rows ? (uint64_t) tail_rows * kStreams * g.n_embd * 4 + 2 * rows_ * 4 : 0; };
-    const auto bulk = [&] { return tail_rows && rows > ride_ && rows % kMaxChunk == ride_ ? rows - ride_ : rows; };
+    const auto bulk = [&] {
+        return tail_rows && total_rows > ride_ && total_rows % kMaxChunk == ride_ ? total_rows - ride_ : total_rows;
+    };
     rode_ = ride_ > 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
-        const int rem = rows % rows_;
-        return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
+        const int rem = total_rows % rows_;
+        return std::max(1, (total_rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
     };
-    const int chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
+    const int chunks = shared ? std::min(pass_limit(), (total_rows + rows_ - 1) / rows_) : 1;
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
     const int full = shared ? std::min(pass_limit(), (bulk() + rows_ - 1) / rows_) : 1;
     uint64_t extra = (full - 1) * rows_ * pass_row_bytes(g) + tail_bytes();
@@ -326,7 +326,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
-            const int total = (rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();
+            const int total = (total_rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();
             extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (total + passes - 1) / passes) - 1) * rows_ * pass_row_bytes(g) : 0;
             round = -1;
             continue;
@@ -362,8 +362,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The optional short stream and the full streams share the room left above the tier's floor.
     int pass = 1;
     asked_ = 1;
-    if (!loan && most > 0 && rows > rows_) {
-        asked_ = joined_ ? joined_pass(bulk(), kMaxChunk, rows_, kMaxPass).chunks :
+    if (!loan && most > 0 && total_rows > rows_) {
+        asked_ = pass_chunks > 1 ? pass_chunks :
+                 joined_ ? joined_pass(bulk(), kMaxChunk, rows_, kMaxPass).chunks :
                           m_.slots() == 1 ? prompt_pass(bulk(), kMaxChunk, rows_).chunks :
                           whole();
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + (spare_stage - tail_bytes()) / (rows_ * pass_row_bytes(g)),
@@ -408,12 +409,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (status == cudaErrorMemoryAllocation && kept.any()) {
             free_all();
             while (kept.any()) if (!kept.trim(err)) return false;
-            return begin(st, rows, windows, err, text);
+            return begin(st, rows, windows, err, text, pass_chunks);
         }
         if (status == cudaErrorMemoryAllocation && m_.experts()->has_saved_draft()) {
             free_all();
             if (!m_.experts()->drop_saved_draft(err)) return false;
-            return begin(st, rows, windows, err, text);
+            return begin(st, rows, windows, err, text, pass_chunks);
         }
         if (status == cudaErrorMemoryAllocation) return fallback();
         free_all();
