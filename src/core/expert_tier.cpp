@@ -546,6 +546,20 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
     update_est_ram(plan_home_swaps(p.any_per_expert, est_ram_bytes, p.swap_ram_room));
+    peer_ram_backed_ = false;
+    if (!peers_.empty() && homes_.main == 0 && homes_.peer > 0 && homes_.file == 0 &&
+        homes_.ram > 0 && !shared_held_ && !s_.diag_tier_frozen && !s_.lead_copies && s_.diag_tier_ram < 0) {
+        const uint64_t full_ram = p.any_per_expert ? p.compact_ram_total : (uint64_t) n_expert_ * p.one_each_ram;
+        const uint64_t ram_room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
+        if (full_ram > est_ram_bytes && ram_room >= full_ram &&
+            (s_.resident_budget == 0 || s_.resident_budget >= full_ram)) {
+            peer_ram_backed_ = true;
+            update_est_ram(full_ram);
+            basalt::log::info(s_.area.c_str(),
+                              "second card adapts from RAM (all %d experts/layer backed in RAM, %.1f GiB)",
+                              n_expert_, (double) full_ram / 1073741824.0);
+        }
+    }
     ram_places_ = 0;
     lead_on_ = false;
     ram_home_.clear();

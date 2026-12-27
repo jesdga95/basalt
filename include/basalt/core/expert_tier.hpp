@@ -635,7 +635,7 @@ private:
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
     /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
-    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
+    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks, uint64_t need_bytes = 0) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
     bool move_to_peer(int layer, int e, const uint8_t* src);
     /// Background swap of one hot expert across main and peer when `layer` has sustained load skew.
@@ -716,6 +716,7 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<uint64_t> peer_slot_cap_;   ///< [second card slot] allocated byte capacity of that peer slot
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
     std::vector<float> ema_peer_;           ///< [layer] smoothed peer-card hits per window (non-empty with peers)
     std::vector<uint32_t> ema_obs_;         ///< [layer] lookup observations since start / prompt reset
@@ -816,6 +817,7 @@ private:
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
     std::vector<uint64_t> peer_init_room_;                    ///< [card] free peer VRAM before open_slots
     bool peer_compact_ = false;                               ///< true when peer slots use exact v8 per-expert sizes
+    bool peer_ram_backed_ = false;                            ///< true when all experts stay in RAM so peer adapts copy-only
     uint64_t peer_prefill_keep(uint64_t room) const {
         if (s_.peer_prefill_reserve_bytes == 0) return 0;
         return std::min<uint64_t>(s_.peer_prefill_reserve_bytes, room / 10);

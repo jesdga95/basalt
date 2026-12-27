@@ -27,6 +27,7 @@ void ExpertTier::restore_enqueue(bool ranked_too) {
         int64_t put = 0;
         const auto held = [&](int e) {   // resident, or claimed and not landed yet
             if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
+            if (peer_ram_backed_ && peer_blob(l, e) != nullptr) return true;
             for (int64_t s = lo; s < lo + live_n(l); ++s)
                 if (owner_[(size_t) s] == e) return true;
             for (int64_t s = xlo; s < xlo + xn; ++s)
@@ -167,6 +168,7 @@ bool ExpertTier::restore_deferred(bool ranked_too) {
         int64_t put = 0;
         const auto held = [&](int e) {
             if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
+            if (peer_ram_backed_ && peer_blob(l, e) != nullptr) return true;
             for (int64_t s = lo; s < lo + live_n(l); ++s)
                 if (owner_[(size_t) s] == e) return true;
             for (int64_t s = xlo; s < xlo + xn; ++s)

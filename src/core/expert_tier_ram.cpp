@@ -52,6 +52,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ema_peer_.assign((size_t) n_layers_, 0.0f);
         ema_obs_.assign((size_t) n_layers_, 0u);
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
+        peer_slot_cap_.assign((size_t) n_layers_ * homes_.peer, 0);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
             for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
@@ -62,6 +63,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
                     sizes.push_back(sz);
+                    peer_slot_cap_[(size_t) l * homes_.peer + (size_t) s] = (uint64_t) sz;
                 }
             }
             if (!peers_[c]->open_slots(sizes, err)) return false;
@@ -147,7 +149,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     ++n_peer;
                     peer_owner_[(size_t) slot] = e;
                     device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
-                    if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
+                    if (peer_ram_backed_) {
+                        held.push_back(e);
+                    } else if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
                         held.push_back(e);
                         --dup_left;
                     }
@@ -173,7 +177,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             // size a home can leave in where there is RAM for them; without, the main card's homes stay pinned and only
             // the ext_ copies follow use. A RAM tier that also holds the lead copies is packed the same way, as its layers
             // differ in how many they hold. Any other layer has places that take any expert, one more where experts move.
-            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
+            if ((has_per_expert(l) || lead_on_ || peer_ram_backed_) && homes_.file == 0) {
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
                 for (int e = 0; e < n_expert_; ++e)   // the places are numbered in the experts' order
