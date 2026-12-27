@@ -84,5 +84,105 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
             }
         }
     }
+    // Mixed per-expert blob sizes (as in STQ v8 packs): ready pinned RAM hit stages its exact blob size through
+    // fetch_scratch while a cold file miss stays on the CPU read path.
+    {
+        constexpr int kMixQ6K = 14;
+        const kernels::NativeExpertLayout l_hi = kernels::native_expert_layout(kMixQ6K, kMixQ6K, kDim, kDim);
+        const kernels::NativeExpertLayout l_lo = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+        const std::string mpath = path + ".mix";
+        std::vector<uint8_t> mdata;
+        std::vector<core::ExpertTierSpec::Layer> mlayers(kLayers);
+        Lcg mrng{54321};
+        for (int l = 0; l < kLayers; ++l) {
+            auto& ly = mlayers[(size_t) l];
+            ly.gu_type = kMixQ6K;
+            ly.d_type = kMixQ6K;
+            ly.offset = mdata.size();
+            ly.blob_bytes = l_hi.bytes;
+            ly.expert_gu_type.resize(kExperts);
+            ly.expert_up_type.resize(kExperts);
+            ly.expert_d_type.resize(kExperts);
+            ly.expert_offset.resize(kExperts);
+            ly.expert_bytes.resize(kExperts);
+            uint64_t rel = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                const bool big = (e & 1) == 0;
+                const int ty = big ? kMixQ6K : kQ4K;
+                const uint64_t sz = big ? l_hi.bytes : l_lo.bytes;
+                ly.expert_gu_type[(size_t) e] = ly.expert_up_type[(size_t) e] = ly.expert_d_type[(size_t) e] = ty;
+                ly.expert_offset[(size_t) e] = rel;
+                ly.expert_bytes[(size_t) e] = sz;
+                const size_t base = mdata.size();
+                mdata.resize(base + (size_t) sz);
+                for (size_t i = 0; i < (size_t) sz; ++i) mdata[base + i] = (uint8_t) mrng.next();
+                rel += sz;
+            }
+        }
+        {
+            std::ofstream mf(mpath, std::ios::binary | std::ios::trunc);
+            mf.write((const char*) mdata.data(), (std::streamsize) mdata.size());
+        }
+        const int mfd = platform::open_fd_utf8(mpath);
+        CHECK(mfd >= 0);
+        if (mfd >= 0) {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test-mix-spill";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 3;
+            spec.n_embd = kDim;
+            spec.n_ff = kDim;
+            spec.layers = mlayers;
+            spec.path = mpath;
+            spec.fd = mfd;
+            spec.range = core::FileRange(mpath, 0, mdata.size());
+            spec.diag_tier_ram = 16;
+            spec.diag_tier_vram = kSlots;
+            spec.fetch_scratch = 4;
+            spec.fetch_spill_hits = true;
+            auto tier_p = std::make_unique<core::ExpertTier>(spec);
+            auto& tier = *tier_p;
+            core::LoadPlan plan;
+            std::string err;
+            core::Loader loader;
+            if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+                std::fprintf(stderr, "mixed spill test setup: %s\n", err.c_str());
+                platform::close_fd(mfd);
+                std::remove(mpath.c_str());
+                return 1;
+            }
+            CHECK(tier.spill().experts == kLayers * (kExperts - kSlots - 16));
+            std::vector<uint8_t> mback(l_hi.bytes);
+            for (int l = 0; l < kLayers; ++l) {
+                const int32_t e_ram = kSlots + (l & 1);   // tests both big (even) and small (odd) mixed RAM blobs
+                const int32_t ids[] = {0, e_ram, kExperts - 1};
+                const int start[] = {0, 1, 2, 4};
+                tier.begin_token(l == 0 ? 1 : 2);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(l, ids, 3, lk, err));
+                CHECK(lk.dev[0] && !lk.reading[1] && lk.reading[2]);
+                const int n = l == 0 ? tier.fetch(l, lk) : tier.fetch_rows(l, lk, start);
+                CHECK(n == 1 && !lk.fetched[0] && lk.fetched[1] && !lk.fetched[2]);
+                CHECK(lk.dev[1] && lk.host[2] && !lk.dev[2]);
+                const uint64_t r_sz = mlayers[(size_t) l].expert_bytes[(size_t) e_ram];
+                const uint64_t r_off = mlayers[(size_t) l].offset + mlayers[(size_t) l].expert_offset[(size_t) e_ram];
+                if (n && lk.dev[1]) {
+                    CHECK(tier.await_fetch(nullptr, err));
+                    CHECK(cudaMemcpy(mback.data(), lk.dev[1], r_sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(mback.data(), mdata.data() + r_off, r_sz) == 0);
+                    tier.release_fetch(nullptr);
+                }
+                CHECK(tier.await_reads(err));
+                const uint64_t f_sz = mlayers[(size_t) l].expert_bytes[(size_t) (kExperts - 1)];
+                const uint64_t f_off = mlayers[(size_t) l].offset + mlayers[(size_t) l].expert_offset[(size_t) (kExperts - 1)];
+                CHECK(lk.host[2] && std::memcmp(lk.host[2], mdata.data() + f_off, f_sz) == 0);
+            }
+            tier.settle();
+            platform::close_fd(mfd);
+        }
+        std::remove(mpath.c_str());
+    }
     return 0;
 }
