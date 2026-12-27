@@ -138,5 +138,16 @@ int main() {
         CHECK(!pl[0].allow_alloc && !pl[1].allow_alloc);
     }
 
+    // Sparse live LentStore compaction policy (avoid stranding multi-GiB prefill slabs after partial reclaim).
+    {
+        CHECK(!tp_lent_should_compact(0, 5120 * mib));
+        CHECK(!tp_lent_should_compact(160 * mib, 300 * mib));
+        CHECK(!tp_lent_should_compact(2560 * mib, 5120 * mib));
+        CHECK(!tp_lent_should_compact(100 * mib, 355 * mib));
+        CHECK(tp_lent_should_compact(160 * mib, 5120 * mib));
+        CHECK(tp_lent_should_compact(1024 * mib, 2049 * mib));
+        CHECK(!tp_lent_should_compact(UINT64_MAX / 2, UINT64_MAX));
+    }
+
     std::puts("tensor expert limits OK");
 }
