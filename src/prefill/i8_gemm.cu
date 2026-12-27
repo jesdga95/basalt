@@ -348,6 +348,19 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                     // a token or row past the end takes a defined scale: its copy was skipped
                     const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
                     const int rw = pc.row0 + wrw * C::WROW;
+                    auto scaled = [&](int mr) {
+                        const float2 swv = rw + mr * 8 < sg.rows
+                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                               : make_float2(0.0f, 0.0f);
+                        return make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
+                    };
+                    // Only the 16-warp BF16 store needs to stream its row pairs to save registers.
+                    constexpr bool stream_pairs = C::WT * C::WR >= 16;
+                    float2 v[C::MR];
+                    if (!stream_pairs || !bf) {
+#pragma unroll
+                        for (int mr = 0; mr < C::MR; ++mr) v[mr] = scaled(mr);
+                    }
                     static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
                     if (bf) {
 #pragma unroll
@@ -355,12 +368,8 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             unsigned w[4];
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const int mr = j + i;
-                                const float2 swv = rw + mr * 8 < sg.rows
-                                                       ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
-                                                       : make_float2(0.0f, 0.0f);
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(i8_value(acc[mt][mr][2 * h], sa, swv.x),
-                                                                               i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
+                                const float2 pair = stream_pairs ? scaled(j + i) : v[j + i];
+                                const __nv_bfloat162 b = __floats2bfloat162_rn(pair.x, pair.y);
                                 w[i] = *reinterpret_cast<const unsigned*>(&b);
                             }
                             quad_transpose(w, q);
@@ -370,14 +379,6 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                 make_uint4(w[0], w[1], w[2], w[3]);
                         }
                     } else {
-                        float2 v[C::MR];
-#pragma unroll
-                        for (int mr = 0; mr < C::MR; ++mr) {
-                            const float2 swv = rw + mr * 8 < sg.rows
-                                                   ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
-                                                   : make_float2(0.0f, 0.0f);
-                            v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
-                        }
 #pragma unroll
                         for (int j = 0; j < C::MR; j += 2) {
                             const bool odd = (q & 1) != 0;
@@ -592,29 +593,35 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
     }
 }
 
-// The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
-// the card's L2: tokens fastest below 24 MB, 4 token tiles at 24 MB and above.
-int raster_group_cfg() {
-    static std::atomic<int> cached[64];
+struct Raster {
+    int group;
+    int l2;
+    // The wider tile helps at 24 and 32 MiB. Keep the original tile on larger caches.
+    bool wide_tile_cache() const { return l2 == (24 << 20) || l2 == (32 << 20); }
+};
+
+Raster raster_group_cfg() {
+    static std::atomic<Raster> cached[64]{};
     int dev = 0;
     cudaGetDevice(&dev);
-    int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
+    Raster cfg = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : Raster{};
+    auto& [g, l2] = cfg;
     if (g == 0) {
-        int l2 = 0;
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
         const char* e = std::getenv("BASALT_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
-        g = set ? std::atoi(e) : l2 >= (24 << 20) ? 4 : -1;
+        const bool grouped = l2 >= (64 << 20) || cfg.wide_tile_cache();
+        g = set ? std::atoi(e) : grouped ? 4 : -1;
         if (g <= 0) g = -1;   // tokens fastest
         basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
                           g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
                           set ? " (BASALT_I8_RASTER)" : "");
-        if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
+        if (dev >= 0 && dev < 64) cached[dev].store(cfg, std::memory_order_relaxed);
     }
-    return g;
+    return cfg;
 }
 int raster_group(int tok_tiles) {
-    const int g = raster_group_cfg();
+    const int g = raster_group_cfg().group;
     return g < 0 || g > tok_tiles ? tok_tiles : g;
 }
 
@@ -833,7 +840,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
-    if (pl.splits == 1 && raster_group_cfg() > 0)
+    const Raster raster = raster_group_cfg();
+    if (pl.splits == 1 && raster.group > 0 && raster.wide_tile_cache())
         launch<Big16>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
     else
         launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);

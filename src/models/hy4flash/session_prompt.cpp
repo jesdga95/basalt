@@ -29,6 +29,19 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     t_eng_ms_ = 0;
     t_eng_read_ms_ = t_eng_norm_ms_ = 0;
     t_ring_ms_ = 0;
+    // A paging driver (WDDM) grants every allocation and runs what the card cannot hold from system RAM over the bus, so there
+    // each try below is weighed against the free memory first; on the others the allocation itself answers.
+    const bool paging = basalt::platform::gpu_memory_pages();
+    auto fits = [&](int R, bool with_ring = false, bool last = false) {
+        uint64_t need = 0;
+        if (paging && !last) {
+            Bufs probe;
+            std::string pe;
+            make_bufs(probe, R, pe, &need);
+            if (with_ring) need += expert_ring_bytes(ring_target_cap(R));
+        }
+        return vram_fits(need, last);
+    };
     if (tier_ && total < kRingRows) {
         int want = floor_R ? floor_R : std::max(kMaxWindow, std::min(total, kShortChunk));
         if (!floor_R && max_rows > 0) want = std::min(want, max_rows);
@@ -38,7 +51,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         // the RAM experts many times over PCIe.
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1) tier_->shrink();
-            if (make_bufs(big_, want, e)) {
+            if (fits(want) && make_bufs(big_, want, e)) {
                 use(big_);
                 lent_ = false;
                 return true;
@@ -46,7 +59,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
         }
         if (!tier_->partial_lend()) {
             for (int R = floor_R ? want : want / 2; R >= (floor_R ? want : std::min(want, 2 * kMaxWindow)); R /= 2)
-                if (make_bufs(big_, R, e)) {
+                if (fits(R) && make_bufs(big_, R, e)) {
                     use(big_);
                     lent_ = false;
                     return true;
@@ -73,7 +86,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     if (tier_ && tier_->all_on_main() && (all_layers_zero_copy() || all_stq)) {
         for (int R = want; R >= (floor_R ? want : std::min(want, 8192)); R /= 2) {
             std::string e;
-            if (make_bufs(big_, R, e)) {
+            if (fits(R) && make_bufs(big_, R, e)) {
                 use(big_);
                 lent_ = false;
                 return true;
@@ -107,7 +120,7 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
     if (ringed && want >= min_ring_chunk) {
         for (int R = want; R >= min_ring_chunk; R /= 2) {
             std::string e;
-            if (!make_bufs(big_, R, e)) continue;
+            if (!fits(R, /*with_ring=*/true) || !make_bufs(big_, R, e)) continue;
             if (ring_open(ring_target_cap(R), false)) {
                 use(big_);
                 return true;
@@ -115,14 +128,23 @@ bool Session::open_prompt(int total, std::string& err, int forced_rows, int max_
             big_.release();
         }
     }
-    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2)
+    // Nothing is left to lend: the narrowest chunk is tried whatever the card has free. A split's second card refuses the first's
+    // rows instead, and open_prompt_both halves them for both.
+    for (int R = want; R >= (floor_R ? floor_R : kMaxWindow); R /= 2) {
+        if (!fits(R, /*with_ring=*/false, ctxp::last_chunk(R, kMaxWindow, floor_R > 0))) {
+            err = "no free device memory for " + std::to_string(R) + " rows";
+            continue;
+        }
         if (make_bufs(big_, R, err)) {
             use(big_);
+            if (paging && R < want)
+                basalt::log::info("basalt hy4flash", "prompt chunks of %d rows: the card has no room for %d", R, want);
             if (ringed && !ring_open(ring_target_cap(R), true))
                 basalt::log::info("basalt hy4flash", "cannot open the expert ring (%.1f GB): the prompt stages its experts per layer",
                                   (double) expert_ring_bytes(ring_target_cap(R)) / 1e9);
             return true;
         }
+    }
     if (tier_) {
         std::string e;
         tier_->reclaim(e);

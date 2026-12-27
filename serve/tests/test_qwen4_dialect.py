@@ -164,6 +164,22 @@ class ParserTest(unittest.TestCase):
                     self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
                     self.assertEqual(split(evs), (reasoning, content, []), cuts)
 
+    def test_call_end_token_is_not_part_of_an_open_argument(self):
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": {
+            "text": {"type": "string"}, "note": {"type": ["string", "null"]}, "count": {"type": "integer"}}}}]
+        # An actual end token arrives without </parameter>. Only the literal tag belongs to the argument.
+        for name, value, expected in (("text", 'end = "</tool_call>"', 'end = "</tool_call>"'),
+                                      ("text", "partial </para", "partial </para"),
+                                      ("note", "hello", "hello"), ("count", "12", 12)):
+            text = MARK["<tool_call>"] + f"\n<function=write>\n<parameter={name}>\n" + value + MARK["</tool_call>"]
+            for step in (1, 3, len(text)):
+                with self.subTest(name=name, value=value, step=step):
+                    parser = Qwen4().parser(False, tools)
+                    evs = [e for i in range(0, len(text), step) for e in parser.feed(text[i:i + step])]
+                    evs += parser.finish()
+                    self.assertEqual([e.call.arguments for e in evs if e.kind == "tool_call"], [{name: expected}])
+                    self.assertEqual(json.loads("".join(e.text for e in evs if e.kind == "tool_args")), {name: expected})
+
     def test_a_value_that_quotes_a_call_end_streams_whole(self):
         end = "\n</parameter>\n</function>\n</tool_call>"
         tools = [{"name": "write", "parameters": {"type": "object", "properties": {
