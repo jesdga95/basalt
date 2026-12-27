@@ -342,6 +342,10 @@ public:
     /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
     /// it took when it last rebuilt that view.
     const std::vector<int32_t>& residency_table() const { return res_; }
+    /// Borrow the prompt ring for overflow only after the prompt finishes. The caller
+    /// must settle the tier before reusing it for the next prompt.
+    std::vector<uint8_t*> retain_prompt(int layer, const std::vector<int>& rows, uint8_t* ring, size_t bytes, int max_group);
+    bool finish_retained(cudaStream_t stream, bool success);
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
@@ -576,7 +580,8 @@ private:
     /// every slot is in use by this lookup). When `need_bytes > 0`, only slots with capacity >= `need_bytes` qualify, and
     /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
     /// A nonzero recent_span protects slots used within that many layer lookups.
-    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0) const;
+    int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
+                        const int32_t* logical = nullptr) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -829,6 +834,25 @@ private:
     struct DirectPending { int layer = 0, expert = 0; int32_t vram_slot = -1; int stage_slot = 0; uint64_t bytes = 0; };
     static constexpr int kStageSlots = 16;
     bool direct_vram_ssd_ = false;
+    std::vector<uint32_t> slot_prefix_;
+    bool shared_base() const;
+    uint64_t direct_capacity(uint64_t bytes) const;
+    bool open_direct_base(std::vector<int64_t>& sizes, bool segmented, std::string& err);
+    struct RetainedSlot { int layer, expert, slot; };
+    struct DispatchChange { int base, expert, old, slot; };
+    std::vector<RetainedSlot> retained_;
+    std::vector<DispatchChange> dispatch_changes_;
+    std::vector<int32_t> logical_owner_, logical_res_;
+    std::vector<int> mapped_reads_;
+    uint8_t* overflow_host_ = nullptr;
+    const uint8_t* overflow_dev_ = nullptr;
+    int overflow_slots_ = 0;
+    cudaEvent_t overflow_ev_ = nullptr;
+    bool overflow_used_ = false, overflow_busy_ = false;
+    void direct_dispatch(int layer, const Lookup& lk, const Use* use, const int* start, bool* gpu);
+    void finish_dispatch(bool success);
+    bool wait_overflow();
+    uint64_t retained_count_ = 0, shared_fills_ = 0, overflow_reads_ = 0;
     uint8_t* stage_buf_ = nullptr;
     const uint8_t* stage_dev_ = nullptr;
     uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped

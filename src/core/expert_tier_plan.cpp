@@ -465,7 +465,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     for (int32_t s : order)
         slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
     cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
-    if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
+    if (!open_direct_base(slot_bytes, seg, err)) {
         phys_.clear();
         base_cap_.clear();
         return false;
