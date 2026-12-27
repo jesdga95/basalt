@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <numeric>
+#include <vector>
 
 using namespace basalt::models::mistral5;
 
@@ -66,6 +67,50 @@ int main() {
         CHECK(tp_all_main_on_card(mtp_cpu, 2, 3));
         CHECK(!tp_all_main_on_card(all_gpu, 3, 3));
         CHECK(!tp_all_main_on_card({}, 0, 3));
+    }
+
+    // TpPromptPath arena reuse: upgrades 1-pass -> multi-pass, reuses trailing 1-pass slices, avoids capped thrashing.
+    {
+        const std::vector<int> empty;
+        const std::vector<int> p1{16384};
+        const std::vector<int> p2_short{16384, 8192};
+        const std::vector<int> p2_full{16384, 16384};
+        const std::vector<int> p3_short{16384, 16384, 8192};
+        const std::vector<int> p4{16384, 16384, 16384, 16384};
+        CHECK(!tp_prompt_reuse_ok(false, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(!tp_prompt_reuse_ok(false, 16384, 16384, true, p1, 16384, 1, true));
+        CHECK(!tp_prompt_reuse_ok(true, 8192, 16384, true, p1, 16384, 1, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, false, p4, 65536, 4, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, empty, 16384, 1, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, empty, 65536, 4, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 16384, 1, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 128, 0, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 32768, 2, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 8192, true, p4, 8192, 1, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 8192, true, p4, 8192, 1, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 24576, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 32768, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 32768, 2, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 32768, 2, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p3_short, 40960, 3, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p3_short, 49152, 3, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, true));
+    }
+
+    // Multi-chunk borrow floor before shrinking chunk width when cold experts are staged.
+    {
+        CHECK(tp_min_want_p(true, 16384, 512) == 2);
+        CHECK(tp_min_want_p(true, 8192, 512) == 2);
+        CHECK(tp_min_want_p(true, 513, 512) == 2);
+        CHECK(tp_min_want_p(true, 512, 512) == 1);
+        CHECK(tp_min_want_p(true, 256, 512) == 1);
+        CHECK(tp_min_want_p(false, 16384, 512) == 1);
+        CHECK(tp_min_want_p(false, 513, 512) == 1);
+        CHECK(tp_min_want_p(false, 512, 512) == 1);
     }
     std::puts("tensor expert limits OK");
 }

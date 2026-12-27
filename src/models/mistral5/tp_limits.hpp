@@ -4,6 +4,9 @@
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/core/ram_load.hpp"
 
+#include <algorithm>
+#include <vector>
+
 namespace basalt::models::mistral5 {
 
 struct TpSlotSplit {
@@ -65,6 +68,31 @@ inline bool tp_all_main_on_card(const std::vector<uint8_t>& owner, int n_moe, in
     for (size_t i = 0; i < total; ++i)
         if (owner[i] >= 2) return false;
     return true;
+}
+
+// Checks whether an active TpPromptPath arena can be reused for `rows` without rebuilding:
+// - Reuses on trailing single-chunk slices (want_passes <= 1) while began is active so the tail slice of a
+//   multi-pass prompt avoids a useless reclaim + re-lend right before decode calls end().
+// - Rebuilds when a multi-pass request arrives on a smaller pass_rows arena, unless the active arena was already
+//   memory-capped below want_passes.
+inline bool tp_prompt_reuse_ok(bool began, int rows_have, int want, bool same_gen, const std::vector<int>& pass_rows,
+                               int rows, int want_passes, bool multi_pass_capped) {
+    if (!began || rows_have < want || !same_gen || pass_rows.empty()) return false;
+    if (want_passes <= 1) return true;
+    if ((int) pass_rows.size() >= want_passes) {
+        for (int s = 1; s < want_passes; ++s) {
+            const int need_r = std::min(rows_have, rows - s * rows_have);
+            if (pass_rows[(size_t) s] < need_r) return false;
+        }
+        return true;
+    }
+    return multi_pass_capped;
+}
+
+// Minimum borrow pass count before shrinking chunk width: keep at least 2 chunks per cold-expert sweep while chunk
+// width can halve, avoiding a cliff from multi-chunk amortization straight to a wide single-pass chunk.
+inline int tp_min_want_p(bool has_cold, int rows_chunk, int min_chunk) {
+    return has_cold && rows_chunk > min_chunk ? 2 : 1;
 }
 
 }  // namespace basalt::models::mistral5
