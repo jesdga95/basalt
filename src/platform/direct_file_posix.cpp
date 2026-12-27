@@ -512,14 +512,14 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere, bool buffered) {
     close();
     if (!valid_workers(workers, err)) return false;
     (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
-    impl_->no_buffering = true;
+    impl_->no_buffering = !buffered;
     impl_->writable = false;
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
+    impl_->fd = ::open(path.c_str(), O_RDONLY | (buffered ? 0 : O_DIRECT) | O_CLOEXEC);
+    if (!buffered && impl_->fd < 0 && errno == EINVAL) {
         // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
         // to buffered reads and report bypasses_cache() == false.
         impl_->no_buffering = false;

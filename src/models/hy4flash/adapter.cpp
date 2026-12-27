@@ -138,8 +138,8 @@ public:
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
-        if (o.ple_io != "direct" && o.ple_io != "ram") {
-            basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+        if (o.ple_io != "direct" && o.ple_io != "buffered" && o.ple_io != "ram") {
+            basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default), buffered or ram", o.ple_io.c_str());
             return 2;
         }
         dfly_finish_flags(o);

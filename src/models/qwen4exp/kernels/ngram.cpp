@@ -392,16 +392,17 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    if (io.mode == PleIo::Direct) {
+    if (io.mode == PleIo::Direct || io.mode == PleIo::Buffered) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
-        // the table can enter this process's working set or the file cache through it.
+        // the table can enter this process's working set through a mapping kept here. (Buffered mode then lets
+        // its reads use the file cache on purpose - that is the point of the mode.)
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
-                                impl_->rb)) {
+                                impl_->rb, io.mode == PleIo::Buffered)) {
             close();
             return false;
         }
@@ -453,7 +454,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
-    if (impl_->mode != PleIo::Direct) {
+    if (impl_->mode == PleIo::Mmap) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
         return;
@@ -474,7 +475,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 }
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
-    if (impl_->mode != PleIo::Direct) {
+    if (impl_->mode == PleIo::Mmap) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
         return;
@@ -547,7 +548,7 @@ int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
-    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+    if ((impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered) && impl_->reader.is_open()) {
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
         const auto t = impl_->reader.issue(&row, 1, raw);
@@ -571,7 +572,7 @@ bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
-        if (impl_->mode == PleIo::Direct) {
+        if ((impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered)) {
             if (impl_->pending) return false;              // one token in flight per table
             std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
             impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
@@ -594,7 +595,7 @@ bool PleTable::collect(float* out2560, std::string& err) {
         impl_->pending = false;
         t = impl_->ticket;
     }
-    if (impl_->mode == PleIo::Direct) {
+    if ((impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered)) {
         if (!impl_->reader.collect(t, err)) return false;
         for (int h = 0; h < PLE_N_HEADS; ++h)
             impl_->decode(impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * impl_->hd);
@@ -691,7 +692,7 @@ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.s
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    if (impl_->mode == PleIo::Direct) {
+    if ((impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered)) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
@@ -728,18 +729,18 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
 }
 
 bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
-    if (impl_->mode != PleIo::Direct) return true;
+    if (impl_->mode == PleIo::Mmap) return true;
     std::vector<uint8_t> raw(n_tokens * (size_t) PLE_N_HEADS * impl_->rb);
     return impl_->reader.collect(impl_->reader.issue(rows, n_tokens * (size_t) PLE_N_HEADS, raw.data()), err);
 }
 
 uint64_t PleTable::cache_rows() const {
-    return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
+    return (impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered) && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
-    if (impl_->mode != PleIo::Direct) {
+    if (impl_->mode == PleIo::Mmap) {
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
         return gather_rows(rows, n_tokens, out, err, spin);
     }
@@ -775,7 +776,7 @@ void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_del
 void PleTable::rearm_keepalive() { impl_->reader.rearm_keepalive(); }
 
 std::string PleTable::io_report() const {
-    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
+    if (impl_->mode == PleIo::Mmap || !impl_->reader.is_open()) return {};
     const basalt::ngram::ReaderStats s = impl_->reader.snapshot();
     char buf[400];
     int n = std::snprintf(buf, sizeof buf,
@@ -792,7 +793,7 @@ std::string PleTable::io_report() const {
 }
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
-    if (impl_->mode == PleIo::Direct) {
+    if ((impl_->mode == PleIo::Direct || impl_->mode == PleIo::Buffered)) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);
         std::string err;

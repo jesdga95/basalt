@@ -46,7 +46,12 @@ public:
     /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
     /// does not change.
-    bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// `buffered`: skip `O_DIRECT` even where the file system supports it - reads go through the OS file cache
+    /// (and any cache behind it, e.g. a host-side ZFS ARC when the file is shared into a VM). For small random
+    /// reads whose working set is cache-resident that beats uncached device latency; the async submission path
+    /// (io_uring where available, thread pool otherwise) is unchanged.
+    bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false,
+              bool buffered = false);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

@@ -61,7 +61,9 @@ int vision(Context& context) {
             }
         }
         basalt::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap
+                   : o.ple_io == "buffered" ? basalt::kernels::PleIo::Buffered
+                                            : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
@@ -74,7 +76,7 @@ int vision(Context& context) {
         {
             pio.keepalive_ms = 40.0;
             pio.keepalive_window_s = 60.0;
-            if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
+            if (pio.mode == basalt::kernels::PleIo::Mmap) pio.keepalive_ms = 0;
         }
         if (!ple_table.open(o.model, err, pio)) {
             return fatal_start_error(err);
@@ -86,20 +88,20 @@ int vision(Context& context) {
                                (long long) (g.n_embd / basalt::kernels::PLE_N_HEADS));
             return 1;
         }
-        if (pio.mode == basalt::kernels::PleIo::Direct) {
+        if (pio.mode != basalt::kernels::PleIo::Mmap) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
             if (basalt::platform::disk_rotational(o.model, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
-                                     "--ple-io direct reads it at random and can stall a prompt for minutes. "
+                                     "--ple-io direct/buffered read it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
                                      "recommended", o.model.c_str(), dev.c_str());
         }
         if (pio.keepalive_ms > 0)
             basalt::log::info("basalt generate", "the SSD is kept awake while rows are read: one page of the table after "
                                  "%.0f ms without a read, until %.0f s after the last request ", pio.keepalive_ms, pio.keepalive_window_s);
-        else if (pio.mode == basalt::kernels::PleIo::Direct)
+        else if (pio.mode != basalt::kernels::PleIo::Mmap)
             basalt::log::info("basalt generate", "SSD keep-alive off: the SSD may fall asleep between reads");
         const basalt::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const basalt::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
