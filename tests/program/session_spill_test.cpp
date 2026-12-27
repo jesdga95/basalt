@@ -625,6 +625,7 @@ void test_oversized_park_keeps_superseded_prefix() {
 
     basalt::core::SavedConversation prefix;
     prefix.live.ids = {1, 2, 3, 4};
+    prefix.checkpoints.push_back(prefix.live);
     e.rt->conversations->put_slot(std::move(prefix), 4);
 
     basalt::core::SavedConversation other;
@@ -639,8 +640,8 @@ void test_oversized_park_keeps_superseded_prefix() {
 
     CHECK(!e.rt->park_idle_slot(-1));
     CHECK(e.rt->conversations->superseded() == 0);
-    CHECK(e.rt->conversations->best({1, 2, 3, 4}, {}, 0).tokens == 4);
-    CHECK(e.rt->conversations->best({9, 8, 7}, {}, 0).tokens == 3);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0).tokens == 4);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{9, 8, 7, 6}, {}, 0).tokens == 3);
     CHECK(e.rt->live.size() == 5);
 }
 
