@@ -477,6 +477,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
     if (o.gpus.mode == program::GpuMode::Tensor) {
+        if (!k.stq.empty()) return refuse("gpu-mode tensor does not support meta.dense_stq packs yet");
         const auto* head_i8 = meta.get("head_i8");
         if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
             !head_i8 || !head_i8->get("scales_offset") || k.mf.range("head_i8").empty() || k.n_vocab <= 0)
