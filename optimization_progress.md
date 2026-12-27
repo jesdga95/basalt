@@ -184,3 +184,28 @@ Latest local Nsight result (recorded above): GU and down together 57.6% of recor
 - Nano review over Mistral5-95B-4000 failed in the engine (VRAM ExpertCache allocation after 99/100 slots; queue/restart), then timed out. The review package was copied and public-only, but no final verdict was produced. Qwen4 endpoint on P16 was tested but the LiteLLM/OpenCode route did not connect. These are reviewer-infrastructure blockers, not code findings.
 - Controlled C1 conv ABBA is the deciding evidence: PR B arm 154.583 vs baseline A 156.152 tok/s (-1.00%), with large per-run variation; struct earlier neutral -0.69%, prose +1.69%. No reproducible whole-engine gain.
 - Current decision: reject #4749 as a production performance patch for this target. Keep as existing upstream draft and do not create a competing PR. Any future correction belongs to the existing draft and requires a demonstrated measured gain plus whole-model identity.
+
+## NVFP4 1536 grouped-kernel phase measurement
+
+- Added a benchmark-only 1536x1536 NVFP4 case to `iq_multi_parity --bench`, using the observed active rows 2/3/4/8/10 and entries-per-group 1/2/3. This is a diagnostic extension; the engine path is unchanged.
+- VM/SM120 run passed `iq_multi_parity: 0 failures`. The raw phase log is `/var/tmp/iq1536-phase-20261227.log` in the guest.
+- Old/new grouped totals (microseconds; old per-column decode / new decode-once) were mixed:
+  - G=2, m=2: 10.9/9.7 (-11.0% new); GU 7.1/7.0 (-1.4%); Down 5.0/3.8 (-24.0%).
+  - G=3, m=2: 13.3/11.6 (-12.8%); GU 9.0/8.3 (-7.8%); Down 5.4/4.5 (-16.7%).
+  - G=8, m=1: 15.9/17.7 (+11.3% new); GU 10.6/12.2 (+15.1%); Down 6.4/6.7 (+4.7%).
+  - G=10, m=1: 18.5/20.4 (+10.3% new); GU 12.1/13.9 (+14.9%); Down 7.5/7.7 (+2.7%).
+- Active values vary by row/entry geometry, so no global old/new switch qualifies. The isolated evidence explains the earlier whole-engine ABBA instability: a local win at low groups/m=2 can coexist with a regression at G=8..10/m=1. Further changes need a phase- and geometry-adaptive dispatch hypothesis, not the fixed specialization from PR #4749.
+
+## NVFP4 1536 grouped-kernel phase measurement
+
+- Added a benchmark-only 1536x1536 NVFP4 case to `iq_multi_parity --bench`, using the observed active rows 2/3/4/8/10 and entries-per-group 1/2/3. This is a diagnostic extension; the engine path is unchanged.
+- VM/SM120 run passed `iq_multi_parity: 0 failures`. The raw phase log is `/var/tmp/iq1536-phase-20261227.log` in the guest.
+- Old/new grouped totals (microseconds; old per-column decode / new decode-once) were mixed:
+  - G=2, m=2: 10.9/9.7 (-11.0% new); GU 7.1/7.0 (-1.4%); Down 5.0/3.8 (-24.0%).
+  - G=3, m=2: 13.3/11.6 (-12.8%); GU 9.0/8.3 (-7.8%); Down 5.4/4.5 (-16.7%).
+  - G=8, m=1: 15.9/17.7 (+11.3% new); GU 10.6/12.2 (+15.1%); Down 6.4/6.7 (+4.7%).
+  - G=10, m=1: 18.5/20.4 (+10.3% new); GU 12.1/13.9 (+14.9%); Down 7.5/7.7 (+2.7%).
+- Active values vary by row/entry geometry, so no global old/new switch qualifies. The isolated evidence explains the earlier whole-engine ABBA instability: a local win at low groups/m=2 can coexist with a regression at G=8..10/m=1. Further changes need a phase- and geometry-adaptive dispatch hypothesis, not the fixed specialization from PR #4749.
+
+- Orthogonal dependent-launch check (same new kernels, PDL off/on): every geometry favored on by 0.0-0.7 us; representative totals were G=2/m=2 10.4/9.7 us (-0.7 us, -6.7%), G=8/m=1 18.1/17.6 us (-0.5 us, -2.8%), and G=10/m=3 34.0/33.6 us (-0.4 us, -1.2%). Raw log: `/var/tmp/iq1536-pdl-20261227.log`.
+- PDL is already the active default on this path, so this result is confirmation, not a candidate patch. It removes disabling PDL or a PDL-only dispatch change from the optimization set.

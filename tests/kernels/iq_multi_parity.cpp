@@ -409,6 +409,33 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         k::iq_set_mmvq_mma(env);
         cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
     }
+    // HY4.1 Flash C1/C4/C8/C12 NVFP4 rows observed in profile: 2..10 active groups.
+    for (int groups : {2, 3, 4, 8, 10}) {
+        std::printf("NVFP4   /NVFP4 grouped, %d groups of m entries, 1536 x 1536:", groups);
+        std::string gbs;
+        for (int m : {1, 2, 3}) {
+            Grouped G(40, 40, 1536, 1536, std::vector<int>(groups, m), 8, rng);
+            float old_new[2][3], pdl[2][3];
+            for (int phase = 0; phase < 3; ++phase) {
+                k::native_expert_set_mode(0, phase);
+                for (int old = 1; old >= 0; --old)
+                    old_new[old][phase] = 1e3f * time_ms(s, 100, [&] { G.run(old != 0, s); });
+                for (int dep = 0; dep < 2; ++dep) {
+                    const bool prev = k::native_grouped_set_dependents(dep != 0);
+                    pdl[dep][phase] = 1e3f * time_ms(s, 100, [&] { G.run(false, s); });
+                    k::native_grouped_set_dependents(prev);
+                }
+            }
+            k::native_expert_set_mode(-1, 0);
+            std::printf("  m=%d old/new all %.1f/%.1f gu %.1f/%.1f down %.1f/%.1f; pdl off/on all %.1f/%.1f gu %.1f/%.1f down %.1f/%.1f", m,
+                        old_new[1][0], old_new[0][0], old_new[1][1], old_new[0][1], old_new[1][2], old_new[0][2],
+                        pdl[0][0], pdl[1][0], pdl[0][1], pdl[1][1], pdl[0][2], pdl[1][2]);
+            char b[32];
+            std::snprintf(b, sizeof b, " %.0f", groups * (double) G.L.bytes / (old_new[0][0] * 1e3));
+            gbs += b;
+        }
+        std::printf("   GB/s (new all):%s\n", gbs.c_str());
+    }
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
     // (GB/s: the 16 experts' bytes once per call, at the new kernel's time)
     for (auto [gu, dt] : {std::pair<int, int>{16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {29, 42}, {40, 40},
