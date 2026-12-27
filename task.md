@@ -1,44 +1,47 @@
-# HY4.1 NVFP4 SM120 optimization task
+# HY4.1 NVFP4 SM120 optimization task — revised after independent review, 2026-12-27
 
 ## Objective
-Measurably improve Hy4.1 NVFP4 inference on the single RTX PRO 6000 at 450 W. Keep C1 first, C12 throughput second, correctness and stability mandatory.
+Measurably improve Hy4.1 NVFP4 inference on one RTX PRO 6000 at 450 W. Improve raw target forward efficiency, then C1 and aggregate C4/C8/C12 output. Do not equate concurrency with verify batch rows. Keep model/checkpoint, KV, sampling and quality fixed. Use the theoretical roofline and actual measured bottleneck, not arbitrary 1,000 tok/s.
 
 ## Local-first operating rules
-1. Use the local HY4.1 Flash VM endpoint (`http://192.168.0.123:8080/v1`) as the primary coding/review model before cloud/OpenCode models.
-2. Use code-local tools, source, tests and existing model behavior; avoid external API cost unless local HY4.1 cannot answer a concrete implementation step.
-3. Keep `request_v1.md` unchanged; re-read after compaction/restart/major implementation change.
-4. Keep `optimization_progress.md` measured and concise; no report-only optimization work.
-5. One hypothesis/change at a time. Build, correctness test, short benchmark, ABBA if promising, then keep/revert.
-6. Preserve unrelated work; power stays 450 W; no PCIe-first work without evidence.
-7. Remote durability: commit after every verified implementation/document step and push same day.
+1. Keep the existing local HY4.1 VM endpoint as primary coding/review model; local tools and tests first. Ask before expensive cloud or destabilizing host/VM changes. Do not load a second model on this GPU during performance measurement.
+2. Keep request_v1.md verbatim, reread after context compaction/restart/major implementation change. Maintain optimization_progress.md with exact evidence.
+3. One hypothesis/change at a time; no broad parameter sweep. Build, correctness, short comparison, ABBA if promising, keep/revert via new commits. No force-push. Preserve unrelated work. Push only as authorized by owner on this dedicated branch; no upstream PR without approval.
+4. Follow CONTRIBUTING.md: diagnostic flags only, no environment variables in engine, no W4A4 decode, no weight requantization, real geometry parity and quality; no performance claim without evidence. 450 W remains fixed.
+5. Current branch p16/opt-hy41-nvfp4-sm120; review at e90a59770f023644068a866b05bf2f66ff1374e2, base 8c9c1a2469055ec076235474bca3fb4ad7c05ab2. Upstream as of reviewed 52948855eb is five commits ahead of common base; merge/rebase only cleanly and only if needed. Do not arbitrarily mix upstream revision with local controlled baseline.
 
-## Current phase
-- Step 1: trace NVFP4 replay and host/device synchronization.
-- Blockers: no Nsight Systems/Compute installed; build/source instrumentation is primary fallback.
+## P0 — Establish valid baseline and fix instrumentation
+- [x] Persist request_v1/progress; create and push dedicated branch; source-trace layer_replayed and moe_rows.
+- [x] Independent review answers #4966 and #6504, identified #4749; see optimization_progress.md.
+- [ ] Verify runtime pack SHA, all 41*512 experts resident before/after prompt and each C, actual type40 gate/up/down, actual geometry H=1536 I=1536 top16, verify log: CPU/peer/fetch counts zero. Confirm 450 W and 8 GiB KV headroom; 1M session cap != actual GPU context.
+- [ ] Fix or remove experimental instrumentation: BASALT_PROFILE_NVFP4_PLAN presence includes '=0', non-EXL3 includes non-NVFP4, thread-local cumulative timing mixes layer/R/session and reports last sample as label; report phase-specific sample totals, per-shape bucket and per-window count, reset and quantify instrumentation overhead. await_ids elapsed includes GPU producer and overlap, enqueue duration isn't GPU time. No per-layer cudaStreamSynchronize. Use existing diagnostic CLI or temporary local patch. Keep production path clean.
+- [ ] Build exact common-base binary (not d2c6d8db8f service) and candidate. Store git/build IDs/config/power/thermal/placement, use same harness. BUILD_TESTING=ON; ctest inventory and tests. Profile C1+C12 briefly; controlled baselines C1/C4/C8/C12 from same build and load. Capture raw,target-only --spec 1 and normal spec separately; no sampling change. Keep BasaltBench conv/struct/prose distinct from BetterBench. Record actual target rows per step R, actual useful rows/requests, emitted tokens per step, accepted/proposed per slot, passes/s and ms/window, TTFT/TPOT, batch bucket pad, real unique experts per layer U and histogram of tokens per expert.
 
-## Task queue
-- [x] Persist `request_v1.md` and `optimization_progress.md`.
-- [x] Push dedicated branch `p16/opt-hy41-nvfp4-sm120`.
-- [x] Trace `layer_replayed` and `moe_rows` source path.
-- [ ] Quantify host work and graph/launch boundaries in one-layer decode.
-- [ ] Rank dominant costs from trace/profile.
-- [ ] Profile active NVFP4 grouped GEMM kernels with available metrics.
-- [ ] Implement highest-value low-risk optimization.
-- [ ] Correctness + C1/C4/C8/C12 ABBA benchmark.
-- [ ] Use HY4.1 local model for code review of each patch; record model response and human-verified tests.
-- [ ] Investigate FlashInfer only after Basalt kernel bottleneck is ranked.
+## P1 — Measure theoretical efficiency, not just tokens/s
+- [ ] Compute exact tensor-byte manifest of each pack, distinguish NVFP4 experts, dense Q8/BF16 weights, output head, non-scanned embeddings/Engram table, drafter, KV/cache/workspace. Reference: Hy expert blob 3,981,328 bytes including tail, all 41*512=83.576 GB (77.84 GiB); active 656=2.612 GB/row. Nano (hypothetical NVFP4) 0.991 GB/row, Qwen FN 1.327. Compare Nano actual MXFP4 engine separately, no quant downgrades.
+- [ ] Measure effective GPU DRAM streaming BW at 450 W with footprint much larger than L2 (use existing kernel microbench); collect actual memory bytes from NCU if permitted. Calculate expected weight bytes/step = sum actual unique expert blobs + each reused dense weight per step; compare with real DRAM bytes (include attention, cache, intermediate, drafter). Roofline model = BW_eff * emitted_per_step / step_bytes, and separate raw target rows and emitted output. Do not divide 96 GB resident capacity by token count. Compute and non-weight latency separate; use actual kernel wall timeline.
+- [ ] Resolve profiler blocker in guest: NVIDIA standalone Nsight Systems 2026.6.1 and Compute 2026.4.1 listed in official download center; validate local package filename/checksum and permissions before install, no driver/toolkit replacement. nsys status -e, version checks. If unavailable, use CUDA event/NVTX timings and existing window_sync counters. Focus on 2-3 hot kernels only. Do not let profiler setup stall implementation indefinitely.
+- [ ] Profile layer_replayed/layer_batched, attention, dense, producer->host spin->plan upload->grouped compute->tail, draft and verify. Report critical-path gaps vs overlapped GPU execution; quantify true avoidable synchronization. Pass measured fraction through Amdahl. No PCIe BW or Engram optimization without evidence.
+
+## P2 — First focused optimization, GPU-resident device MoE graph
+- [ ] Reuse existing moe_plan (include/basalt/kernels/expert_plan.hpp) and device planning pattern in qwen4exp/decode/verify/record_moe.cpp, not copied STQ v8 kernels. Add stable per-layer GPU expert-pointer table and preallocate/warm plan/scratch before capture. Guard all-main, no peer/split/lossy, actual type40; ensure stable pointer generations and fallback when residency changes. Invalidate safely on reclaim/KV growth/lending/vision/sleep/slot release; no stale CUDA graphs.
+- [ ] In moe_head skip doorbell on resident path, preserve routed projection/shared/Q8_1 quantization. Device plan from ids and actual rows, native_expert_grouped_clamped unchanged arithmetic, correct row pointers and weighted_sum_window in original slot order. Preserve clamp, output FP32, scratch/alias constraints. No host CSR/lookup/fetch/put_words on eligible path. SWA solo Graph0 first; then sparse Graph1 plus tail with kCells separate; batch after solo parity. Test mask padded Rb rows, heterogeneous slots, C12 and speculative windows.
+- [ ] Dispatch guard: static capacity vs actual groups must not change kernel selection/numerical reduction unexpectedly. Real Hy4.1 square H=I=1536 doesn't take existing 2304x1152 specialization. Verify actual type40 kernel names. Keep deterministic dispatch or parity prove changes. Test R=1/4/8 and wide batch, uniform/skew/repeated routes, zero/maximum eligible groups, reclaim/restore and greedy+spec rollback; run compute-sanitizer on small test where practical. CPU FP64 reference and GPU byte parity required.
+- [ ] ABBA C1/C4/C8/C12 after promising short A/B. Must improve beyond measured variance, no meaningful regression. Quantify ms/window, passes/s, output, joule/token, peak VRAM; report raw data linked. If measured critical-path savings <5% total do not spend hours on graph fusion; proceed P3.
+
+## P3 — Actual NVFP4 square expert kernel
+- [ ] Inspect upstream draft #4749 fixed 1536x1536 grouped type40 dot; isolated microbenchmark on 450-W SM120 with resident weights and realistic group/entry histograms (16,64,128,192 and actual verify R). PR reported bitwise kernel parity and +2.72% end-to-end on partially resident 5090 but greedy identity failed; don't blindly merge. Resolve engine identity, include real-world 450-W results and spills.
+- [ ] Profile native_expert_grouped_clamped -> grouped_impl gate/up, clamped SwiGLU Q8_1, down. Choose low M vs wide M tactics and optimize memory reads, dequant/MMA/register pressure, occupancy, launch fusion; reuse shared Basalt kernels, keep math identical or full paired KLD quality check. Do not optimize inactive 2304x1152 or MXFP4-only paths.
+- [ ] Native W4A8/W4A16 SM120 candidates only. Frost #6504 W4A4 isn't permitted for Basalt decode per CONTRIBUTING; 1536 passes alignment but weight layout, activation clamp and numerical contract differ. No full model duplicate. Only compatible alternative microbench, preserve checkpoint; no W4A4 decode/format downgrade. Test dense projections or MLA only if actually dominant.
+
+## P4 — DFly2.1 / concurrency and throughput
+- [ ] If raw target rows/s efficient but emitted tokens/s low, examine drafter/verify cost, acceptance per position, real batch rows vs requested C and padding. Compare spec1 diagnostic / normal spec8 / short spec6 only if justified; no exhaustive sweeps. Look for route reuse, scheduling starvation and repeated dense/expert weights across independent verify windows. Full-resident batch optimization before offload.
+- [ ] Interpret previous BetterBench C1 150.6, C4 219.1 (later 227.9), C8 243.6, C12 255.2 as operational reference; not matched ABBA. Illustrative theoretical mixed proxy at 70–90% BW, R=8*C, 3.6 emitted/8 rows: C1 170–219, C4 295–380, C8 449–578, C12 620–797 before additional non-weight costs. Use actual measured accept/unique/BW; target 1000 only if roofline supports it. No promise of target speed. Native struct 337 is separate category.
+- [ ] Record results and failures in optimization_progress.md, report exact revision, commands and data. Local model may review code, but never replaces measured parity/tests.
 
 ## Evidence locations
-- Native baseline: `/var/lib/basalt/bench-20261227/native.json` in guest.
-- BetterBench: `/srv/llm-cache/hy41-betterbench/20261227-p16-vfio-c1c12*` on HP.
-- Profiling: `profile/` inside this repo.
-
-## TASK-QUESTION
-
-Use this section for questions handed to browser/review agents. Keep each item evidence-linked and remove it only after recording the answer in `optimization_progress.md`.
-
-- `TASK-QUESTION-001` — Is upstream issue `#4966` materially applicable to the active NVFP4/MXFP4 grouped resident path, rather than only STQ v8? Evidence needed: exact patch concept, target functions (`layer_replayed`, `moe_rows`, `ensure_dev_moe` equivalents), and a low-risk experiment. Source files: `src/models/hy4flash/session_moe.cpp`, `session_moe_prompt.cpp`. Browser/reviewer should compare the issue and current upstream source, not generic descriptions.
-- `TASK-QUESTION-002` — Is there an installable Nsight Systems/Compute package matching this CUDA 13.5 toolkit and CachyOS/Ubuntu 26.04 guest without changing runtime/driver? Return exact package name, version, checksums/source, and whether `nv-nsight-sys` can profile the local service without root.
-- `TASK-QUESTION-003` — Does FlashInfer `#6504` support the exact active NVFP4 grouped dimensions/layout and SM120 `compute_120a`/`compute_120f`; which candidate has no slow fallback on RTX PRO 6000? Do not recommend integration without a kernel-level C1/C4 parity benchmark.
-
-Current blocker for browser research: none. Implementation/profiling continues independently.
+- Native operational: /var/lib/basalt/bench-20261227/native.json in guest.
+- BetterBench: /srv/llm-cache/hy41-betterbench/20261227-p16-vfio-c1c12* on HP.
+- Profiling: profile/ as existing project-local evidence; avoid publishing raw logs or model artifacts to upstream.
+- Browser-review calculations, sources and answers: optimization_progress.md.
+- TASK-QUESTION-002 remains open for exact local installer checksum/version/permissions; 001 and 003 reviewed (003 not a benchmark approval).
