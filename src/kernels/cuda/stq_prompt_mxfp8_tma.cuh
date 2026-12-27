@@ -10,7 +10,6 @@
 constexpr int kTmBT = 128, kTmBR = 256, kTmBK = 128;
 constexpr int kTmAct = 2 * kTmBT * kTmBK, kTmWgt = 2 * kTmBR * kTmBK;
 constexpr int kTmSmem = kTmAct + kTmWgt + 4 * 8;               // the stages, the ring's barriers
-constexpr int kTmMinRows = 512;                                // up to here the 128 x 128 tiles fill the card better
 constexpr int kTmHalf = 64, kTmFwht = 8;                       // epilogue: tokens at a time in shared memory, in a transform
 static_assert(kTmHalf * kTmBR * 4 + 2 * kTmFwht * kHad * 4 <= kTmAct + kTmWgt, "the epilogue must fit in the stages");
 
@@ -144,7 +143,7 @@ __device__ __forceinline__ void stq_mxfp8_tma_stage(const TmaGemmArgs& p, uint8_
         __syncwarp();
         if (lane == 0) mb_arrive(empty + st);
     }
-    bk::pdl_launch_dependents();   // after the K loop, as stq_mxfp8_gemm_kernel
+    bk::pdl_launch_dependents();
     __syncthreads();
 
     // Output Hadamard-128 * svh: 64 tokens x 256 rows at a time in the stages' memory, eight tokens a transform.
