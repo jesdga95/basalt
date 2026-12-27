@@ -202,7 +202,7 @@
 "                       allocated at start and never trimmed. A start whose floor does not fit is refused with\n"
 "                       the largest N that does. --max-context still caps each conversation.\n"
 "  --mtp-max-t M        cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)\n"
-"  --lptune             serve Qwen4-35B or Qwen3.8-27B with LPTune, prompt caching, one edit per response\n"
+"  --lptune             serve supported recurrent-state models with LPTune, prompt caching, one edit per response\n"
 "  --lptune-file FILE   verified LPTune safetensors file (default lptune.safetensors beside the pack)\n"
 "  --lptune-strength F  strength for --lptune (default 1, zero leaves the state unchanged)\n"
 "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"

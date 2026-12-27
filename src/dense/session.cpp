@@ -251,13 +251,13 @@ bool Session::init(std::string& err) {
         std::string bytes(header + payload, '\0');
         if (!f.read(bytes.data(), (std::streamsize)bytes.size()) || f.peek() != std::ifstream::traits_type::eof() ||
             basalt::program::sha256_hex(bytes) != "2f7da371c4c2ed3d7c440b36f830f39e708ab0a90a58930f6c43777384adb195") {
-            err = "LPTune-Qwen3.8-27b-Efficient size or SHA-256 mismatch";
+            err = "LPTune dense adapter size or SHA-256 mismatch";
             return false;
         }
         auto rc = cudaMalloc((void**)&lptune_weights_, payload);
         if (rc == cudaSuccess) rc = cudaMemcpy(lptune_weights_, bytes.data() + header, payload, cudaMemcpyHostToDevice);
         if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
-        basalt::log::info("basalt lptune", "LPTune-Qwen3.8-27b-Efficient verified, prefill checkpoints only");
+        basalt::log::info("basalt lptune", "LPTune dense adapter verified, prefill checkpoints only");
     }
     drafter_ = m_.o.drafter == Drafter::Mtp;
     block_ = m_.o.drafter == Drafter::Block;
