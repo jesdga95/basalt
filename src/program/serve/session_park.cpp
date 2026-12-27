@@ -159,6 +159,10 @@ bool SessionRuntime::park_idle_slot(int b) {
                     capture_admit(cell_est - std::min(cell_est, wc) + park_prefault_inflight_bytes(), floor, &ram_why);
         if (!fits) {
             shed_park_pool();
+            if (conversations->drop_superseded(ids, imgs, cks, adapter)) {
+                (void) conversations->take_freed();
+                basalt::platform::release_free_heap();
+            }
             fits = slot_park_fits(cell_est, cks, merge_solo) &&
                    capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor, &ram_why);
         }
