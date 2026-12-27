@@ -113,6 +113,9 @@ struct MqaArgs {
     RopeTable rope;                                    ///< the layer's flavour (the window rows' and queries')
     float* out = nullptr;                              ///< [T][64][512], inverse RoPE applied (may be null if xq_out set)
     void* xq_out = nullptr;                            ///< optional Q8_1 blocks of out (native_quantize_q8_1 layout)
+    /// The heads attended: head_lo .. head_lo + n_heads (a multiple of 16; gpu-mode tensor: a rank's half). The rows of
+    /// the others in out / xq_out are not written; each head's bits are the same as in the call over every head.
+    int head_lo = 0, n_heads = kAttnHeads;
 };
 
 /// Floats of workspace sparse_mqa needs.
@@ -149,6 +152,8 @@ struct MqaBatchArgs {
     MqaBatchSeg seg[kAttnMaxRows];
     uint8_t row_seg[kAttnMaxRows] = {};
     uint8_t row_local[kAttnMaxRows] = {};
+    /// The heads attended (MqaArgs::head_lo / n_heads: a multiple of 16; gpu-mode tensor: a rank's half).
+    int head_lo = 0, n_heads = kAttnHeads;
 };
 static_assert(sizeof(MqaBatchArgs) <= 4096, "MqaBatchArgs must fit comfortably in CUDA kernel parameter space");
 
