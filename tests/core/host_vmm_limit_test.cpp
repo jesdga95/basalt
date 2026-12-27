@@ -95,6 +95,27 @@ int run_host_vmm_limit_test() {
           "auto roof already below VMM cap stays unchanged");
     check(pinned_arena_vmm_bound(gib(28.51), gib(23.72), 0) == gib(23.72) - margin,
           "zero granularity skips alignment while keeping the VMM margin");
+    {
+        // Tight VMM limit that fits a granule (2 MiB) but no complete eligible expert (4 MiB) must keep the
+        // original roof so a strict complement planner preserves its pageable fallback instead of packing 0 experts.
+        constexpr uint64_t mib = 1ull << 20;
+        const uint64_t room = 128 * mib, min_expert = 4 * mib;
+        check(pinned_arena_vmm_bound(room, 65 * mib, gran, min_expert) == room,
+              "65 MiB VMM limit (< margin + granule) keeps original roof for pageable fallback");
+        const uint64_t b66 = pinned_arena_vmm_bound(room, 66 * mib, gran, min_expert);
+        check(b66 == room && ram_tier_pack_bytes(b66, b66, 0, 0) >= min_expert,
+              "66 MiB VMM limit (fits 2 MiB granule < 4 MiB expert) keeps original roof so strict planner packs experts");
+        const uint64_t b68 = pinned_arena_vmm_bound(room, 68 * mib, gran, min_expert);
+        check(b68 == 4 * mib && ram_tier_pack_bytes(b68, b68, 0, 0) == min_expert,
+              "68 MiB VMM limit fits one 4 MiB expert and tightens the roof");
+        // Variable layer sizes with spares: when avail - spare_bytes > max_spare_blob yet < min_expert, keep room.
+        const uint64_t min_large = 6 * mib, spare_bytes = 32 * mib, max_spare = 4 * mib;
+        check(pinned_arena_vmm_bound(room, margin + 38 * mib, gran, min_large, spare_bytes, max_spare) == 38 * mib,
+              "tightened roof with spares that still leaves room for one eligible expert is accepted");
+        // With avail = 37 MiB (gran = 1 MiB): fits = 37 - 32 = 5 MiB > max_spare (4 MiB) but < min_large (6 MiB).
+        check(pinned_arena_vmm_bound(room, margin + 37 * mib, mib, min_large, spare_bytes, max_spare) == room,
+              "tightened roof whose post-spare pack budget cannot fit any eligible expert keeps original roof");
+    }
 
     std::printf("host_vmm_limit_test: ok (%d checks)\n", checks);
     return 0;
