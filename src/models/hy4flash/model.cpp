@@ -36,8 +36,6 @@
 namespace basalt::models::hy4flash {
 namespace {
 constexpr uint64_t kGiB = 1ull << 30;
-constexpr int kTypeF32 = 0;
-constexpr int kTypeQ8_0 = 8;
 constexpr std::string_view kRouterSuffix = "ffn_gate_inp.weight";
 // CPU uses of a missed expert that earn it a slot on the card
 constexpr int kAdmitUses = 2;
@@ -127,7 +125,7 @@ bool Hy4Model::embedding_row(int32_t token, float* out) const {
         }
         return true;
     }
-    if (embd_type_ != kTypeQ8_0) return false;
+    if (embd_type_ != GGML_TYPE_Q8_0) return false;
     const uint64_t row_bytes = (n / 32) * 34;
     if (row_bytes == 0 || (uint64_t) token >= embd_.size() / row_bytes) return false;
     const uint8_t* row = embd_.data() + (uint64_t) token * row_bytes;
@@ -259,7 +257,7 @@ private:
 TensorLoad tensor_load(const TensorRef& t) {
     // BF16 heads are rounded once. Quantized heads already have their kernel format.
     if (t.name == "output.weight" && t.type == kTypeBF16)
-        return {kTypeQ8_0, core::conv_out_bytes(core::Conv::Bf16ToQ8_0, t.bytes), core::Conv::Bf16ToQ8_0};
+        return {GGML_TYPE_Q8_0, core::conv_out_bytes(core::Conv::Bf16ToQ8_0, t.bytes), core::Conv::Bf16ToQ8_0};
     // Router weights come from BF16 with zero low bits in the pack's F32 rows.
     if (t.type == kTypeF32 && t.name.size() > kRouterSuffix.size() &&
         t.name.compare(t.name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0)
@@ -528,7 +526,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") {
             const uint64_t row_bytes = t.type == kTypeBF16 ? (uint64_t) g.n_embd * 2
-                                     : t.type == kTypeQ8_0 ? ((uint64_t) g.n_embd / 32) * 34 : 0;
+                                     : t.type == GGML_TYPE_Q8_0 ? ((uint64_t) g.n_embd / 32) * 34 : 0;
             const uint64_t need_bytes = (uint64_t) g.n_vocab * row_bytes;
             if (row_bytes == 0 || t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd ||
                 t.shape[1] < (uint64_t) g.n_vocab || t.bytes < need_bytes) {
@@ -580,7 +578,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        if (out_w->type != kTypeQ8_0 && !dfly_->dims.lc_rank)
+        if (out_w->type != GGML_TYPE_Q8_0 && !dfly_->dims.lc_rank)
             return {model::Status::Error, "hy4flash: an IQ4_XS head requires DFly2.1 for drafting"};
         dfly_->head = out_w->ptr;
         dfly_->head_type = out_w->type;
@@ -710,7 +708,7 @@ model::Result Hy4Model::attach(const model::LoadRequest&, std::vector<std::uniqu
             return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
         };
         auto eligible = [&](const std::string& name, const DevTensor& d) -> bool {
-            if (d.q8_planes || d.type != kTypeQ8_0 || !d.ptr || d.shape.size() != 2) return false;
+            if (d.q8_planes || d.type != GGML_TYPE_Q8_0 || !d.ptr || d.shape.size() != 2) return false;
             if (name == "output.weight" || ends_with(name, "attn_k_b.weight") || ends_with(name, "attn_v_b.weight"))
                 return false;
             const uint64_t n_in = d.shape[0], n_out = d.shape[1];

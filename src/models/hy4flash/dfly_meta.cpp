@@ -2,26 +2,36 @@
 // tensors it must hold, the draft loop, and the flags.
 #include "models/hy4flash/dfly_internal.hpp"
 
-#include "basalt/core/diag.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
-#include "basalt/model/flags.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
 #include "basalt/program/options.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include <utility>
 
 namespace basalt::models::hy4flash {
 
-core::Conv DflySpec::conversion(bool gguf_q8) const {
-    if (gguf_q8) return core::Conv::Copy;
-    if (f32) return core::Conv::Bf16ToF32;
-    if (q4) return core::Conv::Bf16ToQ4_0;
-    if (q8) return core::Conv::Bf16ToQ8_0;
-    return core::Conv::Copy;
+bool DflySpec::whole_rows() const {
+    if (type != GGML_TYPE_Q8_0 && type != kTypeQ4_0) return true;
+    return shape.size() >= 2 && shape.back() % 32 == 0;
+}
+
+core::Conv DflySpec::conversion(int source_type) const {
+    if (source_type != kTypeBF16) return core::Conv::Copy;
+    switch (type) {
+        case kTypeF32: return core::Conv::Bf16ToF32;
+        case kTypeQ4_0: return core::Conv::Bf16ToQ4_0;
+        case GGML_TYPE_Q8_0: return core::Conv::Bf16ToQ8_0;
+        default: return core::Conv::Copy;
+    }
+}
+
+uint64_t DflySpec::bytes() const {
+    // The device layout is the same whether stored directly or produced by the BF16 loader.
+    return core::conv_out_bytes(conversion(kTypeBF16), elems() * sizeof(uint16_t));
 }
 
 uint64_t DflySpec::elems() const {
@@ -40,10 +50,7 @@ using namespace basalt::model::pack_json;
 bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err) {
     out = DflyPack{};
     if (!d.is_object()) return true;
-    auto num = [&](const char* k, double dflt) {
-        const Json* j = d.get(k);
-        return j && j->is_number() ? j->num() : dflt;
-    };
+    auto num = [&](const char* k, double dflt) { return num_or(d.get(k), dflt); };
     DflyDims& m = out.dims;
     m.layers = (int) num("layers", 0);
     if (d.get("logit_correction_rank")) {
@@ -83,12 +90,19 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_by
         return false;
     }
     for (const auto& [name, t] : tj->members) {
+        DflyTensor r;
         const Json* dt = t.get("dtype");
-        if (!dt || (m.gguf_q8 ? (dt->s != "Q8_0" && dt->s != "F32") : dt->s != "BF16")) {
-            err = "meta.dfly2: " + name + (m.gguf_q8 ? " is not Q8_0 or F32" : " is not BF16");
+        if (m.gguf_q8) {
+            if (dt && dt->s == "Q8_0") r.type = GGML_TYPE_Q8_0;
+            else if (dt && dt->s == "F32") r.type = kTypeF32;
+            else {
+                err = "meta.dfly2: " + name + " is not Q8_0 or F32";
+                return false;
+            }
+        } else if (!dt || dt->s != "BF16") {
+            err = "meta.dfly2: " + name + " is not BF16";
             return false;
         }
-        DflyTensor r;
         const Json *off = t.get("offset"), *by = t.get("bytes"), *sh = t.get("shape");
         if (!off || off->type != Json::Type::Int || off->neg || !by || by->type != Json::Type::Int || by->neg ||
             !sh || !sh->is_array()) {
@@ -99,7 +113,6 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_by
             err = "meta.dfly2: " + name + " has an invalid section range or alignment";
             return false;
         }
-        r.q8 = dt->s == "Q8_0";
         r.offset = section_offset + off->u64();
         r.bytes = by->u64();
         for (const Json& x : sh->items) {
@@ -118,54 +131,53 @@ bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_by
 std::vector<DflySpec> dfly_specs(const DflyDims& d) {
     const uint64_t E = (uint64_t) d.E, H = (uint64_t) d.heads, F = (uint64_t) d.ffn, Q = (uint64_t) d.q_lora, C = (uint64_t) d.hc_ffn;
     std::vector<DflySpec> v;
-    auto add = [&](std::string n, std::vector<uint64_t> s, bool f32 = false) { v.push_back({std::move(n), std::move(s), f32, false}); };
-    auto q8 = [&](std::string n, std::vector<uint64_t> s) { v.push_back({std::move(n), std::move(s), false, true}); };
-    auto compact = [&](std::string n, std::vector<uint64_t> s) {
-        v.push_back({std::move(n), std::move(s), false, d.gguf_q8, !d.gguf_q8});
+    const int proj = d.gate_mlp_type();
+    auto add = [&](std::string name, std::vector<uint64_t> shape, int type) {
+        v.push_back({std::move(name), std::move(shape), type});
     };
     for (int i = 0; i < d.layers; ++i) {
         const std::string p = std::to_string(i) + ".";
-        add(p + "input_layernorm.weight", {E}, true);
-        add(p + "post_attention_layernorm.weight", {E}, true);
-        compact(p + "mlp.gate_proj.weight", {F, E});
-        compact(p + "mlp.up_proj.weight", {F, E});
-        compact(p + "mlp.down_proj.weight", {E, F});
-        q8(p + "self_attn.q_a_proj.weight", {Q, E});
-        add(p + "self_attn.q_a_layernorm.weight", {Q}, true);
-        q8(p + "self_attn.q_b_proj.weight", {H * 256, Q});
-        q8(p + "self_attn.kv_a_proj_with_mqa.weight", {576, E});
-        add(p + "self_attn.kv_a_layernorm.weight", {512}, true);
+        add(p + "input_layernorm.weight", {E}, kTypeF32);
+        add(p + "post_attention_layernorm.weight", {E}, kTypeF32);
+        add(p + "mlp.gate_proj.weight", {F, E}, proj);
+        add(p + "mlp.up_proj.weight", {F, E}, proj);
+        add(p + "mlp.down_proj.weight", {E, F}, proj);
+        add(p + "self_attn.q_a_proj.weight", {Q, E}, GGML_TYPE_Q8_0);
+        add(p + "self_attn.q_a_layernorm.weight", {Q}, kTypeF32);
+        add(p + "self_attn.q_b_proj.weight", {H * 256, Q}, GGML_TYPE_Q8_0);
+        add(p + "self_attn.kv_a_proj_with_mqa.weight", {576, E}, GGML_TYPE_Q8_0);
+        add(p + "self_attn.kv_a_layernorm.weight", {512}, kTypeF32);
         if (d.gguf_q8) {
-            q8(p + "self_attn.k_b_proj.weight", {H, kDflyRank, kDflyNope});
-            q8(p + "self_attn.v_b_proj.weight", {H, kDflyV, kDflyRank});
+            add(p + "self_attn.k_b_proj.weight", {H, kDflyRank, kDflyNope}, GGML_TYPE_Q8_0);
+            add(p + "self_attn.v_b_proj.weight", {H, kDflyV, kDflyRank}, GGML_TYPE_Q8_0);
         } else {
-            add(p + "self_attn.kv_b_proj.weight", {H * kDflyKvbHead, kDflyRank});
+            add(p + "self_attn.kv_b_proj.weight", {H * kDflyKvbHead, kDflyRank}, kTypeBF16);
         }
-        compact(p + "self_attn.linear_gate.weight", {H * 256, E});
-        compact(p + "self_attn.o_proj.weight", {E, H * 256});
-        add(p + "self_attn.post_proj_norm.weight", {E}, true);
-        add(p + "self_attn.learnable_sink_param", {H}, true);
+        add(p + "self_attn.linear_gate.weight", {H * 256, E}, proj);
+        add(p + "self_attn.o_proj.weight", {E, H * 256}, proj);
+        add(p + "self_attn.post_proj_norm.weight", {E}, kTypeF32);
+        add(p + "self_attn.learnable_sink_param", {H}, kTypeF32);
     }
-    add("final_norm.weight", {E}, true);
-    q8("mtp_fusion.eh_proj.weight", {E, 2 * E});
-    add("mtp_fusion.enorm.weight", {E}, true);
-    add("mtp_fusion.hnorm.weight", {E}, true);
-    add("mtp_fusion.gate", {E}, true);
+    add("final_norm.weight", {E}, kTypeF32);
+    add("mtp_fusion.eh_proj.weight", {E, 2 * E}, GGML_TYPE_Q8_0);
+    add("mtp_fusion.enorm.weight", {E}, kTypeF32);
+    add("mtp_fusion.hnorm.weight", {E}, kTypeF32);
+    add("mtp_fusion.gate", {E}, kTypeF32);
     const std::string c = d.correction_prefix();
     const uint64_t rank = (uint64_t) d.lc_rank;
-    q8(c + "gate_proj.weight", {C, 2 * E});
-    q8(c + "up_proj.weight", {C, 2 * E});
-    q8(c + "down_proj.weight", {rank ? rank : E, C});
-    add(c + "hidden_norm.weight", {E}, true);
-    add(c + "embed_norm.weight", {E}, true);
+    add(c + "gate_proj.weight", {C, 2 * E}, GGML_TYPE_Q8_0);
+    add(c + "up_proj.weight", {C, 2 * E}, GGML_TYPE_Q8_0);
+    add(c + "down_proj.weight", {rank ? rank : E, C}, GGML_TYPE_Q8_0);
+    add(c + "hidden_norm.weight", {E}, kTypeF32);
+    add(c + "embed_norm.weight", {E}, kTypeF32);
     if (rank) {
-        add("mtp_fusion.gate1", {E}, true);
-        add("mtp_fusion.gate2", {E}, true);
-        add(c + "slot_scale", {kDflyMaxDrafts}, true);
-        q8(c + "out_proj.weight", {(uint64_t) d.vocab, rank});
+        add("mtp_fusion.gate1", {E}, kTypeF32);
+        add("mtp_fusion.gate2", {E}, kTypeF32);
+        add(c + "slot_scale", {kDflyMaxDrafts}, kTypeF32);
+        add(c + "out_proj.weight", {(uint64_t) d.vocab, rank}, GGML_TYPE_Q8_0);
     }
-    add("confidence_head.proj.weight", {1, E + rank}, true);
-    add("confidence_head.proj.bias", {1}, true);
+    add("confidence_head.proj.weight", {1, E + rank}, kTypeF32);
+    add("confidence_head.proj.bias", {1}, kTypeF32);
     return v;
 }
 
@@ -205,13 +217,28 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
             return false;
         }
         const DflyTensor& t = it->second;
-        if ((d.gguf_q8 && t.q8 != s.q8) || t.shape != s.shape || !s.whole_rows() ||
-            t.bytes != (d.gguf_q8 ? s.bytes() : s.elems() * 2)) {
+        const int file_type = d.gguf_q8 ? s.type : kTypeBF16;
+        const uint64_t file_bytes = d.gguf_q8 ? s.bytes() : s.elems() * sizeof(uint16_t);
+        if (t.type != file_type || t.shape != s.shape || !s.whole_rows() || t.bytes != file_bytes) {
             err = "dfly: wrong type, shape or byte count for " + s.name;
             return false;
         }
     }
     return true;
+}
+
+bool read_dfly_pack(const core::ModelFile& file, DflyPack& out, std::string& err) {
+    const Json* meta = file.meta().get("dfly2");
+    if (!meta || !meta->is_object()) {
+        out = DflyPack{};
+        return true;
+    }
+    const auto* sec = file.find("dfly");
+    if (!sec) {
+        err = "meta.dfly2 names no dfly section";
+        return false;
+    }
+    return parse_dfly_meta(*meta, sec->offset, sec->bytes, out, err) && dfly_check_shapes(out.tensors, out.dims, err);
 }
 
 float dfly_sampled_chance(float confidence, float top_prob) {

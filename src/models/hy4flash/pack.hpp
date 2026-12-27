@@ -30,6 +30,9 @@ struct Geometry {
     int head_dim() const { return qk_dim; }
 };
 
+// GGUF type ids outside the subset in ggml.h.
+constexpr int kTypeF32 = 0;
+constexpr int kTypeQ4_0 = 2;
 constexpr int kTypeBF16 = 30;
 
 struct TensorRef {

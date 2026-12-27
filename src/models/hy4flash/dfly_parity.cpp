@@ -584,7 +584,7 @@ void test_block(bool lc) {
     std::string err;
     CHECK(w.allocate(d, err));
     for (const DflySpec& s : dfly_specs(d)) {
-        if (s.f32) {
+        if (s.type == kTypeF32) {
             std::vector<float> v((size_t) s.elems());
             const bool sink = s.name.find("sink") != std::string::npos, gate = s.name.find("gate") != std::string::npos || s.name.find("confidence") != std::string::npos;
             for (float& x : v) x = sink ? gauss(1.f) : gate ? gauss(0.3f) : 1.f + gauss(0.1f);
@@ -595,11 +595,11 @@ void test_block(bool lc) {
             rf[s.name] = v;
         } else {
             Mat mat = rand_mat(s.shape[0], s.shape[1], 1.0f / std::sqrt((float) s.shape[1]));
-            if (s.q8) {   // what the loader makes of it (core::Conv::Bf16ToQ8_0)
+            if (s.type == GGML_TYPE_Q8_0) {   // what the loader makes of it (core::Conv::Bf16ToQ8_0)
                 mat.q8.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0(mat.bits.data(), mat.bits.size(), mat.q8.data());
                 basalt::core::device_copy(w.slot(s.name), mat.q8.data(), mat.q8.size(), cudaMemcpyHostToDevice);
-            } else if (s.q4) {   // core::Conv::Bf16ToQ4_0
+            } else if (s.type == kTypeQ4_0) {   // core::Conv::Bf16ToQ4_0
                 mat.q4.resize(s.bytes());
                 basalt::core::quantize_bf16_q4_0(mat.bits.data(), mat.bits.size(), mat.q4.data());
                 basalt::core::device_copy(w.slot(s.name), mat.q4.data(), mat.q4.size(), cudaMemcpyHostToDevice);

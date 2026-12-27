@@ -96,16 +96,16 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
         const DflyTensor& t = dfly.t.at(s.name);
         const std::vector<uint8_t> raw = read_at(dfly_path, t.offset, t.bytes);
         size_t diff = 0, n = (size_t) s.elems();
-        if (s.f32) {
+        if (s.type == kTypeF32) {
             std::vector<float> got(n);
             basalt::core::device_copy(got.data(), w->slot(s.name), n * 4, cudaMemcpyDeviceToHost);
             for (size_t i = 0; i < n; ++i) diff += got[i] != bf(((const uint16_t*) raw.data())[i]);
         } else {   // as stored, or a projection as the loader rounds it to Q8_0
             std::vector<uint8_t> want = raw;
-            if (s.q4) {
+            if (s.type == kTypeQ4_0) {
                 want.resize(s.bytes());
                 basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), n, want.data());
-            } else if (s.q8) {
+            } else if (s.type == GGML_TYPE_Q8_0) {
                 want.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), n, want.data());
             }
@@ -156,13 +156,13 @@ int main(int argc, char** argv) {
         const DflyTensor& t = dfly.t.at(s.name);
         const std::vector<uint8_t> raw = read_at(dfly_path, t.offset, t.bytes);
         if (raw.size() != t.bytes) return 1;
-        if (s.f32) {
+        if (s.type == kTypeF32) {
             std::vector<float> v(raw.size() / 2);
             for (size_t i = 0; i < v.size(); ++i) v[i] = bf(((const uint16_t*) raw.data())[i]);
             basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
-        } else if (s.q8 || s.q4) {
+        } else if (s.type == GGML_TYPE_Q8_0 || s.type == kTypeQ4_0) {
             std::vector<uint8_t> q(s.bytes());
-            if (s.q4) basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), s.elems(), q.data());
+            if (s.type == kTypeQ4_0) basalt::core::quantize_bf16_q4_0((const uint16_t*) raw.data(), s.elems(), q.data());
             else basalt::core::quantize_bf16_q8_0((const uint16_t*) raw.data(), s.elems(), q.data());
             basalt::core::device_copy(w.slot(s.name), q.data(), q.size(), cudaMemcpyHostToDevice);
         } else basalt::core::device_copy(w.slot(s.name), raw.data(), raw.size(), cudaMemcpyHostToDevice);

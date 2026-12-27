@@ -2,6 +2,7 @@
 #pragma once
 
 #include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/pack.hpp"
 
 #include "basalt/core/loader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -30,7 +31,7 @@ struct DflyDims {
     int layers = 0, E = 0, q_lora = 0, heads = 0, ffn = 0, hc_ffn = 0;
     int vocab = 0, mask_id = 0;
     bool gguf_q8 = false;   ///< native Q8_0 projections with separate K and V per head
-    int gate_mlp_type() const { return gguf_q8 ? GGML_TYPE_Q8_0 : 2; }   ///< GGUF Q8_0 or Q4_0 from BF16
+    int gate_mlp_type() const { return gguf_q8 ? GGML_TYPE_Q8_0 : kTypeQ4_0; }   ///< GGUF Q8_0 or Q4_0 from BF16
     int lc_rank = 0;   ///< zero for DFly2 hidden correction
     int max_drafts() const { return lc_rank ? kDflyMaxDrafts : kDflyDrafts; }
     int draft_count(int requested, int64_t pos, int64_t ctx) const {
@@ -51,7 +52,7 @@ struct DflyDims {
 struct DflyTensor {
     uint64_t offset = 0, bytes = 0;   ///< absolute in the file
     std::vector<uint64_t> shape;      ///< outermost first
-    bool q8 = false;                 ///< Q8_0 in the GGUF section, F32 otherwise
+    int type = kTypeBF16;           ///< stored GGUF type, or BF16 for safetensors
 };
 
 struct DflyPack {
@@ -64,17 +65,18 @@ struct DflyPack {
 /// offsets in the record are relative to it. False with `err` when the record is malformed.
 bool parse_dfly_meta(const core::Json& dfly2, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err);
 
+/// Reads and validates the optional drafter section for both placement and loading.
+bool read_dfly_pack(const core::ModelFile& file, DflyPack& out, std::string& err);
+
 /// One device tensor. The GGUF section already has the device representation.
 struct DflySpec {
     std::string name;
     std::vector<uint64_t> shape;
-    bool f32 = false;   ///< an FP32 vector
-    bool q8 = false;    ///< a Q8_0 projection
-    bool q4 = false;    ///< a projection rounded to Q4_0 as it loads: the attention's gate and output and the MLP
-    bool whole_rows() const { return !(q8 || q4) || (shape.size() >= 2 && shape.back() % 32 == 0); }
-    core::Conv conversion(bool gguf_q8) const;
+    int type;   ///< GGUF type on the device
+    bool whole_rows() const;
+    core::Conv conversion(int source_type) const;
     uint64_t elems() const;
-    uint64_t bytes() const { return q4 ? elems() / 32 * 18 : q8 ? elems() / 32 * 34 : elems() * (f32 ? 4 : 2); }   ///< on the card
+    uint64_t bytes() const;
 };
 /// Every tensor of a drafter of these dims.
 std::vector<DflySpec> dfly_specs(const DflyDims& d);

@@ -117,15 +117,11 @@ bool DflyWeights::pack_screen(void* stream, std::string& err) {
 
 model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out) {
     out.reset();
-    const core::Json* meta = pack.file.meta().get("dfly2");
-    if (!meta || !meta->is_object()) return {};
-    const core::ModelFile::Section* sec = pack.file.find("dfly");
-    if (!sec) return {model::Status::Error, "hy4flash: meta.dfly2 names no dfly section"};
-    const Geometry& g = pack.geo;
     DflyPack dp;
     std::string err;
-    if (!parse_dfly_meta(*meta, sec->offset, sec->bytes, dp, err) || !dfly_check_shapes(dp.tensors, dp.dims, err))
-        return {model::Status::Error, "hy4flash: " + err};
+    if (!read_dfly_pack(pack.file, dp, err)) return {model::Status::Error, "hy4flash: " + err};
+    if (!dp.present) return {};
+    const Geometry& g = pack.geo;
     DflyDims& d = dp.dims;
     if (d.lc_rank && d.vocab != g.n_vocab)
         return {model::Status::Error, "hy4flash: logit correction vocabulary differs from the target"};
@@ -154,7 +150,7 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
         it.bytes = t.bytes;
         it.dev = w->slot(s.name);
         it.device = device;
-        it.conv = s.conversion(d.gguf_q8);
+        it.conv = s.conversion(t.type);
         reads.add(it);
     }
     basalt::log::info("basalt hy4flash", "drafter: %d layers reading target layers %d..%d, %.2f GiB on the GPU (%s)", d.layers,
@@ -188,17 +184,10 @@ bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>
 
 bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
     bytes = 0;
-    const core::Json* meta = pack.file.meta().get("dfly2");
-    if (!meta || !meta->is_object()) return true;   // no drafter
-    const core::ModelFile::Section* sec = pack.file.find("dfly");
-    if (!sec) {
-        err = "meta.dfly2 names no dfly section";
-        return false;
-    }
     DflyPack dp;
-    if (!parse_dfly_meta(*meta, sec->offset, sec->bytes, dp, err)) return false;
-    DflyDims d = dp.dims;
-    if (!dfly_check_shapes(dp.tensors, d, err)) return false;   // the widths come from the tensors: without them every spec would count 0
+    if (!read_dfly_pack(pack.file, dp, err)) return false;
+    if (!dp.present) return true;
+    DflyDims& d = dp.dims;
     d.vocab = pack.geo.n_vocab;
     bytes = d.lc_rank ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
     for (const DflySpec& s : dfly_specs(d)) bytes += s.bytes();

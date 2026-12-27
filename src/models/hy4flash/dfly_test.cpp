@@ -95,7 +95,7 @@ std::string meta_text(const std::map<std::string, DflyTensor>& t, const std::str
     uint64_t off = gguf ? 1024 : 1000;
     for (const auto& [n, x] : t) {
         if (gguf) off = (off + 31) / 32 * 32;
-        const char* dtype = gguf ? (x.q8 ? "Q8_0" : "F32") : "BF16";
+        const char* dtype = x.type == GGML_TYPE_Q8_0 ? "Q8_0" : x.type == kTypeF32 ? "F32" : "BF16";
         s += std::string(first ? "" : ",") + "\"" + n + "\":{\"dtype\":\"" + dtype + "\",\"shape\":[";
         for (size_t i = 0; i < x.shape.size(); ++i) s += (i ? "," : "") + std::to_string(x.shape[i]);
         s += "],\"offset\":" + std::to_string(off) + ",\"bytes\":" + std::to_string(x.bytes) + "}";
@@ -129,6 +129,36 @@ std::map<std::string, DflyTensor> logit_tensors() {
 
 const std::string logit_meta = "\"logit_correction_rank\":128,\"vocab_size\":120832,";
 
+void test_device_layout() {
+    using core::Conv;
+    struct Layout { int type; Conv conv; uint64_t bytes; };
+    const Layout layouts[] = {
+        {kTypeBF16, Conv::Copy, 64}, {kTypeF32, Conv::Bf16ToF32, 128},
+        {kTypeQ4_0, Conv::Bf16ToQ4_0, 18}, {GGML_TYPE_Q8_0, Conv::Bf16ToQ8_0, 34},
+    };
+    for (const auto& [type, conv, bytes] : layouts) {
+        DflySpec s{"weight", {2, 32}, type};
+        CHECK(s.whole_rows() && s.bytes() == 2 * bytes);
+        CHECK(s.conversion(kTypeBF16) == conv);
+        s.shape = {4, 16};
+        CHECK(s.whole_rows() == (type == kTypeBF16 || type == kTypeF32));
+    }
+}
+
+void test_optional_section() {
+    core::fixture::TempDir dir;
+    const auto target = core::fixture::write_model(dir.path / "target.basalt", {{"meta", "{}"}});
+    const auto missing = core::fixture::write_model(dir.path / "missing.basalt", {{"meta", R"({"dfly2":{}})"}});
+    core::ModelFile file;
+    std::string err;
+    DflyPack p;
+    p.present = true;
+    CHECK(file.open(target, err) && file.load_meta(err));
+    CHECK(read_dfly_pack(file, p, err) && !p.present);
+    CHECK(file.open(missing, err) && file.load_meta(err));
+    CHECK(!read_dfly_pack(file, p, err) && err.find("no dfly section") != std::string::npos);
+}
+
 void test_logit_correction_record() {
     const auto tensors = logit_tensors();
     DflyPack p;
@@ -138,12 +168,12 @@ void test_logit_correction_record() {
     CHECK(p.dims.max_drafts() == 7 && p.dims.query_rows(7) == 7 && dfly_specs(p.dims).size() == 91);
     int q4_count = 0;
     for (const auto& s : dfly_specs(p.dims)) {   // rounded as DFly2's: the attention's gate and output and the MLP to Q4_0
-        q4_count += s.q4;
-        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.q4 && !s.q8);
-        if (s.name == "0.self_attn.q_a_proj.weight" || s.name == "logit_correction.out_proj.weight") CHECK(s.q8 && !s.q4);
+        q4_count += s.type == kTypeQ4_0;
+        if (s.name == "0.mlp.down_proj.weight" || s.name == "0.self_attn.o_proj.weight") CHECK(s.type == kTypeQ4_0);
+        if (s.name == "0.self_attn.q_a_proj.weight" || s.name == "logit_correction.out_proj.weight") CHECK(s.type == GGML_TYPE_Q8_0);
     }
     CHECK(q4_count == 5 * p.dims.layers);
-    CHECK(!p.dims.gguf_q8 && p.dims.gate_mlp_type() == 2);
+    CHECK(!p.dims.gguf_q8 && p.dims.gate_mlp_type() == kTypeQ4_0);
     CHECK(!parse(meta_text(tensors, "\"logit_correction_rank\":64,\"vocab_size\":120832,"), p, err));
     CHECK(parse(meta_text(tensors), p, err) && !dfly_check_shapes(p.tensors, p.dims, err));
     for (const char* name : {"mtp_fusion.gate2", "logit_correction.slot_scale", "confidence_head.proj.weight",
@@ -165,8 +195,8 @@ void test_gguf_record() {
     for (auto& [name, t] : tensors) {
         uint64_t elems = 1;
         for (auto dim : t.shape) elems *= dim;
-        t.q8 = t.shape.size() > 1 && name != "confidence_head.proj.weight";
-        t.bytes = t.q8 ? elems / 32 * 34 : elems * 4;
+        t.type = t.shape.size() > 1 && name != "confidence_head.proj.weight" ? GGML_TYPE_Q8_0 : kTypeF32;
+        t.bytes = t.type == GGML_TYPE_Q8_0 ? elems / 32 * 34 : elems * 4;
     }
     const std::string fmt = "\"format\":\"gguf-q8_0\",";
     const std::string text = meta_text(tensors, fmt + logit_meta, true);
@@ -177,9 +207,10 @@ void test_gguf_record() {
     uint64_t bytes = 0;
     int q8 = 0, f32 = 0;
     for (const auto& s : dfly_specs(p.dims)) {
-        CHECK(s.conversion(p.dims.gguf_q8) == core::Conv::Copy && !s.q4);
-        q8 += s.q8;
-        f32 += s.f32;
+        const auto& t = p.tensors.at(s.name);
+        CHECK(t.type == s.type && s.conversion(t.type) == core::Conv::Copy);
+        q8 += s.type == GGML_TYPE_Q8_0;
+        f32 += s.type == kTypeF32;
         bytes += s.bytes();
     }
     CHECK(q8 == 55 && f32 == 41 && bytes == 905612448);
@@ -190,7 +221,13 @@ void test_gguf_record() {
     bad["0.self_attn.v_b_proj.weight"].bytes--;
     CHECK(!dfly_check_shapes(bad, p.dims, err));
     bad = p.tensors;
-    bad["0.mlp.down_proj.weight"].q8 = false;
+    bad["0.mlp.down_proj.weight"].type = kTypeF32;
+    CHECK(!dfly_check_shapes(bad, p.dims, err));
+    bad = p.tensors;
+    bad["final_norm.weight"].type = kTypeBF16;
+    CHECK(!dfly_check_shapes(bad, p.dims, err));
+    bad = p.tensors;
+    bad["extra.weight"] = bad.at("final_norm.weight");
     CHECK(!dfly_check_shapes(bad, p.dims, err));
     CHECK(!parse(text, p, err, 0, 1024));
     std::string unaligned = text;
@@ -217,9 +254,9 @@ void test_pack_record() {
     for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
     CHECK(dfly_specs(p.dims).size() == 87);
     int q4_count = 0;
-    for (const auto& s : dfly_specs(p.dims)) q4_count += s.q4;
+    for (const auto& s : dfly_specs(p.dims)) q4_count += s.type == kTypeQ4_0;
     CHECK(q4_count == 5 * p.dims.layers);
-    CHECK(!p.dims.gguf_q8 && p.dims.gate_mlp_type() == 2);
+    CHECK(!p.dims.gguf_q8 && p.dims.gate_mlp_type() == kTypeQ4_0);
     CHECK(bytes > 1'680'000'000ull && bytes < 1'700'000'000ull);
 
     // absent, a wrong shape, a missing tensor, a window of the context, a layer count that disagrees: refused or not present
@@ -565,18 +602,15 @@ void test_pack_file(const char* path) {
         ++g_fail;
         return;
     }
-    const auto* meta = file.meta().get("dfly2");
-    const auto* section = file.find("dfly");
     DflyPack p;
-    if (!meta || !section || !parse_dfly_meta(*meta, section->offset, section->bytes, p, err) ||
-        !dfly_check_shapes(p.tensors, p.dims, err)) {
+    if (!read_dfly_pack(file, p, err) || !p.present) {
         std::printf("FAIL: %s: %s\n", path, err.empty() ? "missing drafter" : err.c_str());
         ++g_fail;
         return;
     }
     for (const auto& s : dfly_specs(p.dims)) {
         const auto& t = p.tensors.at(s.name);
-        CHECK(core::conv_out_bytes(s.conversion(p.dims.gguf_q8), t.bytes) == s.bytes());
+        CHECK(core::conv_out_bytes(s.conversion(t.type), t.bytes) == s.bytes());
     }
     std::printf("%s: %zu draft tensors\n", path, p.tensors.size());
 }
@@ -584,6 +618,8 @@ void test_pack_file(const char* path) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_device_layout();
+    test_optional_section();
     test_pack_record();
     test_logit_correction_record();
     test_gguf_record();
