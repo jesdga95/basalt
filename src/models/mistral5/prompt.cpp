@@ -438,7 +438,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         bool skip_shrink = false;
         uint64_t full_short_b = 0;
         uint64_t loan_extra = extra;
-        const bool ext_eligible = boundary_ < 0 && !ext_lent && !shrunk && !tier->partial_lend() && tier->can_lend_ext();
+        const bool can_lend = tier_can_lend_for_prompt(tier->frozen());
+        const bool ext_eligible = can_lend && boundary_ < 0 && !ext_lent && !shrunk && !tier->partial_lend() && tier->can_lend_ext();
         if (ext_eligible) {
             const uint64_t full_free = free_b + (uint64_t) std::max<int64_t>(0, tier->mapped_ext());
             const uint64_t avail_full = full_free > tier->free_floor() ? full_free - tier->free_floor() : 0;
@@ -482,7 +483,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 return false;
             }
         }
-        if (!shrunk && !skip_shrink && !tier->partial_lend()) {
+        if (can_lend && !shrunk && !skip_shrink && !tier->partial_lend()) {
             shrunk = true;
             if (ext_lent) {
                 std::string re;
@@ -504,13 +505,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t short_b = skip_shrink ? full_short_b : (need - avail);
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() &&
+        const bool lent = can_lend && round < 8 && tier->partial_lend() &&
                           (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, sav + kMargin, staged_layers));
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
         }
-        if (!lent && !shrunk && !skip_shrink && boundary_ < 0 && tier->partial_lend() && tier->mapped_ext() > 0) {
+        if (can_lend && !lent && !shrunk && !skip_shrink && boundary_ < 0 && tier->partial_lend() && tier->mapped_ext() > 0) {
             shrunk = true;
             tier->shrink();
             tier->settle();
