@@ -370,6 +370,9 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
     void* bufs[] = {(void*)A1, (void*)W1, (void*)A2, (void*)W2, (void*)C1, (void*)C2};
     for (void* p : bufs) if (p) cudaFree(p);
     cudaSetDevice(prev_dev);
+    // Drain any pending error (failed scratch allocation above) so a failed
+    // bench does not leave a sticky CUDA error for the next caller.
+    (void) cudaGetLastError();
     {
         std::lock_guard<std::mutex> lk(cache_mu);
         cache[{ordinal, n_embd, n_ff}] = result;
@@ -420,6 +423,9 @@ double calibrate_link_bytes(int ordinal) {
         if (dev) cudaFree(dev);
         cudaSetDevice(prev_dev);
     }
+    // Drain any pending error (failed scratch allocation above) so a failed
+    // fallback leaves no sticky CUDA error for the next caller.
+    (void) cudaGetLastError();
     {
         std::lock_guard<std::mutex> lk(cache_mu);
         cache[ordinal] = result;

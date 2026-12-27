@@ -150,6 +150,15 @@ struct ShareRates {
     double rows0 = 0, rows1 = 0;   ///< (token, slot) rows per second each card's products run for this layer's formats
     double sm_hz0 = 0;             ///< the main card's SMs x clock, which prices its work before the routing
 };
+/// A card's usable link: the driver-reported rate when present, else the
+/// measured host<->device copy rate. Cards the driver reports no link for
+/// (integrated GPUs) must be resolved this way for every device, before
+/// either direction of a pair is assigned: resolving only the peer leaves
+/// the other direction at 0 whenever the integrated card is the main one,
+/// and the planner rejects either zero link.
+inline double resolve_link(double reported, double measured) {
+    return reported > 0.0 ? reported : measured;
+}
 /// One layer's rates from two cards' links and clocks and the geometry: `link0`/`link1` and the main card's
 /// `sm_hz0` pass through; each card's products run `sm_hz * kMmqMacsPerSmCycle / (3.0 * n_embd * n_ff)` rows (a row of a
 /// layer's products is three matrices of `n_embd x n_ff` multiply-adds).

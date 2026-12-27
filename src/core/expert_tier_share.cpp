@@ -105,7 +105,17 @@ void ExpertTier::tune_share(size_t card) {
 void ExpertTier::fill_share_rates() {
     int main_dev = 0;
     cudaGetDevice(&main_dev);
-    const core::DeviceRates r0 = core::device_rates(main_dev);
+    core::DeviceRates r0 = core::device_rates(main_dev);
+    // The main card needs the same fallback as the peer: an integrated main
+    // card reports no driver link, and share_rates would carry link0 = 0.
+    if (r0.link_bytes <= 0.0) {
+        const double measured = core::calibrate_link_bytes(main_dev);
+        if (measured > 0.0) {
+            basalt::log::info("basalt", "main %d: no driver link rate; measured host<->device %.1f GB/s",
+                              main_dev, measured / 1e9);
+            r0.link_bytes = prefill::resolve_link(r0.link_bytes, measured);
+        }
+    }
     rates_.assign((size_t) n_layers_, {});
     const double rows0_cal = core::calibrate_rows_per_sec(main_dev, s_.n_embd, s_.n_ff);
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
@@ -121,7 +131,7 @@ void ExpertTier::fill_share_rates() {
             if (measured > 0.0) {
                 basalt::log::info("basalt", "peer %d: no driver link rate; measured host<->device %.1f GB/s",
                                   peer_dev, measured / 1e9);
-                r1.link_bytes = measured;
+                r1.link_bytes = prefill::resolve_link(r1.link_bytes, measured);
             }
         }
         const double macs = 3.0 * (double) s_.n_embd * (double) s_.n_ff;
