@@ -28,7 +28,7 @@ bool finish_peer_window(Window& w, Stream stream) {
     return w.off;
 }
 
-// Single-slot Nano. Finish the drafter first, then the early layers most often
+// Sustained decode layer copies. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {
     static constexpr int kExperts = 512, kDraft = 28;

@@ -55,6 +55,9 @@ std::string released_note(bool drained) {
 
 bool Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
+    // the bounded device waits (mid chain, commit finisher, the host's answers) fall through; set before the flags, which let the plan's copy go on
+    basalt::kernels::wait_abort_release();
+    basalt::platform::store_fence();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here reaches
     // them with no API call; UINT32_MAX is past every ring.  (The skip words are device memory, but wait_flag_ge_or
     // also returns on its flag.)  A host function raising flag B later only raises.
@@ -64,7 +67,6 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
         *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
         *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;   // the hand-off a later stage's graph waits for
     }
-    basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
         auto release = [](uint32_t* word) {

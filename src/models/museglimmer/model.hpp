@@ -1,4 +1,4 @@
-// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
+// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: the weights as the release stores them
 // (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
 // head), the norms as fp32 factors made from their BF16 weights at load. An 8-bit pack holds the same matrices as MXFP8
 // blocks (Pack::mx8), the MLP's gate and up stacked.
@@ -66,6 +66,12 @@ int lookup_limit(const Pools& pools, int64_t pos) {
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
+/// Whether a tap follows layer `l`.
+constexpr bool tap_after(int l) {
+    for (int j = 0; j < kTaps; ++j)
+        if (kTapLayers[j] == l) return true;
+    return false;
+}
 
 // Copying a full prefix does not pay for a short reply. Scale the minimum reply budget
 // by the fraction still missing. A warm mirror can catch up a narrow window even at the tail.
@@ -154,6 +160,9 @@ struct SingleCardPlacement {
     uint64_t reserve = 0;           ///< VRAM reserve + vision_room(...)
     uint64_t conv = 0;              ///< kSessionOwn + conv_bytes(...)
     bool map_embd_host = false;     ///< true when token_embd is placed in mapped pinned host RAM
+
+    /// Move only the table, charging its stored bytes to RAM and releasing its rounded device allocation.
+    void try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable);
 };
 
 /// Pure single-card embedding placement decision from precomputed byte budgets (no CUDA calls; CPU-testable).
@@ -163,7 +172,7 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
                                                  bool vram_known, std::optional<uint64_t> host_pinnable);
 
 /// The other weights are in place. Would moving just token_embd to host recover a conversation that no longer fits?
-bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram);
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale);
 
 SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
                                                uint64_t free_vram, bool vram_known, std::optional<uint64_t> host_pinnable,
@@ -180,12 +189,19 @@ int global_layers(const Geometry& g);
 /// Whether the prompt path's staging planes hold two decode staging slots at `context` positions.
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv);
 
+/// The tensor table cached in MemoryAsk::reads across the dry run's context and KV choices.
+struct PackRead {
+    Pack pack;
+    std::string err;
+    bool ok = false;
+};
+
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
-/// What a start allocates after `--kv-resident auto` has measured the free memory and decided, and no plan counts: the
-/// prompt path's cuBLAS handle, kernel modules, stream resources (about 120 MiB seen). attach() cannot spill any more, so
-/// auto leaves this free.
+/// Room for allocations after auto placement, when attach can no longer spill. A lone device session is covered by
+/// shared_bytes' 256 MiB. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
+/// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
@@ -265,6 +281,7 @@ public:
     void set_least(uint64_t bytes) { least_ = bytes; }
     /// [vision] The image encoder (staged with --vision, else empty) and the card's spare its region's room is lent beside.
     vision::ImageEncoder& encoder() const { return vis_; }
+    vision::ImageEncoder& pair_encoder() const { return vis_pair_; }
     uint64_t card_spare() const { return card_spare_; }
     uint64_t pool_spare(int card = 0) const {
         return card >= 0 && (size_t) card < pool_spares_.size() ? pool_spares_[(size_t) card] : card_spare_;
@@ -276,10 +293,12 @@ public:
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
-    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    const uint8_t* matrix_data(const TensorRef& t, core::LoadPlan& reads, int file, bool host, std::string& err);
+    bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
+             bool host = false);
     bool proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& nv, StqMat& stq, std::string& err);
-    bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
-    bool mat_host_mapped(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    bool mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err,
+                 bool host = false);
     bool mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst, Mat& m,
                       std::string& err);
     bool proj_mat_into_dev(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, void* dev_dst,
@@ -308,7 +327,7 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
-    void* embd_host_ = nullptr;              ///< mapped pinned host memory for token_embd when single-card free memory is tight
+    std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
@@ -338,6 +357,7 @@ private:
     core::KvFloorShape floor_shape_;
     std::vector<core::KvFloorShape> floor_shapes_;   ///< per card: its cells' share of a conversation
     mutable vision::ImageEncoder vis_;       ///< [vision]
+    mutable vision::ImageEncoder vis_pair_;  ///< [vision] second-card execution; destroyed before the owner of its weights
     uint64_t card_spare_ = 0;
 };
 
@@ -362,10 +382,11 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-/// A text-only split can use a prompt projection plane for the wide head between prompts.
+/// A text-only split can use a prompt projection plane for the wide head between prompts. The main card of a `split` keeps
+/// its attention scratches and head rows apart.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false,
                       bool mx8 = false, int rows = kRows, bool kv_host_vmm = false, int kv_stage_slots = -1,
-                      bool text_split = false);
+                      bool text_split = false, bool split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -400,7 +421,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 /// prompt path's buffers the first session makes, and every session's own buffers.
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows = kRows,
                       bool kv_host_vmm = false, int kv_stage_slots = -1,
-                      bool text_split = false);
+                      bool text_split = false, bool split = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);

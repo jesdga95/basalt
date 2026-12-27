@@ -143,7 +143,15 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
             const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
             const char* src = (const char*) r.p[i] + ro;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            // The gate is consumed first. Keep later ranges through the intervening attention products.
+            if (i > 0) {
+                uint64_t policy;
+                asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
+                asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;"
+                             : : "l"(src), "r"((unsigned) take), "l"(policy) : "memory");
+            } else {
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            }
 #endif   // an sm_89 peer build: the main card's read-ahead never runs there
             last = src + take - 16;
             o += take;

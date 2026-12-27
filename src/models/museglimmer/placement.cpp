@@ -142,6 +142,21 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
     return w;
 }
 
+void SingleCardPlacement::try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable) {
+    const uint64_t embd_vram = core::cuda_malloc_bytes(table.bytes);
+    if (map_embd_host || gpu_weights < embd_vram || (host_pinnable && *host_pinnable < table.bytes)) return;
+    gpu_weights -= embd_vram;
+    host_embedding = table.bytes;
+    map_embd_host = true;
+}
+
+bool embedding_spill_fits(uint64_t table_bytes, uint64_t one_conv, uint64_t free_vram, bool has_scale) {
+    // Only NVFP4 keeps a separate device scale when the table moves to host.
+    const uint64_t scale = has_scale ? core::cuda_malloc_bytes(sizeof(float)) : 0;
+    if (free_vram < one_conv || free_vram - one_conv < scale) return false;
+    return core::cuda_malloc_bytes(table_bytes) > free_vram - one_conv - scale;
+}
+
 SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t packed_weights, uint64_t workspace,
                                                  uint64_t reserve, uint64_t conv, uint64_t free_vram,
                                                  bool vram_known, std::optional<uint64_t> host_pinnable) {
@@ -152,15 +167,9 @@ SingleCardPlacement decide_single_card_placement(const Pack& pack, uint64_t pack
     out.conv = conv;
     const uint64_t need = out.workspace + out.reserve + out.conv;
     const bool tight = vram_known && (out.gpu_weights > free_vram || need > free_vram - out.gpu_weights);
-    if (tight && !pack.mx8) {
-        if (const TensorRef* te = pack.find("token_embd.weight"); te && te->type == kTypeNvfp4Planes) {
-            const uint64_t embd_vram = core::cuda_malloc_bytes(te->bytes);
-            if (out.gpu_weights >= embd_vram && (!host_pinnable.has_value() || *host_pinnable >= te->bytes)) {
-                out.gpu_weights -= embd_vram;
-                out.host_embedding = te->bytes;
-                out.map_embd_host = true;
-            }
-        }
+    if (tight) {
+        const TensorRef* te = pack.find("token_embd.weight");
+        if (te && te->type == (pack.mx8 ? kTypeMxfp8 : kTypeNvfp4Planes)) out.try_map_embedding(*te, host_pinnable);
     }
     return out;
 }
@@ -240,16 +249,18 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
         embd_pinnable);
 }
 
+static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounted : 0; }
+
 // `--kv-resident auto` on one card is placed as `--kv-resident 0` is, every cell in VRAM: token_embd leaves the card before
 // any global layer does. What the check after it counts past that placement (the window graphs, the pool's page rounding,
-// kAutoUncounted, an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone
-// would keep the embedding and spill layers.
+// an image encoder's modules past their estimate) comes off the free bytes, or a card short of it alone would keep the
+// embedding and spill layers.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
-    constexpr uint64_t kPast = kSessionGraphs + kAutoUncounted + 80 * kMiB;
+    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + 80 * kMiB;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
-    return plan_single_card_placement(pack, device, want, kv, free_vram > kPast ? free_vram - kPast : 0, vram_known, host_pinnable,
+    return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,
                                       adapter_bytes);
 }
 
@@ -285,6 +296,9 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b) {
     // plan()'s sum, then the pool attach() budgets: what a session keeps beside it comes off first
+    const uint64_t margin = auto_attach_margin(dev.plan.slots);
+    if (free_b < margin) return false;
+    free_b -= margin;
     const uint64_t need = workspace + reserve + conv, held = workspace + reserve + kSessionOwn;
     const uint64_t one = dev.plan.conv(dev.plan.context);
     if (need > free_b || held + one + kSessionGraphs > free_b) return false;

@@ -562,7 +562,7 @@ int main() {
             for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
                 basalt::model::MemoryPlan plan;
                 plan_split_memory(ask, ps, 262144, kv, plan);
-                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
+                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq, false, kRows, false, -1, false, true);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace also stays bounded at 256K");
             }
@@ -586,7 +586,7 @@ int main() {
                 return p;
             };
             const auto wide = plan();
-            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64);
+            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64, false, -1, false, true);
             const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
             check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
                       wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
@@ -597,7 +597,7 @@ int main() {
                   "the image encoder can borrow the prompt plane, so the head stays separate");
             ask.req.vision = false;
             const auto scratch = [](const Geometry& geo, int sessions, int rows, bool split) {
-                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split);
+                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split, true);
             };
             Geometry big = g;
             big.n_vocab = kChunk * g.n_embd / 64 + 1;
@@ -627,7 +627,7 @@ int main() {
                 const auto& w = wide.cards[i];
                 ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
                 const auto narrow = plan();
-                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true) &&
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true) &&
                           narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
                           wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
                       "one tight card retains the original cut with 16-row scratch and logits");
@@ -647,11 +647,9 @@ int main() {
               "stq_decode_scratch_bytes scales with batch window rows");
     }
 
-    // An 8-bit (MXFP8) pack's split sizing (CPU only): a layer's bytes are its four matrices and its cells, and the
-    // prompt path counts the 8-bit buffers.
+    // An MXFP8 pack without a drafter needs no window GEMM occupancy query for its workspace.
     {
         Pack p8;
-        p8.mx8 = true;
         p8.geo.n_layers = 4;
         p8.geo.n_embd = 6656;
         p8.geo.n_ff = 19968;
@@ -661,19 +659,25 @@ int main() {
         p8.geo.window = 2048;
         p8.geo.n_vocab = 202048;
         p8.geo.swa = {true, true, true, false};
-        for (int l = 0; l < 4; ++l) {
-            auto add = [&](const char* proj, int64_t rows, int64_t K) {
-                TensorRef t;
-                t.name = "blk." + std::to_string(l) + "." + proj + ".weight";
-                t.type = kTypeMxfp8;
-                t.bytes = mx8_bytes(rows, K);
-                p8.tensors[t.name] = t;
-            };
-            add("attn_qgkv", 8704, 6656);
-            add("attn_output", 6656, 4096);
-            add("ffn_gate_up", 2 * 19968, 6656);
-            add("ffn_down", 6656, 19968);
+        const auto add = [&](const std::string& name, int64_t rows, int64_t K) {
+            TensorRef t;
+            t.name = name + ".weight";
+            t.type = kTypeMxfp8;
+            t.shape = {(uint64_t) K, (uint64_t) rows};
+            t.bytes = mx8_bytes(rows, K);
+            p8.tensors[t.name] = t;
+        };
+        add("token_embd", p8.geo.vocab_rows(), p8.geo.n_embd);
+        add("output", p8.geo.vocab_rows(), p8.geo.n_embd);
+        for (int l = 0; l < p8.geo.n_layers; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            add(b + "attn_qgkv", 8704, 6656);
+            add(b + "attn_output", 6656, 4096);
+            add(b + "ffn_gate_up", 2 * 19968, 6656);
+            add(b + "ffn_down", 6656, 19968);
         }
+        std::string err;
+        check(text_table(p8, err) && p8.mx8, "the MXFP8 embedding selects the 8-bit text layout");
         const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
                                         basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
                                         basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
@@ -683,6 +687,70 @@ int main() {
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
         const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
+
+        constexpr int64_t ctx = 8192;
+        constexpr KvType kv = KvType::I8;
+        basalt::model::MemoryAsk ask;
+        ask.context = ctx;
+        ask.kv = "int8";
+        ask.cards.resize(1);
+        ask.cards[0].total = 64 * kGiB;
+        ask.reads->get<PackRead>([&](PackRead& r) { r.pack = p8; r.ok = true; });
+        const uint64_t te_bytes = mx8_bytes(p8.geo.vocab_rows(), p8.geo.n_embd);
+        const uint64_t embd_vram = basalt::core::cuda_malloc_bytes(te_bytes);
+        const uint64_t all_weights = packed_card_weight_bytes(p8, ask.req, ctx);
+        const uint64_t rope = basalt::core::cuda_malloc_bytes(rope_lo_floats(p8.geo.hd) * 4) +
+                              basalt::core::cuda_malloc_bytes(rope_hi_floats(p8.geo.hd, ctx) * 4);
+        check(all_weights == 4 * expected_layer + 2 * embd_vram + rope, "MXFP8 counts no separate tensor scales");
+        const auto place = [&](uint64_t free, uint64_t pins) {
+            return plan_single_card_placement(p8, ask.req, ctx, kv, free, true, pins);
+        };
+        const auto roomy = place(ask.cards[0].total, te_bytes);
+        const uint64_t one_conv = roomy.workspace + roomy.reserve + roomy.conv;
+        const uint64_t full = all_weights + one_conv;
+        const auto fit = place(full, te_bytes);
+        check(!fit.map_embd_host && !fit.host_embedding && fit.gpu_weights == all_weights,
+              "MXFP8 keeps the embedding on the card at exact fit");
+        const auto tight = place(full - 1, te_bytes);
+        check(tight.map_embd_host && tight.host_embedding == te_bytes && tight.gpu_weights == all_weights - embd_vram,
+              "MXFP8 maps the stored bytes and frees the rounded allocation one byte below fit");
+        const auto limited = place(full - 1, te_bytes - 1);
+        check(!limited.map_embd_host && !limited.host_embedding && limited.gpu_weights == all_weights,
+              "MXFP8 keeps the embedding on the card one byte below the pin budget needed");
+
+        const auto spill = [&](uint64_t free) { return embedding_spill_fits(te_bytes, one_conv, free, /*has_scale=*/false); };
+        check(!spill(one_conv - 1) && spill(one_conv), "a deferred MXFP8 spill needs no device scale");
+        check(spill(one_conv + embd_vram - 1) && !spill(one_conv + embd_vram), "deferred MXFP8 placement honors exact device fit");
+        auto late = fit;
+        const auto& table = p8.tensors.at("token_embd.weight");
+        late.try_map_embedding(table, te_bytes - 1);
+        check(!late.map_embd_host && late.gpu_weights == all_weights, "the late MXFP8 check respects the pin budget");
+        late.try_map_embedding(table, te_bytes);
+        check(late.map_embd_host && late.host_embedding == tight.host_embedding && late.gpu_weights == tight.gpu_weights,
+              "the late MXFP8 check moves the same bytes as initial placement");
+
+        // With device KV the embedding is the only pinned memory in the dry run.
+        const auto agrees = [&](uint64_t free, const SingleCardPlacement& expected) {
+            ask.cards[0].free = free;
+            ask.host_pinnable = te_bytes;
+            basalt::model::MemoryPlan plan;
+            plan_memory(ask, plan);
+            return plan.reason.empty() && plan.why.empty() && plan.cards.size() == 1 &&
+                   plan.cards[0].weights == expected.gpu_weights && plan.host.pinned == expected.host_embedding &&
+                   plan.cards[0].kv_per_token == 2 * gcell;
+        };
+        check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
+
+        ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
+        const uint64_t free = full;   // the window graphs still need room
+        const auto automatic = plan_auto_placement(p8, ask.req, ctx, kv, free, true, te_bytes, 0);
+        const auto dev = kv_floor_shape(p8, kv, ctx, 1, false, kRows, 2 * kMiB);
+        const auto fits = [&](uint64_t weights) {
+            return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, free - weights);
+        };
+        check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
+              "auto moves the MXFP8 embedding before spilling global KV");
+        check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.
@@ -786,8 +854,12 @@ int main() {
         check(fits(s_lone, 0, lone_edge) && !fits(s_lone, 0, lone_edge - 1) && !fits(s_lone, 0, 0),
               "auto stays all-VRAM down to the last byte of one conversation and its window graphs");
         check(!fits(s_lone, 0, scratch + keep_free + conv_raw), "auto counts the window graphs that attach asks for");
-        check(fits(s_dev, 0, lone_edge), "auto's slots share the pool: one whole conversation is enough");
-        const uint64_t full_edge = scratch + keep_free + kSessionOwn + (uint64_t) sessions * (dev_c + kSessionGraphs);
+        const auto two_slots = kv_floor_shape(mp, kv, ctx, 2, true, rows, gran);
+        const uint64_t shared_edge = lone_edge + kAutoUncounted;
+        check(!fits(two_slots, 0, lone_edge) && !fits(two_slots, 0, shared_edge - 1) && fits(two_slots, 0, shared_edge),
+              "two slots keep the attach margin beside one full conversation, spilling one byte below");
+        check(fits(s_dev, 0, shared_edge), "many slots share one pool and one attach margin");
+        const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.

@@ -177,12 +177,13 @@ public:
     bool park_refused(int b) const {
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
+    uint64_t idle_kv_bytes(int slot) const;
     bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
-    basalt::model::Result pool_admit(int b, int64_t positions);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false, int64_t prompt_tokens = 0);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens = 0);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
@@ -378,8 +379,9 @@ private:
     void place_media() override {
         for (size_t i = 0; i < blocks_.size(); ++i) blocks_[i].at = runtime_.req_imgs[i].start;
     }
-    int64_t held_tokens();
+    int64_t held_tokens(int* source = nullptr);
     std::string rows_needed(int64_t from) const;
+    void pass_blocks(bool rows);
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;
@@ -390,6 +392,7 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
+    void limit_parts() override;
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
@@ -433,6 +436,7 @@ private:
     std::string error_;
     bool refused_ = false;   // the last window was refused (Status::Refused): the request ends, the engine serves on
     size_t next_block_ = 0;
+    int64_t late_media_[2] = {-1, -1};   ///< media checkpoints the read goes past and saves behind its end, ascending
     double live_ms_ = -1e9;
     SfxSyncTask sfx_sync_{};
 };

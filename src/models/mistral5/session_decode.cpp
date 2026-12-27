@@ -17,8 +17,14 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+void Session::between_requests() {
+    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+}
+
 void Session::end_prompt() {
-    if (!m_.tp2() && m_.slots() == 1) m_.experts()->new_request();
+    if (m_.tp2() || !m_.experts()) return;
+    if (m_.slots() == 1) m_.experts()->new_request();
+    else m_.experts()->rearm_copies();
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
@@ -170,6 +176,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         }
     } else if (core::window_sync::host_sync(stream_) != cudaSuccess) {
         return {model::Status::Error, "mistral5: the window failed"};
+    } else if (m_.experts()->failed(err)) {   // the window ran on, past an expert it did not get
+        return {model::Status::Error, err};
     }
     stale_ = false;
     cells_valid_ = r.pos + r.n_tokens;

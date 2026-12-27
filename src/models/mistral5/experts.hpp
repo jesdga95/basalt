@@ -20,7 +20,8 @@ class Mistral5Model;
 /// out); when any pair's expert is off the card the layer rings a doorbell in mapped memory (moe_ring) and a host thread
 /// spinning on it has the CPU pool compute those pairs from the RAM tier into mapped rows, which the card's merge
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
-/// card (off_card() false) the windows hold no hand-off at all.
+/// card (off_card() false) the windows hold no hand-off at all. With ExpertTier::visit_reads(), that thread also has the
+/// experts only the file holds read into the RAM tier (visit), and the pool computes each as it lands.
 ///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
@@ -38,6 +39,9 @@ public:
     void report_copies(int64_t& slots, uint64_t& bytes) const;
     int64_t copy_hits() const;
     void new_request();
+    void rearm_copies();
+    /// Release temporary decode copies, synchronize, and rebuild device tables without consuming pending window choices.
+    bool release_copies(cudaStream_t stream, std::string& err);
 
     /// The current tables have at least one expert off the main card.
     bool off_card() const;

@@ -101,6 +101,18 @@ def note_rkey(obj, data: bytes, rkey: str) -> None:
         memo[id(data)] = (data, rkey)
 
 
+def enc_path(path, *, label: str = "encoder") -> str:
+    """Quote and escape path fields that the ENC, ENCM and ENCV readers would split."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError(f"{label} paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError(f"{label} paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def _unlink_quietly(path: Path) -> None:
     """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
     try:
