@@ -292,25 +292,33 @@ void check_spill_host() {
     uint8_t* dev = nullptr;
     check(cudaMalloc((void**) &dev, kBytes) == cudaSuccess, "alloc GPU buffer for spill host round-trip");
     if (!dev) return;
-    for (const bool fail_pin : {false, true}) {
+    for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
         uint8_t* host = nullptr;
         bool pinned = false;
         std::string err;
-        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, fail_pin);
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
         check(ok && host != nullptr,
-              std::string("alloc_spill_host succeeds (fail_pin=") + (fail_pin ? "1" : "0") + "): " + err);
+              std::string("alloc_spill_host succeeds (sim=") + std::to_string(sim) + "): " + err);
         if (ok && host != nullptr) {
-            if (fail_pin)
+            if (sim != 0)
                 check(!pinned && ((uintptr_t) host % 4096) == 0,
                       "pageable spill host fallback is unpinned and 4 KiB aligned");
             std::memcpy(host, src.data(), kBytes);
             check(cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
                       cudaStreamSynchronize(nullptr) == cudaSuccess &&
                       cudaMemcpy(dst.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
-                  std::string("spill host H2D transfer preserves bytes (fail_pin=") + (fail_pin ? "1" : "0") + ")");
+                  std::string("spill host H2D transfer preserves bytes (sim=") + std::to_string(sim) + ")");
             const int st = models::inkling2::free_spill_host(host, pinned);
             check(st == (int) cudaSuccess && host == nullptr && !pinned, "free_spill_host releases and clears state");
         }
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(!ok && host == nullptr && !pinned && !err.empty(),
+              std::string("alloc_spill_host preserves non-pin failure (sim=") + std::to_string(sim) + ")");
     }
     (void) cudaFree(dev);
 }

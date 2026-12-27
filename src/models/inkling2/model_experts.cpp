@@ -3,6 +3,7 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -57,19 +58,30 @@ namespace {
 // with --vram-reserve-mib: what loads after the copies are placed (kernels at their first launch, the windows' graphs),
 // kept free beside the reserve until that much has loaded
 constexpr uint64_t kLateRoom = 256 * kMiB;
+
+bool is_pin_refusal(cudaError_t status) {
+    return status == cudaErrorMemoryAllocation || status == cudaErrorOperatingSystem ||
+           status == cudaErrorNotSupported;
+}
 }  // namespace
 
-bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, bool fail_pin) {
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error) {
     ptr = nullptr;
     pinned = false;
     if (bytes == 0) return true;
-    const cudaError_t status =
-        fail_pin ? cudaErrorMemoryAllocation : cudaHostAlloc((void**) &ptr, (size_t) bytes, cudaHostAllocPortable);
+    const cudaError_t status = simulated_pin_error != 0
+                                   ? static_cast<cudaError_t>(simulated_pin_error)
+                                   : cudaHostAlloc((void**) &ptr, (size_t) bytes, cudaHostAllocPortable);
     if (status == cudaSuccess) {
         pinned = true;
         return true;
     }
-    if (!fail_pin) (void) cudaGetLastError();
+    if (!is_pin_refusal(status)) {
+        err = "cannot allocate " + std::to_string(bytes >> 20) +
+              " MiB of RAM for the experts that leave the card (" + core::cuda_error_text(status) + ")";
+        return false;
+    }
+    if (simulated_pin_error == 0) (void) cudaGetLastError();
     std::string budget_note;
     uint64_t limit = 0;
     std::string note;
@@ -79,11 +91,12 @@ bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& 
     if (ptr != nullptr) {
         basalt::log::warn("basalt inkling2",
                           "cannot pin %llu MiB of RAM for spilled experts (%s)%s; falling back to pageable RAM",
-                          (unsigned long long) (bytes >> 20), cudaGetErrorString(status), budget_note.c_str());
+                          (unsigned long long) (bytes >> 20), core::cuda_error_text(status).c_str(),
+                          budget_note.c_str());
         return true;
     }
     err = "cannot allocate " + std::to_string(bytes >> 20) +
-          " MiB of RAM for the experts that leave the card (pin failed: " + cudaGetErrorString(status) + ")" +
+          " MiB of RAM for the experts that leave the card (pin failed: " + core::cuda_error_text(status) + ")" +
           budget_note + platform::commit_headroom_note();
     return false;
 }
