@@ -110,7 +110,7 @@ int64_t SessionRequest::held_tokens(int* source) {
         tiers = runtime_.conversations->best(ids32, runtime_.req_imgs, adapter).tokens;
         runtime_.conversations->each_live(adapter, offer_parked);
     }
-    if (runtime_.disk.enabled()) {
+    if (!req_no_disk && runtime_.disk.enabled()) {   // as restore(): such a request reads nothing from disk
         tiers = std::max(tiers, runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, adapter).tokens);
         runtime_.disk.each_live(adapter, offer_parked);
     }
@@ -370,6 +370,7 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.idle_busy = runtime_.busy_now();
         sl.idle_wall = Clock::now();
         sl.adapter = runtime_.adapter_cached;
+        sl.no_disk = runtime_.live_no_disk;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = share_chain(runtime_.checks);
         runtime_.live = sl.ids;
@@ -842,6 +843,7 @@ bool SessionRequest::yield_admission() {
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
     sb.adapter = runtime_.adapter_cached;
+    sb.no_disk = runtime_.live_no_disk;
     sb.cached = true;
     sb.partial = true;
     sb.partial_from0 = read_from == 0 || resumed_from0;

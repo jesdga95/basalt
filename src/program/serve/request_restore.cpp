@@ -117,7 +117,7 @@ void Request::respell_prompt() {
     runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
     });
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
@@ -213,6 +213,7 @@ Flow Request::restore() {
             take_partial(sb);
         }
         sb.cached = false;
+        sb.no_disk = false;   // `live` has it now
         sb.end_partial();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
@@ -234,6 +235,7 @@ Flow Request::restore() {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
+        s0.no_disk = false;
         s0.end_partial();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
@@ -553,7 +555,8 @@ Flow Request::restore() {
                 slot_tokens = (int64_t) source.ids.size();
             }
             runtime_.live_imgs = slot_ck != nullptr ? slot_ck->imgs : runtime_.bs[(size_t) slot_source].imgs;
-            runtime_.live_no_disk = source.no_disk;
+            // the solo session's chain is lent under slot 0, whose own flag is not that conversation's
+            runtime_.live_no_disk = slot_chain == &solo_book.checks ? solo_book.no_disk : source.no_disk;
             resume = slot_tokens;
             from_live = true;
             basalt::log::info("basalt batch", "slot %d gave back %lld tokens of this conversation (%s) in "

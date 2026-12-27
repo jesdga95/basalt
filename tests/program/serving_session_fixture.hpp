@@ -28,7 +28,7 @@ struct Session final : basalt::model::ModelSession {
     struct Head { uint64_t hash = 0; int64_t position = 0; } state;
     const void* owner;
     Counts& counts;
-    bool copying, eligible = true, sharing_prefixes = true;
+    bool copying, eligible = true, sharing_prefixes = true, yieldable = false;
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
@@ -59,6 +59,7 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    bool prefill_yieldable() const override { return yieldable; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;
@@ -72,7 +73,13 @@ struct Session final : basalt::model::ModelSession {
                 basalt::model::beside_take(basalt::model::beside_slice_cost(r.n_tokens, 2, 8, r.pos));
             }
         }
-        auto result = feed(r.tokens, r.n_tokens, r.pos);
+        const int rows = r.n_tokens / 4;
+        const bool yields = r.yield && rows > 0 && r.yield->requested(rows, rows);
+        auto result = feed(r.tokens, yields ? rows : r.n_tokens, r.pos);
+        if (yields && result.ok()) {
+            r.yield->tokens = r.yield->chunk_rows = rows;
+            return result;
+        }
         if (result.ok() && r.progress) r.progress(r.n_tokens);
         if (on_read) on_read();
         return result;

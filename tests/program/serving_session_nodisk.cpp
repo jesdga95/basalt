@@ -1,0 +1,103 @@
+// nodisk=1 stays with a conversation wherever it moves between slots and the RAM tier, and with no other one.
+#include "serving_session_fixture.hpp"
+#include "basalt/platform/file.hpp"
+#include "basalt/platform/system.hpp"
+
+#include <filesystem>
+#include <utility>
+
+using namespace serving_session_test;
+
+namespace {
+
+/// A request in a slot, as Fixture::admit, with `nodisk=1` when asked. SGEN runs it solo in its slot.
+int64_t request(Fixture& fixture, const char* verb, int slot, int outputs, bool no_disk, uint64_t handle) {
+    {
+        std::lock_guard<std::mutex> lock(fixture.runtime->in_mu);
+        fixture.runtime->in_lines.push_back(std::string(verb) + " " + std::to_string(slot) + " " + std::to_string(outputs) +
+                                            (no_disk ? " nodisk=1" : "") + " #" + std::to_string(handle));
+    }
+    check(fixture.runtime->dispatch() == Flow::next, "the request returns to dispatch");
+    return fixture.runtime->pp_from;
+}
+
+/// Asks the read in `slot` to give way, once, after its first chunk.
+void yield_once(Fixture& fixture, int slot) {
+    fixture.sessions[(size_t) slot]->on_read = [&fixture, slot, asked = false]() mutable {
+        if (std::exchange(asked, true)) return;
+        std::lock_guard<std::mutex> lock(fixture.runtime->in_mu);
+        fixture.runtime->in_lines.push_back("BYIELD " + std::to_string(slot));
+    };
+}
+
+}  // namespace
+
+void serving_session_nodisk() {
+    const std::vector<int32_t> prompt(8193, 17), other(8193, 23);
+    const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-nodisk-" +
+                            std::to_string(basalt::platform::process_id());
+    for (const bool no_disk : {true, false}) {
+        Fixture fixture(false, 16 << 20, 2);
+        auto& rt = *fixture.runtime;
+        check(rt.disk.open(dir, 17, 16 << 20, fixture.error), "the disk tier opens");
+        request(fixture, "BGEN", 0, 32, no_disk, fixture.hold(prompt));
+        check(rt.bs[0].active && rt.swap_out(0), "the running slot is preempted");
+        rt.end_slot(0, "cancel");
+        check(rt.conversations->size() == 1, "a cancelled preempted slot leaves its conversation in RAM");
+        rt.spill_to_disk(/*at_exit=*/true, SIZE_MAX);
+        rt.disk.flush();
+        check(rt.disk.stats().written == (no_disk ? 0u : 1u), "a preempted slot's conversation keeps its nodisk flag in RAM");
+    }
+    for (const int from : {0, 1})
+        for (const bool no_disk : {true, false}) {
+            Fixture fixture(false, 16 << 20, 2);   // no direct cell copy: a slot's checkpoint goes through the RAM tier
+            auto& rt = *fixture.runtime;
+            const auto handle = fixture.hold(prompt);
+            const size_t to = (size_t) (1 - from);
+            request(fixture, "BGEN", from, 4, no_disk, handle);
+            check(request(fixture, "BGEN", (int) to, 4, false, handle) == 8192, "a second slot starts at the first one's checkpoint");
+            check(rt.conversations->size() == 1, "the shared checkpoint's image stays in RAM");
+            check(rt.conversations->take(0).no_disk == no_disk, "a checkpoint's image keeps its slot's nodisk flag");
+            check(rt.bs[to].no_disk == no_disk, "the receiving slot inherits the flag without asking for it");
+            fixture.finish();
+        }
+    // A read that gives way, in a slot whose last conversation had the opposite flag: a batch admission, then a solo request.
+    for (const bool solo : {false, true})
+        for (const bool no_disk : {true, false}) {
+            Fixture fixture(true, 0, 2);
+            auto& rt = *fixture.runtime;
+            for (auto* session : fixture.sessions) session->window_rows_ = 2048;
+            request(fixture, "BGEN", 1, 4, !no_disk, fixture.hold(other));
+            fixture.finish();
+            check(rt.bs[1].cached && rt.bs[1].no_disk == !no_disk, "the slot's last conversation has the opposite flag");
+            fixture.sessions[1]->yieldable = solo;
+            if (!solo) yield_once(fixture, 1);
+            else {
+                std::lock_guard<std::mutex> lock(rt.in_mu);
+                rt.in_lines.push_back("SGEN 1 4" + std::string(no_disk ? " nodisk=1" : "") + " #" +
+                                      std::to_string(fixture.hold(prompt)));
+                rt.in_lines.push_back("BYIELD 1");
+            }
+            if (solo) check(rt.dispatch() == Flow::next, "the yielded solo request returns to dispatch");
+            else request(fixture, "BGEN", 1, 4, no_disk, fixture.hold(prompt));
+            check(rt.bs[1].partial && !rt.bs[1].active, "the read gave way and its slot holds the part");
+            check(rt.bs[1].no_disk == no_disk, solo ? "a yielded solo read has its own nodisk flag"
+                                                    : "a yielded admission has its own nodisk flag");
+        }
+    // The solo session's chain is lent under slot 0, whose own flag may be an older conversation's.
+    for (const bool no_disk : {true, false}) {
+        Fixture fixture(true, 0, 2);
+        auto& rt = *fixture.runtime;
+        request(fixture, "BGEN", 0, 4, !no_disk, fixture.hold(other));
+        fixture.finish();
+        const auto handle = fixture.hold(prompt);
+        request(fixture, "SGEN", 0, 4, no_disk, handle);
+        check(rt.live_no_disk == no_disk && !rt.bs[0].cached, "the solo session holds the conversation itself");
+        check(request(fixture, "BGEN", 1, 4, false, handle) == 8192, "the slot starts at the solo session's checkpoint");
+        check(rt.bs[1].no_disk == no_disk, "a branch of the solo session takes that conversation's flag");
+        fixture.finish();
+    }
+    std::error_code error;
+    std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error);
+    check(!error, "the disk tier's directory is removed");
+}
