@@ -30,7 +30,7 @@ uint64_t window_bytes(const LateAsk& a, int rows) {
     const int extra = a.wide_lookup ? std::max(0, rows - kernels::kGlueMaxT) : 0;
     const uint64_t graphs = (a.series_only ? std::min(extra, 1) : extra) * serve::kBatchGraphBytes * (a.slot0_is_solo ? 2 : 1);
     return graphs + basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
-           basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
+           basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows, a.gdn_fold);
 }
 
 uint64_t batch_graph_budget(int rows, int64_t left, bool batch_windows) {

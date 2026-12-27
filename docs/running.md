@@ -94,10 +94,10 @@ the K/V already there. A text turn that omits the previous reply's thinking stil
 keeps the latest turn checkpoint. Sharing only the system prompt does not suffice.
 The session is the first of these headers that is set, then the request body's `session_id`: `x-llm-flow-id`,
 `x-claude-code-session-id`, `x-session-id`, `x-session-affinity`, `x-grok-conv-id`, `x-grok-session-id`. A request with none picks a
-slot by the longest shared prefix, then the least recently used; an empty slot can take precedence over a short shared prefix. A session may hold several slots: a client may send one session id for a
+slot by the longest shared prefix, then the least recently used; a conversation more than twice as long as that prefix keeps its slot while another one the request may take, the session's own included, is empty, or holds next to nothing beyond the prefix and taking it costs far less. A session may hold several slots: a client may send one session id for a
 session and its parallel subagents (Claude Code's `x-claude-code-session-id`, OpenCode's `X-Session-Id` and `x-session-affinity`, which
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
-takes an unowned one first, then an empty idle slot before displacing one of its own conversations.
+takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
 A request without a session that takes an owned slot clears its previous session binding.
 If a parallel agent would replace a long conversation for only a short shared prefix, it can take a shorter
 slot from an older session first. That session must be entirely idle and have another slot left. Returning
@@ -289,9 +289,10 @@ To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log fo
 Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
 budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
 its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
-running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
-is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
-`image` keeps the whole-image route whatever RAM can hold. Such a write
+running states (a layer split copies whole images as before). The default `--conversation-cache-park-mode auto` streams in those
+two cases. On an integrated GPU it also tries to stream idle slots first because their RAM images would occupy the same memory
+pool. If the disk tier cannot start the stream, the idle slot can still use RAM. `stream` prefers streaming every park the disk
+tier will accept. `image` keeps the whole-image route. A streamed write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
 read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
@@ -395,13 +396,15 @@ read again by the turn that would have resumed it. What the cache does not hold 
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
 Servers of one model may share the folder: each resumes what the others stored there.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
-time (it then clears when it reaches the command).
+time. A clear already sent still runs. A retry waits for the earlier reply before sending another clear. If that
+wait uses the timeout, the server returns `504` without sending the retry.
 
 ## Memory floors
 
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
+- Free RAM is what the system can hand out: on Linux `MemAvailable`, plus what the ZFS cache (ARC) can evict at once.
 - `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. On Linux the full reserve applies
   to host RAM and shared ancestor cgroups. Only the process's own visible cgroup caps its reserve at 2048 MiB.
   The engine allocates its host buffers

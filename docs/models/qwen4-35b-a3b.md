@@ -162,6 +162,13 @@ structured output gained 4.0% and 15.2%, while prose lost 2.6%.
 
 ### Direct n-gram row cache
 
+On one card with NVFP4 experts partly in pinned RAM, `--prefill auto` can split a prompt that fits in one
+chunk. For more than 16,384 tokens, the first chunk takes up to half the tokens, at most 16,384. While the
+GPU processes it, the reader fetches the second chunk's n-gram rows. This needs the streamed NVFP4 path
+at 8,192 rows and a fully pinned RAM copy covering the prompt loan and the cache slots taken by KV.
+`--ple-io ram`, `--reproducible`, a fixed chunk size and `auto:N` skip this split. Chunk boundaries
+can affect [rounding and decode quality](../precision/qwen4-35b-a3b-prefill.md).
+
 With `--ple-io direct`, `--ple-row-cache N` sets a per-reader limit rounded down to a multiple of eight.
 The index costs eight bytes per slot. Row storage grows in blocks of up to 4096 rows as requests arrive.
 Each group of eight slots evicts its least recently used row. Eviction reuses storage and closing the reader

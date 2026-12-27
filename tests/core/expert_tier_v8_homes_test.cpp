@@ -6,6 +6,7 @@
 // with a uniform layer.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -348,6 +349,261 @@ int main() {
         const bool ok6 = tier6->open(res6, h_rows, plan6, err);
         if (!ok6) std::fprintf(stderr, "%s: %s\n", s6.name.c_str(), err.c_str());
         CHECK(ok6 && tier6->ram_bytes() == want && plan_counts(plan6, want));
+    }
+
+    // 4. Dual-GPU peer with v8 3-class main-card homes: main-card homes of every size follow use through exact-size
+    //    RAM places while compact peer-card homes remain fixed and untouched, and swap-place sizing skips peer ranks.
+    if (n_dev >= 2) {
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        (void) cudaFree(0);
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+
+        constexpr int kPeerMain = 16;
+        const uint64_t keep1 =
+            (uint64_t) kLayers * 12ull * a_md + (uint64_t) core::policy::kPeerFetchSlots * a_xl + (4ull << 20);
+        if (mem1_ok && free1 > keep1 + (32ull << 20)) {
+            auto fresh_peer_res_mib = [&]() -> int {
+                uint64_t f1 = 0, t1 = 0;
+                std::string why;
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                const bool ok1 = core::device_memory(-1, f1, t1, why);
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+                return (ok1 && f1 > keep1) ? (int) ((f1 - keep1) >> 20) : -1;
+            };
+            auto ram_for_peer = [&](int peer_n, uint64_t& exact_ram_out, uint64_t& swap_ram_out) {
+                exact_ram_out = swap_ram_out = 0;
+                const core::policy::Homes hp{kPeerMain, peer_n, kExperts - kPeerMain - peer_n, 0};
+                for (int l = 0; l < kLayers; ++l) {
+                    const auto& ly = layers[(size_t) l];
+                    for (int e = kPeerMain + peer_n; e < kExperts; ++e) exact_ram_out += ly.expert_bytes[(size_t) e];
+                    for (const uint64_t b : core::policy::swap_sizes_of_ranks(
+                             hp, kExperts, [&](int r) { return ly.expert_bytes[(size_t) r]; }))
+                        swap_ram_out += b;
+                }
+                swap_ram_out += exact_ram_out;
+            };
+            auto make_peer_spec = [&](const char* name, uint64_t budget, bool frozen, int res_mib) {
+                core::ExpertTierSpec sp;
+                sp.area = "basalt test";
+                sp.name = name;
+                sp.n_layers = kLayers;
+                sp.n_expert = kExperts;
+                sp.top_k = 4;
+                sp.n_embd = kDim;
+                sp.n_ff = kDim;
+                sp.layers = layers;
+                sp.path = path;
+                sp.fd = fd;
+                sp.range = core::FileRange(path, 0, data.size());
+                sp.diag_tier_vram = kPeerMain;
+                sp.diag_tier_ram = -1;
+                sp.resident_budget = budget;
+                sp.diag_tier_frozen = frozen;
+                sp.keep_homes = true;
+                sp.victim_half_life = 64;
+                sp.peer_reserve_mib = res_mib;
+                sp.gpus.mode = program::GpuMode::Peer;
+                sp.gpus.cards.resize(2);
+                sp.gpus.cards[0].device = 0;
+                sp.gpus.cards[1].device = 1;
+                return sp;
+            };
+            auto copy_peer_bytes = [&](uint8_t* dst, const uint8_t* src, uint64_t sz) {
+                CHECK(cudaSetDevice(1) == cudaSuccess);
+                CHECK(cudaMemcpy(dst, src, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(cudaSetDevice(0) == cudaSuccess);
+            };
+
+            enum class BudgetMode { Unbounded, ExactSwap, TightSwap };
+            struct PeerCase {
+                const char* name;
+                BudgetMode budget_mode;
+                bool frozen, homes_move;
+            };
+            const PeerCase pcases[] = {
+                {"test-v8-peer-homes-ram", BudgetMode::Unbounded, false, true},
+                {"test-v8-peer-homes-budget", BudgetMode::ExactSwap, false, true},
+                {"test-v8-peer-homes-tight-budget", BudgetMode::TightSwap, false, false},
+                {"test-v8-peer-homes-frozen", BudgetMode::Unbounded, true, false},
+            };
+            for (const PeerCase& pc : pcases) {
+                std::unique_ptr<core::ExpertTier> tier_p;
+                core::LoadPlan plan;
+                std::string err;
+                int peer_n = 0;
+                uint64_t exact_peer_ram = 0, swap_peer_ram = 0;
+                bool ok = false;
+                if (pc.budget_mode == BudgetMode::Unbounded) {
+                    const int rm = fresh_peer_res_mib();
+                    tier_p = std::make_unique<core::ExpertTier>(make_peer_spec(pc.name, 0, pc.frozen, rm));
+                    core::ExpertTier::Reserve res;
+                    ok = tier_p->open(res, h_rows, plan, err);
+                    if (ok && tier_p->slots_by_card().size() == 2) {
+                        peer_n = (int) (tier_p->slots_by_card()[1].slots / kLayers);
+                        if (peer_n > 0 && kPeerMain + peer_n < kExperts)
+                            ram_for_peer(peer_n, exact_peer_ram, swap_peer_ram);
+                    }
+                } else {
+                    // Match the exact swap-RAM budget to this open's own peer count so free-VRAM drift on a desktop
+                    // peer GPU between opens never pairs one open's budget with a previous open's peer count.
+                    int target_peer = 0;
+                    for (int attempt = 0; attempt < 16; ++attempt) {
+                        uint64_t budget = 0;
+                        if (target_peer > 0) {
+                            ram_for_peer(target_peer, exact_peer_ram, swap_peer_ram);
+                            budget = pc.budget_mode == BudgetMode::ExactSwap ? swap_peer_ram : swap_peer_ram - 1;
+                        }
+                        const int rm = fresh_peer_res_mib();
+                        core::LoadPlan cand_plan;
+                        core::ExpertTier::Reserve res;
+                        auto cand = std::make_unique<core::ExpertTier>(make_peer_spec(pc.name, budget, pc.frozen, rm));
+                        ok = cand->open(res, h_rows, cand_plan, err);
+                        if (!ok) break;
+                        const int got_peer = cand->slots_by_card().size() == 2
+                                                 ? (int) (cand->slots_by_card()[1].slots / kLayers)
+                                                 : 0;
+                        if (target_peer > 0 && got_peer == target_peer && cand->spill().experts == 0) {
+                            tier_p = std::move(cand);
+                            plan = std::move(cand_plan);
+                            peer_n = got_peer;
+                            break;
+                        }
+                        target_peer = (cand->spill().experts == 0 && got_peer > 0 && kPeerMain + got_peer < kExperts)
+                                          ? got_peer
+                                          : 0;
+                    }
+                    if (ok && !tier_p) {
+                        err = "peer count did not stabilize across exact-budget attempts";
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    core::Loader loader;
+                    ok = loader.run(plan, err) && tier_p->attach(err);
+                }
+                if (!ok) std::fprintf(stderr, "%s: %s\n", pc.name, err.c_str());
+                CHECK(ok);
+                if (!ok) continue;
+                auto& tier = *tier_p;
+                const uint64_t want_ram = pc.homes_move ? swap_peer_ram : exact_peer_ram;
+                CHECK(peer_n > 0 && kPeerMain + peer_n + 8 <= kExperts);
+                CHECK(swap_peer_ram > exact_peer_ram);
+                CHECK(tier.spill().experts == 0);
+                CHECK(tier.slots_by_card().size() == 2);
+                CHECK(tier.slots_by_card()[1].slots == (int64_t) kLayers * peer_n);
+                CHECK(tier.ram_bytes() == want_ram);
+                CHECK(plan_counts(plan, want_ram));
+
+                // Verify every expert's bytes across GPU 0, GPU 1 (peer), and RAM, and assert peer homes never move.
+                auto check_all_bytes = [&]() {
+                    std::vector<uint8_t> buf(l_xl.bytes);
+                    for (int l = 0; l < kLayers; ++l) {
+                        const auto& ly = layers[(size_t) l];
+                        for (int e = 0; e < kExperts; ++e) {
+                            const core::ExpertTier::Source src = tier.locate(l, e);
+                            const uint64_t sz = ly.expert_bytes[(size_t) e];
+                            const uint8_t* want = data.data() + ly.offset + ly.expert_offset[(size_t) e];
+                            const bool expect_peer = e >= kPeerMain && e < kPeerMain + peer_n;
+                            CHECK((src.peer != nullptr) == expect_peer);
+                            if (src.dev) {
+                                CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            } else if (src.peer) {
+                                copy_peer_bytes(buf.data(), src.peer, sz);
+                                CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                            } else {
+                                CHECK(src.pinned != nullptr);
+                                if (src.pinned) CHECK(std::memcmp(src.pinned, want, sz) == 0);
+                            }
+                        }
+                    }
+                };
+                check_all_bytes();
+
+                std::vector<uint8_t> on_main((size_t) kLayers * kExperts, 0);
+                auto moved_by_size = [&](int (&gone)[3], int (&moved)[3]) {
+                    for (int i = 0; i < 3; ++i) gone[i] = moved[i] = 0;
+                    for (int l = 0; l < kLayers; ++l)
+                        for (int e = 0; e < kExperts; ++e) {
+                            const uint64_t b = layers[(size_t) l].expert_bytes[(size_t) e];
+                            const int size = b == l_xl.bytes ? 0 : (b == l_md.bytes ? 1 : 2);
+                            const uint8_t dev = tier.locate(l, e).dev != nullptr;
+                            uint8_t& was = on_main[(size_t) (l * kExperts + e)];
+                            gone[size] += e < kPeerMain && !dev;
+                            moved[size] += was != dev;
+                            was = dev;
+                        }
+                };
+                int gone[3], moved[3];
+                moved_by_size(gone, moved);
+                Lcg rng_p{24680};
+                std::vector<uint8_t> got(l_xl.bytes);
+                auto check_lookup = [&](int l, const core::ExpertTier::Lookup& lk) {
+                    const auto& ly = layers[(size_t) l];
+                    for (int i = 0; i < 4; ++i) {
+                        const size_t e = (size_t) lk.experts[i];
+                        const uint64_t sz = ly.expert_bytes[e];
+                        const uint8_t* want = data.data() + ly.offset + ly.expert_offset[e];
+                        if (lk.dev[i]) {
+                            CHECK(cudaMemcpy(got.data(), lk.dev[i], sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                            CHECK(std::memcmp(got.data(), want, sz) == 0);
+                        } else if (lk.peer[i]) {
+                            copy_peer_bytes(got.data(), lk.peer[i], sz);
+                            CHECK(std::memcmp(got.data(), want, sz) == 0);
+                        } else {
+                            CHECK(lk.host[i] != nullptr);
+                            if (lk.host[i]) CHECK(std::memcmp(lk.host[i], want, sz) == 0);
+                        }
+                    }
+                };
+
+                int outstanding = 0;
+                for (int t = 0; t < 600 && ok; ++t) {
+                    if (t % 150 == 100) {
+                        moved_by_size(gone, moved);
+                        tier.settle();
+                        moved_by_size(gone, moved);
+                        outstanding += moved[0] + moved[1] + moved[2];
+                        tier.forget_use();
+                        check_all_bytes();
+                    }
+                    if (t == 500) {
+                        tier.settle();
+                        moved_by_size(gone, moved);
+                    }
+                    tier.begin_token(1);
+                    for (int l = 0; l < kLayers && ok; ++l) {
+                        int32_t ids[4];
+                        int n = 0;
+                        while (n < 4) {
+                            const int32_t e = (int32_t) (rng_p.next() % kExperts);
+                            bool dup = false;
+                            for (int j = 0; j < n; ++j) dup = dup || ids[j] == e;
+                            if (!dup) ids[n++] = e;
+                        }
+                        core::ExpertTier::Lookup lk;
+                        tier.pump(l, 0);
+                        ok = tier.lookup(l, ids, 4, lk, err) && tier.await_reads(err);
+                        CHECK(ok);
+                        if (!ok) break;
+                        check_lookup(l, lk);
+                        tier.promote(l, lk);
+                        tier.mark_gap(nullptr);
+                        tier.pump(-1, 3);
+                    }
+                }
+                tier.settle();
+                check_all_bytes();
+                moved_by_size(gone, moved);
+                CHECK(pc.homes_move == (outstanding > 0));
+                for (int i = 0; i < 3; ++i) CHECK(pc.homes_move ? gone[i] > 0 && moved[i] > 0 : gone[i] == 0);
+                std::printf("expert_tier_v8_homes_test: %s ok (peer=%d/layer, main homes off card XL %d, MD %d, SM %d; moved last %d, %d, %d)\n",
+                            pc.name, peer_n, gone[0], gone[1], gone[2], moved[0], moved[1], moved[2]);
+            }
+        }
     }
 
     cudaFreeHost(h_rows);

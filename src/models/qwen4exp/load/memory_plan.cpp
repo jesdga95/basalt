@@ -139,9 +139,10 @@ int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, i
     const serve::CacheTail tail{total, [&sg, n](int64_t pos) { return sg.start_below(pos, n); },
                                 [&sg, n, slots, slot, &blobs](int64_t keep) {
                                     const int64_t kept = sg.kept_after_shrink(keep, n);
+                                    const int64_t past = blobs.empty() ? 0 : (int64_t) core::ExpertCache::kReadPast;   // as slots_within
                                     return kept < 0
                                                ? slots
-                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept, slot));
+                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept - past, slot));
                                 }};
     return serve::lowest_cut(tail, floor);
 }
@@ -728,6 +729,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.mtp = k.has_mtp;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
+    la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows,
+                                          k.has_mtp && !k.dmtp, o.vision, spec);
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;
