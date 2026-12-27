@@ -269,6 +269,10 @@ pageable: the conversation parks identically, only slower to bring back, and the
 total beside the bytes it parked. The cost is explicit: reclaim goes to the model's page cache instead, so a cold prefill waits on the disk a little
 more. Use `--conversation-cache-page-lock off` to leave parked K/V pageable without disabling the RAM cache.
 
+A parked conversation destroyed to make room is logged with its size and what ran short: the tier's conversation count
+(`--conversation-cache-slots`, or the slots' own limit for an idle slot's), its byte budget (`--conversation-cache-mib`) or the host's free RAM. With no tier
+on, the one kept is logged when a newer one replaces it. Its next turn may read the whole prompt again. One handed to the disk tier prints no such line.
+
 ## Conversations on disk: `--conversation-cache-disk-mib`
 
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave

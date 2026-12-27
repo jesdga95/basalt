@@ -4,6 +4,7 @@
 
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_budget.hpp"
+#include "basalt/core/conversation_drop.hpp"
 #include "basalt/core/conversation_ids.hpp"
 #include "basalt/core/conversation_pool.hpp"
 #include "basalt/platform/clock.hpp"
@@ -174,6 +175,8 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
+    /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
+    void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }
     size_t dropped() const { return dropped_; }   // of the evictions: those destroyed on the spot, not handed down
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
@@ -322,7 +325,7 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
-            if (!evict_oldest(false) && !evict_oldest(true)) break;
+            if (!evict_oldest(false, ConversationDrop::HostRam) && !evict_oldest(true, ConversationDrop::HostRam)) break;
             ++n;
             if (spill_) drain();
         }
@@ -378,7 +381,7 @@ private:
     // Remove an entry's accounting and unlock its ranges on any kind of departure.
     void forget(const SavedConversation& e);
     // Evict the oldest (LRU) or lowest-value entry of the requested kind; false if none exists.
-    bool evict_oldest(bool from_slot, size_t recycle_limit = 0);
+    bool evict_oldest(bool from_slot, ConversationDrop cause, size_t recycle_limit = 0);
     /// the value policy's eviction score: expected prefill tokens saved per MiB of RAM kept, damped by idle time
     static double eviction_score(const SavedConversation& e);
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, dropped_ = 0, superseded_ = 0, freed_ = 0;
@@ -389,6 +392,7 @@ private:
     size_t skipped_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
     bool value_eviction_ = false;
+    std::function<void(const SavedConversation&, ConversationDrop)> drop_note_ = [](const auto&, auto) {};
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;
