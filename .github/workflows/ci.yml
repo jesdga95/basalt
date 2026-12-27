@@ -213,6 +213,11 @@ jobs:
         if: runner.os == 'Linux'
         run: python tools/check_spills.py build
 
+      # a file the peer list in cmake/core_libs.cmake lacks shows only on an older second card, which no runner has
+      - name: Peer kernels are built for older cards
+        if: runner.os == 'Linux'
+        run: python tools/check_peer_archs.py build
+
       - name: CPU tests
         run: |
           mkdir -p build/tmp

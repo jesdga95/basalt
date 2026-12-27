@@ -35,10 +35,12 @@ void CUDART_CB report_live(void* arg) {
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                           const model::PrefillCallbacks& callbacks, int base) {
+                           const model::PrefillCallbacks& callbacks, int base,
+                           const model::PrefillImageSpan* images, int n_images) {
     const int E = g_.n_embd;
-    const bool tail = rows <= chunk_from();
-    if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    const bool grouped = images && n_images > 0;
+    const bool tail = !grouped && rows <= chunk_from();
+    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         rows = std::min(kRows, rows);
@@ -54,17 +56,19 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     // (a window-sized tail uses the window kernels)
     const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
-    const int S = whole_rest(rows, R, fits, chunk_from());
-    rows = std::min(rows, S * R);
+    const int S = grouped ? n_images : whole_rest(rows, R, fits, chunk_from());
+    rows = grouped ? rows : std::min(rows, S * R);
     Work& w = prompt_->work();
-    const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
-    const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
+    const auto n_of = [&](int s) { return grouped ? images[s].n_rows : std::min(R, rows - s * R); };
+    const auto at = [&](int s) { return grouped ? images[s].pos : pos0 + (int64_t) s * R; };
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
-            if (embeds) {
-                cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
+            const float* source = grouped ? images[s].rows : embeds ? embeds + (size_t) s * R * E : nullptr;
+            if (source) {
+                if (cudaMemcpyAsync(w.hn, source, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                    throw std::runtime_error("cannot copy the picture's rows");
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
@@ -87,7 +91,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 throw std::runtime_error("cannot enqueue prompt progress");
             drain.queued = true;
         };
-        prompt_->set_kv_pass(pos0 + rows);
+        if (!grouped) prompt_->set_kv_pass(pos0 + rows);
         if (S == 1) {
             prompt_->set_kv_chunk(pos0 + rows);
             body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, 0, pos0 + rows, progress);
@@ -108,6 +112,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                if (grouped) prompt_->set_kv_pass(at(s) + n_of(s));
                 prompt_->set_kv_chunk(at(s) + n_of(s));
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, 0, at(s) + n_of(s));
             }

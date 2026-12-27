@@ -203,7 +203,7 @@
     "turn-token": {"type": ["string", "number"], "description": "The token that opens a chat turn; checkpoints go at the last one."},
     "tail-role-token": {"type": ["string", "number"], "description": "A short trailing turn that opens with this token keeps the checkpoint in front of it."},
     "short-read": {"type": ["string", "number"], "description": "Flash-Next only. A fresh part of at most N tokens is read through decode windows."},
-    "suffix-draft": {"type": ["string", "number"], "description": "Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."},
+    "suffix-draft": {"type": ["string", "number"], "description": "Every model but GLM, Mistral 5 Nano and Muse Glimmer 1.5. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens."},
     "spec": {"type": ["string", "number"], "description": "Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off."},
     "drafter": {"enum": ["mtp", "dflash2", "dmtp"], "description": "A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split."},
     "dmtp-weights": {"enum": ["bf16", "nvfp4"], "description": "the dmtp drafter's projections: nvfp4 (default) or bf16 (an A/B arm)"},
