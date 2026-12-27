@@ -1,25 +1,19 @@
-// include/basalt/core/expert_tier_spec.hpp - what a model tells the expert tier (expert_tier.hpp) about its routed experts, and the word its sums wait for.
+// include/basalt/core/expert_tier_spec.hpp - what a model tells the expert tier about its routed experts and the
+// flags that size it (ExpertTierSpec), and the word its sums wait for (JoinWord), declared here so expert_tier.hpp stays
+// within the file-length limit.
 #pragma once
 
-#include "basalt/core/expert_cache.hpp"
-#include "basalt/core/expert_map.hpp"
-#include "basalt/core/loader.hpp"
-#include "basalt/core/model_file.hpp"
-#include "basalt/core/peer_experts.hpp"
-#include "basalt/core/ram_load.hpp"
-#include "basalt/kernels/cpu/native_expert.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
-#include "basalt/kernels/route_lossy.hpp"
-#include "basalt/model/peer_hooks.hpp"
-#include "basalt/platform/mapped_file.hpp"
-#include "basalt/prefill/peer_share.hpp"
-#include "basalt/program/expert_spill.hpp"
-
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
+
+#include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/model/multi_gpu.hpp"
 
 namespace basalt::core {
 
@@ -157,6 +151,9 @@ struct ExpertTierSpec {
     bool sparse_down = false;
     /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
     int mxfp4_sector_layers = 0;
+    /// Pool replicas may share one canonical RAM region holding every expert (see ExpertTier::shared_*):
+    /// set only by a model whose copies-only complete RAM tier needs no write-back into RAM. Off: private tier.
+    bool shared_ram_ok = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the

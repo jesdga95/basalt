@@ -6,6 +6,7 @@
 
 #include <array>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -464,6 +465,7 @@ Flow SessionRequest::read_to(int64_t to) {
             bool consumed = false;
             if (rt_.session().prefill_image_groups()) {
                 std::array<basalt::model::PrefillImageSpan, 3> group;
+                std::optional<basalt::model::PrefillTextSpan> text;
                 int grouped = 0;
                 size_t after = next_block_;
                 int64_t group_end = at;
@@ -476,9 +478,26 @@ Flow SessionRequest::read_to(int64_t to) {
                     group_end += b.n_rows;
                     ++after;
                 }
+                // A single complete text span may ride between two complete pictures, but never across this read's
+                // checkpoint interval. The model performs the width/resource admission and otherwise leaves these as
+                // the original image, text, image calls.
+                if (grouped == 1 && after < blocks_.size()) {
+                    const Block& b = blocks_[after];
+                    const int gap = image_gap_tokens(group_end, b.at, b.n_rows, to);
+                    const basalt::model::PrefillImageSpan following{b.at, b.rows ? b.rows->data() : nullptr, b.n_rows, b.grid};
+                    const bool stop_before_next = b.at == to;
+                    if (gap && b.rows && group[0].same_shape(following)) {
+                        text = basalt::model::PrefillTextSpan{group_end, ids32.data() + group_end, gap, stop_before_next};
+                        group[1] = following;
+                        group_end = stop_before_next ? b.at : b.at + b.n_rows;
+                        grouped = 2;
+                        if (!stop_before_next) ++after;
+                    }
+                }
                 if (grouped >= 2) {
                     mark_first_phase(FirstTokenTiming::Other);
-                    r = rt_.session().prefill_image_group(group.data(), grouped, pr);
+                    r = text ? rt_.session().prefill_image_text_pair(group.data(), *text, pr)
+                             : rt_.session().prefill_image_group(group.data(), grouped, pr);
                     mark_first_phase(FirstTokenTiming::Read);
                     consumed = r.status != basalt::model::Status::NotImplemented;
                     if (consumed && r.ok() && !runtime_.halted()) {

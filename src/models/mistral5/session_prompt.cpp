@@ -36,7 +36,7 @@ void CUDART_CB report_live(void* arg) {
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
                            const model::PrefillCallbacks& callbacks, int base,
-                           const model::PrefillImageSpan* images, int n_images) {
+                           const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
     const bool tail = !grouped && rows <= chunk_from();
@@ -56,16 +56,28 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (prompt_->routed()) rows = std::min(rows, R);   // a chunk at a time: nothing is copied in for more than one
     // (a window-sized tail uses the window kernels)
     const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
-    const int S = grouped ? n_images : whole_rest(rows, R, fits, chunk_from());
+    const int S = grouped ? n_images + (text ? 1 : 0) : whole_rest(rows, R, fits, chunk_from());
     rows = grouped ? rows : std::min(rows, S * R);
     Work& w = prompt_->work();
-    const auto n_of = [&](int s) { return grouped ? images[s].n_rows : std::min(R, rows - s * R); };
-    const auto at = [&](int s) { return grouped ? images[s].pos : pos0 + (int64_t) s * R; };
+    const auto text_stream = [&](int s) { return text && s == 1; };
+    const auto image_index = [&](int s) { return text && s > 1 ? s - 1 : s; };
+    const auto n_of = [&](int s) {
+        return grouped ? (text_stream(s) ? text->n_tokens : images[image_index(s)].n_rows)
+                       : std::min(R, rows - s * R);
+    };
+    const auto at = [&](int s) {
+        return grouped ? (text_stream(s) ? text->pos : images[image_index(s)].pos) : pos0 + (int64_t) s * R;
+    };
+    const auto tokens_of = [&](int s) -> const int32_t* {
+        if (grouped) return text_stream(s) ? text->tokens : nullptr;
+        return tokens ? tokens + (size_t) s * R : nullptr;
+    };
     try {
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
-            prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
-            const float* source = grouped ? images[s].rows : embeds ? embeds + (size_t) s * R * E : nullptr;
+            prompt_->stage(tokens_of(s), n_of(s), at(s), stream_);
+            const float* source = grouped ? (text_stream(s) ? nullptr : images[image_index(s)].rows)
+                                          : embeds ? embeds + (size_t) s * R * E : nullptr;
             if (source) {
                 if (cudaMemcpyAsync(w.hn, source, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
                     throw std::runtime_error("cannot copy the picture's rows");
@@ -127,7 +139,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             prompt_->use(s);
             const int n = n_of(s);
             const int64_t p0 = at(s);
-            const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
+            const int32_t* tk = tokens_of(s);
             if (S > 1) {
                 const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);

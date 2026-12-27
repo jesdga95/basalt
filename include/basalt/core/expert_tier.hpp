@@ -18,6 +18,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -26,6 +27,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/expert_tier_lab.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -228,8 +230,7 @@ public:
     /// ... and one that is at hand and will likely be asked for in this window: nothing takes its place before that. `ahead`: this store's part of the window has not begun (begin_token), its lookups are still to come.
     void keep_for_now(int layer, int e, bool ahead, int windows = 1) { uint64_t& s = stamp_[(size_t) layer * n_expert_ + e]; s = std::max(s, tick_ + (ahead ? (uint64_t) (n_layers_ * windows) : 0)); }
     /// lab: LAB_GUESTS=N: N places of the card beside its slots, for experts that RAM holds and a look ahead has named: they are copied there while a layer waits for the file, and the card computes them instead of the processor when their layer comes. An expert is the same bytes wherever it stands, so nothing else changes.
-    static int lab_guests(); void invite(int layer, int expert);
-    void invite_landed();   ///< the experts read ahead that have landed in RAM meanwhile
+    static int lab_guests(); void invite(int layer, int expert); void invite_landed();   ///< the experts read ahead that have landed in RAM meanwhile
     /// lab: the experts a look ahead found at hand stay until the layer comes.
     void touch(int layer, const int32_t* ids, int k);
     /// lab: LAB_WARM=N (with LAB_EARLY=1 and LAB_CPU_GROUPS=1): up to N experts of the next layer that only RAM holds and that its router names one layer early are read into the processor's cache between two batches. `warm` puts one on the list, `warm_start` begins once the layer's own batch is done; the next batch ends it. A wrong guess costs nothing but the read.
@@ -240,8 +241,7 @@ public:
     bool at_hand(int layer, int expert) const { return res_[(size_t) layer * n_expert_ + expert] >= 0 || pinned(layer, expert); }
     void learn(int layer, const int32_t* wants, int n, const int32_t* ids, int k);
     /// lab: LAB_PROMPT_HEAT=H: a prompt's own choices of experts count (half forgotten after H of its tokens), and the RAM tier takes the experts that have the most of it while the prompt reads them from the file anyway, so that the reply finds them. 0: off.
-    static double prompt_heat();
-    int64_t lab_at_hand(int* hottest = nullptr) const;   ///< lab: how many different experts the card and RAM hold; `hottest`: how many % of them the prompts' heat would choose
+    static double prompt_heat(); int64_t lab_at_hand(int* hottest = nullptr) const;   ///< lab: how many different experts the card and RAM hold; `hottest`: how many % of them the prompts' heat would choose
     void heat_add(int layer, const int32_t* ids, int n_tokens, int k, const uint8_t* marks = nullptr);   ///< `marks` [token]: a chat's mark
     static bool heat_all(); void heat_age(int layer);
     float heat_of(int layer, int e) const { return heat_.empty() ? 0.0f : heat_[(size_t) layer * n_expert_ + e]; }
@@ -249,11 +249,9 @@ public:
     void heat_plan(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
     uint8_t* heat_take(int layer, int in, int out);   ///< `in` takes the place of `out`: the caller fills the returned bytes before anything reads them.
     /// The same for the card's slots: `in` are experts that are not on the card, in RAM or not; heat_take_card gives the slot's device address.
-    void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const;
-    uint8_t* heat_take_card(int layer, int in, int out);
+    void heat_plan_card(int layer, std::vector<int32_t>& in, std::vector<int32_t>& out) const; uint8_t* heat_take_card(int layer, int in, int out);
     /// lab (LAB_COLDEST): the expert that leaves memory for a new one: the coldest of card and RAM together, among those `free` allows. One that both hold leaves RAM first (twice).
-    struct Coldest { int expert = -1; bool on_card = false, twice = false; float heat = 0.0f; };
-    Coldest heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const;
+    struct Coldest { int expert = -1; bool on_card = false, twice = false; float heat = 0.0f; }; Coldest heat_coldest(int layer, const std::vector<uint8_t>& free, bool card_only) const;
     bool heat_swap(int layer, int in, int out, uint8_t*& slot, uint8_t*& place);   ///< lab: `in` (in RAM) and `out` (on the card) change places: out's bytes go from `slot` to `place`, then in's into `slot`. False: not possible.
     void heat_stamp(int layer);   ///< The held experts' recency follows the heat, so the coldest leave first when the reply starts.
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
@@ -776,6 +774,23 @@ private:
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
+    /// Shared canonical RAM region (pool replicas): valid when shared_held_. The owner populates it once
+    /// (including the in-place sparse-down transform) and publishes readiness; attachers map the same region.
+    /// Every expert lives at shared_layer_off_[layer] + e * blob_bytes, for the tier's whole lifetime.
+    core::SharedRamRegion shared_ram_;
+    bool shared_held_ = false;
+    bool shared_owner_ = false;
+    std::vector<uint64_t> shared_layer_off_;
+    uint64_t shared_region_bytes_ = 0;
+    bool shared_try_open(uint64_t host_room);
+    bool shared_pin(std::string& err);
+    bool load_shared_ram(core::LoadPlan& plan);
+    bool shared_await_landed(std::string& err);
+    bool shared_attach_transforms(std::string& err);
+    void shared_probe(bool unified, int main_homes, int peer_slots, int ram_cap,
+                          const platform::HostMemory& hm, uint64_t usable,
+                          uint64_t ram_reserve, uint64_t plan_extra,
+                          const std::function<int()>& ram_slots_for);
     std::vector<core::RamAllocation> ram_allocations_;
     uint8_t* ram_range_ = nullptr;          ///< the addresses reserved for all of them, under host VMM
     uint64_t ram_range_bytes_ = 0;
@@ -852,25 +867,21 @@ public:
     /// A window's choices [n_tokens][k], the heaviest first, whether they were computed or not (-1: not known). `reach`: how likely each row counts.
     void note_choices(int layer, const int32_t* ids, int n_tokens, int k, const float* reach);
 private:
-    uint32_t care_rows_ = 0;
-    float care_fast_ = -1.0f, care_slow_ = -1.0f, row_waits_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+    uint32_t care_rows_ = 0; float care_fast_ = -1.0f, care_slow_ = -1.0f, row_waits_[8] = {1, 1, 1, 1, 1, 1, 1, 1};
     int64_t learned_ = 0, unlearned_ = 0, early_reads_ = 0, early_used_ = 0, early_met_ = 0, swapped_ = 0, not_kept_ = 0, not_worth_ = 0;   ///< lab: counts for the report
     Later* early_[kMaxK] = {}; int n_early_ = 0;   ///< [read of the last lookup] the early read it waits for (their entries are the last ones)
     std::vector<uint8_t> named_;             ///< [layer * n_expert + e] read early and not asked for yet
     struct { long n = 0, experts = 0; double ms = 0; } wait_[3];   ///< lab: waits for the drive: for an expert nobody had named, for one a learned map had named (late), for one a look ahead had named
     std::vector<float> wait_by_;   ///< lab: [layer * 2 + (0: nobody had named it, 1: somebody had)] ms
-    std::vector<Guest> guests_;
-    uint8_t* guest_mem_ = nullptr; cudaStream_t guest_stream_ = nullptr;
-    uint64_t guest_stride_ = 0; size_t guest_next_ = 0;
-    int64_t guests_in_ = 0, guests_met_ = 0, guests_late_ = 0;
+    std::vector<Guest> guests_; uint8_t* guest_mem_ = nullptr; cudaStream_t guest_stream_ = nullptr;
+    uint64_t guest_stride_ = 0; size_t guest_next_ = 0; int64_t guests_in_ = 0, guests_met_ = 0, guests_late_ = 0;
     void guests_open(); void guests_close();
     void lab_close();                       ///< the destructor's part for all of the lab's
     /// The place that holds the expert, landed (with `keep` it stays until the token is through its layer); null: none.
     const uint8_t* guest_at(int layer, int expert, bool keep);
     std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
-    int64_t heated_ = 0, heated_card_ = 0;
-    bool open_later(std::string& err);
+    int64_t heated_ = 0, heated_card_ = 0; bool open_later(std::string& err);
     void later_land(bool wait); bool lands_late() const;   ///< lab: LAB_LAZY
     bool on_its_way(int layer, int e) const;   ///< lab: a copy of the expert to the card is queued or running
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
@@ -902,15 +913,13 @@ private:
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
     bool aside_ = false, aside_active_ = false;   ///< lab: cpu_aside
-    std::thread aside_thread_;
-    std::atomic<uint32_t> aside_go_{0}, aside_done_{0}; std::atomic<bool> aside_quit_{false};
-    const kernels::cpu::NativeFmt* aside_fmt_ = nullptr; int aside_n_ = 0;
-    void aside_start(const kernels::cpu::NativeFmt& f, int n); void aside_stop();
+    std::thread aside_thread_; std::atomic<uint32_t> aside_go_{0}, aside_done_{0}; std::atomic<bool> aside_quit_{false};
+    const kernels::cpu::NativeFmt* aside_fmt_ = nullptr; int aside_n_ = 0; void aside_start(const kernels::cpu::NativeFmt& f, int n); void aside_stop();
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
-    bool init_sparse_down(std::string& err);
+    bool init_sparse_down(std::string& err, bool permute = true);
     bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
@@ -954,8 +963,7 @@ private:
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
     std::vector<int32_t> slot_pub_;          ///< lab: the slot (or -1) of every expert as published last
-    unsigned long long *addr_dev_ = nullptr, *addr_pin_ = nullptr;
-    bool published_ = false;                 ///< lab: lookups go by held_pub_
+    unsigned long long *addr_dev_ = nullptr, *addr_pin_ = nullptr; bool published_ = false;                 ///< lab: lookups go by held_pub_
     uint64_t window_from_ = 0;               ///< lab: the first stamp of the running window: what has it or a later one is in use
     std::vector<int32_t> held_pub_;          ///< what was published last
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
