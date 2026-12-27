@@ -228,7 +228,6 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const uint64_t reserve = split_main_reserve(ask.req);
     const bool draft = ask.req.draft && g.draft.layers > 0;
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const int rows = split_verify_rows(pack, ask.req, want, kv, cards);
     const bool kv_host_vmm = ask.req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const int64_t stage_cells = kv_host_vmm ? want : kStageCells;
@@ -246,7 +245,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         sk.layer_full.push_back(at);
         sk.layer_token.push_back((ring || kv_host_vmm) ? 0 : 2 * cell);
     }
-    sk.fixed = {core::kv_pages(pool_fixed_bytes(g, draft, rows), gran)};
+    sk.fixed = {pool_fixed_bytes(g, draft, rows)};
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;

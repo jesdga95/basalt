@@ -143,6 +143,10 @@ public:
     int batch_rows() const override { return sh_->R; }
     static constexpr int kOneRowSlots = 16;
     static constexpr int one_row_slots(bool piped) { return piped ? 2 * kOneRowSlots : kOneRowSlots; }
+    static constexpr bool stage0_capable(int adapter, bool adapted, int cards, int dev0, int dev1, int sessions,
+                                         bool pipe_on, bool pipe_broken) {
+        return adapter < 0 && !adapted && cards == 2 && dev0 != dev1 && sessions > 1 && pipe_on && !pipe_broken;
+    }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
     /// From one_row_slots() running slots a round takes one row a slot, no drafts.
     int round_rows(int slots) const override {
@@ -173,9 +177,10 @@ protected:
     // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
     bool batch_stage0_capable() const override {
-        return m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
-               sh_ && sh_->split && sh_->split->pipe_on &&
-               !sh_->split->pipe_broken.load(std::memory_order_acquire);
+        const bool two = m_.cut().cards() == 2;
+        return stage0_capable(adapter_, adapted_, m_.cut().cards(), two ? m_.device_of(0) : 0,
+                              two ? m_.device_of(1) : 0, m_.sessions(), sh_ && sh_->split && sh_->split->pipe_on,
+                              sh_ && sh_->split && sh_->split->pipe_broken.load(std::memory_order_acquire));
     }
     bool split_pipeline_overlap_check() const override { return batch_stage0_capable(); }
     cudaStream_t batch_stream_stage0() const override { return sh_->split->stage0_stream; }

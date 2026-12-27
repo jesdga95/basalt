@@ -705,8 +705,7 @@ int main() {
             // Dry-run KV/weights breakdown: sk.fixed counts 1 conversation's pool_fixed_bytes (aligned with
             // main_fixed_bytes), so multi-session plans do not misattribute (n - 1) * pool_fixed_bytes from
             // Card 0 weights to KV.
-            const uint64_t gran = basalt::core::vmm::supported() ? basalt::core::vmm::granularity() : 0;
-            const uint64_t fixed_kv = basalt::core::kv_pages(pool_fixed_bytes(pb.geo, false), gran);
+            const uint64_t fixed_kv = pool_fixed_bytes(pb.geo, false);
             uint64_t layer_kv_sum = 0;
             for (int l = 0; l < pb.geo.n_layers; ++l) {
                 const bool ring = pb.geo.swa[(size_t) l];
@@ -741,6 +740,25 @@ int main() {
             plan_split_memory(ask_same, pb, 65536, KvType::I8, psame);
             check(psame.cards.size() == 2 && psame.cards[0].workspace == base_ws4,
                   "same-device logical split excludes split_pipe_bytes from workspace");
+            // Host-VMM global KV (--kv-resident host) keeps split_pipe_bytes and 1-conversation sk.fixed aligned.
+            if (basalt::core::vmm::host_granularity() > 0) {
+                basalt::model::MemoryAsk ask4_host = ask4;
+                ask4_host.req.kv_host_vmm = true;
+                basalt::model::MemoryPlan p4_host;
+                plan_split_memory(ask4_host, pb, 65536, KvType::I8, p4_host);
+                const uint64_t base_ws4_host = shared_bytes(pb.geo, 65536, KvType::I8, 4, false, false, false, kRows, true, 1, true, true);
+                uint64_t swa_kv_sum = 0;
+                for (int l = 0; l < pb.geo.n_layers; ++l) {
+                    if (!pb.geo.swa[(size_t) l]) continue;
+                    const uint64_t cell =
+                        ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, true), pb.geo.n_kv, pb.geo.hd) + 15) & ~(uint64_t) 15;
+                    swa_kv_sum += 2 * cell * (uint64_t) ring_cells(pb.geo);
+                }
+                check(p4_host.cards.size() == 2 && p4_host.cards[0].workspace == base_ws4_host + pipe4,
+                      "host-VMM 2-card multi-session workspace includes split_pipe_bytes");
+                check(p4_host.cards.size() == 2 && p4_host.cards[0].kv + p4_host.cards[1].kv == fixed_kv + swa_kv_sum,
+                      "host-VMM 2-card dry-run KV equals 1-conversation fixed region + SWA rings");
+            }
         } else {
             cudaGetLastError();
         }
@@ -750,6 +768,22 @@ int main() {
     check(Session::one_row_slots(false) == Session::kOneRowSlots &&
               Session::one_row_slots(true) == 2 * Session::kOneRowSlots,
           "one_row_slots doubles for 2-card split pipeline (16 -> 32)");
+
+    // Split pipeline stage-0 capability guard: rejects active LoRA adapters, stale adapted_ state, and non-2-card/broken states.
+    check(Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 4, true, false),
+          "stage0_capable accepts base multi-session 2-card split");
+    check(!Session::stage0_capable(0, false, 2, 0, 1, 4, true, false) &&
+              !Session::stage0_capable(0, true, 2, 0, 1, 4, true, false),
+          "stage0_capable rejects sessions with an active runtime LoRA adapter");
+    check(!Session::stage0_capable(basalt::adapter::Bank::kBase, true, 2, 0, 1, 4, true, false),
+          "stage0_capable rejects a session with stale adapted_ state");
+    check(!Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 0, 4, true, false) &&
+              !Session::stage0_capable(basalt::adapter::Bank::kBase, false, 1, 0, 1, 4, true, false) &&
+              !Session::stage0_capable(basalt::adapter::Bank::kBase, false, 3, 0, 1, 4, true, false) &&
+              !Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 1, true, false) &&
+              !Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 4, false, false) &&
+              !Session::stage0_capable(basalt::adapter::Bank::kBase, false, 2, 0, 1, 4, true, true),
+          "stage0_capable rejects same-device, non-2-card, single-session, disabled, or broken pipelines");
 
     // An MXFP8 pack without a drafter needs no window GEMM occupancy query for its workspace.
     {

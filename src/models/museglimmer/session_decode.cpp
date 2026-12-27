@@ -162,6 +162,10 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) {
+    if (adapter_ >= 0 || adapted_) {
+        err = "split pipeline does not support runtime adapters";
+        return false;
+    }
     const core::OnDevice on0(m_.device_of(0));
     if (!batch_reserve(r, err)) return false;
     if (pipe_ev_ && sh_->split && sh_->split->pipe_on) {

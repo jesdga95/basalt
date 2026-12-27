@@ -606,8 +606,7 @@ bool Runtime::batch_round() {
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
     const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
-    const int plan_share = (pipe_ready && cap >= 2 * batch_cap) ? (n_act + 1) / 2 : n_act;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, plan_share, dcost_on);
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     int total_rows = 0;
