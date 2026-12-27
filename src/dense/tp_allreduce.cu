@@ -116,10 +116,10 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
     }
 }
 
-__device__ __forceinline__ float halfwarp_max_f32(float v) {
+__device__ __forceinline__ float halfwarp_max_f32(float v, unsigned mask) {
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        v = fmaxf(v, __shfl_xor_sync(mask, v, o));
     }
     return v;
 }
@@ -238,7 +238,8 @@ __device__ __forceinline__ void tp_allreduce_fp8_stage(
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a1.x), fabsf(a1.y)), fmaxf(fabsf(a1.z), fabsf(a1.w))));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a2.x), fabsf(a2.y)), fmaxf(fabsf(a2.z), fabsf(a2.w))));
         amax = fmaxf(amax, fmaxf(fmaxf(fabsf(a3.x), fabsf(a3.y)), fmaxf(fabsf(a3.z), fabsf(a3.w))));
-        amax = halfwarp_max_f32(amax);
+        const unsigned hmask = (hwarp & 1) ? 0xffff0000u : 0x0000ffffu;
+        amax = halfwarp_max_f32(amax, hmask);
         const float sc = fmaxf(amax * (1.0f / 448.0f), 1e-12f);
         const float inv_s = 1.0f / sc;
         const uint4 q = make_uint4(
