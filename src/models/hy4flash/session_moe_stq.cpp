@@ -120,7 +120,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             std::vector<ActiveExp> ram_elig;
             ram_elig.reserve(ram_list.size());
             for (const ActiveExp& ae : ram_list) {
-                if (peer_f16_ok && ae.ne <= kStqFusedRows) {
+                // Never stage tiny fused RAM experts (<= kStqFusedRows) to the peer: transferring a full ~3.6 MB blob
+                // for a few rows plus serialized single-expert fused launch and return copy is slower than running on main.
+                if (ae.ne <= kStqFusedRows) {
                     main_bytes += (double) ae.ebytes;
                     other.push_back(ae);
                 } else {
@@ -144,7 +146,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             for (const ActiveExp& ae : ram_elig) r_items.push_back({ae.ne, ae.ebytes});
             const StqPeerSplit split = plan_stq_peer_split(rates->link0, rates->link1, rates->rows0, rates->rows1, R,
                                                            L, kStqFusedRows, peer_f16_ok, main_work, main_bytes,
-                                                           p_items, r_items);
+                                                           p_items, r_items, sp->has_p2p(),
+                                                           sp->peer_scale());
             if (split.pull_from_peer > 0) {
                 other.insert(other.end(), peer_list.begin(),
                              peer_list.begin() + (std::ptrdiff_t) split.pull_from_peer);
@@ -225,11 +228,12 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     assign_rows(file_exps);
     if (sp) assign_rows(peer_list);
 
-    if (cublasSetStream(blas_, st) != CUBLAS_STATUS_SUCCESS) {
-        err = "cuBLAS stream failed in the STQ prompt";
-        return false;
-    }
-    const float one = 1.0f, zero = 0.0f;
+    // Pin every STQ FP16 expert GEMM to a shared zero-workspace, split-K = 1 cuBLASLt algorithm selected on the main
+    // card (and checked on the peer/split card), with matching sub-chunk slicing across cards.
+    const int cur_dev = m_.card_device(card_);
+    const int ref_dev = m_.card_device(0);
+    const int peer_dev = sp ? sp->peer_device() : (split_ ? m_.card_device(1) : -1);
+    const int64_t slice_cap = sp ? std::min<int64_t>(kStqChunkRows, sp->chunk_rows()) : kStqChunkRows;
     const float limit = g_.clamp_exp[(size_t) l];
     uint16_t* const x_f16 = (uint16_t*) xq1_;   // a launch's gathered rows, FP16
     uint16_t* const h_f16 = (uint16_t*) xq2_;   // the clamped SwiGLU's rows, FP16
@@ -445,8 +449,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             cudaEventRecord(stq_dq_done_[d], stq_dq_stream_);
             if (staged) cudaEventRecord(staged->done, stq_dq_stream_);
             cudaStreamWaitEvent(st, stq_dq_done_[d], 0);
-            for (int64_t r0 = 0; r0 < ne; r0 += kStqChunkRows) {
-                const int nc = (int) std::min<int64_t>(kStqChunkRows, ne - r0);
+            for (int64_t r0 = 0; r0 < ne;) {
+                const int nc = stq_gemm_slice_rows(ne - r0, slice_cap);
                 const int32_t* chunk_tok = BT.tok + local_off + r0;
                 if (ln.solo) {
                     cudaMemcpyAsync(BT.tok, tok_h + epos + r0, (size_t) nc * sizeof(int32_t),
@@ -455,20 +459,19 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 }
                 if (stq_x_f16_) gather_f16_to_f16(stq_x_f16_, chunk_tok, x_f16, nc, L, st);
                 else gather_f32_to_f16(xlat_, chunk_tok, x_f16, nc, L, st);
-                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, 2 * F, nc, L, &one, stq_dq_gu_[d], CUDA_R_16F,
-                                 L, x_f16, CUDA_R_16F, L, &zero, stq_gu_, CUDA_R_32F, 2 * F, CUBLAS_COMPUTE_32F,
-                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                if (!stq_lt_gemm_f16(stq_lt_, cur_dev, ref_dev, peer_dev, 2 * F, nc, L,
+                                     (const uint16_t*) stq_dq_gu_[d], x_f16, (float*) stq_gu_, st)) {
                     err = "the gate/up GEMM failed in the STQ prompt";
                     return false;
                 }
                 swiglu_interleaved_clamped_f16((const float*) stq_gu_, h_f16, nc, F, limit, st);
-                if (cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, L, nc, F, &one, stq_dq_dn_[d], CUDA_R_16F,
-                                 F, h_f16, CUDA_R_16F, F, &zero,
-                                 pair_rows_ + (size_t) (epos + r0) * (size_t) L, CUDA_R_32F, L,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP) != CUBLAS_STATUS_SUCCESS) {
+                if (!stq_lt_gemm_f16(stq_lt_, cur_dev, ref_dev, peer_dev, L, nc, F,
+                                     (const uint16_t*) stq_dq_dn_[d], h_f16,
+                                     pair_rows_ + (size_t) (epos + r0) * (size_t) L, st)) {
                     err = "the down GEMM failed in the STQ prompt";
                     return false;
                 }
+                r0 += nc;
             }
             cudaEventRecord(stq_dq_free_[d], st);
         }
