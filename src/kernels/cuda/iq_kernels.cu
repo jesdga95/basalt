@@ -44,6 +44,7 @@
 #include "iq2s_mma.cuh"
 #include "q4k_mma.cuh"
 #include "q5k_mma.cuh"
+#include "q6k_mma.cuh"
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
@@ -301,6 +302,32 @@ bool q5k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N
         col += n;
     }
     check("q5k_mmvq_aligned");
+    return true;
+}
+
+bool q6k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                      void* stream) {
+    if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        (((uintptr_t) weights | (uintptr_t) x) & 15) || g_old_kernels || !mmvq_mma_sms())
+        return false;
+    const size_t rb = iq_row_bytes(14, K);
+    // Small N leaves too few row tiles to fill the card, so split K across CTAs instead;
+    // each CTA then owns a chunk range and the partial sums atomicAdd into a zeroed y.
+    const int nch = K / 512;
+    const int split_k = std::min(nch, std::max(1, 128 / (N / 32)));
+    const int nc = (nch + split_k - 1) / split_k;
+    for (int col = 0; col < ncols; ) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        launch_pdl(mmvq_q6k_mma_kernel<2, false>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
+                   (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
+                   split_k > 1);
+        col += n;
+    }
+    check("q6k_mmvq_aligned");
     return true;
 }
 
