@@ -96,7 +96,7 @@ add_library(engine_session STATIC src/program/engine_session.cpp src/program/loa
             src/program/gpu_select.cpp src/program/image_loan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
-target_link_libraries(engine_session PUBLIC platform model_file kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
+target_link_libraries(engine_session PUBLIC platform model_file kernels_cpu core Threads::Threads)   # the pool's sizing rule (auto_pool_workers); core for sha256_hex
 # the flight recorder over the trace rings (trace_recorder.hpp): its thread and its JSON dumps (CPU only)
 add_library(trace_recorder STATIC src/core/trace_recorder.cpp)
 target_include_directories(trace_recorder PUBLIC include)

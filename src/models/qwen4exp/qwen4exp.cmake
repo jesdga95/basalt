@@ -21,6 +21,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/qsa.cu
   src/models/qwen4exp/kernels/native_gr_norm.cu
   src/models/qwen4exp/kernels/native_moe.cu
+  src/models/qwen4exp/kernels/lptune.cu
   src/models/qwen4exp/kernels/native_gdn.cu
   src/models/qwen4exp/kernels/native_gr_postops.cu
   src/models/qwen4exp/kernels/native_router.cu

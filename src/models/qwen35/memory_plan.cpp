@@ -81,6 +81,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                    req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
+    // the same geometry and card checks the loader makes, so a plan that says fits really starts
+    const uint64_t lptune_bytes = ask.o->lptune && req.lptune_strength > 0.f
+                                      ? core::cuda_malloc_bytes((uint64_t) 48 * 48 * 128 * 129 * sizeof(float)) : 0;
+    if (lptune_bytes && (moe || g.n_layers != 64 || g.n_embd != 5120 || g.gdn_v_heads != 48 ||
+                         g.gdn_k_heads != 16 || g.gdn_state != 128 || g.gdn_layers() != 48 ||
+                         ask.cards.size() != 1 || split)) {
+        p.reason = "LPTune requires Qwen3.8-27B on a single GPU";
+        return;
+    }
     dense::BlockDrafter bd;
     if (o.drafter == dense::Drafter::Block) {
         if (!block_meta(gg, bd, g.n_embd, g.n_layers, err)) {
@@ -153,6 +162,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
+    c.weights += lptune_bytes;   // the adapter allocation Session::init makes, counted once so used() reports it
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
@@ -162,7 +172,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (o.kv_pool) {
         // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
         // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs
-        const uint64_t taken = copies + c.workspace + c.reserve;
+        const uint64_t taken = copies + c.workspace + c.reserve + lptune_bytes;
         const uint64_t room = after_weights > taken ? after_weights - taken : 0;
         const core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, core::vmm::supported() ? core::vmm::granularity() : 0);
         const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};

@@ -539,6 +539,20 @@ whole-prefix packet of one sequence's queries sharing the staged tile. Licensed 
 reproduced above.
 
 ================================================================================
+LPTune (https://github.com/LatentPort/latentport), Apache License 2.0
+By LatentPort and the LPTune contributors.
+================================================================================
+
+The recurrent-state edit for Qwen4-35B-A3B and Qwen3.8-27B adapts LPTune's
+Basalt integration: the edit kernels (src/models/qwen4exp/kernels/lptune.cu,
+src/models/qwen35/lptune_dense.cu), the adapter load and apply in the serve
+engine and the dense session (src/models/qwen4exp/serve/lptune.cpp,
+src/dense/session.cpp, src/dense/session_decode.cpp), the flag handling
+(src/models/qwen35/adapter.cpp, src/models/qwen4exp/flags.cpp) and the
+prefill-only cache rules (src/program/serve/). Licensed under the Apache
+License, Version 2.0, reproduced above.
+
+================================================================================
 ingine-batch (https://github.com/satellitedown/ingine-batch), Apache License 2.0
 Copyright 2026 satellitedown.
 ================================================================================

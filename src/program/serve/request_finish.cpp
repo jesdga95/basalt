@@ -158,6 +158,7 @@ Flow Request::complete() {
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
             BSlot& sl = runtime_.bs[(size_t) runtime_.admit_slot];
             auto sfx = std::move(sl.sfx);
+            const bool edited = sl.lptune_edited;
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
@@ -172,6 +173,8 @@ Flow Request::complete() {
             }
             sl.produced = batch_first ? 0 : 1;
             sl.drawn0 = reply_drawn();
+            sl.lptune_edited = edited && req_reply > 0;   // a continuation of the edited reply keeps the edit; a new reply starts clean
+            sl.lptune_pending = false;
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             if (basalt::core::diagnostics().decode_timing) {

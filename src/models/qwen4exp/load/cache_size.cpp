@@ -1,4 +1,5 @@
 #include "basalt/core/diag.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -204,7 +205,11 @@ int cache_size(Context& context) {
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
-        const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
+        // the LPTune adapter is uploaded after the cache (Engine::init), so the late budget carries it
+        const int64_t lptune_b = (o.lptune && o.lptune_strength > 0.f)
+                                     ? (int64_t) basalt::core::cuda_malloc_bytes((uint64_t) 30 * 32 * 128 * (128 + 1) * sizeof(float))
+                                     : 0;
+        const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b + lptune_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                                           (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
@@ -242,7 +247,7 @@ int cache_size(Context& context) {
         }
         if (rows < want)
             basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
+        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b + lptune_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         int64_t extra_pin_b = 0;
@@ -315,7 +320,7 @@ int cache_size(Context& context) {
         }
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;
-        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
+        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b + lptune_b;
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;

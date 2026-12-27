@@ -196,6 +196,7 @@ Engine::~Engine() {
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        if (lptune_weights_ != nullptr) { cudaFree(lptune_weights_); lptune_weights_ = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
     }
     for (auto& st : stages) {
@@ -291,6 +292,13 @@ std::string Engine::info_words() {
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int Engine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
+    if (o.lptune) {
+        std::string why;
+        if (!load_lptune(why)) {
+            basalt::log::error("basalt lptune", "%s", why.c_str());
+            return 2;
+        }
+    }
     if (const int code = init_prompt()) return code;
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;

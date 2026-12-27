@@ -131,6 +131,8 @@ struct Weights {
 enum class Drafter { None, Mtp, Block };
 
 struct Options {
+    std::string lptune_file;
+    float lptune_strength = 0.f;
     int64_t max_context = 0;            ///< cells each session holds
     int sessions = 1;
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)

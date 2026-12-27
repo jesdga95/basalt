@@ -200,7 +200,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 
 ## Drafting
 
-Unless `relaxed-drafting`, `route-tail-skip` or `route-prior` is on, output is exactly plain decoding's.
+Unless `relaxed-drafting`, `route-tail-skip`, `route-prior` or `lptune` is on, output is exactly plain decoding's.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
@@ -211,6 +211,9 @@ Unless `relaxed-drafting`, `route-tail-skip` or `route-prior` is on, output is e
 | `draft-experts` | entry or engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
 | `suffix-draft` | entry or engine | tokens | 3 (`0` = the drafter only) | Every model but GLM. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
 | `mtp-max-t` | entry or engine | integer | 0 (= `spec`) | Flash-Next only. Caps the MTP's own windows. |
+| `lptune` | entry or engine | switch | off | Qwen4-35B or Qwen3.8-27B on one GPU. Applies one live recurrent edit per response and reuses only matching prefill checkpoints. |
+| `lptune-file` | entry or engine | file | beside the pack | The published Qwen4-35B or Qwen3.8-27B Efficient tensor file for --lptune. |
+| `lptune-strength` | entry or engine | number | 1 | Finite nonnegative LPTune strength. Zero bypasses the edit. |
 | `mtp-window` | entry or engine | cells | 32768 (`0` = all) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. The MTP drafter attends to the last N cells. |
 | `relaxed-drafting` | entry or engine (`[P]`) | `true` or 0 to 1 | off | Flash-Next only. **Changes output.** Under sampling, keeps a draft the model gives probability P or more. Greedy, `logit_bias`, JSON and tool calls stay exact. [precision](../precision/qwen38-flash-next.md#relaxed-drafting) |
 | `route-tail-skip` | entry or engine (`[R]`) | `true` or 1 to k-1 (k: the model's routed experts per token; 1 to 9 on Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano) | off | Flash-Next, Qwen4-35B-A3B, DeepSeek, Hy4-flash, ERNIE-5.5-Flash and Mistral 5 Nano. **Changes output.** Skips experts no GPU holds when they rank R or lower in every window entry; alone, R is k-1. Flash-Next and Qwen4-35B-A3B: needs the device MoE tail. Mistral 5 Nano: one card, [its cost](../precision/mistral5.md#route-tail-skip). [precision](../precision/qwen38-flash-next.md#lossy-routing-flags) |

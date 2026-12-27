@@ -1,6 +1,9 @@
 // src/dense/session.cpp - a dense session's state on its cards (init_state, drop_graphs, free_state), the session's start,
 // and make_session.
 #include "session_internal.hpp"
+#include "basalt/program/community_row.hpp"
+#include <filesystem>
+#include <fstream>
 
 namespace basalt::dense {
 
@@ -210,6 +213,7 @@ void free_state(SessionState& st) {
 }
 
 Session::~Session() {
+    if (lptune_weights_) cudaFree(lptune_weights_);
     if (shape_windows_) basalt::log::info("basalt dense tree", "windows %lld, nodes %lld, branches %lld", shape_windows_, shape_nodes_, shape_branches_);
     st_.peer.reset();
     free_state(st_);
@@ -218,7 +222,43 @@ Session::~Session() {
     if (h_picks_) cudaFreeHost(h_picks_);
 }
 
+cudaError_t lptune_apply(float*, size_t, const float*, float, cudaStream_t);
+
+bool Session::apply_lptune(int64_t pos, std::string& err) {
+    if (!lptune_weights_) return true;
+    if (pos < 1 || !st_.gdn || st_.peer || !join_commit() || !sync_chain(st_)) {
+        err = "LPTune requires complete committed prompt state";
+        return false;
+    }
+    auto rc = lptune_apply(st_.gdn, st_.gdn_floats, lptune_weights_, m_.o.lptune_strength, st_.stream);
+    if (rc == cudaSuccess) rc = cudaStreamSynchronize(st_.stream);
+    if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
+    basalt::log::info("basalt lptune", "applied position=%lld layers=48 strength=%.8g",
+                      (long long)pos, (double)m_.o.lptune_strength);
+    return true;
+}
+
+model::Result Session::replay_lptune(int64_t pos) {
+    std::string err;
+    if (!apply_lptune(pos, err)) return {model::Status::Error, err};
+    return {};
+}
+
 bool Session::init(std::string& err) {
+    if (m_.o.lptune_strength > 0.f) {
+        constexpr size_t header = 288, payload = 48 * 48 * 128 * 129 * sizeof(float);
+        std::ifstream f(std::filesystem::u8path(m_.o.lptune_file), std::ios::binary);
+        std::string bytes(header + payload, '\0');
+        if (!f.read(bytes.data(), (std::streamsize)bytes.size()) || f.peek() != std::ifstream::traits_type::eof() ||
+            basalt::program::sha256_hex(bytes) != "2f7da371c4c2ed3d7c440b36f830f39e708ab0a90a58930f6c43777384adb195") {
+            err = "LPTune-Qwen3.8-27b-Efficient size or SHA-256 mismatch";
+            return false;
+        }
+        auto rc = cudaMalloc((void**)&lptune_weights_, payload);
+        if (rc == cudaSuccess) rc = cudaMemcpy(lptune_weights_, bytes.data() + header, payload, cudaMemcpyHostToDevice);
+        if (rc != cudaSuccess) { err = cudaGetErrorString(rc); return false; }
+        basalt::log::info("basalt lptune", "LPTune-Qwen3.8-27b-Efficient verified, prefill checkpoints only");
+    }
     drafter_ = m_.o.drafter == Drafter::Mtp;
     block_ = m_.o.drafter == Drafter::Block;
     draws_.init((int) g_.n_vocab, [this](size_t bytes) -> void* {

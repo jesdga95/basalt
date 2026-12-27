@@ -47,7 +47,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     const int own_limit = s.window_limit(sl.p);
     const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, limit, own_limit > 0 ? own_limit : INT64_MAX});
-    const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
+    // Sample the first token alone. A suffix match from an earlier turn can
+    // otherwise accept multiple tokens before the first continuation is seen.
+    const int most = o.prefill_only_cache && sl.produced == 0 ? 1 :
+        std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
@@ -122,6 +125,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
+    w.d.first_continuation = sl.produced == 1 && sl.drawn0 == 0;
+    if (w.d.first_continuation && o.lptune) {
+        sl.lptune_edited = true;
+        sl.lptune_pending = false;
+    } else if (o.lptune && sl.produced == 0 && !sl.lptune_edited)
+        sl.lptune_pending = true;   // the first window that produces the reply leaves the edit pending; the boundary replay must catch it
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);

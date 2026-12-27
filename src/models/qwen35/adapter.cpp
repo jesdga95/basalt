@@ -1,5 +1,10 @@
 // src/models/qwen35/adapter.cpp - the Qwen3.5-family dense hybrid (Qwen3.8-27B): registers the architecture and hands out its loader.
 #include "models/qwen35/loaded.hpp"
+#include "basalt/model/flag_table.hpp"
+#include "basalt/model/flags.hpp"
+#include <cmath>
+#include <limits>
+#include <filesystem>
 
 namespace basalt::models::qwen35 {
 namespace {
@@ -42,7 +47,53 @@ public:
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"int8"}, {"nvfp4"}, {"k8v5", true}}; }
 
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&,
+                    program::CommonOptions& o, int& code) const override {
+        using model::Flag;
+        const std::string text = value.text ? value.text : "";
+        switch (row.id) {
+        case Flag::lptune: o.lptune = true; break;
+        case Flag::lptune_file: o.lptune_file = text; break;
+        case Flag::lptune_strength:
+            if (!std::isfinite(value.real) || value.real < 0 || value.real > std::numeric_limits<float>::max()) {
+                basalt::log::error("basalt", "--lptune-strength must be finite and nonnegative");
+                code = 2;
+                return true;
+            }
+            o.lptune_strength_given = true;
+            o.lptune_strength = (float) value.real;
+            break;
+        default: return false;
+        }
+        return true;
+    }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.lptune && (o.lptune_strength_given || !o.lptune_file.empty())) {
+            basalt::log::error("basalt", "--lptune-file and --lptune-strength require --lptune");
+            return 2;
+        }
+        if (o.lptune) {
+            if ((!o.serve && !o.gpu_plan) || o.diag_batch_check) {
+                basalt::log::error("basalt", "LPTune requires basalt serve");
+                return 2;
+            }
+            // Never turn state from a generated continuation into a later native prompt.
+            o.prefill_only_cache = true;
+            if (o.batch > 1) {
+                basalt::log::error("basalt", "LPTune prompt caching requires a single slot");
+                return 2;
+            }
+            o.batch = 1;
+            o.conversation_cache_mib = 0;
+            o.conversation_cache_disk_mib = 0;
+            o.conversation_cache_dir.clear();
+            if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
+            if (moe_) return 2;
+            if (o.lptune_file.empty()) {
+                o.lptune_file = (std::filesystem::u8path(o.model).parent_path() / "lptune.safetensors").string();
+            }
+        }
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt qwen35")) return code;
         if ((o.kv == "nvfp4" || o.kv == "k8v5") && o.kv_resident > 0) {
             basalt::log::error("basalt qwen35", "--kv %s keeps every cell on the card: leave --kv-resident off", o.kv.c_str());

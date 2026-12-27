@@ -192,6 +192,26 @@ for Flash-Next ([video](../running.md#video)); frames decode on the CPU.
 - **Idle sleep** (`--idle-sleep`) has no cache to give back first: the driver moves all the GPU state, both cards' on two cards (peer or split), to RAM (one card: 3.8 s down, 1.7 s back; the split: 7.7 s and 3.6 s). The next greedy reply is the same as before the sleep.
 - A second card either reads long prompts (`peer`) or runs the later layers (`split`), never both; no second-card drafting.
 
+## LPTune
+
+Qwen3.8-27B can serve with LPTune, a learned state adapter that edits the 48 GDN recurrent
+layers once per response (weights untouched). The adapter file (145 MiB, FP32) loads into VRAM
+once at start, checked by SHA-256; the edit runs at the first continuation of each response.
+
+```sh
+bin/basalt serve PACK --lptune --lptune-file lptune-27b.safetensors --lptune-strength 1
+```
+
+- `--lptune` turns the edit on (off by default).
+- `--lptune-file FILE` sets the adapter path; without it the engine looks for `lptune.safetensors` beside the pack.
+- `--lptune-strength F` sets the edit strength, default 1; 0 bypasses the edit.
+
+Constraints: serve mode, one GPU, batch 1 (an explicit larger `--max-running` is refused at start),
+conversation caches off, only prefill checkpoints reused. The adapter is [LPTune-Qwen3.8-27b-Efficient](https://huggingface.co/latentport/LPTune-Qwen3.8-27b-Efficient)
+from [LatentPort/latentport](https://github.com/LatentPort/latentport) (Apache-2.0), trained for
+this model's geometry (64 layers, 48 GDN, 16/48 heads, state 128); any other `qwen35` shape is
+refused at start.
+
 ## Speed
 
 `basalt-bench` on an RTX 5090 at 400 W, `--kv fp16` unless stated, the pack with the block drafter, cold first runs (one card except the last three rows):

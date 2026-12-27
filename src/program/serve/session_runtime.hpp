@@ -388,6 +388,12 @@ private:
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     Flow prompt_end() override;
+    bool lptune_marker() const override {
+        return !runtime_.bs.empty() &&
+               (runtime_.bs[(size_t) rt_.active_slot()].lptune_edited ||
+                runtime_.bs[(size_t) rt_.active_slot()].lptune_pending);
+    }
+    basalt::model::Result replay_lptune_at(int64_t pos) override { return rt_.session().replay_lptune(pos); }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int64_t prompt_checkpoint_rows() const override { return rt_.check_pool > 0 ? rt_.session().prompt_checkpoint_rows() : 0; }
     DoneCounts done_counts() override;

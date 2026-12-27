@@ -7,6 +7,11 @@ namespace basalt::program::serve {
 
 void SessionRequest::decode_state_begin() {
     draws_ = (uint64_t) reply_drawn();
+    // a new reply (no reply boundary) starts clean: the previous reply's LPTune edit does not carry over
+    if (req_reply <= 0 && !runtime_.bs.empty()) {
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = false;
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_pending = false;
+    }
     forced_ = 0;
     n_draft_ = 0;
     hybrid_drafts_ = false;
@@ -126,12 +131,20 @@ bool SessionRequest::run_window(int T, int e0, int&) {
     d.tokens = window.data();
     d.n_tokens = T;
     d.pos = p;
+    d.first_continuation = !first_window && produced_n == 1 && reply_drawn() == 0 && ppl == nullptr;
+    if (d.first_continuation && runtime_.o.lptune && !runtime_.bs.empty()) {
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_edited = true;
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_pending = false;
+    }
     const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) &&
                            !script_guard.on && ppl == nullptr;
     d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
     if (tail_only) d.next_token = &outv[(size_t) e0];
     else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
     d.sampling = &req_sp;
+    if (runtime_.o.lptune && produced_n == 0 && !runtime_.bs.empty() &&
+        !runtime_.bs[(size_t) rt_.active_slot()].lptune_edited)
+        runtime_.bs[(size_t) rt_.active_slot()].lptune_pending = true;   // the first window that produces the reply leaves the edit pending, folded tail included
     d.history = hist_n > 0 ? history_.data() : nullptr;
     d.history_len = hist_n;
     forced_ = e0;
@@ -235,8 +248,8 @@ bool SessionRequest::release_room() {
 
 bool SessionRequest::checkpoint_mount(const ConvCheckpoint& c) {
     const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
-    if (!r.ok()) runtime_.err = r.message;
-    return r.ok();
+    if (!r.ok()) { runtime_.err = r.message; return false; }
+    return true;
 }
 
 Flow SessionRequest::set_sampling() {

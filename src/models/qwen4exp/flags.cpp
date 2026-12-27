@@ -10,6 +10,8 @@
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -86,6 +88,17 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::lptune: o.lptune = true; break;
+    case Flag::lptune_file: o.lptune_file = text; break;
+    case Flag::lptune_strength:
+        if (!std::isfinite(value.real) || value.real < 0 || value.real > std::numeric_limits<float>::max()) {
+            basalt::log::error("basalt", "--lptune-strength must be finite and nonnegative");
+            code = 2;
+            return true;
+        }
+        o.lptune_strength_given = true;
+        o.lptune_strength = (float) value.real;
+        break;
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
@@ -175,6 +188,27 @@ const model::KvFormats& kv_formats() {
 std::optional<int> finish_flags(Options& o) {
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+    if (!o.lptune && (o.lptune_strength_given || !o.lptune_file.empty())) {
+        basalt::log::error("basalt", "--lptune-file and --lptune-strength require --lptune");
+        return 2;
+    }
+    if (o.lptune) {
+        if ((!o.serve && !o.gpu_plan) || o.diag_batch_check) {
+            basalt::log::error("basalt", "LPTune requires basalt serve");
+            return 2;
+        }
+        // Never turn state from a generated continuation into a later native prompt.
+        o.prefill_only_cache = true;
+        if (o.batch > 1) {
+            basalt::log::error("basalt", "LPTune prompt caching requires a single slot");
+            return 2;
+        }
+        o.batch = 1;
+        o.conversation_cache_mib = 0;
+        o.conversation_cache_disk_mib = 0;
+        o.conversation_cache_dir.clear();
+        if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
+    }
     if (!o.ablate_file.empty()) {
         uint64_t bytes = 0;
         if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {

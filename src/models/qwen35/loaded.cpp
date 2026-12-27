@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include <filesystem>
 
 namespace basalt::models::qwen35 {
 
@@ -217,6 +218,19 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
+    if (req.lptune_strength > 0.f) {
+        if (moe_ || g.n_layers != 64 || g.n_embd != 5120 || g.gdn_v_heads != 48 ||
+            g.gdn_k_heads != 16 || g.gdn_state != 128 || g.gdn_layers() != 48 ||
+            req.gpus.cards.size() > 1) {
+            err = "LPTune requires Qwen3.8-27B on a single GPU";
+            return false;
+        }
+        // an empty file selects the adapter beside the pack, as the CLI and the flag reader do
+        o.lptune_file = req.lptune_file.empty()
+                            ? (std::filesystem::u8path(path).parent_path() / "lptune.safetensors").string()
+                            : req.lptune_file;
+        o.lptune_strength = req.lptune_strength;
+    }
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
     // come from a pool (dense::Options::kv_pool); a layer split's later layers keep their cells on the cards that hold them.
     // There, and with --kv-resident, every slot holds its whole context from start: --kv-pool full|N is met already

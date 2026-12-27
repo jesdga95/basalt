@@ -138,6 +138,7 @@ public:
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
+    basalt::model::Result replay_lptune(int64_t pos) override;
 
     /// A new request in the slot: its drafter's length rule and draft share start over.
     void reset();

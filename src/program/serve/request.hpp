@@ -176,6 +176,8 @@ protected:
     bool stride_checkpoint(int64_t to) const { return std::binary_search(stride_at.begin(), stride_at.end(), to); }
     int64_t at{};
     int64_t fold_p0{};
+    /// The reply-boundary stop a pending LPTune replay waits for; the read shortcuts must not skip past it.
+    int64_t lptune_stop_at{-1};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)
     int64_t defer_read{-1};
@@ -225,6 +227,9 @@ protected:
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     virtual Flow prompt_end() { return Flow::proceed; }
+    /// The slot's LPTune edit marker, and a replay of the edit at a position; both false/empty off LPTune.
+    virtual bool lptune_marker() const { return false; }
+    virtual basalt::model::Result replay_lptune_at(int64_t) { return {}; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.

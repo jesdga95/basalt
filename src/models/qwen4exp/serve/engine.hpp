@@ -178,6 +178,9 @@ public:
 private:
     friend class Session;
     friend class PromptRead;
+    float* lptune_weights_ = nullptr;
+    bool load_lptune(std::string& error);
+    bool edit_response(int slot, const basalt::model::DecodeRequest& request, std::string& error);
     using Context::o;
     using Context::model_file;
     using Context::err;

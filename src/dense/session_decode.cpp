@@ -25,6 +25,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.pos + r.n_tokens > m_.o.max_context) return fail(m_.o.arch + ": the window passes the context");
     if (Result b = kv_back(r.pos + r.n_tokens); !b.ok()) return b;
     if (Result s = settle(r.pos); !s.ok()) return s;
+    if (r.first_continuation && lptune_weights_) {
+        std::string why;
+        if (!apply_lptune(r.pos, why)) return fail(why);
+    }
     const int T = r.n_tokens;
     const bool use_tree = has_tree_ && r.tree_accepted != nullptr && T >= 2 && T <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
     bool branch_tree = false;
@@ -176,6 +180,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
         err = s.message;
         return false;
     }
+    if (r.first_continuation && !apply_lptune(r.pos, err)) return false;
     if (!join_commit()) {
         err = m_.o.arch + ": a layer split runs on at most 8 cards";
         return false;

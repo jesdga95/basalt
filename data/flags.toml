@@ -305,6 +305,15 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+lptune.flag = {models = ["qwen4exp", "qwen35"]}
+lptune.help = "serve Qwen4-35B or Qwen3.8-27B with LPTune, prompt caching, one edit per response"
+lptune.doc = {type = "switch", default = "off", text = "Qwen4-35B or Qwen3.8-27B on one GPU. Applies one live recurrent edit per response and reuses only matching prefill checkpoints."}
+lptune-file.flag = {by_hand = true, value = "FILE", type = "string", models = ["qwen4exp", "qwen35"]}
+lptune-file.help = "verified LPTune safetensors file (default lptune.safetensors beside the pack)"
+lptune-file.doc = {type = "file", default = "beside the pack", text = "The published Qwen4-35B or Qwen3.8-27B Efficient tensor file for --lptune."}
+lptune-strength.flag = {value = "F", type = "f64", models = ["qwen4exp", "qwen35"]}
+lptune-strength.help = "strength for --lptune (default 1, zero leaves the state unchanged)"
+lptune-strength.doc = {type = "number", default = "1", text = "Finite nonnegative LPTune strength. Zero bypasses the edit."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}

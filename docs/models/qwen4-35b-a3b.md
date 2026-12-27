@@ -133,6 +133,26 @@ LoopCD is off by default. A nonzero `--loopcd-omega` enables guidance on the fin
 `--loopcd-ref first` uses the first pass as the reference and `--loopcd-ref penult` uses the previous pass.
 `--loopcd-outlier-thresh` controls the outlier guard. Its default is 8 and zero disables the guard.
 
+## LPTune
+
+Qwen4-35B-A3B can serve with LPTune, a learned state adapter that edits the 30 GDN recurrent
+layers once per response (weights untouched). The adapter file (63 MB, FP32) loads into VRAM
+once at start, checked by SHA-256; the edit runs at the first continuation of each response.
+
+```sh
+bin/basalt serve PACK --lptune --lptune-file lptune.safetensors --lptune-strength 1
+```
+
+- `--lptune` turns the edit on (off by default).
+- `--lptune-file FILE` sets the adapter path; without it the engine looks for `lptune.safetensors` beside the pack.
+- `--lptune-strength F` sets the edit strength, default 1; 0 bypasses the edit.
+
+Constraints: serve mode, one GPU, batch 1 (an explicit larger `--max-running` is refused at start),
+conversation caches off, only prefill checkpoints reused. The adapter is [LPTune-Qwen4-35b-Efficient](https://huggingface.co/latentport/LPTune-Qwen4-35b-Efficient)
+from [LatentPort/latentport](https://github.com/LatentPort/latentport) (Apache-2.0), trained for
+this model's geometry (40 layers, 30 GDN, 16/32 heads, state 128, 256 experts); any other
+`qwen4exp` shape is refused at start.
+
 ## Memory and cards
 
 - **One card:** on a 32 GB card every expert is resident, and the n-gram table's rows are read from the SSD as they

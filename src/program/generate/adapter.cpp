@@ -388,6 +388,10 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.lptune) {
+        lreq.lptune_strength = o.lptune_strength;
+        lreq.lptune_file = o.lptune_file;
+    }
     const std::string key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
                                                           adapter.block_count_has_nextn());
     const bool own_profile = o.expert_profile.empty() && adapter.shipped_profile_by_default();
