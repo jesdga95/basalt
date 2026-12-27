@@ -240,6 +240,7 @@ int mmvq_mma_sms() {
     return v > 0 ? v : 0;
 }
 
+template<typename F>
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
