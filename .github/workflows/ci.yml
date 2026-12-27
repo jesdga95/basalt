@@ -233,8 +233,8 @@ jobs:
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
-  # The C++ files as a build without a compiler launcher compiles them, with the precompiled header the `build` jobs never
-  # load (tools/cpp_objects.py). No nvcc run: only the CUDA headers are used.
+  # The C++ files as a build without a compiler launcher compiles them, with the precompiled header and the batches the
+  # `build` jobs never use (tools/cpp_objects.py). No nvcc run: only the CUDA headers are used.
   cpp:
     name: C++ without ccache
     needs: [plan, lint]
@@ -252,6 +252,8 @@ jobs:
           ccache: 'false'
       - name: Configure
         run: cmake --preset release -DWERROR=ON -DBASALT_PYTHON_ENV=OFF -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+      - name: Names in the batches
+        run: python3 tools/check_batches.py build
       - name: Compile
         run: ninja -C build -k 0 $(python3 tools/cpp_objects.py build)
 
