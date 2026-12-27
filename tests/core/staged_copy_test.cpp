@@ -1,5 +1,7 @@
 #include "basalt/core/staged_copy.hpp"
 
+#include "basalt/core/cuda_error.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -304,7 +306,8 @@ int main(int argc, char** argv) {
         return 77;
     }
     if (ce != cudaSuccess) {
-        std::printf("FAIL staged_copy_test (gpu): cudaGetDeviceCount failed: %s\n", cudaGetErrorString(ce));
+        std::printf("FAIL staged_copy_test (gpu): cudaGetDeviceCount failed: %s\n",
+                    basalt::core::cuda_error_text(ce).c_str());
         return 1;
     }
 

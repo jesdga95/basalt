@@ -1,6 +1,7 @@
 // src/core/staged_copy.cpp - see include/basalt/core/staged_copy.hpp.
 #include "basalt/core/staged_copy.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/on_device.hpp"
 
@@ -111,7 +112,7 @@ bool StagedCopy::init(int src_dev, int dst_dev, size_t piece_bytes, std::string&
     if (!release()) {
         const cudaError_t ce = cudaGetLastError();
         err = "a staged copy between two cards: failed to release prior resources";
-        if (ce != cudaSuccess) err += std::string(": ") + cudaGetErrorString(ce);
+        if (ce != cudaSuccess) err += ": " + cuda_error_text(ce);
         return false;
     }
     if (piece_bytes == 0) {
@@ -157,10 +158,10 @@ bool StagedCopy::init(int src_dev, int dst_dev, size_t piece_bytes, std::string&
         if (failed_side != nullptr) {
             err = std::string("a staged copy between two cards: cannot select ") + failed_side + " CUDA" +
                   std::to_string(failed_dev);
-            if (ce != cudaSuccess) err += std::string(": ") + cudaGetErrorString(ce);
+            if (ce != cudaSuccess) err += ": " + cuda_error_text(ce);
         } else {
             err = "a staged copy between two cards: its pinned buffers or streams";
-            if (ce != cudaSuccess) err += std::string(": ") + cudaGetErrorString(ce);
+            if (ce != cudaSuccess) err += ": " + cuda_error_text(ce);
         }
         return false;
     }
@@ -200,7 +201,7 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
         if (!ok) {
             const cudaError_t ce = cudaGetLastError();
             if (src_queued && !drain_stream(src_dev_, src_stream_)) ready_ = false;
-            err = std::string("a staged copy between two cards: ") + cudaGetErrorString(ce);
+            err = "a staged copy between two cards: " + cuda_error_text(ce);
         }
         return ok;
     }
@@ -232,7 +233,7 @@ bool StagedCopy::copy(void* dst, const void* src, uint64_t bytes, std::string& e
             if (src_queued && !drain_stream(src_dev_, src_stream_)) drained = false;
             if (dst_queued && !drain_stream(dst_dev_, dst_stream_)) drained = false;
             if (!drained) ready_ = false;
-            err = std::string("a staged copy between two cards: ") + cudaGetErrorString(ce);
+            err = "a staged copy between two cards: " + cuda_error_text(ce);
             return false;
         }
         live_[b] = true;
@@ -281,7 +282,7 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
         if (!ok) {
             const cudaError_t ce = cudaGetLastError();
             if (src_queued && !drain_stream(src_dev_, src_stream_)) ready_ = false;
-            err = std::string("a staged copy between two cards: ") + cudaGetErrorString(ce);
+            err = "a staged copy between two cards: " + cuda_error_text(ce);
         }
         return ok;
     }
@@ -326,7 +327,7 @@ bool StagedCopy::copy_2d(void* dst, size_t dst_pitch, const void* src, size_t sr
             if (src_queued && !drain_stream(src_dev_, src_stream_)) drained = false;
             if (dst_queued && !drain_stream(dst_dev_, dst_stream_)) drained = false;
             if (!drained) ready_ = false;
-            err = std::string("a staged copy between two cards: ") + cudaGetErrorString(ce);
+            err = "a staged copy between two cards: " + cuda_error_text(ce);
             return false;
         }
         live_[b] = true;
@@ -342,7 +343,7 @@ bool StagedCopy::wait(std::string& err) {
     }
     const OnDevice on(dst_dev_);
     if (!on.ok() || cudaStreamSynchronize(dst_stream_) != cudaSuccess) {
-        err = std::string("a staged copy between two cards: ") + cudaGetErrorString(cudaGetLastError());
+        err = "a staged copy between two cards: " + cuda_error_text(cudaGetLastError());
         return false;
     }
     return true;
