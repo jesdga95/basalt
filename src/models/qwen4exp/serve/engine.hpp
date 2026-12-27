@@ -387,6 +387,7 @@ private:
     void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool vis_loan_return(std::string& e);
     bool aux_vis_attach(int64_t tokens, std::string& e);
     void aux_vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);

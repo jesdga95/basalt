@@ -55,6 +55,19 @@ bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room
     return false;
 }
 
+bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk) {
+    return !encoder_attached && lent > 0 && lent_chunk == 0;
+}
+
+bool return_image_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
+                       const std::function<bool()>& refill) {
+    if (lent.empty()) return true;
+    if (!refill()) return false;
+    for (const auto& [expert, slot] : lent) slot_of[(size_t) expert] = slot;
+    lent.clear();
+    return true;
+}
+
 std::vector<std::pair<int, int64_t>> kv_giveback_order(const std::vector<KvHold>& holds, int64_t floor) {
     struct Spare { int i; int64_t kept, spare; bool active; };
     std::vector<Spare> v;
