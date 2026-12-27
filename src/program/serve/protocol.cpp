@@ -33,7 +33,7 @@ void disk_wait_threads(std::FILE* f) {
     if (!list.empty()) list += ")";
     std::fprintf(f, "  threads waiting on the disk (state D): %d of %d%s%s\n", w.waiting, w.threads, list.c_str(),
                  w.waiting > 0 ? " - the engine is waiting for the drive: a rotational or failing disk with --ple-io "
-                               "direct (--ple-io ram), or a drive too slow for the reads asked of it" : "");
+                               "direct/buffered (--ple-io ram), or a drive too slow for the reads asked of it" : "");
 }
 
 void stall_report(std::FILE* f, uint64_t layers_during) {
