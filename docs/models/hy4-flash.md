@@ -91,7 +91,9 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
   most routed ones resident. The early layers route more widely and get more of the main card's copies (layers 0 to 3 about
   1.4 times the mean, the quietest 0.73), the same total.
 - **Experts beyond RAM:** when RAM cannot take every expert (the start warns `N experts on SSD`), the least routed stay in the
-  pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; a prompt chunk reads its
+  pack. Decode reads the ones a token routes to into the RAM tier and the CPU computes them there; on a single card with STQ
+  layers, ready pinned RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
+  while preserving delayed VRAM promotions. A prompt chunk reads its
   file experts through two pinned buffers of 16 blobs straight to the card, one buffer filling while the other's copies run.
   A long prompt rereads them every chunk, so it reads slower than with every expert in RAM.
 - **STQ `v8` packs:** each expert keeps its own size in a compact slot — peer cards included, with no widest-blob padding —
