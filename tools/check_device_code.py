@@ -25,8 +25,8 @@ import sys
 import tempfile
 
 KERNEL_KB = 700
-OBJECT_KB = 7000
-TOTAL_MB = 130
+OBJECT_KB = 6000
+TOTAL_MB = 138
 # Kernels that hold every expert format on purpose: they stay on the card for a whole decode window (KB).
 WINDOW_KERNELS = {"dm_peer_kernel": 4000}
 
