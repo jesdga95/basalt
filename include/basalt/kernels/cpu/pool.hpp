@@ -86,11 +86,12 @@ struct PoolCount {
 /// - non-hybrid SMT CPUs (`p_threads > p_cores`) compare physical worker cores (`low`) against adding half the SMT
 ///   siblings (leaving at least two logical processors beside the host thread for the OS and GPU driver, and clamped
 ///   by `cpu_quota`), so ExpertPool's ABBA tuner keeps the SMT threads only when they beat physical cores by >2%.
+/// - single-class guests without visible SMT compare the full count to two thirds when at least 12 workers fit.
 PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_cores, bool hybrid, double cpu_quota,
-                          bool affinity_given, PoolAffinity affinity, int cpus = 0);
+                          bool affinity_given, PoolAffinity affinity, int cpus = 0, bool guest_topology = false);
 /// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_count over this machine's topology
 /// and cgroup quota.  It holds whatever the quant and the cards, so no model decides it.
-PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity, bool tune_guest = true);
 
 class ExpertPool {
 public:
