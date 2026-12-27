@@ -42,25 +42,32 @@ void StagedCopy::release() {
 
 bool StagedCopy::init(int src_dev, int dst_dev, size_t piece_bytes, std::string& err) {
     release();
-    src_dev_ = src_dev;
-    dst_dev_ = dst_dev;
+    if (src_dev < 0 || dst_dev < 0) {
+        err = "a staged copy between two cards needs two device ordinals";
+        return false;
+    }
     piece_ = piece_bytes;
     bool ok = piece_ > 0;
     for (int b = 0; ok && b < kBufs; ++b) ok = host_alloc((void**) &buf_[b], piece_, cudaHostAllocPortable) == cudaSuccess;
-    {
-        const OnDevice on(src_dev_);
-        ok = ok && cudaStreamCreateWithFlags(&src_stream_, cudaStreamNonBlocking) == cudaSuccess;
-        for (int b = 0; ok && b < kBufs; ++b) ok = cudaEventCreateWithFlags(&d2h_[b], cudaEventDisableTiming) == cudaSuccess;
-    }
-    {
-        const OnDevice on(dst_dev_);
-        ok = ok && cudaStreamCreateWithFlags(&dst_stream_, cudaStreamNonBlocking) == cudaSuccess;
-        for (int b = 0; ok && b < kBufs; ++b) ok = cudaEventCreateWithFlags(&h2d_[b], cudaEventDisableTiming) == cudaSuccess;
-    }
-    if (!ok) {
+    int unavailable = -1;
+    auto open = [&](int dev, int& owner, cudaStream_t& stream, cudaEvent_t* events) {
+        const OnDevice on(dev);
+        if (!on.ok()) {
+            unavailable = dev;
+            return false;
+        }
+        // Only record a device once selected. Cleanup must not try to select an invalid ordinal again.
+        owner = dev;
+        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (int b = 0; b < kBufs; ++b)
+            if (cudaEventCreateWithFlags(&events[b], cudaEventDisableTiming) != cudaSuccess) return false;
+        return true;
+    };
+    if (!ok || !open(src_dev, src_dev_, src_stream_, d2h_) || !open(dst_dev, dst_dev_, dst_stream_, h2d_)) {
         (void) cudaGetLastError();
         release();
-        err = "a staged copy between two cards: its pinned buffers or streams";
+        err = unavailable >= 0 ? "a staged copy between two cards: cannot select CUDA" + std::to_string(unavailable)
+                               : "a staged copy between two cards: its pinned buffers or streams";
         return false;
     }
     return true;

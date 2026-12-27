@@ -260,6 +260,35 @@ int main() {
         std::printf("prompt_split_state_test: no GPU, skipped\n");
         return 77;
     }
+    // A rejected endpoint must leave the caller on its card. Reuse the same object for a real transfer.
+    {
+        const int target = n > 1 ? 1 : 0;
+        StagedCopy copy;
+        uint8_t *src = nullptr, *dst = nullptr;
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        CHECK(cudaMalloc(&src, 1) == cudaSuccess);
+        CHECK(cudaMemset(src, 37, 1) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(cudaSetDevice(target) == cudaSuccess);
+        CHECK(cudaMalloc(&dst, 1) == cudaSuccess);
+        for (int invalid : {n, -1}) {
+            for (bool source : {false, true}) {
+                std::string err;
+                CHECK(!copy.init(source ? invalid : 0, source ? 0 : invalid, 4096, err));
+                CHECK(!copy.ready() && !err.empty());
+                CHECK(cudaGetLastError() == cudaSuccess);
+                int current = -1;
+                CHECK(cudaGetDevice(&current) == cudaSuccess && current == target);
+                err.clear();
+                CHECK(cudaMemset(dst, 0, 1) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess);
+                CHECK(copy.init(0, target, 4096, err) && copy.ready() && copy.copy(dst, src, 1, err) && copy.wait(err));
+                CHECK(cudaGetDevice(&current) == cudaSuccess && current == target);
+                uint8_t value = 0;
+                CHECK(cudaMemcpy(&value, dst, 1, cudaMemcpyDeviceToHost) == cudaSuccess && value == 37);
+            }
+        }
+        CHECK(cudaFree(dst) == cudaSuccess);
+        CHECK(cudaSetDevice(0) == cudaSuccess && cudaFree(src) == cudaSuccess);
+    }
     for (int dev : {0, n > 1 ? 1 : 0}) {
         run_format("fp16", false, false, false, dev);
         run_format("int8", true, false, false, dev);
