@@ -440,14 +440,18 @@ bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t pa
         err = "kv_disk: invalid slot_id in prepare_slot_decode_pos";
         return false;
     }
-    drain_prefetch();
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
     const int lo = slot_id * n_qsa_layers_;
     const int hi = lo + n_qsa_layers_;
+    bool drained = false;
     for (int l = lo; l < hi; ++l) {
         LayerState& L = layers_[(size_t) l];
         if (!L.registered || blk >= L.flushed_blocks) continue;
+        if (!drained) {
+            drain_prefetch();
+            drained = true;
+        }
         rewound = true;
         if (partial) {
             if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) page_bytes_, err)) {

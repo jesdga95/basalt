@@ -183,7 +183,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slot_ad_.assign(slots.size(), -1);
     basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s", (long long) S,
                  (long long) lb_, (long long) le_,
-                 batch_disk_ ? ", the slots' K/V sharing a disk-backed VRAM pool"
+                 (batch_shared_ && batch_disk_) ? ", the slots' K/V sharing a disk-backed VRAM pool"
+                 : batch_disk_ ? ", the slots' K/V streamed from disk"
                  : batch_shared_ ? ", the slots' K/V sharing a VRAM pool"
                  : batch_stream_ ? ", the slots' K/V streamed from RAM" : "");
     return true;
