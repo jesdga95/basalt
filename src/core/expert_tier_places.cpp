@@ -1,6 +1,7 @@
 // src/core/expert_tier_places.cpp - the places of a layer's RAM experts: where each one is, and the free ones that the homes
 // leaving a card go to.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -43,14 +44,33 @@ int32_t ExpertTier::take_place(int layer, uint64_t bytes) {
 }
 
 std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
-    std::vector<uint64_t> homes, both;
-    for (int r = 0; r < homes_.main; ++r) homes.push_back(blob_bytes_at(layer, ranked(layer, r)));
-    for (int r = homes_.main; r < homes_.main + homes_.ram; ++r) {
-        const uint64_t b = blob_bytes_at(layer, ranked(layer, r));
-        if (std::find(homes.begin(), homes.end(), b) != homes.end() && std::find(both.begin(), both.end(), b) == both.end())
-            both.push_back(b);
-    }
-    return both;
+    return core::policy::swap_sizes_of_ranks(
+        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); });
+}
+
+uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {
+    home_swaps_ = false;
+    const bool may_swap =
+        any_per_expert && homes_.ram > 0 && homes_.file == 0 && homes_.main > 0 && !split_stage() && !s_.diag_tier_frozen;
+    if (!may_swap) return base_ram_bytes;
+    uint64_t swap_ram_bytes = base_ram_bytes;
+    for (int l = 0; l < n_layers_; ++l)
+        if (has_per_expert(l))
+            for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
+    home_swaps_ = swap_ram_bytes > base_ram_bytes && swap_ram_bytes <= swap_ram_room;
+    if (home_swaps_)
+        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+    else if (swap_ram_bytes == base_ram_bytes)
+        basalt::log::warn(s_.area.c_str(),
+                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "none has the size of an expert in RAM");
+    else
+        basalt::log::warn(s_.area.c_str(),
+                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "to follow use they need %.1f GiB of RAM for the other experts, %llu MiB more than there is",
+                          (double) swap_ram_bytes / 1073741824.0,
+                          (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
+    return home_swaps_ ? swap_ram_bytes : base_ram_bytes;
 }
 
 }  // namespace basalt::core

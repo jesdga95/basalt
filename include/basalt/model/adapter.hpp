@@ -182,6 +182,10 @@ struct PrefillImageSpan {
     const float* rows = nullptr;          ///< n_rows * n_embd host FP32 embedding rows
     int n_rows = 0;
     ImageGrid grid{};
+
+    bool same_shape(const PrefillImageSpan& b) const {
+        return n_rows == b.n_rows && grid.nx == b.grid.nx && grid.ny == b.grid.ny && grid.w == b.grid.w && grid.h == b.grid.h;
+    }
 };
 
 /// Counts are relative to the current text or image span. Callbacks live only for that call.
@@ -244,6 +248,13 @@ public:
     /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
     /// streams its weights per chunk returns 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
+    /// An optional checkpoint before changed media that does not alter this model's native prompt partition. `from` is
+    /// the exact read-span start after existing server stops; `before` is the first media row. None by default.
+    virtual std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const {
+        (void) from;
+        (void) before;
+        return std::nullopt;
+    }
     /// Whether the server may insert mid-prompt checkpoints at boundaries shared by concurrent prompts. Models whose
     /// partial-residency prompt path changes expert dispatch or kernel precision on short tails return false.
     virtual bool shares_prompt_prefixes() const { return true; }
@@ -251,6 +262,8 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
+    /// True when the session may accept complete adjacent pictures through prefill_image_group.
+    virtual bool prefill_image_groups() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).
     virtual int prefill_mixed_chunk_rows() const { return 0; }
     /// True when prefill_chunk takes pictures wherever they lie among its tokens, also part of one: the server then cuts,
@@ -480,6 +493,9 @@ public:
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.
     virtual Result running_restored(int64_t pos, const uint8_t* head) { (void) pos; (void) head; return {}; }
+    /// A restore is about to write the regions of running_state(pos, false): called before that call and before the first
+    /// copy.  Sizing alone (running_state without this) writes nothing.  Until running_restored the state is the restore's.
+    virtual Result running_restore_begin(int64_t pos) { (void) pos; return {}; }
     /// The positional state below `positions`, one entry per layer that holds any, in the store's K/V form: a layer's
     /// `page_size` is the positions behind one of its rows, `cells` its rows times that.  What a conversation parked
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
@@ -627,6 +643,15 @@ public:
     }
     /// Whether shared serving should read the next image before completing this one, to offer both to encode_image_pair.
     virtual bool pairs_images() const { return false; }
+    /// Several pictures of one request, in order: `done(i, image)` takes each one as encode_image gives it, before a later
+    /// one can fail (false: stop). Only called when batches_images() is true.
+    virtual Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                 const std::function<bool(size_t, ImageEncoding&&)>& done) {
+        (void) files; (void) done;
+        return {Status::NotImplemented, "this model encodes one image at a time"};
+    }
+    /// Whether shared serving should read a request's pictures ahead and hand them to encode_images together.
+    virtual bool batches_images() const { return false; }
     /// For a model whose encoder reads the shared preprocessor's patches (basalt/vision/preprocess.hpp and video.hpp):
     /// one picture's [n][768] or one two-frame video group's [n][1536] patch rows, in merge order, of a w x h canvas,
     /// to n / 4 embedding rows.  What lets the server send it video.
@@ -658,6 +683,12 @@ public:
                                       const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
+    }
+    /// Adjacent complete pictures of one shape within a checkpoint interval. NotImplemented means no session state changed and the
+    /// caller may feed the first picture through prefill_embeddings.
+    virtual Result prefill_image_group(const PrefillImageSpan* images, int n_images, const PrefillCallbacks& = {}) {
+        (void) images; (void) n_images;
+        return {Status::NotImplemented, "this model does not group picture prefills"};
     }
 };
 
