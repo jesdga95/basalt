@@ -117,6 +117,78 @@ int main(int argc, char** argv) {
         // 7. YieldSpin short and timed-yield iterations complete cleanly
         cpu::YieldSpin spin(std::chrono::microseconds(1));
         for (int i = 0; i < 256; ++i) spin();
+        // 8. auto_pool_count: non-hybrid SMT auto-tuning, non-SMT, hybrid, quotas, explicit affinity
+        {
+            using A = cpu::PoolAffinity;
+            auto eq = [](cpu::PoolCount c, int w, int lo) { return c.workers == w && c.low == lo; };
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 0.0, false, A::Auto), 11, 7);
+            ok = ok && eq(cpu::auto_pool_count(5, 6, 12, 0, false, 0.0, false, A::Auto), 8, 5);
+            ok = ok && eq(cpu::auto_pool_count(3, 4, 8, 0, false, 0.0, false, A::Auto), 5, 3);
+            ok = ok && eq(cpu::auto_pool_count(2, 3, 6, 0, false, 0.0, false, A::Auto), 3, 2);
+            ok = ok && eq(cpu::auto_pool_count(1, 2, 4, 0, false, 0.0, false, A::Auto), 1, 0);       // keeps >= 2 LPs free
+            ok = ok && eq(cpu::auto_pool_count(0, 1, 2, 0, false, 0.0, false, A::Auto), 1, 0);       // 1C/2T
+            ok = ok && eq(cpu::auto_pool_count(15, 16, 32, 0, false, 0.0, false, A::Auto), 23, 15);
+            ok = ok && eq(cpu::auto_pool_count(63, 64, 128, 0, false, 0.0, false, A::Auto), 95, 63);
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 8, 0, false, 0.0, false, A::Auto), 7, 0);       // non-SMT
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 4, 0, false, 0.0, false, A::Auto), 7, 0);       // p_threads < p_cores
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 0.0, true, A::All), 7, 0);        // explicit affinity
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 6.0, false, A::Auto), 5, 0);      // tight quota
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 0.5, false, A::Auto), 1, 0);      // sub-core quota
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 8.5, false, A::Auto), 7, 0);      // fractional quota
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 9.0, false, A::Auto), 8, 7);      // +1 SMT quota
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, 10.0, false, A::Auto), 9, 7);     // partial SMT quota
+            ok = ok && eq(cpu::auto_pool_count(7, 8, 16, 0, false, -1.0, false, A::Auto), 11, 7);    // negative = unlimited
+            ok = ok && eq(cpu::auto_pool_count(23, 8, 16, 16, true, 0.0, false, A::Auto), 23, 15);   // hybrid unchanged
+            ok = ok && eq(cpu::auto_pool_count(23, 8, 16, 16, true, 0.0, true, A::PCores), 7, 0);
+        }
+        // 9. plan_l3_smt_worker_groups: 2x8C/16T CCDs, 23 workers / low 15 -> 0..14 keep physical CCD masks (7+8),
+        //    15..22 balance across SMT siblings of the two CCDs (4+4).
+        {
+            const std::vector<std::vector<int>> l3_smt = {
+                {0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23},
+                {8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31},
+            };
+            const std::vector<std::vector<int>> sib_groups = {
+                {16, 17, 18, 19, 20, 21, 22, 23},
+                {24, 25, 26, 27, 28, 29, 30, 31},
+            };
+            const auto psmt = cpu::plan_l3_smt_worker_groups(23, 15, 0, l3_smt, a16);
+            ok = ok && psmt.size() == 23;
+            ok = ok && count_groups(psmt, l3_2, 15) == std::vector<int>{7, 8};
+            int s0 = 0, s1 = 0;
+            for (size_t i = 15; i < psmt.size(); ++i) {
+                if (psmt[i] == sib_groups[0]) ++s0;
+                else if (psmt[i] == sib_groups[1]) ++s1;
+                else ok = false;
+            }
+            ok = ok && s0 == 4 && s1 == 4;
+            // Partial +1 SMT quota (n_workers == phys_allowed.size(), low = phys - 1): extra worker lands on SMT group
+            const auto p16_smt = cpu::plan_l3_smt_worker_groups(16, 15, 0, l3_smt, a16);
+            ok = ok && p16_smt.size() == 16;
+            ok = ok && count_groups(p16_smt, l3_2, 15) == std::vector<int>{7, 8};
+            ok = ok && (p16_smt[15] == sib_groups[0] || p16_smt[15] == sib_groups[1]);
+            // host_cpu in group 1 reserves on group 1; host_cpu = -1 reserves on neither group
+            ok = ok && count_groups(cpu::plan_l3_worker_groups(15, 8, l3_2, a16), l3_2, 15) == std::vector<int>{8, 7};
+            ok = ok && count_groups(cpu::plan_l3_worker_groups(16, -1, l3_2, a16), l3_2, 16) == std::vector<int>{8, 8};
+            // low_workers == 0 with n_workers > phys_allowed.size() returns empty (explicit oversubscription stays unpinned)
+            ok = ok && cpu::plan_l3_smt_worker_groups(20, 0, 0, l3_smt, a16).empty();
+            // Affinity-restricted 2-CCD subset keeps every mask within the allowed CPUs
+            const std::vector<std::vector<int>> l3_aff = {{0, 1, 2, 3, 16, 17, 18, 19}, {8, 9, 10, 11, 24, 25, 26, 27}};
+            const std::vector<int> phys_aff = {0, 1, 2, 3, 8, 9, 10, 11};
+            const auto paff = cpu::plan_l3_smt_worker_groups(11, 7, 0, l3_aff, phys_aff);
+            ok = ok && paff.size() == 11;
+            ok = ok && count_groups(paff, {{0, 1, 2, 3}, {8, 9, 10, 11}}, 7) == std::vector<int>{3, 4};
+            int a0 = 0, a1 = 0;
+            for (size_t i = 7; i < paff.size(); ++i) {
+                if (paff[i] == std::vector<int>{16, 17, 18, 19}) ++a0;
+                else if (paff[i] == std::vector<int>{24, 25, 26, 27}) ++a1;
+                else ok = false;
+            }
+            ok = ok && a0 == 2 && a1 == 2;
+            // Single-L3 SMT still returns empty (workers stay unpinned)
+            ok = ok && cpu::plan_l3_smt_worker_groups(11, 7, 0, {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
+                                                      {0, 1, 2, 3, 4, 5, 6, 7}).empty();
+        }
         if (!ok) {
             std::printf("pool_shared_test: FAILED (L3 worker balancing or YieldSpin)\n");
             return 1;
