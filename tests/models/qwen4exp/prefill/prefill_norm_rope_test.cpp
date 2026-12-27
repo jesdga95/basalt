@@ -108,8 +108,8 @@ int main() {
     const bool ok = check<uint16_t>(16, 256, true) && check<uint16_t>(2, 256, false) && check<float>(4, 128, false) &&
                     check<float>(24, 256, true);
     if (!ok) return 1;
-    // Regression check (#1851): hand-off buffers pin when possible and fall back cleanly to aligned pageable memory
-    // when the driver refuses page-locked allocation, preserving exact D2H/H2D transfers on both paths.
+    // Regression check: hand-off buffers pin when possible, fall back to 4 KiB-aligned pageable memory only on
+    // known pin refusals, and propagate non-pin CUDA runtime errors with their diagnostic.
     {
         constexpr size_t kFloats = 16384;
         constexpr size_t kBytes = kFloats * sizeof(float);
@@ -120,16 +120,17 @@ int main() {
         ck(cudaMalloc((void**) &d_out, kBytes));
         ck(cudaMemcpy(d_in, src.data(), kBytes, cudaMemcpyHostToDevice));
         int bad = 0;
-        for (const bool fail_pin : {false, true}) {
+        for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
             float* hand = nullptr;
             bool pinned = false;
-            if (!basalt::prefill::alloc_hand_off_buffer(hand, pinned, kBytes, fail_pin ? 1 : 0, fail_pin) ||
+            std::string err;
+            if (!basalt::prefill::alloc_hand_off_buffer(hand, pinned, kBytes, sim != 0 ? 1 : 0, err, sim) ||
                 hand == nullptr) {
-                std::fprintf(stderr, "hand-off buffer alloc failed (fail_pin=%d)\n", (int) fail_pin);
+                std::fprintf(stderr, "hand-off buffer alloc failed (sim=%d): %s\n", sim, err.c_str());
                 return 1;
             }
-            if (fail_pin && (pinned || ((uintptr_t) hand % 4096) != 0)) {
-                std::fprintf(stderr, "pageable fallback hand-off buffer invalid (pinned=%d)\n", (int) pinned);
+            if (sim != 0 && (pinned || ((uintptr_t) hand % 4096) != 0)) {
+                std::fprintf(stderr, "pageable fallback hand-off buffer invalid (sim=%d pinned=%d)\n", sim, (int) pinned);
                 return 1;
             }
             ck(cudaMemcpyAsync(hand, d_in, kBytes, cudaMemcpyDeviceToHost, nullptr));
@@ -144,9 +145,20 @@ int main() {
                 return 1;
             }
         }
+        for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+            float* hand = nullptr;
+            bool pinned = false;
+            std::string err;
+            if (basalt::prefill::alloc_hand_off_buffer(hand, pinned, kBytes, 0, err, sim) || hand != nullptr || pinned ||
+                err.empty()) {
+                std::fprintf(stderr, "hand-off buffer unexpectedly recovered from non-pin error %d (err='%s')\n", sim,
+                             err.c_str());
+                return 1;
+            }
+        }
         ck(cudaFree(d_in));
         ck(cudaFree(d_out));
-        std::printf("hand-off buffer pinned + pageable fallback round-trip: %d differences\n", bad);
+        std::printf("hand-off buffer pinned + pageable fallback + non-pin error guard: %d differences\n", bad);
         if (bad != 0) return 1;
     }
     return 0;

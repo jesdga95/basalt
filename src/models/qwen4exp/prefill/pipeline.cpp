@@ -2,6 +2,7 @@
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
@@ -11,20 +12,42 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, bool fail_pin) {
+namespace {
+bool is_pin_refusal(cudaError_t status) {
+    return status == cudaErrorMemoryAllocation || status == cudaErrorOperatingSystem ||
+           status == cudaErrorNotSupported;
+}
+}  // namespace
+
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, std::string& err,
+                           int simulated_pin_error) {
     ptr = nullptr;
     pinned = false;
-    if (bytes == 0) return false;
-    if (!fail_pin && core::host_alloc((void**) &ptr, bytes, cudaHostAllocPortable) == cudaSuccess) {
+    if (bytes == 0) {
+        err = "prefill: the layer split's hand-off buffers: empty allocation";
+        return false;
+    }
+    const cudaError_t status = simulated_pin_error != 0
+                                   ? static_cast<cudaError_t>(simulated_pin_error)
+                                   : core::host_alloc((void**) &ptr, bytes, cudaHostAllocPortable);
+    if (status == cudaSuccess) {
         pinned = true;
         return true;
     }
-    if (!fail_pin) (void) cudaGetLastError();
+    if (!is_pin_refusal(status)) {
+        err = "prefill: the layer split's hand-off buffers: " + core::cuda_error_text(status);
+        return false;
+    }
+    if (simulated_pin_error == 0) (void) cudaGetLastError();
     ptr = static_cast<float*>(platform::alloc_aligned(bytes, 4096));
-    if (ptr == nullptr) return false;
+    if (ptr == nullptr) {
+        err = "prefill: the layer split's hand-off buffers: " + core::cuda_error_text(status) +
+              " (pageable fallback failed)";
+        return false;
+    }
     basalt::log::warn("basalt prefill",
-                      "cannot pin %.0f MiB for layer-split hand-off buffer %d, falling back to pageable memory",
-                      (double) bytes / 1048576.0, index);
+                      "cannot pin %.0f MiB for layer-split hand-off buffer %d (%s), falling back to pageable memory",
+                      (double) bytes / 1048576.0, index, core::cuda_error_text(status).c_str());
     return true;
 }
 
@@ -54,9 +77,8 @@ bool Prefill::reserve_hand_off(int64_t rows, std::string& err) {
     m.hand_rows = 0;
     m.hand_row_bytes = 0;
     for (int b = 0; b < 2; ++b) {
-        if (!alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) rows * D * 4, b)) {
+        if (!alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) rows * D * 4, b, err)) {
             for (int j = 0; j < b; ++j) free_hand_off_buffer(m.hand[j], m.hand_pinned[j]);
-            err = "prefill: the layer split's hand-off buffers";
             return false;
         }
     }
