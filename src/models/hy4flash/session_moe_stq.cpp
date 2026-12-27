@@ -289,6 +289,11 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const size_t v8_host_cap = (size_t) stq_v8_host_words(NE);
     const int64_t v8_max_rows = std::min<int64_t>(stq_v8_max_rows_, kLaunchRows);
     size_t plan_off = 0;
+    auto stage_ok = [&](cudaError_t status) {
+        if (status == cudaSuccess) return true;
+        err = "staging STQ experts for layer " + std::to_string(l) + " failed: " + cudaGetErrorString(status);
+        return false;
+    };
     auto v8_fits = [&](size_t ng) {
         const size_t total_words = 7 * ng + 2;
         return total_words <= (size_t) kMaxV8Words && plan_off + total_words <= v8_host_cap;
@@ -345,7 +350,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 d_b[n_d++] = {t, off, dpos - off, 0};
             }
         }
-        cudaMemcpyAsync(ex_plan_, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st);
+        if (!stage_ok(cudaMemcpyAsync(ex_plan_, hp, total_words * sizeof(uint32_t), cudaMemcpyHostToDevice, st)))
+            return false;
         auto* const dp = (uint32_t*) ex_plan_;
         kernels::exl3_expert_grouped_v8(L, F, (const unsigned long long*) dp,
                                         (const int32_t*) (dp + off_start), (const int32_t*) (dp + off_ng),
@@ -366,8 +372,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
             return false;
         }
         Stage& BT = stage_[launch_++ & 1];
-        cudaMemcpyAsync(BT.tok, tok_h + res_small[b0].pos, (size_t) batch.rows * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, st);
+        if (!stage_ok(cudaMemcpyAsync(BT.tok, tok_h + res_small[b0].pos, (size_t) batch.rows * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, st))) return false;
         if (!dispatch_v8_batch(res_small, b0, batch, nullptr, BT.tok)) return false;
         b0 = batch.end;
     }
@@ -375,7 +381,7 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     auto copy_blob = [&](const ActiveExp& ae, uint8_t* dst) -> bool {
         const size_t bsz = (size_t) ae.ebytes;
         if (ae.src.pinned) {
-            cudaMemcpyAsync(dst, ae.src.pinned, bsz, cudaMemcpyHostToDevice, copy_);
+            if (!stage_ok(cudaMemcpyAsync(dst, ae.src.pinned, bsz, cudaMemcpyHostToDevice, copy_))) return false;
             ++n_stage_bus_;
         } else if (ae.src.peer) {
             core::PeerExperts* pe = tier_->peer_for(tl);
@@ -384,10 +390,10 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                       std::to_string(l);
                 return false;
             }
-            cudaMemcpyPeerAsync(dst, cur_dev, ae.src.peer, pe->device(), bsz, copy_);
+            if (!stage_ok(cudaMemcpyPeerAsync(dst, cur_dev, ae.src.peer, pe->device(), bsz, copy_))) return false;
             ++n_stage_peer_;
         } else {   // the read batch's fence holds the buffer until the copies land
-            cudaMemcpyAsync(dst, ae.file, bsz, cudaMemcpyHostToDevice, copy_);
+            if (!stage_ok(cudaMemcpyAsync(dst, ae.file, bsz, cudaMemcpyHostToDevice, copy_))) return false;
             ++n_stage_file_;
         }
         return true;
@@ -400,9 +406,8 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         const int64_t batch_off = list[u0].pos;
         const StqLaunch ln = next_stq_launch(list, u0, end, kLaunchRows);
         Stage& BT = stage_[launch_++ & 1];
-        if (!ln.solo)
-            cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) ln.rows * sizeof(int32_t),
-                            cudaMemcpyHostToDevice, st);
+        if (!ln.solo && !stage_ok(cudaMemcpyAsync(BT.tok, tok_h + batch_off, (size_t) ln.rows * sizeof(int32_t),
+                                                 cudaMemcpyHostToDevice, st))) return false;
         for (size_t i = u0; i < ln.end;) {
             const ActiveExp& ae = list[i];
             const int e = ae.e;
@@ -423,15 +428,15 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
                 const size_t sslot = (size_t) (stq_stage_seq_++ & 1);
                 Stage& B = stq_stage_[sslot];
                 uint8_t* const blobs = grouped ? stq_batch_blobs_[sslot] : B.blobs;
-                cudaStreamWaitEvent(copy_, B.done, 0);
+                if (!stage_ok(cudaStreamWaitEvent(copy_, B.done, 0))) return false;
                 for (size_t j = i; j < b1; ++j)
                     if (!copy_blob(list[j], blobs + (j - i) * stride_)) return false;
-                cudaEventRecord(B.copied, copy_);
+                if (!stage_ok(cudaEventRecord(B.copied, copy_))) return false;
                 if (grouped) {
                     // BT.tok holds the entire launch, including this batch's rows starting at local_off.
-                    cudaStreamWaitEvent(st, B.copied, 0);
+                    if (!stage_ok(cudaStreamWaitEvent(st, B.copied, 0))) return false;
                     if (!dispatch_v8_batch(list, i, batch, blobs, BT.tok + local_off)) return false;
-                    cudaEventRecord(B.done, st);
+                    if (!stage_ok(cudaEventRecord(B.done, st))) return false;
                     i = b1;
                     continue;
                 }
