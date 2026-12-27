@@ -1,4 +1,5 @@
 // src/program/serve/request.cpp - ordered execution of one request.
+#include "err_line.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -47,8 +48,7 @@ Flow Request::execute() {
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
-                std::printf("ERR %s\n", runtime_.err.c_str());
-                std::fflush(stdout);
+                emit_err("%s", runtime_.err.c_str());
                 return Flow::error;
             }
             runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool

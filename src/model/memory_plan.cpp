@@ -24,7 +24,10 @@ bool MemoryPlan::fits_full() const {
     // A peer can hold copies of experts on another card while others still run on the CPU.
     if (!why.empty() || host.experts > 0) return false;
     int64_t held = 0;
-    for (const CardMemory& c : cards) held += c.experts_full;
+    for (const CardMemory& c : cards) {
+        if (c.sessions > 0 && (cards.size() != 2 || c.experts_full != experts_total)) return false;
+        held += c.experts_full;
+    }
     return held >= experts_total;
 }
 
@@ -134,7 +137,7 @@ TierFit plan_tier(const TierAsk& a) {
     return f;
 }
 
-void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers) {
+TierFit plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers) {
     const uint64_t before = c.weights + c.kv + c.workspace + c.runtime + c.vision;
     t.free = c.free > before ? c.free - before : 0;
     const size_t at = p.cards.size();
@@ -164,6 +167,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
     p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
     p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+    return f;
 }
 
 int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::function<bool(int64_t)>& ok) {

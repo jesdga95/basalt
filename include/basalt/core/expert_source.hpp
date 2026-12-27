@@ -335,6 +335,8 @@ public:
     bool repin_finish(std::string& err);
     /// Backed primaries in the lend region (the suffix may have victim-quota holes).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// Lent slots the victim quota left unbacked on purpose.
+    int64_t quota_reserved_slots() const { return complement_quota_reserved_; }
     /// Highest slot the victim quota left unbacked, plus one (0 without a reserve): elastic-KV reclaim
     /// must not shrink the cache below this, or regrow cannot restore the reserved victims.
     int64_t quota_floor_slots() const { return complement_quota_hi_; }
@@ -524,7 +526,6 @@ private:
         double reg_s = 0;
         bool pinned_ok = false;
         std::string note;
-        bool pin = false;
         std::chrono::steady_clock::time_point pin_t0{};
         double alloc_s = 0;
         uint64_t read_bytes = 0;

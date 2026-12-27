@@ -240,6 +240,8 @@ public:
     model::Result kv_back(int64_t positions) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override;
     void kv_trim(int64_t positions) override;
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
@@ -293,6 +295,15 @@ public:
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_image_groups() const override;
+    model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
+                                      const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, n_images, callbacks, nullptr);
+    }
+    model::Result prefill_image_text_pair(const model::PrefillImageSpan* images, const model::PrefillTextSpan& text,
+                                          const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, 2, callbacks, &text);
+    }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -365,14 +376,19 @@ private:
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
+    void experts_beside(Work& w, int rows);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
+                                   const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                      const model::PrefillCallbacks& callbacks, int base);
+                      const model::PrefillCallbacks& callbacks, int base,
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0,
+                      const model::PrefillTextSpan* text = nullptr);
     bool prompt_end(std::string& err);
     bool can_resize() const;
     bool sync_experts(std::string& err);
@@ -427,7 +443,7 @@ private:
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
-    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
@@ -533,6 +549,8 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    int scan_fork_ = -1;
+    bool join_pending_ = false;
 };
 
 }  // namespace basalt::models::mistral5

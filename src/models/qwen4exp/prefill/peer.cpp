@@ -82,6 +82,7 @@ static PeerShare::Dims share_dims(const core::ModelGeometry& g, int64_t Tp, int6
     // one group buffer, as many as its own gathers had: the group's gather follows the last group's products
     d.stage_bufs = 1;
     d.bufs = 2;
+    d.reduce_tokens = (int) Tp;
     return d;
 }
 
@@ -160,7 +161,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err, PeerOptions op
                       pp->rates.main_fp4_a * 1e6, pp->rates.main_fp4_b * 1e6,
                       pp->rates.main_mmq_a * 1e6, pp->rates.main_mmq_b * 1e6);
     basalt::log::info("basalt prefill", "peer GPU %d computes balanced experts' rows of routed chunks up to %lld tokens "
-                      "(launch_rows %lld), with compact group buffers; %zu MiB left free on it",
+                      "(launch_rows %lld), with compact group buffers and peer-side reduction; %zu MiB left free on it",
                       pp->dev, (long long) pp->T_max, (long long) pp->G, fb >> 20);
     m.pp = std::move(pp);
     return true;

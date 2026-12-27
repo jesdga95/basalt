@@ -94,6 +94,11 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);
 /// The size of the regular file at `path`, in bytes. False for anything else - a missing file, a directory.
 bool file_size(const std::string& path, uint64_t& out);
 
+/// An identity token for the open file behind `fd`: device, inode, size and timestamps, so a caller can bind a
+/// shared region to one exact file and notice it being replaced or rewritten in place. False when the platform
+/// cannot supply one (the caller then refuses whatever depended on the identity).
+bool file_identity(int fd, std::string& out);
+
 /// The 64-bit seek for a stream: an expert file is larger than 4 GiB, so a 32-bit seek would wrap. Returns what the
 /// platform's seek returns: 0 on success, nonzero on failure.
 int fseek64(std::FILE* f, int64_t off, int whence = SEEK_SET);

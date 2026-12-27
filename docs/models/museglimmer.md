@@ -155,6 +155,7 @@ single card and on a two-card split when both cards have room for the wider wind
 An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
@@ -162,14 +163,20 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM and
+stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
+gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
 are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
+
+The main card normally reads the pictures. With a single session split across two cards, two consecutive
+pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
+weights from host RAM. If either card lacks room, the main card takes both passes. Pictures that fit in
+one pass stay together. Video keeps its usual grouping on the main card.
 
 ## Several cards
 
@@ -206,6 +213,9 @@ without its call. With tools offered every message names its recipient, as in tr
 make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
+incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the

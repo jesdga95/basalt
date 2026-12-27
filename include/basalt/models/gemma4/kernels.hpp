@@ -44,9 +44,16 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 inline size_t rope_lo_floats(int hd) { return (size_t) 256 * hd; }
 inline size_t rope_hi_floats(int hd, int64_t positions) { return (size_t) ((positions + 255) / 256) * hd; }
 
-/// The cache element type: fp16, or unit-scale E4M3 (keys are normed, so they fit).
-enum class KvType : int { F16 = 0, F8 = 1 };
-constexpr int kv_elem_bytes(KvType t) { return t == KvType::F8 ? 1 : 2; }
+/// The cache element type: fp16, unit-scale E4M3 (keys are normed, so they fit), or per-16 NVFP4 (E2M1 codes + E4M3 scale).
+enum class KvType : int { F16 = 0, F8 = 1, F4 = 2 };
+/// Bytes of one head row (`hd` values) in the cache: fp16 is 2 * hd, E4M3 is hd, NVFP4 is hd / 2 code bytes + hd / 16 scale bytes
+/// (144 B for hd = 256, 288 B for hd = 512 — both 16-byte aligned).
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr int kv_row_bytes(int hd, KvType t) {
+    return t == KvType::F4 ? hd / 2 + hd / 16 : t == KvType::F8 ? hd : hd * 2;
+}
 
 /// One conversation's caches of a layer: [cap][n_kv][hd] each, position p in cell p % cap (a window layer's ring; a full
 /// layer's cap is its context, so the cell is the position). A layer with `one` keeps only `k` (V; K derived).
@@ -58,13 +65,13 @@ struct SegKv {
     /// side (core::PooledKv::add_cells). 0: [cap][n_kv][hd] alone.
     int64_t cs = 0, vcs = 0;
 };
-/// Head `h`'s first element (of `eb` bytes) in cell `cell` of a cache of n_kv heads of `hd` elements, cells `cs` bytes apart
+/// Head `h`'s byte offset in cell `cell` of a cache of n_kv heads of `row_bytes` bytes each, cells `cs` bytes apart
 /// (0: end to end).
 #if defined(__CUDACC__)
 __host__ __device__
 #endif
-inline int64_t kv_elem(int64_t cs, int64_t cell, int n_kv, int h, int hd, int eb) {
-    return cs ? cell * (cs / eb) + (int64_t) h * hd : (cell * n_kv + h) * hd;
+inline int64_t kv_row_off(int64_t cs, int64_t cell, int n_kv, int h, int row_bytes) {
+    return cs ? cell * cs + (int64_t) h * row_bytes : (cell * n_kv + h) * row_bytes;
 }
 /// The caches of the rows of one call: segment i's rows (at.row0[i]..) take c[i]'s; at.n = 0: every row takes c[0].
 struct KvSegs {
@@ -112,11 +119,11 @@ struct Attn {
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
-/// A layer whose keys are its values (sh.one): its keys 0..n-1 as fp16 rotated keys, K = rope(V * k_norm), into k16
-/// ([cell][n_kv][hd], cell = key % kv.cap), and with an E4M3 cache its values as fp16 into v16 (null with an fp16
-/// cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
+/// A layer whose keys are its values (sh.one): its keys key0..key0+n-1 (at most kv.cap of them) as fp16 rotated keys,
+/// K = rope(V * k_norm), into k16 ([key - key0][n_kv][hd]), and with a quantized (E4M3 or NVFP4) cache its values as fp16
+/// into v16 (null with an fp16 cache). The prompt attention then reads them as an fp16 cache with stored keys, its tiles straight from memory.
 void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const LayerShape& sh, KvType kv_type, int64_t n,
-                 void* k16, void* v16, void* stream);
+                 void* k16, void* v16, void* stream, int64_t key0 = 0);
 
 /// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
 /// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the
@@ -125,6 +132,12 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
 /// tiles sit on a fixed grid of positions, so a row's result does not depend on the call's other rows. With `span`, the
 /// call's rows are one picture's, read together: a window layer's row also sees the later rows of the call (the picture
 /// attends to itself both ways); a full layer's row stays causal.
+///
+/// `planes` (16-byte aligned, none of the call's other buffers) spares every block that derivation when a full layer of
+/// 512-wide heads keeps its values alone in an E4M3 cache: as many keys as the planes hold are derived once
+/// (derive_keys), every row reads them in place, and the next keys take their room. Between two such passes a row keeps
+/// its unnormalized output in `out` and its softmax's state in the planes, so its tiles, their order and its bits are
+/// those of the call without planes.
 struct AttnPrompt {
     const float* q = nullptr;            ///< [rows][n_head][hd], prepared
     int64_t pos0 = 0;
@@ -135,8 +148,16 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* planes = nullptr;              ///< scratch for the derived keys (null: each block derives its own tiles)
+    size_t plane_bytes = 0;              ///< its size: key_plane_bytes of the keys a pass is to hold
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
+/// What a (row, query head) keeps between two passes: its softmax's maximum, then its four partial sums (floats).
+constexpr int kPassCarry = 8;
+/// The bytes of planes whose passes hold `keys` keys: what the rows keep, then the keys and the values as fp16.
+inline size_t key_plane_bytes(const LayerShape& sh, int rows, int64_t keys) {
+    return (size_t) rows * sh.n_head * kPassCarry * sizeof(float) + (size_t) keys * sh.n_kv * sh.hd * 2 * sizeof(uint16_t);
+}
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
@@ -146,6 +167,13 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).
 void gelu_mul(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, float* out, void* stream);
+/// gelu_mul (ld_gu = ld) and the rounding of its rows for the prompt's down product in one kernel that reads g and u once
+/// and writes no fp32 row. The bytes of `act` are those of prefill::fp4_dense::quantize over gelu_mul's rows, the token
+/// scales in `gs`; with `gs` null, those of prefill::fp8::quantize. g, u and act are 16-byte aligned, act neither g nor u.
+void gelu_quantize(const float* g, const float* u, int rows, int n, int64_t ld, void* act, float* gs, void* stream);
+/// Whether the prompt path takes gelu_quantize for rows of `ld` values (`fp4`: into FP4 rows, else FP8): a width that gives
+/// each thread of a row's block one to three runs of 16 values. A narrow MLP beside experts keeps the two kernels.
+bool gelu_quantize_fits(int64_t ld, bool fp4);
 /// gelu_mul into the next product's bf16 rows (window_gemm.hpp) [rows][ld].
 void gelu_pack(const float* g, const float* u, int rows, int n, int64_t ld_gu, int64_t ld, void* act, void* stream);
 /// The experts' inputs: xr[r] = rms(x[r]) (unweighted: the router's), xq the q8_1 blocks (36 bytes, 32 values each) of

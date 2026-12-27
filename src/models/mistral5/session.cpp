@@ -28,8 +28,8 @@ int64_t proj_width(const Geometry& g) {
 }
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
-// `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
-// otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
+// `batch`: every row on the window kernels. `reuse` packs the allocated layout, not the tier's placement budget.
+// Otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
 void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
@@ -39,8 +39,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
     w.prompt = chunk;
-    // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
-    // shrinking the budget itself would change which experts decode on the CPU after the prompt.
+    // Changing the tier's budget would change which experts decode on the CPU after the prompt.
     const bool share = chunk && reuse;
     const int64_t hidden = R * E;
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
@@ -115,9 +114,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = temp(w.score_cap, w.upd);
+    // Batched selection leaves only sel live. The attention kernels wait on that same stream before writing
+    // their partials, so they can overwrite the scores, even when the indexer took several tiles.
+    const size_t attention = attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context);
+    const bool share_scores = batch && reuse;
+    w.scores = share_scores ? static_cast<float*>(a(std::max(attention, (size_t) w.score_cap * sizeof(float))))
+                            : temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
-    w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
+    w.attn_scr = share_scores ? w.scores : a(attention);
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) (g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
@@ -289,7 +293,7 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
     }
     count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
+        lay_work(w, g, rows, context, count, true, true);
         count((size_t) rows * g.n_vocab * 4);
         if (mtp) {
             BatchScratch b;
@@ -322,7 +326,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
     if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
     if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
     if (ok && rows > 0) {
-        lay_work(b.w, g, rows, context, a, true);
+        lay_work(b.w, g, rows, context, a, true, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
         if (mtp) lay_batch_drafts(b, g, rows, a);
         lay_row_kv(b, g, a);
