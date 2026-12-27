@@ -12,6 +12,15 @@
 
 namespace basalt::models::deepseek41::prefillp {
 
+// Engram emits five vectors per token before attention needs its one-vector scratch.
+// Preserve whole dense sub-chunks so slicing does not change the matrix products.
+constexpr int kSharedRows = 1024;
+constexpr int engram_stripe(int cap) {
+    return std::min(cap, std::max(1, cap / (5 * kSharedRows)) * kSharedRows);
+}
+
+constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
+
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
@@ -204,10 +213,10 @@ struct Dims {
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    // 7*n = x (4n) + attn/moe (1n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
     const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts ? n * 36 / 32 : 0);
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    return 4 * (7 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
@@ -231,7 +240,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t stage_exp = d.native_experts ? (uint64_t) stage_experts(chunk) : 1ull;
     // lab: LAB_TILES=2: the rows lie in tiles of eight with fp32 scales (iq1s_tiles.hpp), an expert's last one half empty
     const uint64_t tiles = lab_int("LAB_TILES", 0, 2) == 2 && std::getenv("LAB_TILES") != nullptr ? (R / 8 + kStageExperts) * ((uint64_t) (d.n_embd + d.n_ff_exp) * 73 / 8 + 80) : 0;
-    return std::max(q8, tiles) + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
+    const int extra = engram_scratch_rows(chunk) - chunk;
+    return (uint64_t) extra * d.n_embd * sizeof(float) + std::max(q8, tiles) + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_bytes(chunk) +
            d.stq_dq_bytes;
 }
 
