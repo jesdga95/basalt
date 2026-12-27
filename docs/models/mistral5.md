@@ -183,7 +183,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   shared KV pool cap grows lazily across slots up to `slots × max_context` (startup still reserves one context), so pinned
   host RAM grows with live conversations within the host RAM budget. It is also accepted with `--gpu-mode peer` (where the
   peer holds only experts, with indexer keys on the main GPU and SDSA rows in pinned host RAM), with the same
-  speed-for-VRAM tradeoff.
+  speed-for-VRAM tradeoff. With `--gpu-mode tensor`, rank 0 allocates one shared host-VMM KV copy mapped into both cards
+  while each card keeps its own indexer keys in VRAM; numeric `--kv-resident N > 0` is refused.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

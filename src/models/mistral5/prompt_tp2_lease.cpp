@@ -293,6 +293,12 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     basalt::log::info("basalt mistral5",
                       "tensor-mode prompt path: %d-row chunks, pass=%zu, staging %d/%d cold experts/layer (lat=%s, res=%s AG, streams=FP32, route=2pass, sp=%s)",
                       rows_, tp_->pass_rows.size(), most0, most1, lat_mode, res_mode, sp ? "on" : "off");
+    for (int r = 0; r < 2; ++r) {
+        tp_->rk[r].kv_stage_en = m_.kv_host_vmm();
+        tp_->rk[r].kv_free_floor = floor;
+        tp_->rk[r].kv_pass_layer = -1;
+        tp_->rk[r].kv_pass_staged = 0;
+    }
     tp_->ex_gen = ex->generation();
     began_ = true;
     return true;

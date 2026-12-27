@@ -102,6 +102,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err) {
     if (!begin(rows, windows, err)) return false;
     if (windows) return true;
+    for (int r = 0; r < 2; ++r) { tp_->rk[r].kv_pass_layer = -1; tp_->rk[r].kv_pass_staged = 0; }
 
     const int R = rows_;
     int S = 0, cap_rows = 0;
@@ -186,7 +187,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             const int pf_start_bi = first_moe_bi >= 4 ? first_moe_bi - 4 : 0;
             if (pf_start_bi == 0) start_rank_pf(m_, p, st);
             bool pre_read = false, pre_routed = false, pre_ab = false;
-            const auto run_block = [&](int bi, int s, int nr, int64_t kb, int64_t pos_end, bool hold_stage) {
+            const auto run_block = [&](int bi, int s, int nr, int64_t kb, int64_t pos_end, int64_t pass_pos_end,
+                                       bool hold_stage) {
                 float* cur_streams = static_cast<float*>(p.pass_streams[(size_t) s]);
                 p.w.streams = cur_streams;
                 p.w.io = p.pass_io[(size_t) s];
@@ -444,7 +446,17 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, nr, E, g.idx_eps, w.xln, st);
                     mx8_pf(p, sw.idx_q, w.xln, nr, w.iq, st);
                     const float head_scale = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) H));
-                    kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st);
+                    kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st,
+                             !p.kv_stage_en || rank == 0);
+                    if (p.kv_stage_en) tp_barrier(sync, st);
+                    SdsaCache att_sc = sc;
+                    if (p.kv_stage_en && pos_end > 0) {
+                        if (uint8_t* stg = stage_tp_kv_begin(p, b.state, sc.kv, pos_end, pass_pos_end,
+                                                             kv_row_bytes(sc.fmt), st)) {
+                            att_sc.kv = stg;
+                            att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
+                        }
+                    }
                     idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
                     uint32_t* k_panels = nullptr;
                     float* q_panels = nullptr;
@@ -461,8 +473,9 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                             idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
                                      w.top_scr, st);
                         }
+                        stage_tp_kv_wait(p, st);
                         sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale,
-                                         sc, w.att + (size_t) g0 * qd, st);
+                                         att_sc, w.att + (size_t) g0 * qd, st);
                     }
                     finish_lat();
                     attn_did_sl = sliced_ar_step(
@@ -500,11 +513,12 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     return false;
                 }
                 if (pf_start_bi > 0 && bi == pf_start_bi) start_rank_pf(m_, p, st);
+                const int64_t pass_pos_end = sp_pos_ends.back();
                 for (int s = 0; s < S; ++s) {
                     const int nr = n_of(s);
                     const int64_t pos_end = at(s) + nr;
                     const int64_t kb = sess.keys_of(pos_end - 1);
-                    run_block(bi, s, nr, kb, pos_end, s + 1 < S);
+                    run_block(bi, s, nr, kb, pos_end, pass_pos_end, s + 1 < S);
                 }
             }
 
@@ -543,7 +557,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         bk::rms_norm_rows(w.upd, mt.attn_norm, mn, E, eps, w.xa, st);
                         mx8_pf(p, mt.sdsa.qkv, w.xa, mn, w.proj, st);
                         bf16_pf(p, mt.sdsa.idx_kw.w, kwr, E, w.xa, mn, w.kw, kwr, st);
-                        kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, w.io + w.R + o, mn, mc, st);
+                        kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, w.io + w.R + o, mn, mc, st,
+                                 !p.kv_stage_en || rank == 0);
                         idx_prepare(w.iq, w.kw, kwr, mt.sdsa.k_norm, mt.sdsa.k_norm_b, g.idx_eps, w.io + w.R + o, mn, 0,
                                     hs, mc, w.qf, w.qw, st);
                     }
