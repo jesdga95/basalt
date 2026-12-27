@@ -41,7 +41,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   straight to their cells; a checkpoint holds while the session has not read a chunk past it), never the whole context. A
   full layer keeps one cell per position. A full layer whose keys are its values (`attention_k_eq_v`) stores each position
   once, the normed projection: V is that cell, K is rotated from it times the key norm's weights as the attention reads
-  it. `--kv fp8` stores both as unit-scale E4M3.
+  it. `--kv fp8` stores both as unit-scale E4M3. `--kv nvfp4` stores 4-bit codes with a scale per 16 values, about half of
+  `fp8`'s bytes, at a measured quality cost ([precision](../precision/gemma4.md)).
 - **Feed-forward:** a dense GELU MLP on every layer; on a layer with experts it runs beside the routed experts (softmax router,
   top-k renormalised), each part post-normed, then the sum normed into the residual and scaled by the layer's scalar.
 - **Head:** the final norm, the tied embedding, the logit softcap.
