@@ -179,3 +179,8 @@ Latest local Nsight result (recorded above): GU and down together 57.6% of recor
 - Active Hy4.1 geometry is `n_ff=1536`, so the active `launch_down` branch remains generic `native_down_multi`; #3719 cannot affect current decode. Classified `defer/not active`, no GPU benchmark required.
 - Candidate #4749 remains active because its new specialization condition exactly matches NVFP4 1536x1536.
 - Controlled C1 conv ABBA for #4749 completed after VM=100 GiB reset and no competing service: A1=153.234, B1=156.455, B2=152.710, A2=159.070 tok/s; arm means A=156.152, B=154.583, delta=-1.00%. This is not a robust whole-engine gain; hold patch as architecture/reference only until stronger isolated kernel evidence and another workload qualify it.
+
+## Local reviewer availability and PR #4749 decision
+- Nano review over Mistral5-95B-4000 failed in the engine (VRAM ExpertCache allocation after 99/100 slots; queue/restart), then timed out. The review package was copied and public-only, but no final verdict was produced. Qwen4 endpoint on P16 was tested but the LiteLLM/OpenCode route did not connect. These are reviewer-infrastructure blockers, not code findings.
+- Controlled C1 conv ABBA is the deciding evidence: PR B arm 154.583 vs baseline A 156.152 tok/s (-1.00%), with large per-run variation; struct earlier neutral -0.69%, prose +1.69%. No reproducible whole-engine gain.
+- Current decision: reject #4749 as a production performance patch for this target. Keep as existing upstream draft and do not create a competing PR. Any future correction belongs to the existing draft and requires a demonstrated measured gain plus whole-model identity.
