@@ -81,6 +81,22 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(rec["usage"], {"output_tokens": 3})
         mon.finish()
 
+    def test_timings_for_a_reply_without_a_timings_field_belong_to_this_request(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {})
+        mon.note_timings({"predicted_per_second": 25})
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {"predicted_per_second": 25})
+
+    def test_error_without_generation_does_not_inherit_the_previous_rate(self):
+        mon = _monitor()
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        rec = mon.begin("/v1/chat/completions", {"messages": []})
+        mon.json(400, {"error": {"message": "No messages provided."}})
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {})
+
     def test_json_reply_captures_body_usage_and_errors(self):
         mon = _monitor()
         rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})

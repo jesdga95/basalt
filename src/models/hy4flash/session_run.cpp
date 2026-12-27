@@ -73,7 +73,7 @@ bool Session::run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows
         Session* s;
         ~Drain() { s->drain_prefetch(); }
     } drain{this};
-    if (bsegs_.empty()) prefetch_engram(pos0, R);   // every Engram layer's rows are asked for before the first layer runs
+    if (bsegs_.empty()) prefetch_engram(pos0, R);
     const int E = g_.n_embd;
     bk::HcPlainArgs hc;
     hc.n_embd = E;

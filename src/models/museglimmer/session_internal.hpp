@@ -81,9 +81,11 @@ struct Shared {
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
-    float* attn_scr = nullptr;
+    float* attn_scr = nullptr;                                           // on one card also hraw and draft.battn (lay_shared)
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
+    bool batch_draw_sampled = false;                                     // batch_draw_together selected sample_rows_sorted
+    bk::SamplerParams batch_row_p[kBatchRows];                           // per-row params for batch_draw_all
     int32_t* io = nullptr;                                               // tokens [R], positions [R]; with adapters each row's [R]
     float* gu = nullptr;                                                 // with adapters: the MLP's gate and up rows [2][R][n_ff]
     float* ad_z = nullptr;                                               // and their steps' scratch
@@ -176,6 +178,9 @@ public:
     // caches) while a request's pictures are read; images_done gives it back
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
+    model::Result encode_images(const std::vector<std::vector<uint8_t>>& files,
+                                const std::function<bool(size_t, model::ImageEncoding&&)>& done) override;
+    bool batches_images() const override { return true; }
     void images_done() override;
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
@@ -258,6 +263,9 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
+                                          int first_patches, int second_patches,
+                                          model::ImageEncoding& first, model::ImageEncoding& second);
     void clear_graphs();
     void evict_graphs(uint64_t keep_bucket);
     static model::Result stale() {
@@ -318,7 +326,8 @@ private:
     bool tried_heads_ = false;
     int64_t mirrored_ = 0;   ///< [0, mirrored_) agrees with the ordinary cache
     void split_head_body(int rows, int head, float* logits);
-    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
+    void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
+                      bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

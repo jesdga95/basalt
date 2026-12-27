@@ -21,7 +21,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles: W16 types 192..212 (n24..64) and 213..216 (sub-24 n16..22) with a 16-bit codeword window; W18 types 217..227 (n44..64) with an 18-bit window; 1.00 to 4.00 bpw; a pack may mix both windows per expert | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
-| Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
+| Engram table | IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
 | Norms, router, hyper-connections | F32 | fp32 |
 | Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
@@ -57,11 +57,11 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
+Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats and multi-card peer/split paths). Against decode they change numerics:
 
 | Part | Change |
 |---|---|
-| Routed experts in prompt chunks | a different int8 reduction order |
+| Routed experts in prompt chunks | different int8 activation quantization and reduction order (`moe_iq` per-32 INT8 vs MMQ `q8_1`) |
 | Shared expert | about 1e-3 per layer |
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
@@ -187,6 +187,8 @@ On WikiText-2 it scored **3.3746 PPL** (100 chunks, 25,500 scored tokens, one to
 The [published reference](quality.md#the-bf16-reference) is **1017 BF16**. Against it, mean KLD was 0.39776
 (median 0.10294, p99 3.6053) and top-1 agreement was 80.24%. These measure both the checkpoint change and
 quantization. Isolating quantization error requires a 1214 reference.
+
+Switching IQ/`Q2_K` prompt routed experts from `moe_mmq` to the INT8 tensor-core `moe_iq` kernel stays within noise against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 chunks / 25,500 rows, `--kv fp8 --diag-tier-frozen`, pinned placement 235 VRAM / 149 RAM homes per layer, 80.7% VRAM / 19.3% CPU): mean KLD `0.40044 -> 0.40036` (paired `-0.00008`, chunk-paired bootstrap 95% CI `-0.00221` to `+0.00209`), median `0.10587 -> 0.10511`, p99 `3.6537 -> 3.6388`, top-1 `80.23% -> 80.17%` (`-0.06` pp, 95% CI `-0.29` to `+0.16`), and PPL `3.3791 -> 3.3844` (ratio `1.00158`, 95% CI `0.99846` to `1.00471`).
 
 One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
 The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.

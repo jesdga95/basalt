@@ -428,6 +428,13 @@ class Parse(unittest.TestCase):
         self.assertEqual(got[-1], ("call", "f", {"x": items}))
         self.assertLess(scalar.call_count, 10 * len(items))         # three values an item, each looked at a few times
 
+    def test_a_long_string_in_a_list_is_decoded_once(self):
+        item = 'say "hi" \\ 😀\n' * 100
+        with mock.patch("serve.models.gemma4._json_str", wraps=gemma4._json_str) as decode:
+            got = merged(parse(call("f", "x:[" + json.dumps(item) + "]"), 3, tools=[{"name": "f", "parameters": {}}]))
+        self.assertEqual(got[-1], ("call", "f", {"x": [item]}))
+        self.assertEqual(decode.call_count, 1)
+
     def test_truncated_and_aborted_long_string_tool_argument(self):
         # Truncated mid-string (and mid-QUOTE): the call stays open where the string was cut.
         payload = "chunk-" * 400

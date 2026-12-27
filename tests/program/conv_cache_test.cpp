@@ -43,6 +43,41 @@ int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
     {
         using namespace basalt::core;
+        using basalt::program::serve::park_strides_fit;
+        ConversationCache cache(4096, 4);
+        SavedConversation parked;
+        parked.live.ids = {1, 2, 3};
+        parked.live.state_a.assign(512, 1);
+        check(cache.put(std::move(parked), 0), "budgeted park before retaining cells");
+        std::vector<ConversationKv> cells(1);
+        cells.front().k.resize(1024, 1);
+        cache.retain(std::move(cells), 3);
+        const size_t room = cache.prefault_room(), kept = cache.retained_bytes(), held = 64;
+        check(kept > 1 && room > held, "retained cells and room for another park");
+        check(park_strides_fit(cache, room - held - 1, 1, held, false) &&
+              !park_strides_fit(cache, room - held, 1, held, true),
+              "an optional stride cannot be the reason to discard retained cells");
+        const size_t need = room - held + 1;
+        check(park_strides_fit(cache, need, kept - 1, held, true) &&
+              !park_strides_fit(cache, need, kept, held, true) &&
+              !park_strides_fit(cache, need, kept - 1, held, false),
+              "count only inevitable reuse eviction, keeping held bytes and other parks charged");
+        check(!park_strides_fit(cache, SIZE_MAX, 1, held, true) &&
+              !park_strides_fit(cache, need, 1, SIZE_MAX, true), "overflow cannot admit a stride");
+        auto reserve = cache.prefault_counter();
+        reserve->store(128);
+        check(!park_strides_fit(cache, room - held, 1, held, true) &&
+              park_strides_fit(cache, room - held - 129, 1, held, true),
+              "a prefault reserve cannot be the reason to displace retained cells");
+        reserve->store(0);
+        check(cache.retained_bytes() == kept && cache.make_room(need + kept - 1, held) &&
+              !cache.retained_bytes() && !cache.evictions() && cache.size() == 1,
+              "the room check is read-only and the capture preserves the other park");
+        check(!park_strides_fit(cache, cache.prefault_room() + 1, 1, 0, true),
+              "without retained cells the other park is never credited");
+    }
+    {
+        using namespace basalt::core;
         using basalt::program::serve::can_handoff_checkpoints;
         using basalt::program::serve::handoff_checkpoints;
         using basalt::program::serve::park_checkpoint_bytes;
@@ -189,7 +224,19 @@ int run_conv_cache_test() {
         const size_t pool = pool_checkpoints(4096 * mib, 800 * mib, 6, 4);
         check(pool == 4 && pool_only_fits_roots(pool, 4), "one root per slot can fill the reserved pool");
         const auto v = pool_victim({{1}, {2}, {3}, {4, 5}});
-        check(v.first == 3 && v.second == 1, "four roots leave the newest turn as the only victim");
+        check(v.first == 3 && v.second == 1, "without an idle slot, roots stay protected");
+        const std::vector<bool> idle{true, true, false, false};
+        using Victim = std::pair<size_t, size_t>;
+        check(pool_victim({{1}, {2}, {3}, {4, 5}}, {}, idle, 5) == Victim{0, 0},
+              "an idle root makes room for the only turn just saved");
+        check(pool_victim({{3}, {2}, {1}, {4, 5}}, {}, idle, 5) == Victim{1, 0},
+              "the oldest eligible root leaves, not the active slot's root");
+        check(pool_victim({{1}, {2}, {3}, {4, 5}}, {}, idle, 6) == Victim{3, 1},
+              "an older turn still goes before a root");
+        check(pool_victim({{1}, {2, 4}, {3}, {5, 6}}, {}, idle, 6) == Victim{1, 1},
+              "an older non-root leaves first");
+        check(pool_victim({{1}, {2}, {3}, {5, 4}}, {0, 0, 0, 1}, idle, 5) == Victim{0, 0},
+              "the saved turn can precede the declared root");
         const size_t room = pool_checkpoints(4800 * mib, 800 * mib, 6, 4);
         check(room == 5 && !pool_only_fits_roots(room, 4), "one turn fits past the roots and the save block");
         check(pool_only_fits_roots(3, 4) && !pool_only_fits_roots(2, 1) && !pool_only_fits_roots(0, 4),

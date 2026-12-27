@@ -103,6 +103,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/verify/batch_capture.cpp
   src/models/qwen4exp/decode/verify/batch_execution.cpp
   src/models/qwen4exp/decode/verify/batch_sessions.cpp
+  src/models/qwen4exp/decode/verify/gdn_fold.cpp
   src/models/qwen4exp/decode/verify/capture.cpp
   src/models/qwen4exp/decode/verify/commit.cpp
   src/models/qwen4exp/decode/verify/cpu_warm.cpp
@@ -137,6 +138,7 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
+  src/models/qwen4exp/decode/dflash2_commit.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp

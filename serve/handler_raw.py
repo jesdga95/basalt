@@ -6,6 +6,7 @@ import itertools
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
@@ -206,15 +207,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as inference:
+                for kind, x in inference:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -238,11 +240,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
-        stream_gen = primed(pieces(), prompt_text)
-        self._sse()
+        raw_gen = pieces()
+        stream_gen = primed(raw_gen, prompt_text)
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -260,7 +263,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _completions_stream(self, req, lines):
         """POST /v1/completions/stream: a session whose input arrives as the body's lines - `req` is the first
@@ -416,13 +423,11 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-        stream_gen = primed(
-            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
-            prompt_text,
-        )
-        self._sse()
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                   session=self._session_id(req), live=self.live, pin_session=self._pin_session())
+        stream_gen = primed(raw_gen, prompt_text)
         try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -436,7 +441,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
