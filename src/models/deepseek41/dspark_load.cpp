@@ -215,8 +215,8 @@ bool DsparkDrafter::Impl::alloc(void** p, size_t bytes) {
     return true;
 }
 
-bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst, size_t pad) {
-    if (bytes == 0 || !alloc(dst, bytes + pad)) return false;
+bool DsparkDrafter::Impl::upload(const void* src, size_t bytes, void** dst) {
+    if (bytes == 0 || !alloc(dst, bytes)) return false;
     return basalt::core::device_copy(*dst, src, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 

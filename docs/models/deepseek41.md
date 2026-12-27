@@ -214,7 +214,7 @@ window takes the drafts that pay: of the windows of 1 to 6 rows, the one with th
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
 `--spec N` caps the window (default 8, the most; 6, the last accepted token plus the whole block, with `--suffix-draft 0`).
-`--spec 0` turns it off. Each drafter stage keeps its 32 most routed MXFP4 experts (`--draft-experts`, default 32; 64, 96, 128
+`--spec 0` turns it off. Each drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128
 or 0 for all). The ranking in `data/profiles/deepseek41-dspark-3x128.prof` applies even to packs with fewer target experts.
 If you request fewer than 128 experts and the ranking is missing, empty or invalid, startup and `--gpu-plan` warn and
 account for all 128 experts per stage. This can take several GiB more VRAM. The startup line shows the number actually loaded.

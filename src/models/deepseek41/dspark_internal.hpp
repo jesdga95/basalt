@@ -168,7 +168,7 @@ struct DsparkDrafter::Impl {
     bool buf(T*& p, size_t count) {
         return alloc((void**) &p, count * sizeof(T));
     }
-    bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
+    bool upload(const void* src, size_t bytes, void** dst);
     bool load(const core::FileRange& section, std::string& err);
     bool read(const core::FileRange& section, std::string& err);
     uint16_t* ring_of(int w, int l);
