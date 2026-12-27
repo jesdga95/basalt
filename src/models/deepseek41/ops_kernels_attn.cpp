@@ -342,21 +342,28 @@ bool KernelOps::ensure_tier(std::string& err) {
 // GGUF packs write mapped host rows and Q8_1 activations with a kernel so no copy-engine job queues behind expert
 // copies. STQ packs read the device input directly and copy host rows via D2H cudaMemcpyAsync (out_stream_ only runs
 // when experts spill to the file tier).
-void KernelOps::stage_rows(int T, const float* x, void* stream) {
+bool KernelOps::stage_rows(int T, const float* x, void* stream, std::string& err) {
     if (ex_xq_ && !sc_->has_exl3) {
         stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
-        return;
+        return true;
     }
     staged_x_ = x;
     const size_t bytes = (size_t) T * (size_t) g_.n_embd * sizeof(float);
-    if (bytes > 0) (void) cudaMemcpyAsync(h_x_, x, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (bytes > 0) {
+        const cudaError_t rc = cudaMemcpyAsync(h_x_, x, bytes, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        if (rc != cudaSuccess) {
+            err = std::string("deepseek41: stage expert rows: ") + cudaGetErrorString(rc);
+            return false;
+        }
+    }
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
+    return true;
 }
 
 bool KernelOps::routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                     std::string& err) {
     if (!ensure_tier(err)) return false;
-    stage_rows(1, x, stream);
+    if (!stage_rows(1, x, stream, err)) return false;
     stage_ids(1, ids, stream);
     return routed_experts_staged(il, x, ids, w, out, stream, err);
 }

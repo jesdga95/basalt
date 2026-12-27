@@ -275,7 +275,7 @@ public:
     bool ensure_tier(std::string& err);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
-    void stage_rows(int T, const float* x, void* stream) override;
+    bool stage_rows(int T, const float* x, void* stream, std::string& err) override;
     void set_staged_act(const float* x) override { staged_x_ = x; }
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
