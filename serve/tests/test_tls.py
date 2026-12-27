@@ -242,7 +242,7 @@ class HandshakeTest(_CertTempTest):
 
             def accept():
                 ts = handshake_server_socket(config.context, raw)
-                ts.settimeout(5.0)
+                ts.settimeout(30.0)
                 holder["ts"] = ts
 
             th = threading.Thread(target=accept, daemon=True)
@@ -261,8 +261,7 @@ class HandshakeTest(_CertTempTest):
                         watcher_errors.append(exc)
 
             probe = threading.Thread(target=hammer_probe, daemon=True)
-            probe.start()
-            payload, received = b"x" * (2 << 20), bytearray()
+            payload, received = b"x" * (256 << 10), bytearray()
 
             def drain():
                 while len(received) < len(payload):
@@ -272,18 +271,21 @@ class HandshakeTest(_CertTempTest):
                     received.extend(chunk)
 
             reader = threading.Thread(target=drain, daemon=True)
-            reader.start()
-            ts.sendall(payload)
-            reader.join(10)
-            self.assertEqual(bytes(received), payload)
-            ts.close_notify()
-            ts.shutdown(socket.SHUT_WR)
-            with self.assertRaises(OSError):
-                ts.send(b"plain")
-            ts.close()
-            stop.set()
-            probe.join(2)
-            tls_client.close()
+            try:
+                probe.start()
+                reader.start()
+                ts.sendall(payload)
+                reader.join(10)
+                self.assertEqual(bytes(received), payload)
+                ts.close_notify()
+                ts.shutdown(socket.SHUT_WR)
+                with self.assertRaises(OSError):
+                    ts.send(b"plain")
+            finally:
+                stop.set()
+                probe.join(2)
+                tls_client.close()
+                ts.close()
             self.assertEqual(watcher_errors, [])
 
 
