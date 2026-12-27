@@ -108,15 +108,15 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                   " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's block-input
-        // taps of layer l - 1 are this layer's, so at their layer the fp32 rows too
+        // the attention half reads only the BF16 and FP16 images of the mixed rows, and the block drafter's block-input
+        // taps of layer l - 1 are this layer's BF16 image; where nothing else writes that image, the fp32 rows are rounded
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && block_input; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
-        m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
+        // the FP32 rows: such a tap, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
+        float* mixed32 = tap < 0 || mixed_bf != nullptr ? nullptr : m.mixed;
+        m.mixed32_ok = mixed32 != nullptr;
         auto run_hc_sliced = [&](const core::WeightRef* r_wn, const core::WeightRef* r_wd, const core::WeightRef* r_wu,
                                  const core::WeightRef* r_wi, const std::string& r_sd, const std::string& r_su,
                                  bool r_write, const uint16_t* r_bo, const HcCombine& r_cb, float* r_m32,
@@ -227,8 +227,11 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            uint16_t* const out = owner.df_taps_ + (size_t) tap * N;
+            if (mixed_bf != nullptr)
+                basalt::kernels::copy_2d_bf16(out, owner.df_ld_, mixed_bf + (size_t) (T - nt) * N, N, nt, m.cs);
+            else
+                basalt::kernels::copy_2d_f32_to_bf16(out, owner.df_ld_, m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -275,8 +278,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     bool tapped = false;
                     for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
-                    mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                    mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
                 }
             }
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
@@ -357,9 +360,9 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 bool tapped = false;
                 for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                     if (owner.df_layers_[k] + 1 == nl) tapped = true;
-                float* const mixed32_n = tapped ? m.mixed : nullptr;
                 uint16_t* const mixed_bf_n =
                     next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                float* const mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
                 if (!run_hc_sliced(wnn, wdn, wun, win, vn.name(nd.c_str()), vn.name(nu.c_str()), true, m.bo, m.comb,
                                    mixed32_n, mixed_bf_n, m.mixed_h))
                     return false;
@@ -442,19 +445,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         m.gemm.i8_multi(nullptr, 2, nt, D, &o, 1);
                     }
                     if (down_ok) {
-                        float* mx = m.mixed + (T - nt) * N;
+                        uint16_t* const mx = m.mixed_bf + (T - nt) * N;
                         if (bf)
                             up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
-                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                   (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else if (f8)
                             gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                          (const uint8_t*) hu->data, (const uint16_t*) hu->fp8_scales, rb, m.grs,
-                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                         (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
-                                        (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
+                                        (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        basalt::kernels::copy_2d_bf16(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;
