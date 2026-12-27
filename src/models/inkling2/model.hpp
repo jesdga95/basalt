@@ -337,7 +337,8 @@ private:
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
-    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
+    bool spill_host_pinned_ = false;
+    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's host arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
     uint64_t reserve_ = 0;
@@ -467,5 +468,10 @@ std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, in
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
 /// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
+
+/// Allocates host memory for Inkling 2's spilled experts: tries portable page-locked RAM first and falls back to
+/// 4 KiB aligned pageable RAM when pinning fails (e.g. WDDM/WSL2 pin ceiling). Paired with `free_spill_host`.
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, bool fail_pin = false);
+int free_spill_host(uint8_t*& ptr, bool& pinned);
 
 }  // namespace basalt::models::inkling2
