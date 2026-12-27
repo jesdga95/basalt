@@ -201,6 +201,19 @@ void test_pattern_shorthand_classes() {
     CHECK(bad_internal && ok(bad_internal, "\"anything\""));
     auto bad_double = build(R"({"type":"string","pattern":"^^a$"})");
     CHECK(bad_double && ok(bad_double, "\"anything\""));
+    // Swapped or doubled endpoints must not be stripped as ^...$ anchors.
+    auto swapped_start = build(R"({"type":"string","pattern":"$foo"})");
+    CHECK(swapped_start && ok(swapped_start, "\"anything\""));
+    auto swapped_end = build(R"({"type":"string","pattern":"foo^"})");
+    CHECK(swapped_end && ok(swapped_end, "\"anything\""));
+    auto swapped_both = build(R"({"type":"string","pattern":"$foo^"})");
+    CHECK(swapped_both && ok(swapped_both, "\"anything\""));
+    auto swapped_alt = build(R"({"type":"string","pattern":"$foo|bar^"})");
+    CHECK(swapped_alt && ok(swapped_alt, "\"anything\""));
+    auto double_start = build(R"({"type":"string","pattern":"^^"})");
+    CHECK(double_start && ok(double_start, "\"anything\""));
+    auto double_end = build(R"({"type":"string","pattern":"$$"})");
+    CHECK(double_end && ok(double_end, "\"anything\""));
     // Empty first alternative and atomic JSON escapes in char* prefix.
     auto empty_first = build(R"({"type":"string","pattern":"^$|^a$"})");
     CHECK(empty_first && ok(empty_first, "\"\"") && ok(empty_first, "\"a\"") && !ok(empty_first, "\"b\""));
