@@ -12,6 +12,22 @@
 
 namespace basalt::core::verify_detail {
 
+// Hands `add` the bytes decode reads of each named matrix: a hyper-connection's int8 copy (codes and scales are one
+// range), a projection's native blocks or int8 rows, or the table's own bytes (of an FP8 copy the codes, without its one
+// scale a row).
+template <class Add>
+inline void each_weight(const LayerView& v, std::initializer_list<const char*> names, Add&& add) {
+    for (const char* nm : names) {
+        const WeightRef* w = v.get(nm);
+        basalt::kernels::Hc8View hv;
+        if (w == nullptr) continue;
+        if (basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
+        else if (w->native_data != nullptr)
+            add(w->native_data, basalt::kernels::native_mmvq_weight_bytes(w->native_type, (int) w->ne0, (int) w->ne1));
+        else add(w->data, w->bytes);
+    }
+}
+
 // The weights layer `l` reads, in its order, as far as `room` bytes hold them: what gdn_commit_lazy reads into L2 while
 // the layer before it waits for its experts.  The caller sets the experts' fields.
 inline basalt::kernels::GdnLazyPf read_ahead_list(const WeightTable& wt, int64_t l, bool qsa, uint64_t room) {
@@ -24,26 +40,40 @@ inline basalt::kernels::GdnLazyPf read_ahead_list(const WeightTable& wt, int64_t
         pf.p[r] = p; pf.n[r++] = b;
         room -= b;
     };
-    // a matrix in the form decode reads: a hyper-connection's int8 copy (codes and scales are one range), a projection's
-    // native blocks or int8 rows, or the table's own bytes (of an FP8 copy the codes, without its one scale a row)
-    auto add_all = [&](std::initializer_list<const char*> names) {
-        for (const char* nm : names) {
-            const WeightRef* w = v.get(nm);
-            basalt::kernels::Hc8View hv;
-            if (w == nullptr) continue;
-            if (basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
-            else if (w->native_data != nullptr)
-                add(w->native_data, basalt::kernels::native_mmvq_weight_bytes(w->native_type, (int) w->ne0, (int) w->ne1));
-            else add(w->data, w->bytes);
-        }
-    };
-    add_all({"hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"});
-    if (qsa) add_all({"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
-                      "indexer.k_proj.weight", "attn_output.weight"});
-    else add_all({"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"});
-    add_all({"hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight", "ffn_gate_inp.weight",
-             "ffn_gate_inp_shexp.weight"});
+    each_weight(v, {"hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"}, add);
+    if (qsa) each_weight(v, {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
+                             "indexer.k_proj.weight", "attn_output.weight"}, add);
+    else each_weight(v, {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"}, add);
+    each_weight(v, {"hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight", "ffn_gate_inp.weight",
+                    "ffn_gate_inp_shexp.weight"}, add);
     return pf;
+}
+
+// The matrices one half of layer `l` reads whatever is routed, in its order, as far as `room` bytes hold them: the mixer
+// behind its hyper-connection read, or (`ffn`) the router and the shared expert behind theirs, in the room the mixer's
+// leave, which are still to be read then.  Vectors of a few KiB stay out.
+inline basalt::kernels::L2Ranges read_ahead_half(const WeightTable& wt, int64_t l, bool qsa, bool ffn, uint64_t room) {
+    const LayerView v(wt, l);
+    basalt::kernels::L2Ranges r;
+    auto add = [&](const void* p, uint64_t b) {
+        b = std::min(b, room) & ~3ull;
+        if (p == nullptr || b == 0 || r.count == basalt::kernels::L2Ranges::kMost) return;
+        r.p[r.count] = p; r.n[r.count++] = b;
+        room -= b;
+    };
+    if (ffn) {
+        const basalt::kernels::L2Ranges mixer = read_ahead_half(wt, l, qsa, false, room);
+        for (int i = 0; i < mixer.count; ++i) room -= mixer.n[i];
+        each_weight(v, {"hc_ffn_down.weight", "hc_ffn_norm.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight",
+                        "ffn_gate_inp.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"}, add);
+        return r;
+    }
+    each_weight(v, {"hc_attn_down.weight", "hc_attn_norm.weight", "hc_attn_inject.weight", "hc_attn_up.weight"}, add);
+    if (qsa) each_weight(v, {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
+                             "indexer.k_proj.weight", "attn_output.weight"}, add);
+    else each_weight(v, {"attn_qkv.weight", "ssm_conv1d.weight", "ssm_alpha.weight", "ssm_beta.weight", "attn_gate.weight",
+                         "ssm_norm.weight", "ssm_out.weight"}, add);
+    return r;
 }
 
 }  // namespace basalt::core::verify_detail

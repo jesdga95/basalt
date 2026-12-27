@@ -70,6 +70,13 @@ bool Verifier::lazy_on() const {
     return !basalt::kernels::loop_adapter().loaded() && finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
+// one request's window on the one card that holds every layer and expert; newer cards start the next kernel's loads by
+// themselves, and beside experts that arrive over the link gdn_commit_lazy reads ahead
+bool Verifier::resident_read_ahead_on() const {
+    return BASALT_CUDA_CC < 90 && ar_on() && !g_->dense() && !batch_rec_ && !prof_on_ && tp_sync_ == nullptr && alone() &&
+           !basalt::kernels::loop_adapter().loaded();
+}
+
 bool Verifier::settle_commit(std::string& err) {
     if (!wait_commit(err)) return false;   // the commit's graph and its lazy layers, in the form they were launched in
     if (!finisher_on()) return true;       // (no window claims from the epoch's counters)

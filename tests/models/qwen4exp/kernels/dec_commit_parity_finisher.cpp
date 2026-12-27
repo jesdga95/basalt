@@ -427,7 +427,8 @@ void lazy_pass(Lazy& z, cudaStream_t s, uint32_t go, int blocks) {
 }
 
 // what the read-ahead is for: beside a waiting combine it leaves a projection's weights in L2 (the projection then takes
-// about as long as its own repeat), beside one that does not wait it reads nothing (as long as from memory)
+// about as long as its own repeat), beside one that does not wait it reads nothing (as long as from memory).  l2_read
+// leaves them there whatever waits.
 bool read_ahead_lands(const Lazy& z, cudaStream_t s, char* w, const int32_t* ids, unsigned long long* ptab) {
     constexpr int NI = 2048, ROWS = 4096, Q8_0 = 8, REPS = 15;
     constexpr size_t WB = (size_t) ROWS * (NI / 32) * 34, FB = (size_t) 256 << 20;
@@ -445,13 +446,13 @@ bool read_ahead_lands(const Lazy& z, cudaStream_t s, char* w, const int32_t* ids
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
     auto project = [&] { native_mmvq(Q8_0, w, xq, y, NI, ROWS, 1, s); };
-    auto after = [&](auto&& before) {   // the projection's median time once L2 was flushed and `before` ran
+    auto timed = [&](auto&& before, auto&& run) {   // the median time of `run` once L2 was flushed and `before` ran
         std::vector<float> us;
         for (int r = 0; r < REPS; ++r) {
             CK(cudaMemsetAsync(flush, 0, FB, s));
             before();
             CK(cudaEventRecord(e0, s));
-            project();
+            run();
             CK(cudaEventRecord(e1, s));
             CK(cudaEventSynchronize(e1));
             float ms = 0;
@@ -461,6 +462,7 @@ bool read_ahead_lands(const Lazy& z, cudaStream_t s, char* w, const int32_t* ids
         std::sort(us.begin(), us.end());
         return us[REPS / 2];
     };
+    auto after = [&](auto&& before) { return timed(before, project); };
     GdnLazyPf pf;
     pf.p[0] = w; pf.n[0] = WB & ~(size_t) 15;
     pf.ids = ids; pf.n_ids = 80; pf.n_expert = 512; pf.ptab = ptab;
@@ -470,12 +472,20 @@ bool read_ahead_lands(const Lazy& z, cudaStream_t s, char* w, const int32_t* ids
     };
     const float cold = after([] {}), hot = after(project), half = (cold + hot) / 2;
     const float waiting = read_ahead(ring | 0x80000000u), idle = read_ahead(ring);
+    L2Ranges lr;
+    lr.p[0] = w; lr.n[0] = WB; lr.count = 1;
+    const float side = after([&] { l2_read(lr, s); }), own = timed([] {}, [&] { l2_read(lr, s); });
     std::printf("lazy read-ahead, a %.1f MB projection: from memory %.1f us, repeated %.1f, after a waiting combine %.1f, "
-                "after one that does not wait %.1f\n", WB / 1e6, cold, hot, waiting, idle);
+                "after one that does not wait %.1f, after l2_read %.1f\n", WB / 1e6, cold, hot, waiting, idle, side);
+    std::printf("l2_read alone: %.1f MB from memory in %.1f us, %.0f GB/s\n", WB / 1e6, own, WB / 1e3 / own);
     bool ok = true;
     if (hot > 0.75f * cold) { std::printf("  lazy read-ahead: L2 does not speed the projection up (no power)\n"); ok = false; }
     if (waiting > half) { std::printf("  lazy read-ahead: the weights are not in L2 after a waiting combine\n"); ok = false; }
     if (idle < half) { std::printf("  lazy read-ahead: weights were read beside a combine that does not wait\n"); ok = false; }
+    if (side > half) { std::printf("  l2_read: the weights are not in L2\n"); ok = false; }
+    CK(cudaMemcpy(hw.data(), w, WB, cudaMemcpyDeviceToHost));
+    for (size_t b = 0; b < WB; ++b)
+        if (hw[b] != (b % 34 == 0 ? 0 : b % 34 == 1 ? 0x14 : 1)) { std::printf("  read-ahead: a weight changed\n"); ok = false; break; }
     CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
     CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(xq)); CK(cudaFree(flush));
     return ok;

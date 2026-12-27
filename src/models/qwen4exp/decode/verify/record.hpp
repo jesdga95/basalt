@@ -112,6 +112,8 @@ struct Verifier::WindowRecorder {
     bool glue_on = false;   // post's gate/up launch plans the group's VRAM share
     bool comb_def = false;   // post left the routed experts' combine to the next layer's first read (or flush_comb)
     void flush_comb();
+    void read_ahead(int64_t step, bool ffn);   // the step's mixer or FFN weights into L2, ahead of the kernels that take them
+    bool fp8_read(int64_t l) const;   // layer l's hyper-connection read takes FP8 rows
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
     bool sh_gate_late = false;   // post's one-launch combine applies the shared expert's gate (sh_g_, the router's extra row)

@@ -218,6 +218,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             if (v_.df_layers_[k] + 1 == l) tap = (int) k;
     }
     const bool tap_read = false;   // Ada hc_fused_read does not write h.tap_bf16; use the explicit tap copy below
+    read_ahead(step, true);
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
