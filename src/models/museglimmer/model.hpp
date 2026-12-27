@@ -103,7 +103,7 @@ struct NativeWork {
 };
 
 // The I-quants use the IQ dot products. K-quants use the native MMVQ adapter.
-constexpr bool native_iq(int type) { return type == 18 || type == 21 || type == 22; }  // IQ3_XXS, IQ3_S, IQ2_S
+constexpr bool native_iq(int type) { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23; }  // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS
 
 /// An NVFP4 matrix in planes with a scale, MXFP8 blocks, or unmodified GGUF blocks with their type id.
 struct Mat {

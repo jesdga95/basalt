@@ -17,13 +17,13 @@ static uint64_t aligned_matrix(uint64_t bytes) { return (bytes + 255) & ~uint64_
 
 static bool native_matrix(const std::string& name, int type) {
     if (name.starts_with("dflash.")) return type == 12;
-    if (name == "token_embd") return type == 12 || type == 21;
-    if (name == "output") return type == 12 || type == 14;
-    if (name.ends_with(".attn_gate")) return type == 18 || type == 21;
-    if (name.ends_with(".attn_v")) return type == 12 || type == 13;
-    if (name.ends_with(".ffn_down")) return type == 12 || type == 21;
+    if (name == "token_embd") return type == 12 || native_iq(type);
+    if (name == "output") return type == 12 || type == 14 || native_iq(type);
+    if (name.ends_with(".attn_gate")) return native_iq(type);
+    if (name.ends_with(".attn_v")) return (type >= 12 && type <= 14) || type == 23;
+    if (name.ends_with(".ffn_down")) return type == 12 || native_iq(type);
     if (name.ends_with(".ffn_gate") || name.ends_with(".ffn_up")) return type == 12 || native_iq(type);
-    return type == 12 || type == 13 || type == 21;  // attention Q, K and output
+    return type == 12 || type == 13 || native_iq(type);  // attention Q, K and output
 }
 
 uint64_t native_bytes(const Pack& pack, bool draft) {

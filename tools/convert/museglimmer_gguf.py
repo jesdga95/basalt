@@ -34,10 +34,10 @@ def check_tensors(src, draft=False):
     h, f, vocab = 6656, 19968, 202048
     # GGML types per matrix, independent of the file name. The drafter remains Q4_K.
     kv = 1024 if draft else 256
-    qk = (12,) if draft else (12, 13, 21)
-    value = (12,) if draft else (12, 13)
-    gate_up = (12,) if draft else (12, 18, 21, 22)
-    down = (12,) if draft else (12, 21)
+    qk = (12,) if draft else (12, 13, 16, 17, 18, 21, 22, 23)
+    value = (12,) if draft else (12, 13, 14, 23)
+    gate_up = (12,) if draft else (12, 16, 17, 18, 21, 22)
+    down = (12,) if draft else (12, 16, 17, 18, 21, 22, 23)
     layers = {
         "attn_q.weight": (qk, h, 4096), "attn_k.weight": (qk, h, kv), "attn_v.weight": (value, h, kv),
         "attn_output.weight": (qk, 4096, h), "ffn_gate.weight": (gate_up, h, f), "ffn_up.weight": (gate_up, h, f),
@@ -53,8 +53,8 @@ def check_tensors(src, draft=False):
             layers[group + "_conv_base"] = (0, h, 2, 2)
             layers[group + "_conv_proj.weight"] = (30, h, h // 4)
     else:
-        expected.update({"token_embd.weight": ((12, 21), h, vocab), "output.weight": ((12, 14), h, vocab)})
-        layers.update({"attn_gate.weight": ((18, 21), h, 4096), "post_attention_norm.weight": (0, h),
+        expected.update({"token_embd.weight": ((12, 16, 17, 18, 21, 22, 23), h, vocab), "output.weight": ((12, 14, 16, 17, 18, 21, 22, 23), h, vocab)})
+        layers.update({"attn_gate.weight": ((16, 17, 18, 21, 22, 23), h, 4096), "post_attention_norm.weight": (0, h),
                        "post_ffw_norm.weight": (0, h)})
     for i in range(5 if draft else 52):
         expected.update({f"blk.{i}.{key}": value for key, value in layers.items()})
