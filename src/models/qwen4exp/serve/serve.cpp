@@ -348,7 +348,15 @@ int Engine::serve() {
     }
     if (o.diag_batch_check) {   // the diag drives batch windows over a post-window commit: it never wedges, and it
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
-        return batch_check(started);
+        const int result = batch_check(started);
+#ifdef BASALT_MTP_SLOT_CHECKS
+        if (result == 0 && ver.fold_on()) {
+            std::vector<Session*> fs;
+            for (const auto& s : started.sessions) fs.push_back(static_cast<Session*>(s.get()));
+            return fold_selftest(fs);
+        }
+#endif
+        return result;
     }
     warm_solo_graphs();
     warm_batch_graphs();
