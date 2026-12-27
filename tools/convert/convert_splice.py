@@ -22,22 +22,6 @@ from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_app
 from convert_job import Job, die, source_record  # noqa: E402
 
 
-def check_dspark(path: Path) -> None:
-    """Stops on what the engine's drafter cannot read: another architecture, or dense tensors no decode kernel reads."""
-    from gguf_reader import GGUFFile
-    if not path.is_file():
-        die(f"missing input: {path}")
-    try:
-        g = GGUFFile(path)
-    except (ValueError, KeyError, struct.error) as e:
-        die(f"{path}: {e}")
-    if g.metadata.get("general.architecture") != "dflash":
-        die(f"{path} is not a DSpark (dflash) drafter GGUF")
-    for t in g.tensors:
-        if t.name == "fc.weight" and t.type_name in ("BF16", "F16", "F32"):
-            die(f"{path}: {t.name} is {t.type_name}, which no decode kernel reads; take the Q8_0 drafter")
-
-
 def add_dense_i8(a) -> None:
     """--dense-i8 both with --into: the int8 copy of the dense projections joins a qwen4exp pack built from --checkpoint,
     beside the Q6_K / Q8_0 copies; no other section moves, and --roll-back restores the pack bit for bit."""
@@ -646,17 +630,19 @@ def add_dspark(a) -> None:
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
     dspark = Path(a.dspark)
-    check_dspark(dspark)
-    m = ModelFile(str(pack))
-    meta = json.loads(m.read("meta"))
-    if meta.get("arch") != "deepseek41":
-        die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark.stat().st_size)
-    meta["sources"].append(source_record(dspark))
     try:
+        m = ModelFile(str(pack), one_file=True)
+        meta = json.loads(m.read("meta"))
+        if not isinstance(meta, dict) or meta.get("arch") != "deepseek41":
+            raise ValueError("expected a deepseek41 pack")
+        if "dspark/gguf" in m.sections:
+            raise ValueError("pack already has a dspark/gguf section")
+        draft, _ = dspark_source(dspark, deepseek41.dspark_target(meta), dry=True)
+        meta["dspark"] = dspark_record(draft["size"])
+        meta["sources"].append(draft)
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
-    except (ValueError, FileExistsError) as e:
-        die(str(e))
+    except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
+        die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")

@@ -194,6 +194,21 @@ class DeepSeek41(Arch):
 TOKENS = "tokenizer.ggml.tokens"
 
 
+def dspark_target(meta: dict) -> dict:
+    """The runtime reads layer count and width from geometry, and the token table from gguf_kv."""
+    from model_sections import ConvertError
+    kv, geometry = meta.get("gguf_kv"), meta.get("geometry", {})
+    if not isinstance(kv, dict) or TOKENS not in kv:
+        raise ConvertError("DSpark target vocabulary is missing")
+    if not isinstance(geometry, dict):
+        raise ConvertError("invalid DSpark target geometry")
+    target = kv.copy()
+    for key in ("block_count", "embedding_length"):
+        if key in geometry:
+            target[P + key] = geometry[key]
+    return target
+
+
 class _UniqueMetadata(dict):
     def __setitem__(self, key, value):
         if key in self:

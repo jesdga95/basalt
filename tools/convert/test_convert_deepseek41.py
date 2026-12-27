@@ -362,6 +362,10 @@ class DeepSeek41Test(unittest.TestCase):
         draft = self.drafter()
         with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
             convert.convert(self.args(dspark=str(draft)))
+        convert.convert(self.args())
+        with self.assertRaisesRegex(SystemExit, "dflash.embedding_length"):
+            convert.add_dspark(self.into_args(dspark=str(draft)))
+        self.assertFalse((self.t / "undo").exists())
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -375,7 +379,8 @@ class DeepSeek41Test(unittest.TestCase):
         pack = self.t / "out.basalt"
         before = pack.read_bytes()
         old = ModelFile(str(pack))
-        convert.add_dspark(self.into_args(dspark=str(d)))
+        with self._tiny_dspark_preflight():
+            convert.add_dspark(self.into_args(dspark=str(d)))
         m = ModelFile(str(pack))
         after = pack.read_bytes()
         for name in old.names():

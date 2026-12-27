@@ -247,6 +247,22 @@ class DSparkValidationTest(unittest.TestCase):
         with self.assertRaisesRegex(ConvertError, "drafter vocabulary.*string"):
             check_dspark_tensors(g, {key: TOKENS})
 
+    def test_pack_preflight_requires_a_target_vocabulary(self):
+        key = "tokenizer.ggml.tokens"
+        self.write_header()
+        for kv in ({}, {key: []}, {key: [0, "b", "c", "d"]}, {key: "abcd"}):
+            with self.subTest(kv=kv), self.assertRaisesRegex(ConvertError, "target vocabulary"):
+                check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": kv}))
+        with self.assertRaisesRegex(ConvertError, "truncated payload"):
+            check_dspark(self.draft, deepseek41.dspark_target({"gguf_kv": {key: TOKENS}}))
+
+    def test_pack_geometry_takes_precedence_over_the_gguf_header(self):
+        kv = {"tokenizer.ggml.tokens": TOKENS, "deepseek41.block_count": 4, "deepseek41.embedding_length": 5120}
+        for key, value, reason in (("block_count", 3, "block count"), ("embedding_length", 2048, "embedding_length")):
+            target = deepseek41.dspark_target({"gguf_kv": kv, "geometry": {key: value}})
+            with self.subTest(key=key), self.assertRaisesRegex(ConvertError, reason):
+                check_dspark_tensors(self.write_header(), target)
+
     def test_rejects_missing_or_malformed_runtime_tensors(self):
         gate, up, down = (f"blk.1.ffn_{role}_exps.weight" for role in ("gate", "up", "down"))
         cases = (
