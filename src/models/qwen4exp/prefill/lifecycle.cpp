@@ -107,9 +107,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (next_ != nullptr && m.hand[0] == nullptr) m.hand_row_bytes = (size_t) D * 2;   // a layer split hands its rows on in BF16
     for (int b = 0; next_ != nullptr && b < 2; ++b)
-        if (!m.hand[b] && !alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) chunk * m.hand_row_bytes, b)) {
+        if (!m.hand[b] && !alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) chunk * m.hand_row_bytes, b, err)) {
             for (int j = 0; j < b; ++j) free_hand_off_buffer(m.hand[j], m.hand_pinned[j]);
-            err = "prefill: the layer split's hand-off buffers";
             return false;
         }
     if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
