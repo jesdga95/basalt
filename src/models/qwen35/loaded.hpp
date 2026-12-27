@@ -143,6 +143,7 @@ private:
     const model::LoadRequest* req_ = nullptr;
     bool tensor_mode_ = false;
     int tp_dev0_ = 0, tp_dev1_ = 1;
+    size_t tp_blk0_ = kNoBlock, tp_blk1_ = kNoBlock;
     uint64_t tp_bytes0_ = 0, tp_bytes1_ = 0;
     std::string tp_pack_path_;
     std::vector<TpColSliceJob> tp_col_jobs_;

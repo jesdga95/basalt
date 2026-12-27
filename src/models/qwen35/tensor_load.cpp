@@ -82,6 +82,7 @@ bool Loaded::tp_linear_col_pair(const GgufFile& gg, const std::string& base, int
     void* d1 = nullptr;
     {
         const core::OnDevice on(tp_dev0_);
+        cur_block_ = tp_blk0_;
         d0 = take(half_bytes, wn, err);
         if (!d0) return false;
         tp_bytes0_ += half_bytes;
@@ -93,6 +94,7 @@ bool Loaded::tp_linear_col_pair(const GgufFile& gg, const std::string& base, int
     }
     {
         const core::OnDevice on(tp_dev1_);
+        cur_block_ = tp_blk1_;
         const uint64_t before = dev_bytes_;
         d1 = take(half_bytes, wn, err);
         if (!d1) return false;
@@ -244,22 +246,27 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
     const uint64_t r0_block = (layer_tot / 2) + fixed0_tot + (10ull << 20);
     const uint64_t r1_block = (layer_tot / 2) + (10ull << 20);
 
-    auto alloc_block = [&](int dev, uint64_t bytes) -> bool {
+    auto alloc_block = [&](int dev, uint64_t bytes) -> size_t {
         const core::OnDevice on(dev);
-        Block& b = blocks_[dev];
+        Block b;
+        b.dev = dev;
+        b.size = bytes;
         if (cudaMalloc((void**) &b.base, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            blocks_.erase(dev);
             err = "qwen35 tp: out of VRAM for " + std::to_string((unsigned long long) (bytes >> 20)) + " MiB on CUDA" + std::to_string(dev);
-            return false;
+            return kNoBlock;
         }
-        b.size = bytes;
-        return true;
+        blocks_.push_back(b);
+        return blocks_.size() - 1;
     };
-    if (!alloc_block(tp_dev0_, r0_block) || !alloc_block(tp_dev1_, r1_block)) return false;
+    tp_blk0_ = alloc_block(tp_dev0_, r0_block);
+    if (tp_blk0_ == kNoBlock) return false;
+    tp_blk1_ = alloc_block(tp_dev1_, r1_block);
+    if (tp_blk1_ == kNoBlock) return false;
 
     {
         const core::OnDevice on(tp_dev0_);
+        cur_block_ = tp_blk0_;
         w0.out_norm = floats(gg, "output_norm.weight", g.n_embd, err);
         if (!w0.out_norm || !linear(gg, "output", g.n_vocab, g.n_embd, w0.head, err)) return false;
     }
@@ -314,12 +321,14 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
 
         {
             const core::OnDevice on(tp_dev0_);
+            cur_block_ = tp_blk0_;
             L0.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
             L0.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
             if (!L0.attn_norm || !L0.ffn_norm) return false;
         }
         {
             const core::OnDevice on(tp_dev1_);
+            cur_block_ = tp_blk1_;
             const uint64_t before = dev_bytes_;
             L1.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
             L1.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
@@ -331,6 +340,7 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
         if (L0.kind == dense::Mixer::Gdn) {
             {
                 const core::OnDevice on(tp_dev0_);
+                cur_block_ = tp_blk0_;
                 if (!tp_linear_row_blocks(gg, p + "attn_qkv", C, H, qkv_b0, L0.qkv, err) ||
                     !tp_linear_row_blocks(gg, p + "attn_gate", VD, H, z_b0, L0.z, err)) return false;
                 const uint64_t ab_half = (uint64_t) (HV / 2) * (uint64_t) H * 2ull;
@@ -352,6 +362,7 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
             }
             {
                 const core::OnDevice on(tp_dev1_);
+                cur_block_ = tp_blk1_;
                 const uint64_t before = dev_bytes_;
                 if (!tp_linear_row_blocks(gg, p + "attn_qkv", C, H, qkv_b1, L1.qkv, err) ||
                     !tp_linear_row_blocks(gg, p + "attn_gate", VD, H, z_b1, L1.z, err)) return false;
@@ -378,6 +389,7 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
         } else {
             {
                 const core::OnDevice on(tp_dev0_);
+                cur_block_ = tp_blk0_;
                 if (!tp_linear_row_blocks(gg, p + "attn_q", 2 * AQ, H, {{0, AQ}}, L0.q, err) ||
                     !tp_linear_row_blocks(gg, p + "attn_k", KV, H, {{0, KV / 2}}, L0.k, err) ||
                     !tp_linear_row_blocks(gg, p + "attn_v", KV, H, {{0, KV / 2}}, L0.v, err)) return false;
@@ -387,6 +399,7 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
             }
             {
                 const core::OnDevice on(tp_dev1_);
+                cur_block_ = tp_blk1_;
                 const uint64_t before = dev_bytes_;
                 if (!tp_linear_row_blocks(gg, p + "attn_q", 2 * AQ, H, {{AQ, AQ}}, L1.q, err) ||
                     !tp_linear_row_blocks(gg, p + "attn_k", KV, H, {{KV / 2, KV / 2}}, L1.k, err) ||
@@ -402,11 +415,13 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
 
         {
             const core::OnDevice on(tp_dev0_);
+            cur_block_ = tp_blk0_;
             if (!tp_linear_row_blocks(gg, p + "ffn_gate", g.n_ff, H, {{0, g.n_ff / 2}}, L0.gate, err) ||
                 !tp_linear_row_blocks(gg, p + "ffn_up", g.n_ff, H, {{0, g.n_ff / 2}}, L0.up, err)) return false;
         }
         {
             const core::OnDevice on(tp_dev1_);
+            cur_block_ = tp_blk1_;
             const uint64_t before = dev_bytes_;
             if (!tp_linear_row_blocks(gg, p + "ffn_gate", g.n_ff, H, {{g.n_ff / 2, g.n_ff / 2}}, L1.gate, err) ||
                 !tp_linear_row_blocks(gg, p + "ffn_up", g.n_ff, H, {{g.n_ff / 2, g.n_ff / 2}}, L1.up, err)) return false;
@@ -421,6 +436,7 @@ bool Loaded::plan_tensor_load(const GgufFile& gg, const std::string& path, const
 
     {
         const core::OnDevice on(tp_dev0_);
+        cur_block_ = tp_blk0_;
         if (o.drafter == dense::Drafter::Block) {
             if (!block_drafter(gg, w0.dflash, H, g.n_layers, err)) return false;
             w0.dflash.window = (int) std::min<int64_t>(w0.dflash.window, req.max_context);
