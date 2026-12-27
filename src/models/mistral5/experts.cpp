@@ -881,8 +881,10 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
         p.fail(std::string("merge event: ") + cudaGetErrorString(ce));
 }
 
-void TierExperts::abort_window(const std::string& err) {
-    if (impl_->off) impl_->fail(err.empty() ? "incomplete expert window" : err);
+void TierExperts::abort_window(const std::string& err, cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (p.off) p.fail(err.empty() ? "incomplete expert window" : err);
+    finish_peer_window(p, stream);
 }
 
 void TierExperts::issue_copies(bool scored) {

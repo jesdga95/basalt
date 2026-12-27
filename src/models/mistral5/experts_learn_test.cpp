@@ -5,6 +5,7 @@
 #include "models/mistral5/experts_learn.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <string>
 #include <utility>
@@ -22,6 +23,25 @@ void check(bool ok, const char* what) {
 }
 
 void test_staged_copy_ranges() {
+    // Staging starts at layer 6, inside [4, 8). The prefix can use event 1.
+    // The staged writes, including layers 6 and 7, must wait for event 2.
+    using Transfer = std::array<int, 3>;   // first layer, exclusive end, merge event
+    std::vector<Transfer> transfers;
+    int first_staged = 10;
+    const bool ok = learn_and_issue_ordered(
+        10, 4,
+        [&](std::string&) {
+            first_staged = 6;
+            return true;
+        },
+        [&](int l, int group) {
+            const auto range = basalt::models::mistral5::copy_range(l, group, 10, 4, first_staged);
+            if (range.end > l) transfers.push_back({l, range.end, range.event});
+        },
+        [](const std::string&) { check(false, "staging succeeds"); });
+    check(ok && transfers == std::vector<Transfer>{{0, 4, 0}, {4, 6, 1}, {6, 10, 2}},
+          "a staged suffix splits a merge group and waits for the partial final group");
+
     // Include an incomplete final group and both sentinel values used when no eviction is staged.
     bool once = true, fenced = true;
     for (const int layers : {1, 27, 28}) {

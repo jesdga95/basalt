@@ -104,10 +104,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
-    // A partially submitted window may not have recorded a group's final event.
-    // Never release promotions or expose the choice log against an older event.
+    // A failed launch can leave a group's event pointing at the preceding window.
+    // Do not release promotions or publish a choice log against that stale event.
     if (!ok || !check(err) || ex->failed(err)) {
-        ex->abort_window(err);
+        ex->abort_window(err, stream_);
         (void) cudaStreamSynchronize(side_);
         (void) cudaStreamSynchronize(stream_);
         return false;
