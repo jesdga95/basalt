@@ -247,11 +247,12 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
     const int64_t dur = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t_start).count();
     // Feed the drain predictor only when the wait actually slept (see observe_drain); always on, while record()
-    // below stays stats-gated.  An overshoot corrects the estimate down instead of feeding the sleep target.  A
+    // below stays stats-gated.  An overshoot feeds the ring a censored estimate of the drain it could not
+    // observe (see observe_overshoot) - dropping it would truncate the ring's fast tail and push the wake late.  A
     // wait that exited on a real query error (queried neither cudaSuccess nor cudaErrorNotReady) is dropped: its
     // duration is not a completed drain, and feeding it would poison the estimate.
     if (sleep_checks > 0 && queried == cudaSuccess) {
-        if (predictive_overshot) wait_stats::observe_overshoot(kind);
+        if (predictive_overshot) wait_stats::observe_overshoot(kind, dur);
         else if (!predictive_late_wake) wait_stats::observe_drain(dur, kind);   // a late wake's dur is inflated by the lateness, not a drain observation
     }
     // The predictor's warmup gate is always on (note_wait_observed), unlike record()'s collector-gated count, so the
@@ -323,7 +324,7 @@ inline cudaError_t event_sync(cudaEvent_t e) {
     // A wait that exited on a real query error is dropped from the predictor, as in stream_sync: its duration is
     // not a completed drain.
     if (sleep_checks > 0 && queried == cudaSuccess) {
-        if (predictive_overshot) wait_stats::observe_overshoot(wait_stats::WaitKind::kGeneric);
+        if (predictive_overshot) wait_stats::observe_overshoot(wait_stats::WaitKind::kGeneric, dur);
         else if (!predictive_late_wake) wait_stats::observe_drain(dur, wait_stats::WaitKind::kGeneric);   // a late wake's dur is inflated by the lateness, not a drain observation
     }
     wait_stats::note_wait_observed();   // the predictor's always-on warmup gate, as in stream_sync

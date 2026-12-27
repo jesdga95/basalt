@@ -112,6 +112,24 @@ inline constexpr double kWakeQuantileMax  = 0.95;
 inline constexpr double kWakeQuantileDown = 0.05;
 inline constexpr double kWakeQuantileUp   = 0.01;
 
+/// The cost-model wake quantile.  The predictive sleep trades two costs: waking too early makes fast drains
+/// overshoot (noticed late - the tail this targets), waking too late burns the core spinning.  Minimizing
+/// E[overshoot_latency] + lambda * E[caught_burn] over the drain ring has the closed-form optimum: wake at the
+/// ring's lambda/(1+lambda) quantile - E[cost] is convex in the spin-start with the cap held fixed, so the
+/// optimum is the quantile where F(S)(1+lambda) = lambda.  lambda=0.1 wakes at the ~0.091 quantile.  This
+/// replaces the gradient-adapted q_wake as the wake target; the q_wake gradient is bypassed
+/// (predict_q_wake is still seeded, adapted and snapshotted - for reversibility and comparison - but no longer
+/// steers the wake).  The q_cap gradient (catch_spin_cap_ns) is unchanged.
+inline constexpr double kWakeCostLambda   = 0.1;
+inline constexpr double kWakeCostQuantile = kWakeCostLambda / (1.0 + kWakeCostLambda);
+
+/// The censored-overshoot feed divisor: an overshooting wait cannot observe the drain it beat (it landed during
+/// the sleep), but it bounds the drain at its own detection time - feed the ring dur / kCensoredFeedDiv, the
+/// uniform posterior mean of D | D < dur (see observe_overshoot).  2 is derived, not tuned: the overshoot rate
+/// is flat across a broad divisor band - what matters is that the fast tail re-enters the ring, not where
+/// inside it the censored mass sits.
+inline constexpr int64_t kCensoredFeedDiv = 2;
+
 /// The cap-quantile estimator: its starting point, its bounds, and its gradient.  The catch-spin cap is the
 /// drain ring's q_cap quantile past the spin's own start.  The target is a hard coverage floor, not a free
 /// gradient: q_cap is pinned near 1 so the cap covers ~the slowest drains in the ring, holding the mispredict
@@ -421,30 +439,41 @@ inline void observe_drain(int64_t dur_ns, WaitKind kind) {
 }
 
 /// The predictive sleep overshot: the drain finished before the wake, so the true drain was SHORTER than the
-/// wake target.  The overshooting drain's true duration is unobservable in C++ - it landed during the sleep, and
-/// the wait's own duration is the wake target, not the drain - so the ring is NOT fed (the call-site behavior
-/// the validated sim shares).  The correction rides the gradient instead: q_wake steps down hard (wake earlier
-/// next time), which is exactly the sim's _adapt_q(kind, 'overshoot').  The outcome is counted even when the
-/// kind has no ring yet - the gradient seeds on first interaction either way.
-inline void observe_overshoot(WaitKind kind) {
+/// wake target.  The overshooting drain's true duration is unobservable - it landed during the sleep, and the
+/// wait's own duration is the wake, not the drain - but the wait still BOUNDS it: the true drain was shorter
+/// than dur_ns, the detection time the caller measured.  Dropping the sample (the old call-site behavior, the
+/// validated regime sim shares) truncates the ring's fast tail - every drain that beat the wake is missing -
+/// and the ring's fixed kWakeCostQuantile read then sits above the true fast quantile: the wake fires late,
+/// more drains land before it, and the overshoot feeds itself.  So feed the censored estimate
+/// dur_ns / kCensoredFeedDiv - the uniform posterior mean of D | D < dur_ns.  A censored value sits near half
+/// the wake - the ring's kWakeCostQuantile read, itself at or below the ring's median - so the outlier clip
+/// almost never binds it; a pathological wake delay can push it past, and the clip then does its job.
+/// q_wake still steps down hard: the gradient is vestigial (the wake target reads the fixed quantile, not
+/// q_wake) but kept for reversibility.  The outcome is counted even when the kind has no ring yet - the
+/// gradient and the censored sample seed on first interaction either way.
+inline void observe_overshoot(WaitKind kind, int64_t dur_ns) {
     const int k = static_cast<int>(kind);
     ++detail::predict_overshoot[k];
     detail::ensure_predict_quantiles(k);
     detail::predict_q_wake[k] = std::max(kWakeQuantileMin, detail::predict_q_wake[k] - kWakeQuantileDown);
+    observe_drain(dur_ns / kCensoredFeedDiv, kind);
 }
 
 inline bool predictor_ready(WaitKind kind) {
     return detail::predict_samples[static_cast<int>(kind)] >= kPredictMinSamples;
 }
 
-/// The predictive sleep's wake target: the reference drain ring's q_wake quantile (see kWakeQuantile*).  The
-/// reference ring is the window-size bucket once it holds enough drains, else the kind's global ring.  The wake
-/// margin (wake_margin_ns) is subtracted by the caller, so the sleep - which the kernel holds for its duration
-/// PLUS the core's idle-exit cost - returns at the intended point rather than late.
+/// The predictive sleep's wake target: the reference drain ring's cost-model quantile (see kWakeCostQuantile).
+/// The reference ring is the window-size bucket once it holds enough drains, else the kind's global ring.  The
+/// wake margin (wake_margin_ns) is subtracted by the caller, so the sleep - which the kernel holds for its
+/// duration PLUS the core's idle-exit cost - returns at the intended point rather than late.  The quantile is
+/// the fixed burn:latency optimum lambda/(1+lambda), not the gradient-adapted q_wake (bypassed - see
+/// kWakeCostQuantile); ensure_predict_quantiles still runs so the q_cap gradient and the monitoring snapshot
+/// stay seeded.
 inline int64_t predict_wake_target_ns(WaitKind kind) {
     const int k = static_cast<int>(kind);
     detail::ensure_predict_quantiles(k);
-    const double target_ns = detail::ring_quantile(detail::ref_drain_ring(kind), detail::predict_q_wake[k]);
+    const double target_ns = detail::ring_quantile(detail::ref_drain_ring(kind), kWakeCostQuantile);
     return target_ns > 0.0 ? static_cast<int64_t>(std::llround(target_ns)) : 0;
 }
 
@@ -460,7 +489,7 @@ inline void note_predict_spin(int64_t spin_ns) {
 /// Note a predictive sleep's outcome and adapt the gradient (the validated sim's _adapt_q / _adapt_qcap):
 /// Caught means the spin tail met the drain - nudge q_wake up (the wake landed a touch early, so it may land a
 /// touch later) and trim q_cap back; Mispredicted means the tail expired short - step q_cap up, widening the
-/// window that missed.  Overshoot is counted and adapted inside observe_overshoot.
+/// window that missed.  Overshoot is counted, gradient-stepped and censored-fed inside observe_overshoot.
 inline void note_predict_caught(WaitKind kind) {
     const int k = static_cast<int>(kind);
     ++detail::predict_caught[k];
@@ -476,15 +505,15 @@ inline void note_predict_mispredict(WaitKind kind) {
 }
 
 // ==================== Exploration: unbiased win-drain sampling ====================
-// The predictive path cannot observe a fast drain's true duration: an overshooting wait returns at the wake, so
-// observe_overshoot never feeds the ring and the ring fills with only the slow (caught) drains.  Its low quantile
-// then sits above the true fast drains, which keep overshooting and are never observed - a self-reinforcing bias
-// (the measured win-overshoot ran ~55% with q_wake pinned at its floor).  Exploration breaks it: every
-// kExploreDiv-th window-terminal wait is measured by polling its TRUE drain directly (sync_yield.hpp) and fed into
-// the ring via observe_drain, so the ring sees the fast tail too and its q_wake quantile tracks the real
-// distribution.  The explored wait IS the measurement: it skips the predictive path and the gradient (it must not
-// adapt the quantiles it is sampling) and is left out of the caught/overshoot/mispredict counts, which keep
-// describing the predictive path alone.
+// The predictive path cannot measure a fast drain's true duration: an overshooting wait returns at the wake, so
+// its drain lands during the sleep and observe_overshoot can only feed a censored estimate (dur/2, the uniform
+// posterior mean of D | D < dur) - not the true duration.  A ring missing the fast tail puts its low quantile
+// above the true fast drains, which keep overshooting and are never measured exactly - a self-reinforcing bias.
+// Exploration breaks it with TRUE samples: every kExploreDiv-th window-terminal wait is measured by polling its
+// true drain directly (sync_yield.hpp) and fed into the ring via observe_drain, so the ring sees the fast tail
+// too and its low quantile tracks the real distribution.  The explored wait IS the measurement: it skips the
+// predictive path and the gradient (it must not adapt the quantiles it is sampling) and is left out of the
+// caught/overshoot/mispredict counts, which keep describing the predictive path alone.
 // Rate: the ring's low quantile only tracks the true fast tail while exploration supplies enough below-wake samples
 // (E x overshoot must clear ~q_wake, E = exploration share of ring feed).  1-in-16 (E~9%) left overshoot stuck near
 // 40% with q_wake pinned at its floor; 1-in-4 (E~29%) reaches the ~17% gradient equilibrium.  Set from the measured
@@ -585,7 +614,7 @@ inline Snapshot read() {
         s.predict_q_wake[i] = predict_q_wake[i];
         s.predict_q_cap[i] = predict_q_cap[i];
         s.predict_wake_target_ns[i] = predict_q_seeded[i]
-            ? static_cast<int64_t>(std::llround(ring_quantile(drain_ring[i], predict_q_wake[i])))
+            ? static_cast<int64_t>(std::llround(ring_quantile(drain_ring[i], kWakeCostQuantile)))
             : 0;
         s.predict_caught[i] = predict_caught[i];
         s.predict_overshoot[i] = predict_overshoot[i];
@@ -714,14 +743,15 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                   wake_delay_count > 0 ? static_cast<double>(wake_delay_sum_ns) / static_cast<double>(wake_delay_count) / 1e3 : 0.0,
                   static_cast<double>(wake_delay_max_ns) / 1e3,
                   static_cast<long long>(wake_delay_count));
-        // The v3 predictor's state, per kind (index 0 = kGeneric, 1 = kWindowTerminal), read against the kind's
+        // The predictor's state, per kind (index 0 = kGeneric, 1 = kWindowTerminal), read against the kind's
         // global drain ring: how full the ring is (ring_n), its median (ring_med_us - the ring IS the estimate, so
-        // this is what the wakes are built from), the live gradient state (q_wake sets the wake point's quantile,
-        // q_cap the catch window's), how many drains folded in (samples), and how the predictive sleeps ended
-        // (caught / overshoot / mispredict).  A healthy predictor holds ring_med_us near the mean drain with
-        // overshoot and mispredict both modest; q_wake drifting to its floor with a high overshoot count means the
-        // wakes keep landing after fast drains, and q_cap pinned at its ceiling with a high mispredict count means
-        // the drains keep outrunning the window - which stretches, never collapses (the lock is gone).
+        // this is what the wakes are built from), the wake quantile (q_wake - the fixed cost-model optimum
+        // lambda/(1+lambda), the same for both kinds; the gradient-adapted q_wake is bypassed), the catch-window
+        // quantile (q_cap - still gradient-adapted, the lock-breaker), how many drains folded in (samples), and how
+        // the predictive sleeps ended (caught / overshoot / mispredict).  A healthy predictor holds ring_med_us near
+        // the mean drain with overshoot and mispredict both modest; a high overshoot count means the wakes keep
+        // landing after fast drains, and q_cap pinned at its ceiling with a high mispredict count means the drains
+        // keep outrunning the window - which stretches, never collapses (the lock is gone).
         log::info("basalt wait-stats-predict",
                   "wall=%lld gen_ring_n=%lld gen_ring_med_us=%.1f gen_q_wake=%.3f gen_q_cap=%.3f "
                   "gen_samples=%lld gen_caught=%lld gen_overshoot=%lld gen_mispredict=%lld "
@@ -731,13 +761,13 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                   static_cast<long long>(wall_seconds()),
                   static_cast<long long>(drain_ring[0].count),
                   ring_quantile(drain_ring[0], 0.5) / 1e3,
-                  predict_q_wake[0], predict_q_cap[0],
+                  kWakeCostQuantile, predict_q_cap[0],
                   static_cast<long long>(predict_samples[0]),
                   static_cast<long long>(predict_caught[0]), static_cast<long long>(predict_overshoot[0]),
                   static_cast<long long>(predict_mispredict[0]),
                   static_cast<long long>(drain_ring[1].count),
                   ring_quantile(drain_ring[1], 0.5) / 1e3,
-                  predict_q_wake[1], predict_q_cap[1],
+                  kWakeCostQuantile, predict_q_cap[1],
                   static_cast<long long>(predict_samples[1]),
                   static_cast<long long>(predict_caught[1]), static_cast<long long>(predict_overshoot[1]),
                   static_cast<long long>(predict_mispredict[1]),
