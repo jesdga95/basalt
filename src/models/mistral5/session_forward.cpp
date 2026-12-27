@@ -520,19 +520,45 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     }
 }
 
-// `warm`: the next block's first matrix, pulled into L2 while the merge waits on the host.
-void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm) {
+// `next`: the following block (null on the last block or drafter); while waiting on the host, pull the critical-path
+// weights before the next doorbell into L2 on single-card runs (or the next mixer matrix on peer runs).
+void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next,
+                         bool overlap) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (w.prompt_rows(rows)) prompt_->cpu_merge(w.ex_rows, stream_);   // the pool's rows of a routed read
-    if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
-        m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
-        // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
-        if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
-            bk::pdl_state().plain = 1;
-    } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
-        m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    const bool fused = !w.prompt_rows(rows) && ring && m_.experts()->off_card() && !m_.experts()->peer() &&
+                       !m_.experts()->all_on_card() && k == 10 && LT == 768;
+    if (fused) {
+        auto bf16_bytes = [](const Bf16& m) { return (size_t) m.rows * (size_t) m.K * 2; };
+        WarmRanges warm;
+        size_t budget = m_.experts()->l2_warm_bytes();
+        warm.add(mw.lat_up.w, bf16_bytes(mw.lat_up), budget);
+        if (next) {
+            if (next->moe.layer >= 0) {
+                warm.add(next->moe.router.w, bf16_bytes(next->moe.router), budget);
+                warm.add(next->moe.lat_down.w, bf16_bytes(next->moe.lat_down), budget);
+            } else if (next->b.kind == Kind::Mlp) {
+                warm.add(next->up.w, mx8_bytes(next->up.rows, next->up.K), budget);
+            }
+        }
+        m_.experts()->merge_combine(mw.layer, rows, w.rw, w.ex_rows, mw.lat_norm, g_.rms_eps, w.latn, stream_, warm);
+    } else {
+        if (!w.prompt_rows(rows) && ring && m_.experts()->off_card()) {
+            const void* wp = nullptr;
+            size_t wb = 0;
+            if (next) {
+                const Mx8 m = next->b.kind == Kind::Gdp ? next->gdp.in : next->b.kind == Kind::Mlp ? next->up : next->sdsa.qkv;
+                wp = m.w;
+                wb = mx8_bytes(overlap ? m.rows / 4 : m.rows, m.K);
+            }
+            m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, wp, wb);
+            // When moe_merge is elided on all-resident single-card main layers, keep latent_combine plain across the join.
+            if (mw.layer < g_.n_moe && m_.experts()->all_on_card() && !m_.experts()->peer() && bk::pdl_state().on)
+                bk::pdl_state().plain = 1;
+        } else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
+            m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    }
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
     adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
@@ -688,13 +714,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // and project the routed rows on their own stream while the mixer writes its update.
         const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa;
         const auto finish = [&] {
-            Mx8 warm;
-            if (bi + 1 < blocks.size()) {
-                const BlockWeights& next = blocks[bi + 1];
-                warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
-                if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
-            }
-            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+            moe_finish(w, b.moe, rows, true, w.routed, bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr, overlap);
         };
         StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
         if (!fork && b.b.kind == Kind::Gdp) {

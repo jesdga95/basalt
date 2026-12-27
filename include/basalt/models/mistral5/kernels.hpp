@@ -160,6 +160,24 @@ void peer_return(const PeerChain& c, const float* out, float* rows, const int32_
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
               float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
               const uint8_t* peer_has = nullptr);
+/// Up to three device byte ranges pulled into L2 while waiting for off-card experts.
+struct WarmRanges {
+    static constexpr int kMax = 3;
+    const void* ptr[kMax] = {};
+    size_t bytes[kMax] = {};
+    int count = 0;
+
+    void add(const void* p, size_t n, size_t& budget) {
+        if (!p || !n || count >= kMax || !budget) return;
+        const size_t take = (n < budget ? n : budget) & ~size_t(127);
+        if (!take) return;
+        ptr[count] = p;
+        bytes[count] = take;
+        ++count;
+        budget -= take;
+    }
+};
+
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
 /// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
 /// waited for by peer_wait, which the caller launches first). With
@@ -167,6 +185,13 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Single-card fused merge and latent_combine (k = 10, width = 768): waits on the bell only for rows with an off-card
+/// pick, reads off-card slots directly from mapped `host_rows`, writes the normed weighted sum into `out`, and pulls
+/// `warm` ranges into L2 while any row waits on the host.
+void moe_merge_combine(const int32_t* ids, const float* weights, int rows, const unsigned long long* tab,
+                       const float* host_rows, const float* card_rows, const float* norm, float eps, float* out,
+                       MoeBell* bell, const uint32_t* seq, void* stream, const WarmRanges& warm = WarmRanges{},
+                       int sm_count = 0);
 /// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
 /// to native_quantize_q8_1 followed by moe_plan.
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
