@@ -88,3 +88,15 @@ For R target verify rows in one pass, independent uniform routes expected distin
 Sources: https://github.com/jesdga95/basalt/pull/4749 ; https://github.com/jesdga95/basalt/issues/3690 ; https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json ; https://github.com/jesdga95/basalt/blob/main/docs/precision/qwen38-flash-next.md ; https://www.nvidia.com/en-eu/products/workstations/professional-desktop-gpus/rtx-pro-6000/ .
 
 No local GPU execution by browser reviewer. 
+## Step-1 measured result
+- Opt-in timing captured on 17,280 NVFP4 `moe_rows` samples during concurrent decode.
+- Cumulative averages at the last sample: `await_ids≈629 µs/layer`, host CSR/lookup/setup `≈1.56 µs/layer`, plan upload/grouped launch enqueue `≈10.31 µs/layer`.
+- Host planning is NOT the C4 bottleneck. Device-side CSR implementation would at best address ~1.6 µs/layer (~64 µs across 41 layers), versus ~629 µs/layer waiting for router IDs.
+- The likely target is therefore `await_ids`: determine whether those ~0.6 ms are useful overlapped GPU routing/attention time, or an avoidable host/device synchronization bubble.
+- Next measurement must use GPU events/Nsight timeline. Do not implement `dev_moe` yet.
+
+## Step ordering update
+1. Profile timing and GPU idle around `await_ids` / graph0/graph1 boundary.
+2. If GPU is busy during await, preserve and avoid device-plan rewrite.
+3. If GPU idle, remove/reduce doorbell D2H dependency or combine graph/planning.
+4. Only then rank NVFP4 grouped GEMM kernels.
