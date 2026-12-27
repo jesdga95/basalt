@@ -489,4 +489,140 @@ double PrefillFfnImpl::link_rate() const {
     return link;
 }
 
+bool PrefillFfnImpl::lab_keep_hot(LabGroup& lg, bool heat, std::string& err) {
+    const int tl = lg.tl, nb = lg.nb;
+    int& swaps = lg.swaps;
+    const size_t bytes = lg.bytes;
+    const int* const used = lg.used;
+    const auto& by = lg.by;
+    const std::vector<uint8_t>&stays = lg.stays, &passed = lg.passed;
+    std::vector<uint8_t>& moved = lg.moved;
+    std::vector<int>& from_file = lg.from_file;
+    std::vector<int32_t>&card_in = lg.card_in, &card_out = lg.card_out, &heat_in = lg.heat_in, &heat_out = lg.heat_out;
+    const auto& destination = lg.destination;
+    Stage& B = lg.stage;
+    const cudaStream_t st = lg.stream;
+    // the hottest go from the stage into slots of the card's coldest whose products are queued (this stream keeps the order);
+    // then RAM takes the next ones from the file, planned anew because the experts gone to the card count as held twice
+    // lab: LAB_COLDEST=N: a new expert takes the place of the coldest that card and RAM hold together. As it was, the hottest went to the card and what left the card was gone, however cold RAM's own were: 40% more reads
+    // for the prompts of an agent. Then up to N experts of a layer that RAM holds change places with much colder ones of the card, so that the reply finds the hot ones there
+    static const int coldest = [] { const char* v = std::getenv("LAB_COLDEST"); return v != nullptr ? std::atoi(v) : -1; }();
+    if (heat && coldest >= 0) {
+        std::vector<uint8_t> free((size_t) g_.n_expert);
+        moved.resize((size_t) g_.n_expert);
+        for (int e = 0; e < g_.n_expert; ++e) free[(size_t) e] = !stays[(size_t) e] && !moved[(size_t) e] && (passed[(size_t) e] || by[(size_t) e].empty());
+        const auto hot = [&](int q) { return tier_->heat_of(tl, used[q]); };
+        std::sort(from_file.begin(), from_file.end(), [&](int a, int b) { return hot(a) != hot(b) ? hot(a) > hot(b) : a < b; });
+        // The order of the copies: what leaves the card goes over back_, behind this group's copies to the card (they read the RAM places that are given up) and behind the products and slot copies
+        // queued so far; a slot is written again on the products' stream once its bytes have left.
+        struct Copy {
+            uint8_t* to;
+            const uint8_t* from;
+        };
+        std::vector<Copy> fresh, slots_in, out, in;
+        for (int q : from_file) {
+            const core::ExpertTier::Coldest c = tier_->heat_coldest(tl, free, false);
+            if (c.expert < 0) break;
+            if (!c.twice && hot(q) <= c.heat + 0.5f) continue;
+            const int e = used[q];
+            if (c.on_card) slots_in.push_back({tier_->heat_take_card(tl, e, c.expert), destination(q)});
+            else fresh.push_back({tier_->heat_take(tl, e, c.expert), destination(q)});
+            moved[(size_t) e] = 1, free[(size_t) e] = 0;   // its bytes are on their way
+        }
+        std::vector<int> ram;
+        for (int q = 0; q < nb && swaps < coldest; ++q)
+            if (const core::ExpertTier::Source src = tier_->locate(tl, used[q]); !src.dev && src.pinned && std::find(from_file.begin(), from_file.end(), q) == from_file.end()) ram.push_back(q);
+        std::sort(ram.begin(), ram.end(), [&](int a, int b) { return hot(a) != hot(b) ? hot(a) > hot(b) : a < b; });
+        for (int q : ram) {
+            if (swaps >= coldest) break;
+            const core::ExpertTier::Coldest c = tier_->heat_coldest(tl, free, true);
+            if (c.expert < 0 || hot(q) <= 1.5f * c.heat + 4.0f) break;
+            uint8_t *slot = nullptr, *place = nullptr;
+            const int e = used[q];
+            if (!tier_->heat_swap(tl, e, c.expert, slot, place)) continue;
+            ++swaps;
+            moved[(size_t) c.expert] = moved[(size_t) e] = 1, free[(size_t) c.expert] = free[(size_t) e] = 0;
+            out.push_back({place, slot}), in.push_back({slot, destination(q)});
+        }
+        const auto copy_all = [&](const std::vector<Copy>& v, cudaMemcpyKind kind, cudaStream_t on) {
+            for (const Copy& c : v)
+                if (!stage_ok(cudaMemcpyAsync(c.to, c.from, bytes, kind, on), err)) return false;
+            return true;
+        };
+        if (!copy_all(slots_in, cudaMemcpyDeviceToDevice, st)) return false;
+        if (!fresh.empty() || !out.empty()) {
+            if (!stage_ok(cudaEventRecord(in_ev_, st), err) || !stage_ok(cudaStreamWaitEvent(back_, in_ev_, 0), err) || !stage_ok(cudaStreamWaitEvent(back_, B.copied, 0), err)) return false;
+            if (!copy_all(out, cudaMemcpyDeviceToHost, back_) || !stage_ok(cudaEventRecord(out_ev_, back_), err)) return false;
+            if (!copy_all(fresh, cudaMemcpyDeviceToHost, back_) || !stage_ok(cudaEventRecord(B.back, back_), err)) return false;
+            if (!out.empty() && (!stage_ok(cudaStreamWaitEvent(st, out_ev_, 0), err) || !copy_all(in, cudaMemcpyDeviceToDevice, st))) return false;
+        }
+    } else {
+    if (!card_in.empty())
+        for (int q = 0; q < nb; ++q) {
+            const int e = used[q];
+            if (std::find(card_in.begin(), card_in.end(), e) == card_in.end()) continue;
+            const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && (passed[(size_t) v] || by[(size_t) v].empty()); });
+            if (o == card_out.end()) break;
+            uint8_t* const to = tier_->heat_take_card(tl, e, *o);
+            *o = -1;
+            if (!stage_ok(cudaMemcpyAsync(to, destination(q), bytes, cudaMemcpyDeviceToDevice, st), err)) return false;
+        }
+    if (heat && !from_file.empty()) tier_->heat_plan(tl, heat_in, heat_out);
+    if (heat && !from_file.empty() && !heat_in.empty())
+        for (int q : from_file) {
+            const int e = used[q];
+            if (std::find(heat_in.begin(), heat_in.end(), e) == heat_in.end()) continue;
+            const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && !stays[(size_t) v] && (passed[(size_t) v] || by[(size_t) v].empty()); });
+            if (o == heat_out.end()) break;
+            uint8_t* const to = tier_->heat_take(tl, e, *o);
+            *o = -1;
+            if (!stage_ok(cudaMemcpyAsync(to, destination(q), bytes, cudaMemcpyDeviceToHost, copy_), err)) return false;
+        }
+    }
+    return true;
+}
+
+bool PrefillFfnImpl::lab_trace(int il, int T, const float* w, cudaStream_t st, std::string& err) {
+    const int K = g_.n_used;
+    // lab: LAB_PTRACE names a file; every layer of every prompt chunk appends {layer, tokens, k, 1} int32, the ids int32 and their weights fp32
+    static std::FILE* const lab = [] { const char* v = std::getenv("LAB_PTRACE"); return v != nullptr ? std::fopen(v, "wb") : nullptr; }();
+    if (lab != nullptr) {
+        static std::mutex mu;
+        std::vector<float> hw((size_t) T * K);
+        if (!stage_ok(cudaStreamSynchronize(st), err) || !stage_ok(cudaMemcpy(hw.data(), w, hw.size() * 4, cudaMemcpyDeviceToHost), err)) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        const int32_t head[4] = {il, T, K, 1};
+        std::fwrite(head, sizeof head, 1, lab);
+        std::fwrite(h_ids_, 4, (size_t) T * K, lab);
+        std::fwrite(hw.data(), 4, hw.size(), lab);
+        std::fflush(lab);
+    }
+    return true;
+}
+
+// As lab_keep_hot, for a group that was staged ahead: first the card's slots, then places in RAM.
+void PrefillFfnImpl::lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, std::vector<int32_t>& card_in, std::vector<int32_t>& card_out,
+                                        std::vector<int32_t>& heat_in, std::vector<int32_t>& heat_out, cudaStream_t st) {
+    const int here_end = e0 + kStageExperts;   // products queued up to here
+    const int gone = (int) std::min<int64_t>(issued_ - (int64_t) tl * G, G) * kStageExperts;   // copies to the card queued up to here
+    const auto staged = [&](int e) { return e >= e0 && e < here_end && D.h_w_gu[e - e0] != nullptr; };   // (where the group's launch read it)
+    for (const int32_t e : card_in) {
+        if (!staged(e)) continue;
+        const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && v < here_end; });
+        if (o == card_out.end()) break;
+        uint8_t* const to = tier_->heat_take_card(tl, e, *o);
+        *o = -1;
+        cudaMemcpyAsync(to, D.h_w_gu[e - e0], bytes, cudaMemcpyDeviceToDevice, st);
+    }
+    tier_->heat_plan(tl, heat_in, heat_out);
+    for (const int32_t e : heat_in) {
+        if (!staged(e)) continue;
+        const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && v < gone && !away[(size_t) v]; });   // (the other card reads its own from RAM)
+        if (o == heat_out.end()) break;
+        uint8_t* const to = tier_->heat_take(tl, e, *o);
+        *o = -1;
+        cudaMemcpyAsync(to, D.h_w_gu[e - e0], bytes, cudaMemcpyDeviceToHost, copy_);
+    }
+}
+
 }  // namespace basalt::models::deepseek41

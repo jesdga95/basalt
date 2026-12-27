@@ -27,6 +27,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/iq1s_tiles.hpp"
+#include "basalt/prefill/moe_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -43,6 +44,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
@@ -216,6 +218,11 @@ private:
     cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    bool iq_layer(const ExpertLayer& el) const;
+    int iq_vram_slice_tokens(int T) const;
+    bool all_vram_iq(int il, int T) const;
+    bool chunk_all_vram_iq(int T) const;
+    basalt::prefill::iq::Geom iq_geom(int il, const ExpertLayer& el, const kernels::NativeExpertLayout& L) const;
     bool stage_next(int il, std::string& err);
     bool reads_ahead(int T) const;
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
@@ -257,6 +264,25 @@ private:
         cudaEvent_t back = nullptr;   // lab: what goes from it to RAM has left it
         void *plan = nullptr, *h_plan = nullptr;   // lab: LAB_TILES=2: the launch's chunks and tiles
     };
+    /// lab: a group of a layer whose products are queued, for lab_keep_hot: `used` its experts, `from_file` those that were read for it, `destination` where expert q lies in the stage.
+    struct LabGroup {
+        int tl, nb;
+        int& swaps;
+        size_t bytes;
+        const int* used;
+        const std::vector<std::vector<int32_t>>& by;
+        const std::vector<uint8_t>&stays, &passed;
+        std::vector<uint8_t>& moved;
+        std::vector<int>& from_file;
+        std::vector<int32_t>&card_in, &card_out, &heat_in, &heat_out;
+        std::function<uint8_t*(int)> destination;
+        Stage& stage;
+        cudaStream_t stream;
+    };
+    bool lab_keep_hot(LabGroup& lg, bool heat, std::string& err);
+    void lab_keep_hot_ahead(int tl, int e0, int G, size_t bytes, Stage& D, const std::vector<uint8_t>& away, std::vector<int32_t>& card_in, std::vector<int32_t>& card_out,
+                            std::vector<int32_t>& heat_in, std::vector<int32_t>& heat_out, cudaStream_t st);
+    bool lab_trace(int il, int T, const float* w, cudaStream_t st, std::string& err);
     Stage stage_[2];
     kernels::cpu::ManyRows many_;     // lab: LAB_CPU_MANY
     // lab: LAB_EARLY_UP=N: while the next layer's attention and router run, up to N experts that RAM holds and that this layer's rows would weigh the heaviest there cross into the two stages
@@ -330,6 +356,12 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
+    size_t gu_bytes_ = 0;
+    bool has_iq_ = false;
+    void* iq_scr_ = nullptr;
+    int32_t* iq_src_ = nullptr;
+    const void** iq_blobs_d_ = nullptr;
+    const void** iq_blobs_h_[2] = {nullptr, nullptr};
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;

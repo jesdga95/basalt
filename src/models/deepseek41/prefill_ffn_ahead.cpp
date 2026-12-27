@@ -533,7 +533,7 @@ bool PrefillFfnImpl::ahead_buffers() {
     if (ahead_ready_) return true;
     const size_t E = (size_t) cap_ * g_.n_used;
     if (!tok_all_ && !dev(tok_all_, E * 4)) return false;
-    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * ahead_blobs())) return false;
+    if (!ahead_pool_ && !dev(ahead_pool_, slot_ * ahead_blobs() + (has_iq_ ? 16 : 0))) return false;
     for (Stage& b : dstage_) {
         if ((!b.w_gu && !dev(b.w_gu, kStageExperts * sizeof(void*))) ||
             (!b.w_dn && !dev(b.w_dn, kStageExperts * sizeof(void*))) ||
@@ -551,7 +551,7 @@ int PrefillFfnImpl::group_copy_blobs(int64_t seq) const {
     const int G = (g_.n_expert + kStageExperts - 1) / kStageExperts;
     const int l = (int) (seq / G), g = (int) (seq % G);
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
-    if (!direct_weights(el, g_)) {
+    if (!iq_layer(el) && !direct_weights(el, g_)) {
         const int off = (int) (ahead_blob_issued_ % ahead_blobs());
         const int pad = (off + kStageExperts > ahead_blobs()) ? (ahead_blobs() - off) : 0;
         return pad + kStageExperts;
@@ -586,7 +586,8 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     Stage& D = dstage_[seq % kAheadDesc];
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
     const kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);
-    const bool zero_copy = direct_weights(el, g_);
+    const bool use_iq = iq_layer(el);
+    const bool zero_copy = use_iq || direct_weights(el, g_);
     int64_t last = -1;   // the group's last ring piece
     if (pf_on_)
         for (int q = 0; q < kStageExperts && g * kStageExperts + q < g_.n_expert; ++q)
@@ -653,7 +654,7 @@ bool PrefillFfnImpl::issue_next(std::string& err) {
     ahead_blob_issued_ = D.blob_hi;
     if (zero_copy && nq > 0) {
         cudaMemcpyAsync(D.w_gu, D.h_w_gu, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
-        cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
+        if (!use_iq) cudaMemcpyAsync(D.w_dn, D.h_w_dn, (size_t) nq * sizeof(void*), cudaMemcpyHostToDevice, copy_);
     }
     cudaEventRecord(D.copied, copy_);
     if (last >= 0) {
@@ -766,13 +767,18 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
     if (bnd_total > 0) cudaMemcpyAsync(bnd_all_, h_bnd_[buf], bnd_total * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(h_done_[buf], st);
 
-    const bool zero_copy = direct_weights(el, g_);
+    namespace iq = basalt::prefill::iq;
+    const bool use_iq = iq_layer(el);
+    const bool zero_copy = use_iq || direct_weights(el, g_);
     const bool defer_next = !peer.empty() && peer_acc != nullptr && (int64_t) T * (int64_t) g_.n_embd * 4 >= (128ll << 20);
     const int tl_cur = il - tier_lo_;
     // On large-token layers where copy_ has slack, hold the next layer's H2D copies behind PeerShare::done_event() so
     // the reduced return transfer into main-card memory gets uncontested PCIe RX bandwidth.
     const int lim_layer = defer_next ? tl_cur : -1;
-    if (tok_n > 0) mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    if (tok_n > 0) {
+        if (use_iq) iq::quantize_act(x, T, g_.n_embd, xq_tok_, st);
+        else mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g_.n_embd, g_.n_embd, T, st);
+    }
 
     for (int g = 0; g < G; ++g) {
         while (issued_ <= consumed_)
@@ -789,6 +795,12 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             uint8_t* blobs = zero_copy ? nullptr : (D.blobs + staged_stride(el) * (size_t) (q0 - e0));
             const void* const* w_gu = zero_copy ? (D.w_gu + (q0 - e0)) : nullptr;
             const void* const* w_dn = zero_copy ? (D.w_dn + (q0 - e0)) : nullptr;
+            if (use_iq) {
+                iq::group_from_bounds(bnd_d, q1 - q0, iq_scr_, st);
+                iq::run(iq_geom(il, el, L), q1 - q0, rows, w_gu, iq_scr_, xq_tok_, tk, gu_,
+                        rows_ + (size_t) start[(size_t) q0] * g_.n_embd, nullptr, st);
+                continue;
+            }
             mmq::gather_q8(xq_tok_, T, tk, xq1_, rows, g_.n_embd, st);
             mmq::Product p;
             p.w = zero_copy ? nullptr : blobs;
@@ -825,28 +837,7 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const float* w,
             d.ld_dst = g_.n_embd;
             ctx_.run(d, st);
         }
-        if (heat) {   // as in routed(): first the card's slots, then places in RAM
-            const int here_end = e0 + kStageExperts;   // products queued up to here
-            const int gone = (int) std::min<int64_t>(issued_ - (int64_t) tl * G, G) * kStageExperts;   // copies to the card queued up to here
-            const auto staged = [&](int e) { return e >= e0 && e < here_end && D.h_w_gu[e - e0] != nullptr; };   // (where the group's launch read it)
-            for (const int32_t e : card_in) {
-                if (!staged(e)) continue;
-                const auto o = std::find_if(card_out.begin(), card_out.end(), [&](int32_t v) { return v >= 0 && v < here_end; });
-                if (o == card_out.end()) break;
-                uint8_t* const to = tier_->heat_take_card(tl, e, *o);
-                *o = -1;
-                cudaMemcpyAsync(to, D.h_w_gu[e - e0], el.blob_bytes, cudaMemcpyDeviceToDevice, st);
-            }
-            tier_->heat_plan(tl, heat_in, heat_out);
-            for (const int32_t e : heat_in) {
-                if (!staged(e)) continue;
-                const auto o = std::find_if(heat_out.begin(), heat_out.end(), [&](int32_t v) { return v >= 0 && v < gone && !away[(size_t) v]; });   // (the other card reads its own from RAM)
-                if (o == heat_out.end()) break;
-                uint8_t* const to = tier_->heat_take(tl, e, *o);
-                *o = -1;
-                cudaMemcpyAsync(to, D.h_w_gu[e - e0], el.blob_bytes, cudaMemcpyDeviceToHost, copy_);
-            }
-        }
+        if (heat) lab_keep_hot_ahead(tl, e0, G, el.blob_bytes, D, away, card_in, card_out, heat_in, heat_out, st);
         cudaEventRecord(D.done, st);
         ++consumed_;
         while (can_issue_next(lim_layer))
