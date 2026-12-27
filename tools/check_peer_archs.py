@@ -23,8 +23,7 @@ NOT_THERE = {
     **{(f"src/models/mistral5/kernels/{unit}.cu", "src/models/mistral5/peer_prompt.cpp"):
        "PeerPrompt::init skips pre-Blackwell cards and begin checks card_ok before assigning layers"
        for unit in ("ops", "peer_ops", "tp_ops")},
-    "src/models/qwen4exp/kernels/dec_moe_peer_t_m0.cu": "dec_moe_peer_tile_ok asks the card",
-    "src/models/qwen4exp/kernels/dec_moe_peer_t_m1.cu": "dec_moe_peer_tile_ok asks the card",
+    "src/models/qwen4exp/kernels/dec_moe_peer_tile.cu": "dec_moe_peer_tile_ok asks the card",
     "src/prefill/moe_mxfp8.cu": "Prefill::set_peer keeps MXFP8 prompts on the main card",
     "src/prefill/q8_gemm.cu": "the main card's prompt products",
 }

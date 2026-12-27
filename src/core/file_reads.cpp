@@ -7,12 +7,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
+constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -184,21 +185,31 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     int piece_of[kDepth] = {};
     bool active[kDepth] = {};
     std::string err;
-    const auto submit = [&](int buf) {
-        while (next < pieces_.size()) {
-            const size_t i = next++;
-            const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
-            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
-                piece_of[buf] = (int) i;
+    // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
+    int free_buf[kDepth];
+    int available = kDepth;
+    for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
+    const auto refill = [&]() {
+        while (available && next < pieces_.size()) {
+            platform::ReadRequest requests[kDepth];
+            const size_t count = std::min((size_t) available, pieces_.size() - next);
+            for (size_t j = 0; j < count; ++j) {
+                const int buf = free_buf[available - 1 - (int) j];
+                const Piece& pc = pieces_[next + j];
+                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                requests[j] = {pc.at, into, pc.length, (uint64_t) buf};
+            }
+            const size_t queued = direct_.submit_batch(requests, count, err);
+            for (size_t j = 0; j < queued; ++j) {
+                const int buf = free_buf[--available];
+                piece_of[buf] = (int) next++;
                 active[buf] = true;
                 ++in_flight;
-                return;
             }
-            by_cache(pieces_[i]);
+            if (queued < count) by_cache(pieces_[next++]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    refill();
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
@@ -227,8 +238,9 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 landed(p, true);
             }
             else by_cache(p);
-            submit(buf);
+            free_buf[available++] = buf;
         }
+        refill();
     }
     return ok;
 }

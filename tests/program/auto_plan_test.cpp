@@ -64,6 +64,35 @@ int main() {
         in.complement_peer_excl = 55 * G;
         CHECK(!choose_auto(in).peer_exclusive);
     }
+    // A guest exposing one class and one CPU per core. Explicit settings bypass tuning.
+    {
+        AutoInputs in = base(128, false);
+        in.cpus = 12; in.p_cores = 12; in.worker_cores = 11;
+        in.guest_topology = true;
+        CHECK(choose_auto(in).pool_workers_low == 0);
+        in.cpus = 13; in.p_cores = 13; in.worker_cores = 12;
+        CHECK(choose_auto(in).pool_workers_low == 8);
+        in.cpus = 20; in.p_cores = 20; in.worker_cores = 19;
+        in.guest_topology = false;
+        CHECK(choose_auto(in).pool_workers_low == 0);
+        in.guest_topology = true;
+        in.cpu_quota = 24;
+        CHECK(choose_auto(in).pool_workers == 19 && choose_auto(in).pool_workers_low == 12);
+        in.cpu_quota = 10;
+        CHECK(choose_auto(in).pool_workers == 9 && choose_auto(in).pool_workers_low == 0);
+        in.cpu_quota = 0; in.cpus = 40;
+        in.p_threads = 40;
+        CHECK(choose_auto(in).pool_workers == 29 && choose_auto(in).pool_workers_low == 19);
+        in.p_threads = 0;
+        CHECK(choose_auto(in).pool_workers_low == 0);
+        in.cpus = 20; in.given.pool_workers = true; in.given.pool_workers_value = 16;
+        CHECK(choose_auto(in).pool_workers == 16 && choose_auto(in).pool_workers_low == 0);
+        in.given.pool_workers = false; in.given.pool_affinity = true;
+        for (auto affinity : {AutoAffinity::PCores, AutoAffinity::All, AutoAffinity::Auto}) {
+            in.given.pool_affinity_value = affinity;
+            CHECK(choose_auto(in).pool_workers_low == 0);
+        }
+    }
     // CPU shapes.
     {
         AutoInputs in = base(128, false);

@@ -1,10 +1,10 @@
 // include/basalt/kernels/cpu/pool_balance.hpp - wait-loop yielding and multi-L3 worker balancing for ExpertPool.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <thread>

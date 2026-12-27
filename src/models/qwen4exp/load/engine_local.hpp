@@ -67,48 +67,13 @@ public:
     JobRunner() = default;
     JobRunner(const JobRunner&) = delete;
     JobRunner& operator=(const JobRunner&) = delete;
-    ~JobRunner() {
-        join();
-        if (th_.joinable()) {
-            { std::lock_guard<std::mutex> lk(m_); stop_ = true; }
-            cv_.notify_one();
-            th_.join();
-        }
-    }
-    void run(std::function<void()> fn) {
-        if (!th_.joinable()) th_ = std::thread([this] { loop(); });
-        {
-            std::lock_guard<std::mutex> lk(m_);
-            fn_ = std::move(fn);
-            done_.store(false, std::memory_order_relaxed);
-            has_ = true;
-        }
-        busy_ = true;
-        cv_.notify_one();
-    }
+    ~JobRunner();
+    void run(std::function<void()> fn);
     bool joinable() const { return busy_; }
     bool finished() const { return !busy_ || done_.load(std::memory_order_acquire); }
-    void join() {
-        if (!busy_) return;
-        // the caller has nothing else to do: poll rather than sleep, so the job's end is seen at once
-        basalt::core::SpinWait spin;
-        while (!done_.load(std::memory_order_acquire)) spin();
-        busy_ = false;
-    }
+    void join();
 private:
-    void loop() {
-        std::unique_lock<std::mutex> lk(m_);
-        for (;;) {
-            cv_.wait(lk, [this] { return has_ || stop_; });
-            if (!has_) return;
-            std::function<void()> fn = std::move(fn_);
-            has_ = false;
-            lk.unlock();
-            fn();
-            done_.store(true, std::memory_order_release);
-            lk.lock();
-        }
-    }
+    void loop();
     bool busy_ = false;
     bool has_ = false, stop_ = false;
     std::atomic<bool> done_{true};
@@ -220,14 +185,7 @@ struct TpPeer {
     // Persistent worker thread for Rank 1 prefill
     JobRunner pf_runner;
 
-    ~TpPeer() {
-        if (sync_ready) {
-            basalt::kernels::tp_sync_free(dec_sync);
-            basalt::kernels::tp_sync_free(pf_sync);
-            sync_ready = false;
-        }
-        if (head_xfer != nullptr) cudaFreeHost(head_xfer);
-    }
+    ~TpPeer();
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers
 /// [0, b1) of every chunk and hands the chunk on, each tier card's stage reads the next block of layers of it while the

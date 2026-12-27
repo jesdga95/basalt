@@ -43,7 +43,7 @@ if(BUILD_TESTING)
     tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
-  target_link_libraries(program_header_tests PRIVATE platform warnings)
+  target_link_libraries(program_header_tests PRIVATE serve_policy core_host platform warnings)
   basalt_cpu_test(NAME program_header_tests COMMAND program_header_tests)
   # header-only kernel bit/rule tests (CPU)
   add_executable(kernels_header_tests
@@ -55,9 +55,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
 
-add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
-            src/kernels/cpu/pool_native.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
-            src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/q2_avx2_vnni.cpp)
+# the kernels of the expert tier on the CPU; the library is declared in long_compiles.cmake
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -68,7 +66,7 @@ set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIO
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 find_package(Threads REQUIRED)
-target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform)
+target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform trace)
 
 # ---- ggml, extracted ----
 #
@@ -181,7 +179,7 @@ endif()
 set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 set(_mmq_fast_srcs src/prefill/moe_mmq.cu
-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+            src/prefill/mmq/mmq_host.cu src/prefill/mmq/mmq_fixup.cu src/prefill/mmq/quantize.cu)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
   list(APPEND _mmq_fast_srcs src/prefill/mmq/instances/mmq_${_t}.cu)
@@ -237,7 +235,7 @@ endif()
 add_library(fp8_tma STATIC src/kernels/cuda/fp8_gemm.cu)
 set_target_properties(fp8_tma PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(fp8_tma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(fp8_tma PUBLIC ${_gpu_runtime_target})
+target_link_libraries(fp8_tma PUBLIC $<LINK_ONLY:platform> ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # the plain product at the hyper-connection down shape against a CPU product, the same bits at every call length;
   # --bench for us a call, --tiers for tile schedules through the same launcher

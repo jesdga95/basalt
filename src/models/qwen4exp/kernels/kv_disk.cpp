@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <type_traits>
@@ -13,6 +12,7 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -21,8 +21,6 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
-constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;    // bounded async DirectFile read queue depth
-constexpr uint32_t kMaxCoalesceBlocks = 64;                      // 256 KiB cap per contiguous DirectFile read
 constexpr int kDirectWorkers = 4;
 
 template <typename T>
@@ -210,6 +208,11 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
 
+    if (!init_prefetch(err)) {
+        cleanup_on_fail();
+        return false;
+    }
+
     miss_scratch_.reserve((size_t) staging_blocks_);
     run_scratch_.reserve((size_t) staging_blocks_);
 
@@ -223,16 +226,27 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
 }
 
 void KvDiskBacking::release() {
+    {
+        std::string ignored;
+        (void) wait_async_flush(ignored);
+    }
     if (initialized_.exchange(false, std::memory_order_acq_rel)) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
+        drain_cv_.notify_all();
         if (worker_.joinable()) worker_.join();
     } else if (worker_.joinable()) {
         stop_requested_.store(true, std::memory_order_release);
+        file_.wake();
+        drain_cv_.notify_all();
         worker_.join();
     }
+    drain_pending_.store(false, std::memory_order_relaxed);
 
     file_.close();
     file_path_.clear();
+
+    release_prefetch();
 
     platform::DirectFile::free_aligned(h_flush_buf_);
     h_flush_buf_ = nullptr;
@@ -315,6 +329,7 @@ uint64_t KvDiskBacking::file_offset(int layer, int64_t block_id) const {
 }
 
 bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string& err) {
+    if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in flush_committed";
         return false;
@@ -372,6 +387,7 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
 }
 
 bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int64_t min_batch) {
+    if (!wait_async_flush(err)) return false;
     for (int l = 0; l < n_layers_; ++l) {
         if (!layers_[(size_t) l].registered) continue;
         if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
@@ -380,14 +396,39 @@ bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int6
     return true;
 }
 
+bool KvDiskBacking::write_staged_blocks(int layer, int64_t blk0, int64_t n, std::string& err) {
+    LayerState& L = layers_[(size_t) layer];
+    if (half_scale_elems_ > 0) {
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t blk = blk0 + i;
+            std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                        h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                        h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+        }
+    }
+    if (!file_.write_all(file_offset(layer, blk0), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
+        latch_error(err);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(cnt_mu_);
+        counters_.disk_writes += (uint64_t) n;
+        counters_.bytes_written += (uint64_t) n * page_bytes_;
+        counters_.write_batches += 1;
+    }
+    return true;
+}
+
 bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                                      std::string& err) {
+    if (!wait_async_flush(err)) return false;
     if (count <= 0) return true;
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in flush_from_stage";
         return false;
     }
-    LayerState& L = layers_[(size_t) layer];
+    const LayerState& L = layers_[(size_t) layer];
     if (!L.registered || b0 < 0 || b0 + count > max_blocks_) {
         err = "kv_disk: invalid range in flush_from_stage";
         return false;
@@ -404,28 +445,7 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
             latch_error(err);
             return false;
         }
-
-        if (half_scale_elems_ > 0) {
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t blk = b0 + off + i;
-                std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                            h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
-                            h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-            }
-        }
-
-        if (!file_.write_all(file_offset(layer, b0 + off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
-            latch_error(err);
-            return false;
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(cnt_mu_);
-            counters_.disk_writes += (uint64_t) n;
-            counters_.bytes_written += (uint64_t) n * page_bytes_;
-            counters_.write_batches += 1;
-        }
+        if (!write_staged_blocks(layer, b0 + off, n, err)) return false;
         off += n;
     }
 
@@ -433,9 +453,84 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
     return true;
 }
 
+bool KvDiskBacking::wait_async_flush(std::string& err) {
+    if (!async_flush_fut_.valid()) return true;
+    const bool ok = async_flush_fut_.get();
+    if (!ok && err.empty()) err = async_flush_err_;
+    async_flush_err_.clear();
+    return ok;
+}
+
+bool KvDiskBacking::begin_flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count,
+                                           void* compute_stream, void* copy_stream, void* ready_ev, void* pack_ev,
+                                           std::string& err) {
+    if (!wait_async_flush(err)) return false;
+    if (count <= 0) return true;
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_ ||
+        !layers_[(size_t) layer].registered || b0 < 0 || b0 + count > max_blocks_) {
+        err = "kv_disk: invalid layer or range in begin_flush_from_stage";
+        return false;
+    }
+    auto* const cs = static_cast<cudaStream_t>(compute_stream);
+    auto* const copy_s = static_cast<cudaStream_t>(copy_stream);
+    auto* const rev = static_cast<cudaEvent_t>(ready_ev);
+    auto* const pev = static_cast<cudaEvent_t>(pack_ev);
+    if (cs == nullptr || copy_s == nullptr || rev == nullptr || pev == nullptr) {
+        err = "kv_disk: null stream or event in begin_flush_from_stage";
+        return false;
+    }
+    if (cudaEventRecord(rev, cs) != cudaSuccess || cudaStreamWaitEvent(copy_s, rev, 0) != cudaSuccess) {
+        err = std::string("kv_disk: ordering async stage flush: ") + cudaGetErrorString(cudaGetLastError());
+        latch_error(err);
+        return false;
+    }
+    const KvDiskDev dev = dev_for_layer(layer);
+    int64_t off = 0;
+    while (off + staging_blocks_ < count) {
+        const int64_t n = staging_blocks_;
+        kv_disk_pack_from_stage(stage, b0 + off, n, dev, copy_s);
+        const cudaError_t se = cudaStreamSynchronize(copy_s);
+        if (se != cudaSuccess) {
+            err = std::string("kv_disk: async stage pack sync: ") + cudaGetErrorString(se);
+            latch_error(err);
+            return false;
+        }
+        if (!write_staged_blocks(layer, b0 + off, n, err)) return false;
+        publish_flushed(layer, b0 + off + n);
+        off += n;
+    }
+
+    const int64_t blk0 = b0 + off;
+    const int64_t n = count - off;
+    kv_disk_pack_from_stage(stage, blk0, n, dev, copy_s);
+    if (cudaEventRecord(pev, copy_s) != cudaSuccess) {
+        err = std::string("kv_disk: recording async stage pack: ") + cudaGetErrorString(cudaGetLastError());
+        latch_error(err);
+        return false;
+    }
+    int cuda_dev = -1;
+    (void) cudaGetDevice(&cuda_dev);
+    async_flush_err_.clear();
+    async_flush_fut_ = std::async(std::launch::async, [this, cuda_dev, layer, blk0, n, pev]() -> bool {
+        if (cuda_dev >= 0) (void) cudaSetDevice(cuda_dev);
+        const cudaError_t se = cudaEventSynchronize(pev);
+        if (se != cudaSuccess) {
+            async_flush_err_ = std::string("kv_disk: async stage pack wait: ") + cudaGetErrorString(se);
+            latch_error(async_flush_err_);
+            return false;
+        }
+        if (!write_staged_blocks(layer, blk0, n, async_flush_err_)) return false;
+        publish_flushed(layer, blk0 + n);
+        return true;
+    });
+    return true;
+}
+
 bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream,
                                     std::string& err, int64_t first_block) {
+    if (!wait_async_flush(err)) return false;
     if (n_blocks <= first_block) return true;
+    drain_prefetch();
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in stage_to_device";
         return false;
@@ -511,7 +606,9 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
 bool KvDiskBacking::stage_selected(int layer, const QsaAttnPools& stage, const QsaAttnPools& resident,
                                    int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids,
                                    const int32_t* steps, uint32_t* block_mask, void* stream, std::string& err) {
+    if (!wait_async_flush(err)) return false;
     if (n_blocks <= 0) return true;
+    drain_prefetch();
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_ ||
         !layers_[(size_t) layer].registered || n_blocks > layers_[(size_t) layer].flushed_blocks) {
         err = "kv_disk: invalid layer or range in stage_selected";
@@ -567,6 +664,7 @@ bool KvDiskBacking::stage_selected(int layer, const QsaAttnPools& stage, const Q
 
 bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
                                             std::string& err) {
+    if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
         err = "kv_disk: invalid layer in copy_tail_block_to_ring";
         return false;
@@ -598,7 +696,9 @@ bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage
 
 bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rewound, std::string& err) {
     rewound = false;
+    if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
+    drain_prefetch();
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -626,11 +726,17 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
             counters_.read_batches += 1;
         }
         publish_flushed(l, blk);
+        reset_prefetch_device(l, (int32_t) blk);
     }
     return true;
 }
 
 void KvDiskBacking::reset_state() {
+    {
+        std::string ignored;
+        (void) wait_async_flush(ignored);
+    }
+    drain_prefetch();
     error_latched_.store(false, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(err_mu_);
@@ -641,13 +747,23 @@ void KvDiskBacking::reset_state() {
         h_doorbell_->miss_count = 0;
         h_doorbell_->ring_count = 0;
         h_doorbell_->failed = 0;
+        h_doorbell_->pf_count = 0;
     }
     for (int l = 0; l < (int) layers_.size(); ++l) publish_flushed(l, 0);
+    reset_prefetch_device(-1, 0);
 }
 
 void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
-    if (layer >= 0 && layer < (int) layers_.size())
-        publish_flushed(layer, std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks)));
+    {
+        std::string ignored;
+        (void) wait_async_flush(ignored);
+    }
+    if (layer >= 0 && layer < (int) layers_.size()) {
+        drain_prefetch();
+        const int64_t clamped = std::min(layers_[(size_t) layer].flushed_blocks, std::max<int64_t>(0, new_blocks));
+        publish_flushed(layer, clamped);
+        reset_prefetch_device(layer, (int32_t) clamped);
+    }
 }
 
 KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
@@ -728,175 +844,85 @@ void KvDiskBacking::worker_loop() {
     constexpr auto kYieldEvery = std::chrono::microseconds(50);
     constexpr auto kSpinBeforeSleep = std::chrono::milliseconds(200);
     uint64_t handled_seq = 0;
+    uint64_t handled_pf_seq = 0;
     uint32_t idle_spins = 0;
     auto idle_since = std::chrono::steady_clock::now();
     auto yield_at = idle_since + kYieldEvery;
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const uint64_t req = h_doorbell_->req_seq;
-        if (req == handled_seq) {
-            platform::cpu_relax();
-            if ((++idle_spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (now - idle_since < kSpinBeforeSleep) {
-                if (now >= yield_at) {
-                    std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
-                }
-            } else {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
+        if (req != handled_seq) {
+            idle_spins = 0;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t layer = h_doorbell_->layer;
+            const uint32_t count = h_doorbell_->miss_count;
+            const uint64_t pf_req = h_doorbell_->pf_req_seq;
+            if (pf_req != handled_pf_seq && h_doorbell_->pf_layer == layer) handled_pf_seq = pf_req;
+            handle_read_batch(layer, count);
+            handled_seq = req;
+            std::atomic_thread_fence(std::memory_order_release);
+            h_doorbell_->done_seq = req;
+            idle_since = std::chrono::steady_clock::now();
+            yield_at = idle_since + kYieldEvery;
             continue;
         }
-        idle_spins = 0;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint32_t layer = h_doorbell_->layer;
-        const uint32_t count = h_doorbell_->miss_count;
-        handle_read_batch(layer, count);
-        handled_seq = req;
-        std::atomic_thread_fence(std::memory_order_release);
-        h_doorbell_->done_seq = req;
-        idle_since = std::chrono::steady_clock::now();
-        yield_at = idle_since + kYieldEvery;
+        const uint64_t pf_req = h_doorbell_->pf_req_seq;
+        if (pf_req != handled_pf_seq) {
+            idle_spins = 0;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint32_t pf_layer = h_doorbell_->pf_layer;
+            const uint32_t pf_count = h_doorbell_->pf_count;
+            handled_pf_seq = pf_req;
+            handle_prefetch_request(pf_layer, pf_count);
+            idle_since = std::chrono::steady_clock::now();
+            yield_at = idle_since + kYieldEvery;
+            continue;
+        }
+        if (pf_has_inflight()) {
+            pump_prefetch_cqes(false);
+            platform::cpu_relax();
+            continue;
+        }
+        if (drain_pending_.load(std::memory_order_relaxed)) {
+            std::unique_lock<std::mutex> lk(drain_mu_);
+            if (drain_req_ > drain_ack_) {
+                const uint64_t target = drain_req_;
+                lk.unlock();
+                handled_pf_seq = h_doorbell_->pf_req_seq;
+                if (pf_has_inflight()) pump_prefetch_cqes(true);
+                pf_.active_layer = -1;
+                pf_.count = 0;
+                {
+                    std::lock_guard<std::mutex> lk2(drain_mu_);
+                    drain_ack_ = target;
+                    if (drain_ack_ >= drain_req_) drain_pending_.store(false, std::memory_order_release);
+                }
+                drain_cv_.notify_all();
+                continue;
+            }
+            drain_pending_.store(false, std::memory_order_release);
+        }
+        platform::cpu_relax();
+        if ((++idle_spins & 63u) != 0) continue;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - idle_since < kSpinBeforeSleep) {
+            if (now >= yield_at) {
+                std::this_thread::yield();
+                yield_at = now + kYieldEvery;
+            }
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
+    if (pf_has_inflight()) pump_prefetch_cqes(true);
+    {
+        std::lock_guard<std::mutex> lk(drain_mu_);
+        drain_ack_ = drain_req_;
+    }
+    drain_cv_.notify_all();
 }
 
 void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
-    if (error_latched_.load(std::memory_order_acquire)) {
-        h_doorbell_->failed = 1;
-        return;
-    }
-    if (layer >= (uint32_t) n_layers_ || count == 0 || (int64_t) count > staging_blocks_) {
-        latch_error("kv_disk: invalid read request metadata");
-        return;
-    }
-    const LayerState& L = layers_[(size_t) layer];
-    if (!L.registered) {
-        latch_error("kv_disk: read requested for unregistered layer");
-        return;
-    }
-
-    bool read_ok = true;
-    std::string first_err;
-    uint32_t next_run = 0;
-    uint32_t scales_done = 0;
-    uint32_t completed_runs = 0;
-    std::string err;
-
-    miss_scratch_.resize(count);
-    int32_t prev_blk = -1;
-    bool sorted = true;
-    for (uint32_t i = 0; i < count; ++i) {
-        const int32_t blk = h_miss_blocks_[i];
-        if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
-            latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
-            return;
-        }
-        if (blk < prev_blk) sorted = false;
-        prev_blk = blk;
-        miss_scratch_[i] = ((uint64_t) (uint32_t) blk << 32) | (uint64_t) (uint32_t) h_miss_slots_[i];
-    }
-    if (!sorted) std::sort(miss_scratch_.begin(), miss_scratch_.end());
-
-    run_scratch_.clear();
-    for (uint32_t r = 0; r < count;) {
-        const int32_t start_blk = (int32_t) (miss_scratch_[r] >> 32);
-        uint32_t len = 1;
-        while (r + len < count && len < kMaxCoalesceBlocks &&
-               (int32_t) (miss_scratch_[r + len] >> 32) == start_blk + (int32_t) len) {
-            ++len;
-        }
-        run_scratch_.push_back(((uint64_t) r << 32) | (uint64_t) len);
-        r += len;
-    }
-    const uint32_t n_runs = (uint32_t) run_scratch_.size();
-
-    platform::ReadRequest reqs[kMaxReadInFlight];
-    platform::Completion comps[128];
-
-    while (completed_runs < n_runs) {
-        if (read_ok && next_run < n_runs && (next_run - completed_runs) < kMaxReadInFlight) {
-            const uint32_t room = kMaxReadInFlight - (next_run - completed_runs);
-            const uint32_t want = std::min<uint32_t>(n_runs - next_run, room);
-            for (uint32_t i = 0; i < want; ++i) {
-                const uint32_t r_idx = next_run + i;
-                const uint32_t start = (uint32_t) (run_scratch_[r_idx] >> 32);
-                const uint32_t n_blks = (uint32_t) (run_scratch_[r_idx] & 0xFFFFFFFFull);
-                const int32_t blk0 = (int32_t) (miss_scratch_[start] >> 32);
-                reqs[i] = platform::ReadRequest{
-                    file_offset((int) layer, blk0),
-                    h_stage_codes_ + (size_t) start * page_bytes_,
-                    n_blks * (uint32_t) page_bytes_,
-                    (uint64_t) r_idx,
-                };
-            }
-            const size_t n_acc = file_.submit_batch(reqs, want, err);
-            next_run += (uint32_t) n_acc;
-            if (n_acc < want) {
-                read_ok = false;
-                if (first_err.empty()) first_err = "kv_disk: DirectFile::submit_batch failed: " + err;
-            }
-        }
-
-        const uint32_t scales_target = (next_run < n_runs) ? (uint32_t) (run_scratch_[next_run] >> 32) : count;
-        if (scales_done < scales_target) {
-            for (; scales_done < scales_target; ++scales_done) {
-                const uint64_t packed = miss_scratch_[scales_done];
-                const int32_t blk = (int32_t) (packed >> 32);
-                if (!sorted) h_miss_slots_[scales_done] = (int32_t) (packed & 0xFFFFFFFFull);
-                if (half_scale_elems_ > 0) {   // FP16 has no scale tables (and a null staging scale buffer)
-                    std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
-                                L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                    std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
-                                L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                }
-            }
-        }
-
-        if (completed_runs == next_run && !read_ok) break;
-
-        const int n = file_.wait(comps, 128, 5000);
-        if (n < 0) {
-            read_ok = false;
-            if (first_err.empty()) first_err = "kv_disk: DirectFile::wait failed";
-            break;
-        }
-        if (n == 0) {
-            if (stop_requested_.load(std::memory_order_acquire)) {
-                read_ok = false;
-                if (first_err.empty()) first_err = "kv_disk: worker stopped during pending read";
-                break;
-            }
-            continue;
-        }
-        for (int j = 0; j < n; ++j) {
-            if (comps[j].tag == platform::DirectFile::WAKE_TAG) continue;
-            const uint64_t r_idx = comps[j].tag;
-            const uint32_t expect = (r_idx < (uint64_t) n_runs)
-                                        ? (uint32_t) (run_scratch_[(size_t) r_idx] & 0xFFFFFFFFull) *
-                                              (uint32_t) page_bytes_
-                                        : 0u;
-            if (!comps[j].ok || expect == 0 || comps[j].bytes != expect) {
-                read_ok = false;
-                if (first_err.empty()) {
-                    first_err = "kv_disk: short or failed disk read (bytes=" + std::to_string(comps[j].bytes) +
-                                ", " + platform::os_error_text(comps[j].os_error) + ")";
-                }
-            }
-            ++completed_runs;
-        }
-    }
-
-    if (!read_ok) {
-        latch_error(first_err);
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(cnt_mu_);
-        counters_.disk_reads += (uint64_t) count;
-        counters_.bytes_read += (uint64_t) count * page_bytes_;
-        counters_.read_batches += 1;
-    }
+    resolve_with_prefetch(layer, count);
 }
 
 }  // namespace basalt::kernels

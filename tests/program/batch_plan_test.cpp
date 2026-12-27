@@ -77,18 +77,18 @@ void prompt_windows() {
           "a runnable slot beside a swapped one still runs windows");
 
     using basalt::program::serve::prompt_decode_windows;
-    using namespace std::chrono_literals;
+    using ms = std::chrono::milliseconds;
     int windows = 0;
-    const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
+    const auto next = [&] { ++windows; TestClock::time += ms(2); return true; };
     const auto ready = [] { return true; };
     auto start = TestClock::now();
-    TestClock::time += 12ms;
+    TestClock::time += ms(12);
     check(prompt_decode_windows(start, ready, next) && windows == 3, "a twelve-ms chunk gives three two-ms windows");
     start = TestClock::now();
     check(prompt_decode_windows(start, ready, next) && windows == 4, "a short chunk still gives a ready slot one window");
     check(prompt_decode_windows(start, [] { return false; }, next) && windows == 4, "no ready slot takes no window");
     start = TestClock::now();
-    TestClock::time += 12ms;
+    TestClock::time += ms(12);
     check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
           "a slot that stopped during the first window takes no more");
     check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
@@ -144,6 +144,29 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
+        bool covered = true, least = true, bounded = true, tiled = true;
+        for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})
+            for (int64_t n = 1; n <= 30000; n += n < 5000 ? 1 : 37) {
+                const int64_t to = from + n;
+                int64_t at = from;
+                while (at < to) {
+                    const PromptGridSlice s = plan_prompt_grid(at, to, true, true, 8192, 65536, 1, false, 16384, 2048);
+                    if (s.end <= at || s.end > to) { covered = false; break; }
+                    least = least && (s.end - at >= 2048 || n < 2048);
+                    bounded = bounded && s.end - at <= 8192;
+                    tiled = tiled && (s.end == to || (s.end - from) % 256 == 0);
+                    at = s.end;
+                }
+            }
+        check(covered, "a least chunk beside running slots covers every read");
+        check(least, "no chunk of a longer read is under the least one");
+        check(bounded, "no chunk grows past the window grid");
+        check(tiled, "every cut beside running slots is whole tiles from the read's start");
+        const PromptGridSlice t = plan_prompt_grid(0, 8192 + 100, true, true, 8192, 65536, 1, false, 16384, 2048);
+        check(t.end == 6144 && t.beside, "the cut before a short rest moves back");
+    }
+    {
         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
         check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
@@ -174,6 +197,19 @@ void tail_window() {
     check(!tail_in_first_window(-1, -1, 9, 10, 10), "tail: turn_at -1 rejected");
     check(!tail_in_first_window(4, 5, 9, 10, 8), "tail: at != turn_at rejected");
     check(!tail_in_first_window(8, 8, 9, 10, 1), "tail: rows 1 rejected");
+    using basalt::program::serve::join_read_tail;
+    for (int width : {2, 4, 8, 16}) {
+        for (int len = 1; len <= width * 3; ++len) {
+            int calls = 0, at = 0;
+            while (at < len - 1 && !join_read_tail(at, len - 1, len, width, 1)) {
+                at += std::min(width, len - 1 - at);
+                ++calls;
+            }
+            check(len - at <= width && calls + 1 == (len + width - 1) / width, "read: minimal passes including reply");
+        }
+    }
+    check(!join_read_tail(8, 9, 12, 8, 1), "read: no fold at intermediate checkpoint");
+    check(!join_read_tail(8, 9, 10, 8, 0), "read: no reply window");
 
     using basalt::program::serve::window_counter;
     bool counters = true;
@@ -402,12 +438,34 @@ int run_batch_plan_test() {
     check(full_window_rows(0, 3) == 1 && full_window_rows(8, 0) == 8, "no rows or no slots: one row at least");
     using basalt::program::serve::pipeline_job_cap;
     using basalt::program::serve::pipeline_share_slots;
+    using basalt::program::serve::pipeline_continuation_budget;
+    using basalt::program::serve::full_draft_window_shares;
     check(pipeline_job_cap(8, 2, 4, true) == 8 && pipeline_job_cap(8, 1, 2, true) == 8,
           "a full draft job takes the whole batch's rows, whatever the round's slots");
     check(pipeline_job_cap(64, 2, 4, false) == 32 && pipeline_job_cap(64, 1, 3, false) == 22,
           "a job of other models takes its share of the rows over the round's slots");
     check(pipeline_share_slots(2, 4, true) == 2 && pipeline_share_slots(2, 4, false) == 4,
           "a full draft job shares its rows over its own slots, others over the round's");
+    {
+        // 6-slot full_draft_windows continuation (two 3-slot microbatches, batch_cap = 64, round_cap = 128):
+        // micro_cap is already scoped to the 3-slot microbatch, so three 16-row windows (48 rows) must not be
+        // scaled down a second time to 32 rows (11, 11, 10).
+        const auto b6 = pipeline_continuation_budget(64, 128, 3, 6, true);
+        check(b6.micro_cap == 64 && b6.share_slots == 3 && full_window_rows(b6.micro_cap, b6.share_slots) == 22,
+              "6-slot continuation budget gives the 3-slot microbatch the full 64-row cap");
+        check(full_draft_window_shares({16, 16, 16}, b6.micro_cap) == Rows({16, 16, 16}),
+              "6-slot continuation keeps three 16-row full-draft windows intact (not clipped to 11, 11, 10)");
+        check(full_draft_window_shares({22, 22, 22}, b6.micro_cap) == Rows({22, 21, 21}),
+              "6-slot continuation trims 66 rows fairly to the 64-row microbatch cap");
+        // Single-window full_draft_windows models (batch_cap == round_cap == 8) also keep their full microbatch cap.
+        const auto b4 = pipeline_continuation_budget(8, 8, 2, 4, true);
+        check(b4.micro_cap == 8 && b4.share_slots == 2 && full_draft_window_shares({4, 4}, b4.micro_cap) == Rows({4, 4}),
+              "4-slot full-draft continuation keeps 4 rows per slot inside an 8-row microbatch");
+        const auto b6s = pipeline_continuation_budget(8, 8, 3, 6, true);
+        check(b6s.micro_cap == 8 && b6s.share_slots == 3 &&
+                  full_draft_window_shares({3, 3, 3}, b6s.micro_cap) == Rows({3, 3, 2}),
+              "6-slot full-draft continuation trims 9 rows to 3, 3, 2 inside an 8-row microbatch");
+    }
     check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
     bool filled = true, fair = true;
     for (int n = 1; n <= 16; ++n) {
@@ -505,6 +563,13 @@ int run_batch_plan_test() {
         const std::vector<std::vector<double>> half = {{0.8, 0.7, 0.35, 0.2}, {0.8, 0.7, 0.35, 0.2}};
         check(batch_confident_shares(half, 4, 8, 4) == Rows({3, 3}),
               "batch_confident_shares: active_slots preserves full-round theta (0.50 vs 0.25)");
+        // Uneven 33-slot undrafted split (17 / 16): combined rows (in_flight + next) stays 33 > 32 on both halves.
+        const Groups g33 = split_pipeline_groups(Rows(33, 1), 64);
+        const auto worth = [](int n_slots, int total_rows) { return total_rows > n_slots || total_rows > 64 / 2; };
+        check(g33.size() == 2 && g33[0].size() == 17 && g33[1].size() == 16 &&
+                  worth(33, (int) g33[0].size() + (int) g33[1].size()) &&
+                  worth(33, (int) g33[1].size() + (int) g33[0].size()),
+              "split_pipeline_groups: 33-slot 17/16 split passes worthwhile gate on both halves with combined rows");
     }
 
     {   // GroupPolicy: the groups a round takes follow what the rounds measured
@@ -758,6 +823,54 @@ int run_batch_plan_test() {
         const Rows sh_floor = buck.shares(thirty_five, 4, 64, bucket);
         check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
               "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
+    }
+    {   // DraftCost::shares lookahead bias when causal=false vs exact P=0.50 when causal=true.
+        basalt::program::serve::DraftCost dc;
+        dc.set_experts(384, 6);
+        for (int i = 0; i < 300; ++i) {
+            const int r = 1 + (i % 48);
+            dc.observe(r, 24.3 + 0.35 * r + 0.35 * dc.uniq(r));
+        }
+        dc.observe_draft(2.0);
+        Joint j_good(2), j_bad(2);
+        const double c0 = 0.226;
+        double xg = c0, xb = c0;
+        j_good[0].push_back(c0);
+        j_bad[0].push_back(c0);
+        for (int k = 0; k < 4; ++k) {
+            j_good[0].push_back(xg *= 0.99);
+            j_bad[0].push_back(xb *= 0.05);
+        }
+        j_good[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        j_bad[1] = {0.8948, 0.7139, 0.3012, 0.2132, 0.0862};
+        const auto exact_p0 = [](bool t0, bool t1) {
+            const double p[2] = {0.5, 0.5}, q[2] = {0.9, 0.1};
+            const bool t[2] = {t0, t1};
+            const double r0 = std::max(0.0, p[0] - q[0]), r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = (r0 + r1 > 0.0) ? r0 / (r0 + r1) : p[0];
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (t[d]) {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                } else {
+                    out += q[d] * p[0];
+                }
+            }
+            return out;
+        };
+        const Rows s_good_old = dc.shares(j_good, 11, 64, {}, false);
+        const Rows s_bad_old = dc.shares(j_bad, 11, 64, {}, false);
+        check(s_good_old[0] >= 2 && s_bad_old[0] == 1 &&
+                  std::fabs(exact_p0(s_good_old[0] >= 2, s_bad_old[0] >= 2) - 0.55) < 1e-12,
+              "DraftCost::shares lookahead skews P=0.55");
+        const Rows s_good_new = dc.shares(j_good, 11, 64, {}, true);
+        const Rows s_bad_new = dc.shares(j_bad, 11, 64, {}, true);
+        check(s_good_new[0] == 1 && s_bad_new[0] == 1 &&
+                  std::fabs(exact_p0(s_good_new[0] >= 2, s_bad_new[0] >= 2) - 0.50) < 1e-12,
+              "causal DraftCost::shares gives P=0.50");
+        check(dc.shares(j_good, 11, 64, {}, false) == dc.shares(j_good, 11, 64),
+              "greedy DraftCost::shares unchanged");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");

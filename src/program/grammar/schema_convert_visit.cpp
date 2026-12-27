@@ -1,6 +1,8 @@
 // src/program/grammar/schema_convert_visit.cpp - object rules and the schema node visitor.
 #include "schema_convert_internal.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,

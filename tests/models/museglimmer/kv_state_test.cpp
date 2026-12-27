@@ -7,6 +7,7 @@
 // that carries it. --split-lookup additionally requires a two-card NVFP4 start with room for wide lookup.
 // The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/model.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
@@ -127,7 +128,9 @@ void split_lookup(model::ModelSession& s, int64_t at, const std::vector<uint8_t>
 void split_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
     using models::museglimmer::kChunk;
     const bool drafter = m.has_drafter();
-    const bool ahead = models::museglimmer::split_ahead(m.pack(), m.cut(), drafter);
+    // the first chunk's taps have to wait on the second card only where a draft can reach its rows
+    const bool taps = drafter && kChunk + models::museglimmer::draft_ring_cells(m.drafter().g) > p.n_tokens;
+    const bool ahead = models::museglimmer::split_ahead(m.pack(), m.cut(), taps);
     const auto rings = save(s, p.n_tokens);
     std::vector<core::ConversationKv> cells;
     need(s.save_cells(cells, p.n_tokens), "save split cells");
@@ -221,7 +224,7 @@ void repark(model::ModelSession& s, std::vector<core::ConversationKv> cells, int
 void run(const std::string& pack, const char* kv, bool drafter, bool split, bool kv_host_vmm = false, bool wide = false,
          bool kv_auto = false) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
+    constexpr int kContext = 12288, kPrompt = 10700;   // past a window layer's ring of 6240 cells and two whole chunks
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = kContext;

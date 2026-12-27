@@ -24,11 +24,11 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_gdn.hpp"
+#include "basalt/throw.hpp"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -94,25 +94,25 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
                      const GdnShapes& shape, void* stream) {
     if (!stream || shape.S != S || shape.h_k <= 0 || shape.h_v <= 0 ||
         shape.h_v > 65535 || shape.h_v % shape.h_k != 0)
-        throw std::invalid_argument("native GDN requires a stream, S=128 and positive divisible head counts <=65535");
+        basalt::throw_invalid("native GDN requires a stream, S=128 and positive divisible head counts <=65535");
     const size_t state_bytes = size_t(S) * S * size_t(shape.h_v) * sizeof(float);
     const size_t qk_bytes = size_t(S) * size_t(shape.h_k) * sizeof(float);
     const size_t output_bytes = size_t(S) * size_t(shape.h_v) * sizeof(float);
     const size_t head_bytes = size_t(shape.h_v) * sizeof(float);
     if (!valid_span(state, state_bytes) || !valid_span(output, output_bytes) ||
         overlap(state, state_bytes, output, output_bytes))
-        throw std::invalid_argument("native GDN requires aligned, disjoint state and output spans");
+        basalt::throw_invalid("native GDN requires aligned, disjoint state and output spans");
     const void* inputs[] = {q, k, v, gate, beta};
     const size_t bytes[] = {qk_bytes, qk_bytes, output_bytes, head_bytes, head_bytes};
     for (int i = 0; i < 5; ++i) {
         if (!valid_span(inputs[i], bytes[i]) || overlap(state, state_bytes, inputs[i], bytes[i]) ||
             overlap(output, output_bytes, inputs[i], bytes[i]))
-            throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
+            basalt::throw_invalid("native GDN requires aligned input spans disjoint from state and output");
     }
     const float scale = 1.0f / sqrtf(float(S));
     step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
         state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 } // namespace basalt::kernels

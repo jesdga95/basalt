@@ -10,11 +10,11 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/clock.hpp"
 #include "pool_bufs.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <new>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
@@ -67,13 +67,16 @@ int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybri
 }
 
 PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_cores, bool hybrid, double cpu_quota,
-                          bool affinity_given, PoolAffinity affinity, int cpus) {
+                          bool affinity_given, PoolAffinity affinity, int cpus, bool guest_topology) {
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
                                                                                : PoolAffinity::All;
     const int base = auto_pool_workers(worker_cores, p_cores, e_cores, hybrid, cpu_quota, pick, cpus);
     if (affinity_given) return {base};
     if (hybrid) return {base, auto_pool_low_workers(worker_cores, p_cores, e_cores, true, cpu_quota, cpus)};
+    // A single-class guest can hide hybrid cores. Only try fewer workers when neither SMT nor a quota limits the pool.
+    if (guest_topology && p_threads <= p_cores && cpus == worker_cores + 1 && base == worker_cores && base >= 12)
+        return {base, 2 * base / 3};
     if (p_cores <= 0 || p_threads <= p_cores) return {base};
     // Leave at least two logical processors beside the host thread on SMT hosts so OS/driver threads stay responsive.
     int high = std::min(base + (p_threads - p_cores) / 2, std::max(base, p_threads - 3));
@@ -81,11 +84,11 @@ PoolCount auto_pool_count(int worker_cores, int p_cores, int p_threads, int e_co
     return high > base ? PoolCount{high, base} : PoolCount{base};
 }
 
-PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
+PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity, bool tune_guest) {
     if (given > 0) return {given};
     const CpuTopology topo = detect_cpu_topology(true);
     return auto_pool_count((int) topo.worker_cores.size(), topo.p_cores, topo.p_threads, topo.e_cores, topo.is_hybrid,
-                           cgroup_cpu_quota(), affinity_given, affinity, topo.cpus);
+                           cgroup_cpu_quota(), affinity_given, affinity, topo.cpus, tune_guest && topo.guest_topology);
 }
 
 namespace {

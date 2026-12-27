@@ -3,6 +3,7 @@
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
@@ -675,8 +676,8 @@ int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
-        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
-                                                                              : basalt::core::diagnostics().trace_dir;
+        const std::string dir = basalt::core::diagnostic_names().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostic_names().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
     } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
