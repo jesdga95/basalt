@@ -54,9 +54,9 @@ bool Engine::solo_enter(int b, int64_t pos) {
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
-            // The first set also takes the window arena, which the planner counted but this guard did not: ask
-            // for the whole set (arena plus a little for the set's views and runtime), not just one graph's bytes.
-            const int64_t need = (int64_t) kSoloGraphBytes + (sets == 0 ? (int64_t) window_arena_planned + (32ll << 20) : 0);
+            // The first set's views and runtime take a little more than one graph's bytes: ask for that
+            // headroom too, not just the graph. (The window arena is already allocated by init_verify.)
+            const int64_t need = (int64_t) kSoloGraphBytes + (sets == 0 ? (32ll << 20) : 0);
             const int64_t keep = sets == 0 ? (int64_t) vram_floor_mib() << 20
                                            : ((int64_t) o.vram_reserve_mib << 20) + o.first_request_bytes + kSoloSpareBytes;
             fresh = (kv_floor > 0 || (int64_t) fb >= keep + need) && graph_room((uint64_t) need, e);
