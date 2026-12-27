@@ -85,9 +85,9 @@ public:
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Already begun with buffers that wide, it only picks between a routed read
-    /// and a pass; after decode windows (windows_ran()) it opens again.
+    /// and a pass; after decode windows (windows_ran()) it opens again. A group of pictures asks for pass_chunks streams of that width.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
-    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err);
+    bool begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks = 0);
     /// The rows a chunk of the open buffers takes.
     int chunk_rows() const { return rows_; }
     /// A pass: up to pass_cap() chunks of chunk_rows() rows, each with its own streams and rows (use), run block by
@@ -95,7 +95,7 @@ public:
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
-    int pass_limit() const;
+    int pass_limit() const { return kPassChunks; }
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
@@ -198,8 +198,15 @@ public:
                             cudaStream_t st);
     /// Wait on `st` for any copy launched by the matching `stage_kv_begin()` call before reading staged KV.
     void stage_kv_wait(cudaStream_t st);
+    /// Scratch buffer for the chunk-16 tensor-core GDP prompt scan, or null when unavailable.
+    void* gdp_tc_scratch() const { return gdp_tc_scr_; }
+    size_t gdp_tc_bytes() const { return gdp_tc_bytes_; }
+    void note_gdp_tc(bool used) { ++(used ? gdp_tc_calls_ : gdp_tc_fallbacks_); }
 
 private:
+    static constexpr uint64_t kBlasWorkspace = 32ull << 20;
+    bool alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
+    void log_gdp_tc_summary();
     void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
@@ -290,6 +297,9 @@ private:
     std::vector<void*> peer_ping_;                   // 4-byte per-direct-peer device word keeping peer memory clocks awake
     std::chrono::steady_clock::time_point last_peer_ping_{};
     bool ping_direct_peers(std::string& err);
+    void* gdp_tc_scr_ = nullptr;
+    size_t gdp_tc_bytes_ = 0;
+    uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.

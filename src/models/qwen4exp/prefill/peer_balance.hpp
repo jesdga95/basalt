@@ -80,13 +80,15 @@ struct PeerCand {
 };
 
 /// Result of `balance_peer_layer`: the prefix `cands[0..take)` (sorted fewest-rows-first) runs on the peer card, while
-/// `cands[take..)` spills to the main card.  `all_s` is the evaluated cost when all `P` candidates fit under
-/// `cap_rows` (or `0.0` if `cap_rows` cut the sweep short before `k == P`).
+/// `cands[take..)` spills to the main card.  `reduce` is true when `PeerShare::Reduce` strictly beats raw row return
+/// at that fixed prefix.  `none_s` and `all_s` are the raw-return evaluated costs at `k == 0` and `k == P` (`all_s` is
+/// `0.0` if `cap_rows` cut the sweep short before `k == P`).
 struct PeerDecision {
     int take = 0;
     double best_s = 0.0;
     double none_s = 0.0;
     double all_s = 0.0;
+    bool reduce = false;
 };
 
 /// Chooses the deterministic prefix of `cands` (sorted ascending by `(rows, expert)`) for the peer card that minimizes
@@ -94,11 +96,14 @@ struct PeerDecision {
 /// peer compute and return traffic, while spilling heavy-row experts to the main card.
 /// When `main_is_fp4` is true, `main_comp_rows` must already be padded per-expert via `peer_pad_fp4_rows`, and
 /// spilled peer candidates are padded the same way for main compute while return PCIe uses actual row counts.
+/// When `out_cap_rows > 0`, the winning raw prefix `take` is kept unchanged and `PeerShare::Reduce` (eligible when
+/// that prefix has `peer_rows > out_cap_rows`) is enabled only when it strictly lowers the modeled layer time at that
+/// exact assignment.
 inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, bool peer_exclusive, int64_t cap_rows,
                                        int64_t n_main_exp, int64_t main_comp_rows, uint64_t ram_bytes,
                                        int64_t out_row_bytes, uint64_t act_bytes,
                                        std::vector<PeerCand>& cands,
-                                       double cpu_share = 0.0) noexcept {
+                                       double cpu_share = 0.0, int64_t out_cap_rows = 0) noexcept {
     PeerDecision out;
     if (!r.valid() || cands.empty() || cap_rows <= 0) return out;
     std::sort(cands.begin(), cands.end(), [](const PeerCand& a, const PeerCand& b) {
@@ -120,6 +125,13 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
     const double t_peer_act = (double) act_bytes * (1.0 / r.link0 + 1.0 / r.link1);
     const double keep_ram = (std::isfinite(cpu_share) && cpu_share > 0.0 && cpu_share < 1.0) ? (1.0 - cpu_share) : 1.0;
 
+    const double ret_bytes_red = out_cap_rows > 0 ? (double) out_cap_rows * (double) out_row_bytes : 0.0;
+    const double t_ret_red = out_cap_rows > 0 ? ret_bytes_red / std::min(r.link0, r.link1) : 0.0;
+
+    int raw_take = 0;
+    double raw_best_s = 0.0;
+    double red_at_raw_s = 0.0;
+
     int64_t peer_rows = 0;
     int64_t peer_comp_rows = 0;
     uint64_t peer_bytes = 0;
@@ -134,36 +146,51 @@ inline PeerDecision balance_peer_layer(const PeerRates& r, bool main_is_fp4, boo
         const int spilled_exp = P - k;
         const int64_t spilled_comp_rows = total_peer_comp_rows - peer_comp_rows;
         const uint64_t spilled_bytes = total_peer_bytes - peer_bytes;
-        const double ret_bytes = (double) peer_rows * (double) out_row_bytes;
-
-        // Main card H2D link carries GPU-streamed RAM misses, spilled peer experts, and returned rows.
         const double eff_stream = (double) ram_bytes * keep_ram + (double) spilled_bytes;
-        const double main_pcie_bytes = eff_stream + ret_bytes;
-        double t_main = std::max(main_pcie_bytes / r.link0,
-                                 (double) (n_main_exp + spilled_exp) * a_main +
-                                     (double) (main_comp_rows + spilled_comp_rows) * b_main);
-        double t_peer = 0.0;
+        const double t_main_comp =
+            (double) (n_main_exp + spilled_exp) * a_main + (double) (main_comp_rows + spilled_comp_rows) * b_main;
+        const double t_peer_comp =
+            k > 0 ? (r.peer_fixed + (double) k * r.peer_mmq_a + (double) peer_rows * r.peer_mmq_b) : 0.0;
+
+        // Raw row return: groups stream back concurrently with later peer launches.
+        const double ret_bytes_raw = (double) peer_rows * (double) out_row_bytes;
+        double t_main_raw = std::max((eff_stream + ret_bytes_raw) / r.link0, t_main_comp);
+        double t_peer_raw = 0.0;
         if (k > 0) {
-            const double t_peer_comp = r.peer_fixed + (double) k * r.peer_mmq_a + (double) peer_rows * r.peer_mmq_b;
-            t_peer = t_peer_act + std::max(t_peer_comp, ret_bytes / r.link1);
+            t_peer_raw = t_peer_act + std::max(t_peer_comp, ret_bytes_raw / r.link1);
             // Under --peer-exclusive, spilled peer blobs D2H-stream concurrently with peer activation H2D and compete
             // on the peer's D2H link with return rows rather than waiting behind `t_peer_act`.
             if (peer_exclusive && spilled_bytes > 0)
-                t_peer = std::max(t_peer, (ret_bytes + (double) spilled_bytes) / r.link1);
+                t_peer_raw = std::max(t_peer_raw, (ret_bytes_raw + (double) spilled_bytes) / r.link1);
         } else if (peer_exclusive && spilled_bytes > 0) {
-            t_main = std::max(t_main, (double) spilled_bytes / r.link1);
+            t_main_raw = std::max(t_main_raw, (double) spilled_bytes / r.link1);
         }
-        const double t = std::max(t_main, t_peer);
+        const double t_raw = std::max(t_main_raw, t_peer_raw);
         if (k == 0) {
-            out.none_s = t;
-            out.best_s = t;
-            out.take = 0;
-        } else if (t < out.best_s) {
-            out.best_s = t;
-            out.take = k;
+            out.none_s = t_raw;
+            raw_best_s = t_raw;
+            red_at_raw_s = t_raw;
+            raw_take = 0;
+        } else if (t_raw < raw_best_s) {
+            raw_best_s = t_raw;
+            raw_take = k;
+            red_at_raw_s = t_raw;
+            if (out_cap_rows > 0 && peer_rows > out_cap_rows) {
+                // Peer-side reduction at the winning raw prefix: accumulate weighted rows on peer, then transfer the
+                // reduced [T, N] sum back (symmetric with raw's link-time accounting and upstream PeerShare::peer_plan).
+                const double t_main_red = std::max((eff_stream + ret_bytes_red) / r.link0, t_main_comp);
+                double t_peer_red = t_peer_act + t_peer_comp + t_ret_red;
+                if (peer_exclusive && spilled_bytes > 0)
+                    t_peer_red = std::max(t_peer_red, (ret_bytes_red + (double) spilled_bytes) / r.link1);
+                red_at_raw_s = std::max(t_main_red, t_peer_red);
+            }
         }
-        if (k == P) out.all_s = t;
+        if (k == P) out.all_s = t_raw;
     }
+
+    out.take = raw_take;
+    out.reduce = red_at_raw_s < raw_best_s;
+    out.best_s = out.reduce ? red_at_raw_s : raw_best_s;
     return out;
 }
 

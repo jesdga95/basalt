@@ -12,7 +12,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   text keeps its distribution but a seeded reply can differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
-  On one GPU with DFlash 2 and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
+  On one GPU with DFlash 2, prompt lookup (`--suffix-draft`, on by default) and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
   up to 32 rows, even with several slots configured. Batched windows allow up to 16 rows per request. DFlash 2 keeps
   its eight-row block. The verifier checks each proposed token and commits only the accepted prefix.
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
@@ -170,6 +170,11 @@ and 3 higher, within the 95% interval), so the suite cannot show a small effect 
 
 Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
 with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
+
+On layers where peer-side FP32 reduction (`PeerShare::Reduce`) strictly lowers modeled layer time at the fixed raw-return
+expert split, the peer sums its weighted expert outputs before returning them, changing FP32 summation order without moving
+experts between cards; paired 417-conversation quality-suite results are in
+[peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md).
 
 ```sh
 basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0

@@ -185,8 +185,8 @@ struct PromptArgs {
     int key_begin, key_end;   // absolute keys in this stage, [begin, end)
 };
 
-constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
-constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
+constexpr int kConsumers = 7;   // a block's computing warps when a dedicated warp fetches and converts compressed KV
+constexpr int kSelfWarps = 12;  // over fp16 tiles (direct or staged), every warp computes and lane 0 of warp 0 stages
 
 // With few positions per block, one warp forms scores while a second advances
 // the running softmax and a third accumulates the values for preceding tiles.
@@ -203,7 +203,7 @@ struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
     // The four-stage fp16 tile leaves room for a score and weight slot per group and stage.
     static constexpr bool kPipe = kDirect && kKeys == 32 && kStages == 4;
-    static constexpr bool kSelf = kDirect && kKeys == 32 && !kPipe;
+    static constexpr bool kSelf = kDirect && !kPipe;
     static constexpr int kCons = kPipe ? 2 : kSelf ? kSelfWarps : kConsumers;
     static constexpr int kRoles = kPipe ? 3 : 1;
     static constexpr int kSlots = kPipe ? kCons * kStages : 0;
@@ -292,8 +292,8 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     if constexpr (C::kSelf) {
         if (tid == 0)
             for (int i = 0; i < kStages && t0 + i <= t1; ++i) stage_tile(i);
-    } else if (wp == C::kCons && C::kDirect) {
-        if (lane != 0) return;   // the producer
+    } else if (wp == C::kCons && C::kPipe) {
+        if (lane != 0) return;   // the pipeline's producer
         for (int i = 0; t0 + i <= t1; ++i) stage_tile(i);
         return;
     }
@@ -769,7 +769,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
     const bool expand_fp16 = rows >= 128 && p.pos0 + rows >= 4096;
     if (p.kv_type == KvType::F16) {
-        if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
+        if (!try_launch_staged<F16, 48, 4>(p, a, rows, G, st)) launch<F16, 48, 4>(a, rows, G, st);
     } else if (p.kv_type == KvType::I8) {
         // A pair of positions needs one block per KV head, even for a final unpaired position.
         // The pipeline fits in a single wave only when both heads fit for every pair.
@@ -793,9 +793,9 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         }
     } else {
         if (expand_fp16) {
-            if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+            if (!try_launch_staged<F8, 48, 4>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
         } else if (!p.host_vmm || !try_launch_raw_staged<F8, 48, 3, 2>(p, a, rows, G, st)) {
-            if (!p.host_vmm || !try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+            if (!p.host_vmm || !try_launch_staged<F8, 48, 4>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
         }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
