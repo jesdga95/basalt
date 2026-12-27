@@ -72,10 +72,20 @@ bool Dflash2Drafter::solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec,
         return true;
     }
     if (solo_declined_) return true;
-    if (solo_graphs_.size() < kMaxSoloGraphs && !graph_room()) {
-        (void) cudaGetLastError();
-        solo_declined_ = true;
-        return true;
+    if (solo_graphs_.size() < kMaxSoloGraphs) {
+        const GraphRoom room = graph_room(true);
+        if (!room.ok) {
+            (void) cudaGetLastError();
+            if (room.status != cudaSuccess) {
+                basalt::log::warn("basalt dflash2", "session %d's draft graph skipped (gpu_mem_info failed: %s); its parts run",
+                                  sess, cudaGetErrorString(room.status));
+            } else {
+                basalt::log::warn("basalt dflash2", "session %d's draft graph skipped (%zu MiB free, need %lld MiB); its parts run",
+                                  sess, room.free_bytes >> 20, (long long) room.min_mib);
+            }
+            solo_declined_ = true;
+            return true;
+        }
     }
     if (!draft_ok(cudaStreamSynchronize(s), err)) return false;
     if (solo_graphs_.size() >= kMaxSoloGraphs) {
