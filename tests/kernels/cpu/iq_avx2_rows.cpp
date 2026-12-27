@@ -3,7 +3,8 @@
 #include "iq_avx2_test.hpp"
 
 namespace iq_avx2_test {
-int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937& rng, std::normal_distribution<float>& nd) {
+int iq_rows_cases(bool vnni, bool bmi2, bool avx512, int& bad, int& compared, std::mt19937& rng,
+                  std::normal_distribution<float>& nd) {
     // ---- Q2_0 activation quantizer (act_quant_q8_1_avx2) against scalar rule across edge values
     {
         auto act_quant_scalar = [](const float* x, int n, cpu::ActQ& a) {
@@ -300,8 +301,11 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                 std::vector<std::vector<float>> out(nt, std::vector<float>(kRows, kGuard));
                 float* op[MAXT];
                 for (int t = 0; t < nt; ++t) op[t] = out[(size_t) t].data();
-                for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                    auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                for (int v = 0; v < rungs; ++v) {
+                    const bool use_vnni = vnni && v == 1;
+                    auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
+                                                                              : cpu::iq_exact_256_rows_bmi2;
                     for (int t = 0; t < nt; ++t) std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
                     fn(type, blob.data() + f.down_off, f.d_row, kCols, hp, nt, op, r0, r1);
                     for (int t = 0; t < nt; ++t)
@@ -376,8 +380,12 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                     std::vector<std::vector<float>> out(kMaxNt, std::vector<float>(kRows, kGuard));
                     float* op[kMaxNt];
                     for (int t = 0; t < kMaxNt; ++t) op[t] = out[(size_t) t].data();
-                    for (int v = 0; v < (vnni ? 2 : 1); ++v) {
-                        auto fn = v ? cpu::iq_exact_256_rows_vnni : cpu::iq_exact_256_rows_base;
+                    const int rungs = (vnni ? 2 : 1) + (bmi2 ? 1 : 0);
+                    for (int v = 0; v < rungs; ++v) {
+                        const bool use_vnni = vnni && v == 1;
+                        auto fn = v == 0 ? cpu::iq_exact_256_rows_base : use_vnni ? cpu::iq_exact_256_rows_vnni
+                                                                                  : cpu::iq_exact_256_rows_bmi2;
+                        const char* tag = v == 0 ? "base" : use_vnni ? "vnni" : "bmi2";
                         for (int t = 0; t < kMaxNt; ++t)
                             std::fill(out[(size_t) t].begin(), out[(size_t) t].end(), kGuard);
                         fn(gu_type, blob.data(), base_f.gu_row, kCols, ap, nt, op, r0, r1);
@@ -390,7 +398,7 @@ int iq_rows_cases(bool vnni, bool avx512, int& bad, int& compared, std::mt19937&
                         ++compared;
                         if (diff) {
                             std::printf("FAIL: iq_exact_256_rows(%d) %s nt=%d differs (%zu)\n", gu_type,
-                                        v ? "vnni" : "base", nt, diff);
+                                        tag, nt, diff);
                             ++bad;
                         }
                         if (nt == 6 && v == 0) {

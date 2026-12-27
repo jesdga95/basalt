@@ -11,6 +11,7 @@
 #include "q8_1_put.cuh"
 
 #include <cooperative_groups.h>
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -233,11 +234,217 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
                 prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else if (rd.out_bf16) {
                 // Each projection rounds the normed value directly, before it leaves the register.
-                rd.out_bf16[col] = bk::bf16_from_f32(y);
+                const uint16_t hi = bk::bf16_from_f32(y);
+                rd.out_bf16[col] = hi;
+                if (rd.out_bf16_lo) {
+                    const float hf = __uint_as_float((uint32_t) hi << 16);
+                    rd.out_bf16_lo[col] = __bfloat16_as_ushort(__float2bfloat16_rn(__fsub_rn(y, hf)));
+                }
+                if (rd.out_mx) prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+            } else if (rd.out_mx) {
                 prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
-            } else {
+            } else if (rd.out) {
                 rd.out[col] = y;
                 if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void put_block_v4(float4 y, void* planes, int r, int rows, int W, int iv, int lane) {
+    float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+#pragma unroll
+    for (int d = 4; d >= 1; d >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
+    float sc;
+    const uint8_t sb = prefill::mxfp8::block_scale(amax, sc);
+    const uint16_t p0 =
+        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.x * sc, y.y * sc), __NV_SATFINITE, __NV_E4M3);
+    const uint16_t p1 =
+        (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(y.z * sc, y.w * sc), __NV_SATFINITE, __NV_E4M3);
+    auto* codes = static_cast<uint8_t*>(planes);
+    *reinterpret_cast<uint32_t*>(codes + (size_t) r * W + (size_t) iv * 4) = (uint32_t) p0 | ((uint32_t) p1 << 16);
+    const uint32_t s0 = __shfl_sync(0xffffffffu, (uint32_t) sb, 0);
+    const uint32_t s1 = __shfl_sync(0xffffffffu, (uint32_t) sb, 8);
+    const uint32_t s2 = __shfl_sync(0xffffffffu, (uint32_t) sb, 16);
+    const uint32_t s3 = __shfl_sync(0xffffffffu, (uint32_t) sb, 24);
+    if (lane == 0) {
+        auto* scales = codes + prefill::mxfp8::scale_off(rows, W);
+        *reinterpret_cast<uint32_t*>(scales + (size_t) r * (W >> 5) + ((size_t) iv >> 3)) =
+            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+// Vectorized 4-wide block-per-row step (256 threads = 8 warps = 1 warp/slice) for W in {3072, 4096} without q8_1.
+// Lane L owns 4 consecutive virtual threads (4*L + 0..3) of slice sl: accumulates 4 independent ss lanes in k order,
+// mirrors original XOR 16,8,4 via XOR 4,2,1 and XOR 2,1 via (x+z)+(y+w), then sums lanes 0,8,16,24 in order.
+// Bit-exact against step_kernel / step_rows_kernel while using float4/uint2/uint32_t coalesced memory ops, hoisted
+// gate sigmoids, and a single CTA barrier for the norm reduction.
+template <int Per, bool MX>
+__global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArgs a) {
+    constexpr int W = kSplit * 128 * Per;
+    constexpr int kSliceVecs = 32 * Per;
+    __shared__ float s_wr[kStreams];
+    __shared__ float s_ret[kStreams];
+    __shared__ float s_f[MX ? 1 : 2][kStreams];
+    __shared__ float2 slice_sum[kSplit];
+    const int tid = threadIdx.x;
+    if (tid < kStreams) {
+        if (a.write) {
+            s_wr[tid] = 2.0f * sigmoidf(a.write[tid]);
+            s_ret[tid] = 1.0f - a.max_forget * sigmoidf(-a.retain[tid]);
+        }
+        s_f[0][tid] = 0 < a.reads ? sigmoidf(a.read[0].logit[tid]) : 0.f;
+        if constexpr (!MX) s_f[1][tid] = 1 < a.reads ? sigmoidf(a.read[1].logit[tid]) : 0.f;
+    }
+    __syncthreads();
+    bk::pdl_wait();
+    const int r = blockIdx.x, sl = tid >> 5, lane = tid & 31;
+    const int base_v = sl * kSliceVecs;
+    float* x = a.streams + (size_t) r * kStreams * W;
+    float4 o[MX ? 1 : 2][Per];
+    float4 ss = make_float4(0.f, 0.f, 0.f, 0.f);
+    const bool has_w = a.write != nullptr;
+    const bool has_u2 = has_w && a.update2 != nullptr;
+    const bool r0_live = a.reads > 0;
+    const bool r1_live = !MX && a.reads > 1;
+#pragma unroll
+    for (int k = 0; k < Per; ++k) {
+        const int iv = base_v + k * 32 + lane;
+        float4 u = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (has_w) {
+            u = reinterpret_cast<const float4*>(a.update + (size_t) r * W)[iv];
+            if (has_u2) {
+                const float4 u2 = reinterpret_cast<const float4*>(a.update2 + (size_t) r * W)[iv];
+                u.x += u2.x;
+                u.y += u2.y;
+                u.z += u2.z;
+                u.w += u2.w;
+            }
+        }
+        float4 t0 = make_float4(0.f, 0.f, 0.f, 0.f);
+        float4 t1 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            float4* xp = reinterpret_cast<float4*>(x + (size_t) s * W) + iv;
+            float4 xs = *xp;
+            if (has_w) {
+                const float rs = s_ret[s], ws = s_wr[s];
+                xs.x = xs.x * rs + u.x * ws;
+                xs.y = xs.y * rs + u.y * ws;
+                xs.z = xs.z * rs + u.z * ws;
+                xs.w = xs.w * rs + u.w * ws;
+                *xp = xs;
+            }
+            if (r0_live) {
+                const float f0 = s_f[0][s];
+                t0.x += f0 * xs.x;
+                t0.y += f0 * xs.y;
+                t0.z += f0 * xs.z;
+                t0.w += f0 * xs.w;
+            }
+            if constexpr (!MX) {
+                if (r1_live) {
+                    const float f1 = s_f[1][s];
+                    t1.x += f1 * xs.x;
+                    t1.y += f1 * xs.y;
+                    t1.z += f1 * xs.z;
+                    t1.w += f1 * xs.w;
+                }
+            }
+        }
+        if (r0_live) {
+            o[0][k] = t0;
+            ss.x += t0.x * t0.x;
+            ss.y += t0.y * t0.y;
+            ss.z += t0.z * t0.z;
+            ss.w += t0.w * t0.w;
+        }
+        if constexpr (!MX) {
+            if (r1_live) o[1][k] = t1;
+        }
+    }
+    bk::pdl_launch_dependents();
+    if (!r0_live) return;
+    auto reduce_slice = [](float4 s) -> float {
+#pragma unroll
+        for (int off = 4; off >= 1; off >>= 1) {
+            s.x += __shfl_xor_sync(0xffffffffu, s.x, off);
+            s.y += __shfl_xor_sync(0xffffffffu, s.y, off);
+            s.z += __shfl_xor_sync(0xffffffffu, s.z, off);
+            s.w += __shfl_xor_sync(0xffffffffu, s.w, off);
+        }
+        const float wsum = (s.x + s.z) + (s.y + s.w);
+        const float p0 = wsum;
+        const float p1 = __shfl_sync(0xffffffffu, wsum, 8);
+        const float p2 = __shfl_sync(0xffffffffu, wsum, 16);
+        const float p3 = __shfl_sync(0xffffffffu, wsum, 24);
+        float t = 0.f;
+        t += p0;
+        t += p1;
+        t += p2;
+        t += p3;
+        return t;
+    };
+    const float st0 = reduce_slice(ss);
+    float st1 = 0.f;
+    if constexpr (!MX) {
+        // Defer the second norm until the update temporaries are dead, keeping the same k order.
+        if (r1_live) {
+            float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int k = 0; k < Per; ++k) {
+                const float4 t1 = o[1][k];
+                s.x += t1.x * t1.x;
+                s.y += t1.y * t1.y;
+                s.z += t1.z * t1.z;
+                s.w += t1.w * t1.w;
+            }
+            st1 = reduce_slice(s);
+        }
+    }
+    if (lane == 0) slice_sum[sl] = make_float2(st0, st1);
+    __syncthreads();
+    float2 tot = make_float2(0.f, 0.f);
+#pragma unroll
+    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
+    const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
+    auto emit_bf16_lo = [](float y, uint16_t hi) -> uint16_t {
+        const float hf = __uint_as_float((uint32_t) hi << 16);
+        return __bfloat16_as_ushort(__float2bfloat16_rn(__fsub_rn(y, hf)));
+    };
+#pragma unroll
+    for (int j = 0; j < (MX ? 1 : 2); ++j) {
+        if (j >= a.reads) break;
+        const StreamRead& rd = a.read[j];
+        const float4* nrm4 = reinterpret_cast<const float4*>(rd.norm);
+#pragma unroll
+        for (int k = 0; k < Per; ++k) {
+            const int iv = base_v + k * 32 + lane;
+            const float4 nrm = nrm4[iv];
+            const float4 y = make_float4(o[j][k].x * inv[j] * nrm.x, o[j][k].y * inv[j] * nrm.y,
+                                         o[j][k].z * inv[j] * nrm.z, o[j][k].w * inv[j] * nrm.w);
+            if constexpr (MX) {
+                put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
+            } else if (rd.out_bf16) {
+                const uint16_t h0 = bk::bf16_from_f32(y.x);
+                const uint16_t h1 = bk::bf16_from_f32(y.y);
+                const uint16_t h2 = bk::bf16_from_f32(y.z);
+                const uint16_t h3 = bk::bf16_from_f32(y.w);
+                *reinterpret_cast<uint2*>(rd.out_bf16 + (size_t) r * W + (size_t) iv * 4) =
+                    make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
+                if (rd.out_bf16_lo) {
+                    const uint16_t l0 = emit_bf16_lo(y.x, h0);
+                    const uint16_t l1 = emit_bf16_lo(y.y, h1);
+                    const uint16_t l2 = emit_bf16_lo(y.z, h2);
+                    const uint16_t l3 = emit_bf16_lo(y.w, h3);
+                    *reinterpret_cast<uint2*>(rd.out_bf16_lo + (size_t) r * W + (size_t) iv * 4) =
+                        make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
+                }
+                if (rd.out_mx) put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
+            } else if (rd.out_mx) {
+                put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
+            } else if (rd.out) {
+                reinterpret_cast<float4*>(rd.out + (size_t) r * W)[iv] = y;
             }
         }
     }
@@ -277,11 +484,42 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         (write && !update))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
-    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
-    if (!gdp && n_reads == 1 && reads[0].out_mx)
+    bool special_out = false;
+    bool any_q = false;
+    bool aligned_v4 = (width == 3072 || width == 4096) &&
+                      ((reinterpret_cast<uintptr_t>(streams) & 15u) == 0u) &&
+                      (!write || ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u &&
+                                  (!update2 || (reinterpret_cast<uintptr_t>(update2) & 15u) == 0u)));
+    for (int j = 0; j < n_reads; ++j) {
+        if (reads[j].out_bf16_lo && !reads[j].out_bf16)
+            throw std::runtime_error("mistral5 stream_step: out_bf16_lo requires out_bf16");
+        a.read[j] = reads[j];
+        special_out = special_out || reads[j].out_bf16 || reads[j].out_bf16_lo || reads[j].out_mx;
+        any_q = any_q || (reads[j].out_q != nullptr);
+        aligned_v4 = aligned_v4 && ((reinterpret_cast<uintptr_t>(reads[j].norm) & 15u) == 0u) &&
+                     (!reads[j].out || (reinterpret_cast<uintptr_t>(reads[j].out) & 15u) == 0u) &&
+                     (!reads[j].out_bf16 || (reinterpret_cast<uintptr_t>(reads[j].out_bf16) & 7u) == 0u) &&
+                     (!reads[j].out_bf16_lo || (reinterpret_cast<uintptr_t>(reads[j].out_bf16_lo) & 7u) == 0u) &&
+                     (!reads[j].out_mx || (reinterpret_cast<uintptr_t>(reads[j].out_mx) & 3u) == 0u);
+    }
+    const bool use_rows = special_out || rows >= kStepRowsFrom;
+    const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
+                         !reads[0].out_q;
+    if (use_rows && aligned_v4 && !any_q) {
+        if (width == 3072) {
+            if (mx_only)
+                bk::launch_pdl(step_rows_v4_kernel<3, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+            else
+                bk::launch_pdl(step_rows_v4_kernel<3, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+        } else {
+            if (mx_only)
+                bk::launch_pdl(step_rows_v4_kernel<4, true>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+            else
+                bk::launch_pdl(step_rows_v4_kernel<4, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
+        }
+    } else if (mx_only)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (gdp || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
+    else if (use_rows)   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;

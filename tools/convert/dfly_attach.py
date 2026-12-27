@@ -122,6 +122,10 @@ def dfly_record(path: Path, hf_config: dict | None) -> dict:
         die(f"{path} holds no {PREFIX}* tensors")
     want = wanted(layers, logit)
     if missing := sorted(want - tensors.keys()):
+        if logit and "logit_correction.gate_proj.weight" in missing and "hidden_correction.gate_proj.weight" in tensors:
+            die(f"{path}: DFly2.1 config but hidden_correction in a DFly2 shard; check the checkpoint and config.json")
+        if not logit and "hidden_correction.gate_proj.weight" in missing and "logit_correction.gate_proj.weight" in tensors:
+            die(f"{path}: DFly2 config but logit_correction in a DFly2.1 shard; check the checkpoint and config.json")
         die(f"{path} lacks drafter tensors: {', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}")
     if logit:
         for name, shape in {

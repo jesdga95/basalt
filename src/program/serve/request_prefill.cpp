@@ -199,6 +199,8 @@ Flow Request::read_prompt() {
         if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     }
     mark_first_phase(FirstTokenTiming::PromptEnd);
+    // A fully reused prefix skips read_to, including its cancellation checks.
+    if (!cancelled && runtime_.halted()) cancelled = true;
     if (!cancelled && req_decode_only) {
         if (runtime_.o.prompt_cache > 0 && n > 1) {
             runtime_.ckd_finish();

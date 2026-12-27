@@ -562,7 +562,7 @@ int main() {
             for (const auto kv : {KvType::I8, KvType::N4, KvType::F8}) {
                 basalt::model::MemoryPlan plan;
                 plan_split_memory(ask, ps, 262144, kv, plan);
-                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
+                const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq, false, kRows, false, -1, false, true);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace also stays bounded at 256K");
             }
@@ -586,7 +586,7 @@ int main() {
                 return p;
             };
             const auto wide = plan();
-            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64);
+            const uint64_t full = shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64, false, -1, false, true);
             const uint64_t text = full - basalt::core::cuda_malloc_bytes(64 * g.vocab_rows() * sizeof(float));
             check(wide.cards.size() == 2 && wide.cards[0].workspace == text &&
                       wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
@@ -597,7 +597,7 @@ int main() {
                   "the image encoder can borrow the prompt plane, so the head stays separate");
             ask.req.vision = false;
             const auto scratch = [](const Geometry& geo, int sessions, int rows, bool split) {
-                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split);
+                return shared_bytes(geo, 0, KvType::I8, sessions, true, false, false, rows, false, -1, split, true);
             };
             Geometry big = g;
             big.n_vocab = kChunk * g.n_embd / 64 + 1;
@@ -627,7 +627,7 @@ int main() {
                 const auto& w = wide.cards[i];
                 ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
                 const auto narrow = plan();
-                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true) &&
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, kRows, false, -1, false, true) &&
                           narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
                           wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
                       "one tight card retains the original cut with 16-row scratch and logits");
@@ -751,6 +751,17 @@ int main() {
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+
+        // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
+        const auto slack = [&](int sessions, bool split) {
+            return shared_bytes(p8.geo, ctx, kv, sessions, false, false, true, kRows, false, -1, false, split) -
+                   attach_bytes(p8, ctx, kv, sessions, false, kRows, false, -1, false, split);
+        };
+        check(slack(1, false) == 96 * kMiB, "a lone single-card session reserves 96 MiB of uncounted runtime slack");
+        check(slack(2, false) == 256 * kMiB && slack(4, false) == 256 * kMiB,
+              "multi-slot sessions keep 256 MiB of uncounted runtime slack");
+        check(slack(1, true) == 256 * kMiB && slack(2, true) == 256 * kMiB,
+              "multi-card splits keep 256 MiB of uncounted runtime slack");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

@@ -43,6 +43,7 @@ Result restore(ModelSession& session, const std::vector<int32_t>& prompt, const 
                const Checkpoint& checkpoint) {
     const int64_t pos = (int64_t) prompt.size() - 1;
     core::RunningState state;
+    if (Result r = session.running_restore_begin(pos); !r.ok()) return r;
     if (Result r = session.running_state(pos, false, state); !r.ok()) return r;
     if (shape(state) != checkpoint.shape || state.bytes() != checkpoint.bytes.size())
         return {Status::Error, "copied checkpoint layout differs"};
@@ -54,10 +55,11 @@ Result restore(ModelSession& session, const std::vector<int32_t>& prompt, const 
     return session.set_history(prompt.data(), pos);
 }
 
-Result read(ModelSession& session, const int32_t* tokens, int count) {
+Result read(ModelSession& session, const std::vector<int32_t>& tokens) {
     PrefillRequest request;
-    request.tokens = tokens;
-    request.n_tokens = request.total_tokens = count;
+    request.tokens = tokens.data();
+    // The last prefill row needs the following token for MTP.
+    request.n_tokens = request.total_tokens = (int) tokens.size() - 1;
     request.rows_after = 0;
     const Result result = session.prefill_chunk(request);
     session.end_prompt();
@@ -97,15 +99,15 @@ Result check_session_copy(ModelSession* const* sessions, int n, const std::vecto
         if (Result r = sessions[i]->prepare(); !r.ok()) return r;
     }
     ModelSession& source = *sessions[0];
-    if (Result r = read(source, prompt.data(), (int) pos); !r.ok()) return r;
+    if (Result r = read(source, prompt); !r.ok()) return r;
     if (Result r = source.set_history(prompt.data(), pos); !r.ok()) return r;
     Checkpoint checkpoint;
     if (Result r = save(source, pos, transfers, checkpoint); !r.ok()) return r;
-    std::vector<int32_t> other(prompt.begin(), prompt.begin() + (ptrdiff_t) std::min<int64_t>(pos, 32));
+    std::vector<int32_t> other(prompt.begin(), prompt.begin() + (ptrdiff_t) std::min<int64_t>(pos, 32) + 1);
     for (int32_t& token : other) token = (int32_t) (((int64_t) token + 1) % vocab);
     for (int i = 1; i < n; ++i) {
         ModelSession& destination = *sessions[i];
-        if (Result r = read(destination, other.data(), (int) other.size()); !r.ok()) return r;
+        if (Result r = read(destination, other); !r.ok()) return r;
         if (Result r = restore(source, prompt, transfers, checkpoint); !r.ok()) return r;
         for (const bool advanced : {false, true}) {
             const std::string where = "session copy " + std::string(advanced ? "advanced" : "current") +

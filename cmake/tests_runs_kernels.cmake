@@ -432,6 +432,19 @@ target_include_directories(dec_gdn_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dec_gdn_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dec_gdn_parity COMMAND dec_gdn_parity)
 set_tests_properties(dec_gdn_parity PROPERTIES SKIP_RETURN_CODE 77)
+# the window recurrence with pending rows folded in against their commit and then the window, bitwise (synthetic, GPU,
+# no model; --bench)
+add_executable(gdn_fold_parity tests/models/qwen4exp/kernels/gdn_fold_parity.cpp)
+target_include_directories(gdn_fold_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(gdn_fold_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gdn_fold_parity COMMAND gdn_fold_parity)
+set_tests_properties(gdn_fold_parity PROPERTIES SKIP_RETURN_CODE 77)
+if(BASALT_BUILD_BENCH)
+  # the window recurrence with replayed rows against the separate commit of those rows (synthetic, GPU, no model)
+  add_executable(gdn_commit_fuse_bench tests/models/qwen4exp/kernels/gdn_commit_fuse_bench.cpp)
+  target_include_directories(gdn_commit_fuse_bench PRIVATE ${_gpu_include_directories})
+  target_link_libraries(gdn_commit_fuse_bench PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+endif()
 # a GDN layer split by key-head group across two cards against the whole layer and a CPU reference (synthetic, GPU,
 # no model; --bench)
 add_executable(gdn_head_split_parity tests/models/qwen4exp/kernels/gdn_head_split_parity.cpp)
@@ -657,6 +670,13 @@ target_link_libraries(quantize_act_parity PRIVATE kernels ${_gpu_runtime_target}
 # ggml_quants in cpu_prefill_libs.cmake), which C++ applies by default whenever the flags carry FMA
 target_compile_options(quantize_act_parity PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
 basalt_gpu_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
+
+# masked and biased redraw Philox counter independence (GPU, synthetic).
+add_executable(redraw_counter_parity tests/kernels/redraw_counter_parity.cpp)
+target_include_directories(redraw_counter_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(redraw_counter_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME redraw_counter_parity COMMAND redraw_counter_parity)
+set_tests_properties(redraw_counter_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 if(BASALT_MODEL_QWEN4EXP)
 # the verify window's routing in one multi-column BF16 projection + one top-k, bitwise the per-token calls

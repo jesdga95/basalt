@@ -57,7 +57,15 @@ Result Session::running_state(int64_t pos, bool save, basalt::core::RunningState
 
 Result Session::running_restored(int64_t pos, const uint8_t* head) {
     clear_drawn();
-    return e_.slot_running_restored(b_, pos, head);
+    if (const Result rr = e_.slot_running_restored(b_, pos, head); !rr.ok()) return rr;
+    bind_gen();
+    return {};
+}
+
+Result Session::running_restore_begin(int64_t) {
+    std::string err;
+    if (!e_.slot_restore_begin(b_, err)) return {Status::Error, err};
+    return {};
 }
 
 size_t Session::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }

@@ -123,6 +123,25 @@ class ConvertTest(unittest.TestCase):
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
 
+    def test_cli_splits_the_converted_pack_at_the_requested_limit(self):
+        self.writer.add("tokenizer.ggml.model", "gpt2")
+        self.writer.add("tokenizer.ggml.merges", ["a b"])
+        self.writer.write(self.gguf)
+        out = self.t / "tiny.basalt"
+        result = subprocess.run([sys.executable, convert.__file__, "--gguf", str(self.gguf), "--no-vision",
+                                 "--workers", "1", "--out", str(out), "--max-part-gb", "0.016"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(out.exists())
+        parts = sorted(self.t.glob("tiny-*.basalt"))
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertLessEqual(part.stat().st_size, 16_000_000)
+        model = ModelFile(str(parts[0]))
+        self.assertIn("experts", model.names())
+        for name in model.names():
+            self.assertTrue(model.verify(name), name)
+
     def test_experts_and_layout(self):
         convert.convert(self.args())
         m = self.model()
