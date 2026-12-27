@@ -87,7 +87,8 @@ void ElasticArray::recompute_read_only_end() {
     read_only_end_ = hi;
 }
 
-bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules, bool shareable, bool host_vmm) {
+bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules, bool shareable, bool host_vmm,
+                        bool all_devices, const std::vector<int>* devices) {
     shareable_ = shareable && !host_vmm;
     if (bytes == 0) bytes = 1;
     int dev = -1;
@@ -110,6 +111,9 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
                 reserved_ = res;
                 base_ = va;
                 host_vmm_ = use_host;
+                host_all_devices_ = use_host && all_devices;
+                has_host_devices_ = host_all_devices_ && devices != nullptr;
+                host_devices_ = has_host_devices_ ? *devices : std::vector<int>{};
                 return true;
             }
         }
@@ -218,7 +222,8 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         const uint64_t chunk = std::min(n - done, chunk_cap);
         std::shared_ptr<Page> p;
         if (host_vmm_) {
-            const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_);
+            const unsigned long long h = vmm::map_host(base_ + start + done, chunk, &out_of_memory_, host_all_devices_,
+                                                       has_host_devices_ ? &host_devices_ : nullptr);
             if (!h) {
                 undo();
                 if (!unusable_) unusable_ = !out_of_memory_;

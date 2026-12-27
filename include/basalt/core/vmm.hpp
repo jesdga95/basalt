@@ -57,9 +57,11 @@ bool release_range(uint8_t* va, uint64_t bytes);
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
-/// Backs `[va, va + bytes)` with a new physical host NUMA allocation readable and writable by CPU and current GPU.
-/// Returns the handle (0 on failure).
-unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
+/// Backs `[va, va + bytes)` with a new physical host NUMA allocation readable and writable by CPU, the current GPU, and
+/// (when `all_devices` is true) the other GPUs that may read it: the `devices` given, or every host_mappable GPU when
+/// `devices` is null (same access rules as `alloc_host`). Returns the handle (0 on failure).
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr, bool all_devices = false,
+                            const std::vector<int>* devices = nullptr);
 /// Unmaps what `map` or `map_host` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that
