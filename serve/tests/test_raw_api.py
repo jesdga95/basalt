@@ -607,16 +607,19 @@ class RawStreamPriming(RawApi):
             ("/api/extra/generate/stream", {"prompt": "hello", "max_length": 10}, "_kobold_generate"),
         )
         cases = (
-            ("normal", None, False, None),
-            ("runtime_error", RuntimeError("write failed"), False, RuntimeError),
-            ("header_broken_pipe", "header", True, None),
+            ("normal", None, False),
+            ("runtime_error", "runtime", False),
+            ("header_broken_pipe", "header", True),
         )
-        for case, fail_mode, want_cancel, want_exc in cases:
+        for case, fail_mode, want_cancel in cases:
             for path, body, method_name in endpoints:
                 with self.subTest(case=case, path=path):
+                    injected_exc = RuntimeError("write failed") if fail_mode == "runtime" else None
                     closed = threading.Event()
                     seen_cancel = []
                     spy_counts = []
+                    kept_events = []
+                    kept_replays = []
                     kept_raw = []
                     kept_engine = []
 
@@ -644,7 +647,10 @@ class RawStreamPriming(RawApi):
                         return gen
 
                     def spy_primed(events, prompt):
-                        return _CloseSpy(real_primed(events, prompt), spy_counts)
+                        kept_events.append(events)
+                        replay = real_primed(events, prompt)
+                        kept_replays.append(replay)
+                        return _CloseSpy(replay, spy_counts)
 
                     self.engine.reply.generate = tracked_engine_gen
                     h = object.__new__(self.httpd.RequestHandlerClass)
@@ -653,7 +659,7 @@ class RawStreamPriming(RawApi):
                     h.headers = {}
                     h.request_version = "HTTP/1.1"
                     h.client_address = ("127.0.0.1", 0)
-                    h.wfile = _FailWriter(fail_mode if isinstance(fail_mode, Exception) else None)
+                    h.wfile = _FailWriter(injected_exc)
                     h.send_response = mock.Mock()
                     h.send_header = mock.Mock()
                     h.end_headers = mock.Mock(side_effect=BrokenPipeError("client gone") if fail_mode == "header" else None)
@@ -667,12 +673,15 @@ class RawStreamPriming(RawApi):
                     try:
                         with mock.patch.object(self.svc, "run_raw", tracked_run_raw), \
                                 mock.patch("serve.handler_raw.primed", spy_primed):
-                            if want_exc is not None:
-                                with self.assertRaises(want_exc):
+                            if injected_exc is not None:
+                                with self.assertRaises(RuntimeError) as ctx:
                                     getattr(h, method_name)(body)
+                                self.assertIs(ctx.exception, injected_exc)
                             else:
                                 getattr(h, method_name)(body)
                         was_closed = closed.is_set()
+                        replay_frame = kept_replays[0].gi_frame
+                        events_frame = kept_events[0].gi_frame
                         raw_frame = kept_raw[0].gi_frame
                         eng_frame = kept_engine[0].gi_frame
                         busy = self.svc.status["busy"]
@@ -680,10 +689,12 @@ class RawStreamPriming(RawApi):
                         if got_fifo:
                             self.svc.fifo.release()
                     finally:
-                        for gen in kept_raw + kept_engine:
+                        for gen in kept_replays + kept_events + kept_raw + kept_engine:
                             gen.close()
 
                     self.assertTrue(was_closed, f"engine generator stayed open on {case}")
+                    self.assertIsNone(replay_frame, f"replay generator stayed open on {case}")
+                    self.assertIsNone(events_frame, f"events generator stayed open on {case}")
                     self.assertIsNone(raw_frame, f"run_raw generator stayed open on {case}")
                     self.assertIsNone(eng_frame, f"engine generator frame stayed live on {case}")
                     self.assertEqual(seen_cancel, [want_cancel])
