@@ -80,9 +80,9 @@ struct Prefill::Impl {
     float* gated = nullptr;
     float* nat = nullptr;   // a native GGUF projection's FP32 products (Gemm::native_bf16)
     uint16_t* yn = nullptr;   // the GDN norm's FP16 rows for a native out projection, an adapter's step beside one, or a dense STQ ssm_out's input
-    // dense STQ-Trellis (meta.dense_stq): the pack's dense projections in that form.  The scan reads the weight
-    // table at init (the loan's bytes_needed cannot - it runs before init, without one), and the scratch, the
-    // product rows and the widened input rows are cudaMalloc'd beside the loan (init), freed with `owned`.
+    // dense STQ-Trellis (meta.dense_stq): the pack's dense projections in that form.  `init` scans this card's
+    // weight table before `carve`, so `yn` (in the shared GDN region), `stq_out`, `stq_x` and `stq_scr` come from
+    // the same Alloc as every other prefill buffer (borrowed loan or owned) and are counted in `bytes_needed`.
     bool has_dense_stq = false;
     StqBounds stq_bounds;                      // this card's tensors: any, and the widest in / out / gate-up rows
     basalt::kernels::StqPromptScratch stq_scr; // the prompt kernels' scratch, carved for kStqPromptChunk rows

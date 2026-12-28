@@ -194,15 +194,19 @@ public:
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
     /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    /// `wt` (when non-null): scan this card's dense STQ projections in layers `[lb, le)` (`le < 0`: all layers)
+    /// instead of falling back to the pack-wide bounds in `g`.
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool tp = false);
+                                 bool tp = false, const core::WeightTable* wt = nullptr,
+                                 int64_t lb = 0, int64_t le = -1);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity, bool tp = false);
+                            uint64_t* used, uint64_t* capacity, bool tp = false,
+                            const core::WeightTable* wt = nullptr, int64_t lb = 0, int64_t le = -1);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);

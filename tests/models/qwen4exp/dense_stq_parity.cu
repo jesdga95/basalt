@@ -8,11 +8,15 @@
 //     M = 88 runs, for the GEMM and the fused prompt MLP, plus the MLP's f64 parity
 //   - decode T = 1..16 row identity (bitwise) and f64 parity
 //   - the shared expert's scalar gate step (shared_expert_apply_gate) against the FP64 dot reference
+#include "basalt/core/weights.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/stq_dense.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -28,6 +32,18 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace basalt::core {
+struct WeightTableFixture {
+    static void put(WeightTable& t, const std::string& name, int64_t ne0, int64_t ne1) {
+        WeightRef r;
+        r.ne0 = ne0;
+        r.ne1 = ne1;
+        r.elements = ne0 * ne1;
+        t.table_[name] = r;
+    }
+};
+}  // namespace basalt::core
 
 namespace sk = basalt::kernels;
 namespace cpu = basalt::kernels::cpu;
@@ -529,6 +545,110 @@ void test_gate(cudaStream_t st) {
     cudaFree(d_gw);
 }
 
+// Verifies that dense STQ prefill allocations (yn, stq_out, stq_x, stq_scr) are accounted per card in
+// Prefill::bytes_needed, carved inside a borrowed prompt region, and surface retryable "do not fit" errors
+// when a requested chunk exceeds a constrained budget while a smaller chunk fits.
+void test_prefill_stq_budget_and_retry(cudaStream_t st) {
+    using basalt::prefill::Prefill;
+    basalt::core::ModelGeometry g;
+    g.native_dense = false;
+    g.adapter_rank = 0;
+    g.dense_stq = true;
+    g.dense_stq_max_in = 6144;
+    g.dense_stq_max_out = 10240;
+    g.dense_stq_max_ff = 640;
+    basalt::core::ModelGeometry g_plain = g;
+    g_plain.dense_stq = false;
+    g_plain.dense_stq_max_in = 0;
+    g_plain.dense_stq_max_out = 0;
+    g_plain.dense_stq_max_ff = 0;
+
+    basalt::core::SessionState ss;
+    basalt::core::QsaState qs;
+    qs.max_cells = 4096;
+    qs.kv_int8 = true;
+    ss.qsa_states = &qs;
+
+    basalt::core::WeightTable wt;
+    basalt::core::WeightTableFixture::put(wt, "blk.0.ssm_out.weight", 6144, 2560);
+    basalt::core::WeightTableFixture::put(wt, "blk.0.attn_qkv.weight", 2560, 10240);
+    basalt::core::WeightTableFixture::put(wt, "blk.0.ffn_gate_shexp.weight", 2560, 640);
+    wt.set_stq("blk.0.ssm_out.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+    wt.set_stq("blk.0.attn_qkv.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+    wt.set_stq("blk.0.ffn_gate_shexp.weight", (const uint8_t*) 1, (const uint16_t*) 1, (const uint16_t*) 1, 32, 16, nullptr);
+
+    const uint64_t need_256_plain = Prefill::bytes_needed(g_plain, ss, 256);
+    const uint64_t need_256_stq = Prefill::bytes_needed(g, ss, 256, false, &wt, 0, g.n_layers);
+    const uint64_t need_1024_plain = Prefill::bytes_needed(g_plain, ss, 1024);
+    const uint64_t need_1024_stq = Prefill::bytes_needed(g, ss, 1024, false, &wt, 0, g.n_layers);
+    const uint64_t need_256_c0 = Prefill::bytes_needed(g, ss, 256, false, &wt, 0, 24);
+    const uint64_t need_256_c1 = Prefill::bytes_needed(g, ss, 256, false, &wt, 24, 48);
+
+    check(need_256_stq > need_256_plain && need_1024_stq > need_1024_plain && need_1024_stq > need_256_stq,
+          "prefill budget: STQ bytes_needed exceeds plain and grows with chunk");
+    check(need_256_c0 == need_256_stq && need_256_c1 == need_256_plain,
+          "prefill budget: per-card WeightTable scan isolates STQ card from non-STQ split stage");
+
+    // Simulated constrained VRAM budget with 512 MiB headroom (mirrors serve/prompt.cpp own_fits):
+    // fits 1024 only without STQ accounting, so accounting for STQ steps down from 1024 to 256.
+    constexpr uint64_t kHeadroom = 512ull << 20;
+    const uint64_t tight_free = need_1024_plain + kHeadroom;
+    int64_t chosen = 0;
+    for (int64_t c : {int64_t{1024}, int64_t{512}, int64_t{256}}) {
+        if (Prefill::bytes_needed(g, ss, c, false, &wt, 0, g.n_layers) + kHeadroom <= tight_free) {
+            chosen = c;
+            break;
+        }
+    }
+    check(need_1024_stq + kHeadroom > tight_free && chosen > 0 && chosen < 1024,
+          "prefill budget: constrained headroom steps chunk down when STQ buffers push 1024 over budget");
+
+    // Borrowed prompt region sized for 256 tokens (with STQ), too small for 1024 tokens:
+    // init(1024) must fail with retryable "do not fit", then reset + init(256) and relayout(256) must succeed.
+    void* borrow = nullptr;
+    need_cuda(cudaMalloc(&borrow, need_256_stq), "malloc borrowed STQ prompt region");
+    Prefill pf;
+    std::string err;
+    const bool big_ok = pf.init(wt, g, ss, nullptr, nullptr, nullptr, 1024, st, err, borrow, need_256_stq);
+    check(!big_ok && err.find("do not fit") != std::string::npos,
+          "prefill borrowed retry: 1024 chunk fails with retryable 'do not fit' (" + err + ")");
+    pf.reset();
+    (void) cudaGetLastError();
+    err.clear();
+    const bool small_ok = pf.init(wt, g, ss, nullptr, nullptr, nullptr, 256, st, err, borrow, need_256_stq);
+    check(small_ok, "prefill borrowed retry: smaller 256 chunk fits same borrowed region (" + err + ")");
+    err.clear();
+    const bool rel_ok = pf.relayout(256, borrow, need_256_stq, err);
+    check(rel_ok, "prefill borrowed relayout: 256 chunk rebinds STQ buffers inside borrowed region");
+    err.clear();
+    const uint64_t short_bytes = need_256_plain;   // fits plain 256, too small for STQ 256
+    const bool rel_short = pf.relayout(256, borrow, short_bytes, err);
+    check(!rel_short && err.find("do not fit") != std::string::npos,
+          "prefill borrowed relayout: plain-sized borrow rejects STQ 256 with 'do not fit'");
+    pf.reset();
+
+    // Split stage [24, 48) with no STQ tensors fits inside the smaller non-STQ borrowed region, while stage [0, 24)
+    // with STQ tensors rejects it with retryable "do not fit".
+    Prefill pf_c1;
+    pf_c1.set_stage(24, 48, nullptr);
+    err.clear();
+    const bool c1_ok = pf_c1.init(wt, g, ss, nullptr, nullptr, nullptr, 256, st, err, borrow, need_256_c1);
+    check(c1_ok, "prefill split stage [24,48): non-STQ card fits plain-sized borrowed region (" + err + ")");
+    pf_c1.reset();
+
+    Prefill pf_c0;
+    Prefill pf_next;
+    pf_c0.set_stage(0, 24, &pf_next);
+    err.clear();
+    const bool c0_plain_ok = pf_c0.init(wt, g, ss, nullptr, nullptr, nullptr, 256, st, err, borrow, need_256_c1);
+    check(!c0_plain_ok && err.find("do not fit") != std::string::npos,
+          "prefill split stage [0,24): STQ card rejects plain-sized borrow with 'do not fit'");
+    pf_c0.reset();
+
+    cudaFree(borrow);
+    ss.qsa_states = nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +682,7 @@ int main() {
     test_chunk_split(sc, st);
     test_decode_t_invariance(dsc, st);
     test_gate(st);
+    test_prefill_stq_budget_and_retry(st);
 
     sk::stq_set_prompt_mode(prev_mode);
     cudaFree(sc_buf);

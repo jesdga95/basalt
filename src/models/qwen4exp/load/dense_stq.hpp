@@ -217,6 +217,19 @@ public:
                 max_out = std::max<int64_t>(max_out, (int64_t) t.out);
             }
     }
+    /// Widest input, output, and ffn_gate output dimensions held by layers [lb, le) (`outside`: CUDA0's non-layer tensors).
+    void prompt_bounds(int64_t lb, int64_t le, bool outside, int64_t& max_in, int64_t& max_out, int64_t& max_ff) const {
+        max_in = 0;
+        max_out = 0;
+        max_ff = 0;
+        for (const Tensor& t : t_)
+            if (holds(t, lb, le, outside)) {
+                max_in = std::max<int64_t>(max_in, (int64_t) t.in);
+                max_out = std::max<int64_t>(max_out, (int64_t) t.out);
+                if (t.name.find("ffn_gate") != std::string::npos && t.name.size() >= 6 && t.name.ends_with("weight"))
+                    max_ff = std::max<int64_t>(max_ff, (int64_t) t.out);
+            }
+    }
 
     /// Places the block of layers [lb, le) at `block` (bytes(lb, le, outside) of memory of device `dev`): every read
     /// queued on `reads`, each tensor's row in `wt` pointing at its trellis, suh and svh, with `decode_scratch` (a

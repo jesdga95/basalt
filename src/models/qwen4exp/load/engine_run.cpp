@@ -196,6 +196,9 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (!dense_i8.open(model_file.meta().get("dense_i8"), index_names, i8err)) return fatal_start_error(o.model + ": " + i8err);
         std::string stqerr;
         if (!dense_stq.open(model_file.meta().get("dense_stq"), index_names, stqerr)) return fatal_start_error(o.model + ": " + stqerr);
+        o.dense_stq = !dense_stq.empty();
+        if (o.dense_stq)
+            dense_stq.prompt_bounds(0, INT64_MAX, true, o.dense_stq_max_in, o.dense_stq_max_out, o.dense_stq_max_ff);
     }
     // ---- two or more cards: what they do together is the user's gpu-mode (one card: nothing to choose, and no other card is
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later

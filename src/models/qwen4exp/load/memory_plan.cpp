@@ -450,6 +450,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         return refuse(err);
     if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
     if (!k.stq.open(meta.get("dense_stq"), k.names, err)) return refuse(err);
+    g.dense_stq = !k.stq.empty();
+    if (g.dense_stq) k.stq.prompt_bounds(0, g.n_layers, true, g.dense_stq_max_in, g.dense_stq_max_out, g.dense_stq_max_ff);
     if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, &k.stq, nullptr))
         return refuse("the dense weights by layer cannot be read from the pack");
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;

@@ -231,6 +231,27 @@ int main() {
               ok_plan.tensors()[0].rate_n == 24 && ok_plan.tensors()[0].window == 16 &&
               ok_plan.tensors()[1].rate_n == 64 && ok_plan.tensors()[1].window == 18,
           "stated rate_n and window matching their type are accepted");
+    {
+        int64_t mi = -1, mo = -1, mf = -1;
+        ok_plan.prompt_bounds(0, 4, true, mi, mo, mf);
+        check(mi == 256 && mo == 384 && mf == 0, "prompt_bounds reports max_in/max_out and 0 max_ff without ffn_gate");
+        ok_plan.prompt_bounds(1, 4, false, mi, mo, mf);
+        check(mi == 0 && mo == 0 && mf == 0, "prompt_bounds returns zeros on a split stage with no STQ tensors");
+        const char* ff_meta = R"({"section": "dense_stq", "tensors": {
+            "blk.0.ssm_out.weight": {"offset": 0, "in": 6144, "out": 2560, "type_id": 192},
+            "blk.2.ffn_gate_shexp.weight": {"offset": 256, "in": 2560, "out": 1024, "type_id": 192}}})";
+        core::Json fm;
+        DenseStq fp;
+        check(core::parse_json(ff_meta, std::strlen(ff_meta), fm, err) &&
+                  fp.open(&fm, {"blk.0.ssm_out.weight", "blk.2.ffn_gate_shexp.weight"}, err),
+              "ffn_gate prompt_bounds fixture opens");
+        fp.prompt_bounds(0, 4, true, mi, mo, mf);
+        check(mi == 6144 && mo == 2560 && mf == 1024, "prompt_bounds scans full pack max_in/max_out/max_ff");
+        fp.prompt_bounds(0, 2, true, mi, mo, mf);
+        check(mi == 6144 && mo == 2560 && mf == 0, "prompt_bounds isolates stage [0,2)");
+        fp.prompt_bounds(2, 4, false, mi, mo, mf);
+        check(mi == 2560 && mo == 1024 && mf == 1024, "prompt_bounds isolates stage [2,4)");
+    }
 
     // the weight table's attachment: one form per row, the rate and window validated at the boundaries
     core::WeightTable wt;
