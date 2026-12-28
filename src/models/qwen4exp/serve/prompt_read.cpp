@@ -623,7 +623,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!refilled) return false;
         }
         const basalt::core::OnDevice on(p.dev);
-        if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {
+        const bool move_routed =
+            beside_ ||
+            (rt_.read_others_ &&
+             keep_between_loan(rt_.o.reproducible, rt_.o.diag_fixed_experts, rt_.o.adapt_swaps, rt_.turns,
+                               !rt_.stages.empty(), rt_.peer.valid(), !rt_.xpeers.empty(), rt_.tp.active, rt_.o.no_pool,
+                               rt_.ver.loan_cpu_misses(), rt_.pf_parts.size(), true, p.own != nullptr));
+        if (move_routed && &p == &rt_.pf_parts[0] && p.lent.empty()) {
             rt_.ba_join();   // no adaptive copy lands in a slot it moves
             if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
