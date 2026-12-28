@@ -639,13 +639,17 @@ def add_dspark(a) -> None:
             raise ValueError("expected a deepseek41 pack")
         if "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
-        draft, _ = dspark_source(dspark, dspark_target(meta), dry=True)
+        draft, digest = dspark_source(dspark, dspark_target(meta))
+        sources = meta.setdefault("sources", [])
+        if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+            raise ValueError("invalid meta.sources")
+        if draft not in sources:
+            sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
-        meta["sources"].append(draft)
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
-    if not m.verify("dspark/gguf") or not m.verify("meta"):
+    if m.sections["dspark/gguf"][2] != digest or not m.verify("dspark/gguf") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")

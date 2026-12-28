@@ -45,8 +45,8 @@ public:
     /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache. Windows then reads it
     /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
     /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
-    /// does not change.
-    bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false);
+    /// does not change. With a `backing_fd`, open the file it already refers to and use `path` for diagnostics.
+    bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false, int backing_fd = -1);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform

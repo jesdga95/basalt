@@ -373,14 +373,13 @@ class DeepSeek41Test(unittest.TestCase):
         return type("A", (), d)()
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
-        d = self.drafter()
-        self._convert_with_tiny_dspark(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
+        d = self._attachment_draft()
+        convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
         before = pack.read_bytes()
         old = ModelFile(str(pack))
-        with self._tiny_dspark_preflight():
-            convert.add_dspark(self.into_args(dspark=str(d)))
+        convert.add_dspark(self.into_args(dspark=str(d)))
         m = ModelFile(str(pack))
         after = pack.read_bytes()
         for name in old.names():
@@ -402,11 +401,24 @@ class DeepSeek41Test(unittest.TestCase):
         convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), before)
 
+    def _attachment_draft(self):
+        # Keep the real validation path and shrink only storage for these file operations.
+        draft = self.t / "draft.gguf"
+        self.gguf = self.write_model(self.gguf, dspark_target=(2, [0, 3]))
+        self.enterContext(patch.object(deepseek41, "_dspark_geometry", side_effect=lambda t: (t.shape[0], 1)))
+        write_fixture_header(draft, changes={"fc.weight": ([10240, 5120], "BF16")}, payload=True)
+        return draft
+
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
         self._convert_with_tiny_dspark(self.args(dspark=str(d)))
-        with self.assertRaises(SystemExit):   # it has one already
-            convert.add_dspark(self.into_args(dspark=str(d)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
+                convert.add_dspark(self.into_args(dspark=str(d)))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
 
     def test_foreign_mmproj_is_refused(self):

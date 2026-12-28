@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +108,10 @@ public:
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
     void each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
                                                               const std::vector<ConversationImageKey>&)>& f) const;
+
+    /// Indexed checkpoint prefixes shorter than the live end. The tokens and pictures are borrowed for the callback.
+    void each_checkpoint(uint64_t adapter, const std::function<void(std::span<const int32_t>,
+                                                                    const std::vector<ConversationImageKey>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
