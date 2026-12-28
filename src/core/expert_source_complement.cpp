@@ -270,8 +270,7 @@ bool FileExpertSource::plan_cache_complement(
     // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
     // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
     // On a peer start the derived roof keeps the experts and the places alone (complement_lend_room).
-    const uint64_t lend_room =
-        what_fits ? 0 : detail::complement_lend_room(synthesized_budget, peer_start, budget_bytes, bytes + spare_bytes);
+    const uint64_t lend_room = what_fits ? 0 : detail::complement_lend_room(synthesized_budget, peer_start, budget_bytes, bytes + spare_bytes);
     if (synthesized_budget && peer_start && lend_from_slot >= 0 && !what_fits)
         basalt::log::info("basalt", "FileExpertSource: no lend region in the page-locked complement: the experts run on "
                              "more than one card, so the complement and the swap places take the roof alone");
@@ -291,9 +290,7 @@ bool FileExpertSource::plan_cache_complement(
         // The places have to fit in the RAM the budget may reach: pack the experts to the budget, but never past what
         // leaves the places room beside it.  A budget with room to spare beside it keeps its experts whole.  A forced
         // budget may reach into the total RAM, not only the free reading.
-        const uint64_t pack_room = (forced_budget || synthesized_budget)
-                                       ? budget_room
-                                       : ram_tier_room(budget_hm, ram_res, pin, extra_headroom);
+        const uint64_t pack_room = (forced_budget || synthesized_budget) ? budget_room : ram_tier_room(budget_hm, ram_res, pin, extra_headroom);
         const uint64_t pack_bytes = ram_tier_pack_bytes(budget_bytes, pack_room, spare_bytes, max_spare_blob);
         if (rank != nullptr)
             for (const auto& pr : *rank) {
@@ -308,10 +305,8 @@ bool FileExpertSource::plan_cache_complement(
             }
         if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
-                if (explicit_budget == 0 && (plan_bytes > 0 || lend_requested) &&
-                    !SharedRamRegion::env_group().empty()) {
-                    // a canonical attacher reuses the owner's region and needs no local room: defer
-                    // the failure until the shared complement has been tried (enforced below)
+                if (explicit_budget == 0 && (plan_bytes > 0 || lend_requested) && !SharedRamRegion::env_group().empty()) {
+                    // a canonical attacher needs no local room: defer until the shared complement is tried (below)
                     empty_deferred = true;
                     deferred_err = "FileExpertSource: the RAM has no room for any expert of the complement";
                     basalt::log::warn("basalt", "%s; deferring until the shared complement is tried", deferred_err.c_str());
@@ -322,8 +317,7 @@ bool FileExpertSource::plan_cache_complement(
             }
             basalt::log::info("basalt", "FileExpertSource: the complement starts empty for a later top-up");
         }
-        basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
-                             "not hold, by profile rank; the rest are read from the files",
+        basalt::log::info("basalt", "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does not hold, by profile rank; the rest are read from the files",
                      (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
         offsets.swap(ranked);
         bytes = at;
@@ -369,8 +363,7 @@ bool FileExpertSource::plan_cache_complement(
                           (double) physical / 1073741824.0,
                           (double) eff_headroom / 1073741824.0);
             if (explicit_budget == 0 && !SharedRamRegion::env_group().empty()) {
-                // a canonical attacher reuses the owner's region and needs no local room or spare
-                // places: defer the failure until the shared open has been tried (enforced below)
+                // a canonical attacher needs no local room or spares: defer until the shared open is tried (below)
                 room_short = true;
                 room_err = message;
                 basalt::log::warn("basalt", "%s; deferring until the shared complement is tried", message);
@@ -441,28 +434,19 @@ bool FileExpertSource::plan_cache_complement(
 
     const std::string share_group = SharedRamRegion::env_group();
     uint64_t spare_at = bytes;
-    // Preserve the private spare inventory for a packed fallback, but only when the spares fit the
-    // budget beside the packed experts (the private plan's own condition below); restored spares
-    // without their bytes in the region would sit outside the arena bounds.
+    // Preserve the private spare inventory for a packed fallback, only when the spares fit beside the packed
+    // experts (the private plan's condition below); restored spares without region bytes would sit out of bounds.
     const bool packed_spares_fit = bytes > 0 && bytes + spare_bytes <= budget;
-    const std::vector<std::pair<uint64_t, int64_t>> packed_spare_sizes =
-        packed_spares_fit ? spare_sizes : std::vector<std::pair<uint64_t, int64_t>>();
+    const std::vector<std::pair<uint64_t, int64_t>> packed_spare_sizes = packed_spares_fit ? spare_sizes : std::vector<std::pair<uint64_t, int64_t>>();
     const uint64_t packed_spare_bytes = packed_spares_fit ? spare_bytes : 0;
 
-    // Eligibility: packed sharing keeps the narrowing (explicit budget, no spares/exchanges requested);
-    // canonical sharing (no explicit budget) backs every expert, so adaptive swaps need no spare place.
-    // A lend-only plan (packed bytes 0) is eligible too: an attacher's lend backing then costs no
-    // local RAM, and an owner is still held to the budget by the over-budget fallback below.
+    // Eligibility: packed sharing keeps the narrowing (explicit budget, no spares/exchanges); canonical sharing
+    // (no explicit budget) backs every expert, so adaptive swaps need no spare place. A lend-only plan is eligible
+    // too. arena_kind_ is settled after the shared attempt below, so a failed plan reports no shared kind.
     const bool want_adaptive = spares_want_ > 0 || xstage_cap_ > 0;
-    bool shared_canonical = !share_group.empty() &&
-                            (bytes > 0 || lend || empty_deferred || lend_requested) &&
-                            explicit_budget == 0;  // cleared by the fallbacks below
-    const bool share_packed =
-        !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
-    const bool sharing = shared_canonical || share_packed;
-
-    // arena_kind_ is settled after the shared attempt below (at the arena log line), so a failed
-    // plan never reports a shared kind it did not establish.
+    bool shared_canonical = !share_group.empty() && (bytes > 0 || lend || empty_deferred || lend_requested) && explicit_budget == 0;
+    const bool share_packed = !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
+    const bool sharing = shared_canonical || share_packed;   // shared_canonical is cleared by the fallbacks below
 
     if (sharing) {
         // Keep the shared cache complement 100% immutable read-only across pool replicas.
@@ -475,9 +459,8 @@ bool FileExpertSource::plan_cache_complement(
         spare_sizes.clear();
     } else bytes += spare_bytes;
 
-    // Canonical layout (no explicit budget): the shared region holds every expert at its layout offset,
-    // so the offset table resolves core experts too and swaps find their backing there. Replicas with
-    // different GPU tiers fingerprint one region; the owner populates every expert.
+    // Canonical layout (no explicit budget): every expert sits at its layout offset, so core experts resolve
+    // too; replicas with different GPU tiers fingerprint one region and the owner populates every expert.
     std::vector<uint64_t> canonical;
     uint64_t region_bytes = bytes;
     const std::vector<uint64_t> packed_offsets = shared_canonical ? offsets : std::vector<uint64_t>();
@@ -496,17 +479,13 @@ bool FileExpertSource::plan_cache_complement(
                 at += stride_bytes;
             }
         region_bytes = at;
-        // Populate offsets for ALL experts in the shared region, not just the packed complement.
-        // This allows the swapper to find canonical copies of GPU-only experts, enabling adaptive swaps
-        // to work with shared canonical layout.
-        for (size_t i = 0; i < offsets.size(); ++i)
-            offsets[i] = canonical[i];
+        // Populate offsets for ALL experts: the swapper must find canonical copies of GPU-only experts.
+        for (size_t i = 0; i < offsets.size(); ++i) offsets[i] = canonical[i];
         spare_at = region_bytes;
     }
 
-    // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first when memory
-    // is tight or the range is small, so the arena below does not have to reclaim them while the drive is being read.
-    // Sized by the region about to be read into (the whole canonical region, not only the packed subset).
+    // Give back the GPU-cache experts' mapped pages first when memory is tight, sized by the region about to be
+    // read into (the whole canonical region), so the arena does not reclaim them while the drive is being read.
     if (region_bytes > 0) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
         if (!should_keep_page_cache(mapped_bytes_, region_bytes))
@@ -531,16 +510,11 @@ bool FileExpertSource::plan_cache_complement(
         else basalt::platform::free_aligned(arena);
         arena = nullptr;
     };
-    // Open (or attach to) a shared region of `region` bytes under `fingerprint`; on success the
-    // arena fields point at it. Used for the first attempt and for the packed retry below.
-    // Open (or attach to) a shared region of `region` bytes under `fingerprint`; on success the
-    // arena fields point at it. Used for the first attempt and for the packed retry below.
+    // Open/attach a shared region of `region` bytes under `fingerprint`; used for the first attempt and the packed retry.
     auto try_shared = [&](uint64_t region, uint64_t fingerprint) -> bool {
         const std::string key = SharedRamRegion::make_key(share_group, "exp", fingerprint);
         if (!complement_shared_.open(key, ram_padded(region), "cache complement")) {
-            basalt::log::warn("basalt",
-                              "FileExpertSource: shared RAM cache complement unavailable (%llu bytes, key=%s); falling back to private RAM",
-                              (unsigned long long) region, key.c_str());
+            basalt::log::warn("basalt", "FileExpertSource: shared RAM cache complement unavailable (%llu bytes, key=%s); falling back to private RAM", (unsigned long long) region, key.c_str());
             return false;
         }
         arena = complement_shared_.data();
@@ -548,14 +522,9 @@ bool FileExpertSource::plan_cache_complement(
         register_arena = pin;
         attached_shared = !complement_shared_.is_owner();
         if (attached_shared) {
-            basalt::log::info("basalt",
-                              "FileExpertSource: attached to shared RAM cache complement (%.2f GiB, %llu bytes, key=%s), skipping duplicate read",
-                              (double) region / 1073741824.0, (unsigned long long) region, key.c_str());
+            basalt::log::info("basalt", "FileExpertSource: attached to shared RAM cache complement (%.2f GiB, %llu bytes, key=%s), skipping duplicate read", (double) region / 1073741824.0, (unsigned long long) region, key.c_str());
         } else {
-            basalt::log::info("basalt",
-                              "FileExpertSource: created shared RAM cache complement (%.2f GiB, %llu bytes, key=%s, %s)",
-                              (double) region / 1073741824.0, (unsigned long long) region, key.c_str(),
-                              pin ? "page-locked" : "pageable resident");
+            basalt::log::info("basalt", "FileExpertSource: created shared RAM cache complement (%.2f GiB, %llu bytes, key=%s, %s)", (double) region / 1073741824.0, (unsigned long long) region, key.c_str(), pin ? "page-locked" : "pageable resident");
         }
         return true;
     };
@@ -565,8 +534,7 @@ bool FileExpertSource::plan_cache_complement(
                                    ? complement_fingerprint(path_, identity, file_off_, region_bytes, canonical)
                                    : complement_fingerprint(path_, identity, file_off_, bytes, offsets);
         if (shared_canonical) {
-            // canonical strides can coincide for different exact blob sizes/extents: hash those too, so an
-            // attacher never accepts an owner's region laid out for different source bytes
+            // canonical strides can coincide for different sizes/extents: hash those too, so an attacher never accepts another layout
             for (int64_t layer = 0; layer < n_layers_; ++layer)
                 for (int64_t expert = 0; expert < n_expert_; ++expert) {
                     uint64_t extent_off = blob_off_at(layer, expert), extent_bytes = blob_bytes_at(layer, expert);
@@ -577,10 +545,8 @@ bool FileExpertSource::plan_cache_complement(
         if (!try_shared(region_bytes, fingerprint) && !shared_canonical)
             arena_kind_ = ArenaKind::PrivatePacked;  // the private allocation below
     }
-    // Restore the packed plan after a canonical failure so the fallback keeps its packed footprint
-    // and read set instead of the full canonical region. With adaptive swaps off, first retry the
-    // packed plan as shared: identical replicas then keep one packed region between them instead
-    // of a private copy each when the canonical arena cannot be opened or does not fit the budget.
+    // Restore the packed plan after a canonical failure (packed footprint/read set, not the full canonical region).
+    // With adaptive swaps off, retry it as shared first: identical replicas keep one packed region between them.
     auto restore_packed = [&]() {
         offsets = packed_offsets;
         region_bytes = packed_bytes + packed_spare_bytes;
@@ -601,12 +567,8 @@ bool FileExpertSource::plan_cache_complement(
         // shared open failed: restore the packed plan (shared when adaptive swaps are off, above)
         restore_packed();
     } else if (shared_canonical && complement_shared_.is_owner() && region_bytes > budget) {
-        // the owner would populate the whole canonical region: hold it to the same resident budget the
-        // packed plan passed above (an attacher reuses pages the owner already paid for and is exempt)
-        basalt::log::warn("basalt",
-                          "FileExpertSource: canonical shared complement %.2f GiB exceeds the resident budget %.2f GiB; "
-                          "falling back to the packed complement",
-                          (double) region_bytes / 1073741824.0, (double) budget / 1073741824.0);
+        // Hold the owner to the packed plan's resident budget (an attacher reuses pages the owner paid for: exempt).
+        basalt::log::warn("basalt", "FileExpertSource: canonical shared complement %.2f GiB exceeds the resident budget %.2f GiB; falling back to the packed complement", (double) region_bytes / 1073741824.0, (double) budget / 1073741824.0);
         complement_shared_.close();
         arena = nullptr;
         host = nullptr;
@@ -614,13 +576,8 @@ bool FileExpertSource::plan_cache_complement(
         attached_shared = false;
         restore_packed();
     }
-    arena_kind_ = shared_canonical && complement_shared_.valid() ? ArenaKind::SharedCanonical
-                : complement_shared_.valid()                      ? ArenaKind::SharedPacked
-                                                                    : ArenaKind::PrivatePacked;
-    basalt::log::info("basalt", "FileExpertSource: cache complement arena: %s",
-                      arena_kind_ == ArenaKind::SharedCanonical ? "shared canonical"
-                      : arena_kind_ == ArenaKind::SharedPacked    ? "shared packed"
-                                                                  : "private packed");
+    arena_kind_ = shared_canonical && complement_shared_.valid() ? ArenaKind::SharedCanonical : complement_shared_.valid() ? ArenaKind::SharedPacked : ArenaKind::PrivatePacked;
+    basalt::log::info("basalt", "FileExpertSource: cache complement arena: %s", arena_kind_ == ArenaKind::SharedCanonical ? "shared canonical" : arena_kind_ == ArenaKind::SharedPacked ? "shared packed" : "private packed");
     if (room_short && !complement_shared_.valid()) {   // no shared region to reuse: the deferred size check fails now
         err = room_err;
         release();
@@ -700,8 +657,7 @@ bool FileExpertSource::plan_cache_complement(
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
-                // the canonical owner populates every expert: a sibling whose core differs backs experts
-                // this replica keeps GPU-only, and their bytes must already be in the shared region
+                // the canonical owner populates every expert, incl. ones this replica keeps GPU-only
                 if (!shared_canonical && offsets[index] == kNoComplement) continue;
                 LoadItem it;
                 it.file = load_file;
@@ -714,9 +670,7 @@ bool FileExpertSource::plan_cache_complement(
             }
     }
     // Canonical sharing backs the additional-GPU experts too, so the finish report counts none as file-read.
-    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots, lend_from_slot,
-                                            (shared_canonical && complement_shared_.valid()) ? size_t{0} : additional_gpu_pairs.size(),
-                                            arena != nullptr && pin, register_arena, std::move(bounds)};
+    pending_complement_ = PendingComplement{0, false, note, pin_t0, alloc_s, read_bytes, lend, n_slots, lend_from_slot, (shared_canonical && complement_shared_.valid()) ? size_t{0} : additional_gpu_pairs.size(), arena != nullptr && pin, register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
         pin_landed_complement();
@@ -729,9 +683,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_slice_at_.clear();
     complement_slice_dev_.clear();
     complement_bytes_ = region_bytes;
-    canonical_offsets_ = (shared_canonical && complement_shared_.valid())
-                             ? offsets
-                             : std::vector<uint64_t>{};
+    canonical_offsets_ = (shared_canonical && complement_shared_.valid()) ? offsets : std::vector<uint64_t>{};
     complement_offsets_ = std::move(offsets);
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
