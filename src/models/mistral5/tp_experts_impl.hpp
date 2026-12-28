@@ -201,22 +201,36 @@ struct TpExpertStore::Impl {
     void assign(int l, int e, int r, int32_t s) { const size_t idx = (size_t) l * NE + e; owner[idx] = (uint8_t) r; slot[idx] = s; slot_exp[r][(size_t) s] = e; dirty_mask |= (1ull << l); ++gen; }
     void evict(int l, int e) { const size_t idx = (size_t) l * NE + e; if (owner[idx] == kCpu) return; slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; uses[idx] = 0; dirty_mask |= (1ull << l); ++gen; }
 
-    // Incremental per-layer table rebuild (only layers in `mask`).
-    void place(TpWorker& worker, uint64_t mask) {
+    // A failed wait is not permission to reuse a slot or rewrite an upload source.
+    bool retire(TpWorker& worker, bool placing) {
+        cudaError_t status[2] = {cudaSuccess, cudaSuccess};
+        auto wait = [&](int r, bool& armed, cudaEvent_t end) {
+            if (armed && ((placing && r == 0) || !async[r].retiring_slots.empty())) {
+                status[r] = end ? cudaEventSynchronize(end) : cudaErrorInvalidResourceHandle;
+                if (status[r] != cudaSuccess) return;
+                armed = false;
+            }
+            if (placing && up_ev[r]) status[r] = cudaEventSynchronize(up_ev[r]);
+        };
         worker.run_pair(
-            [&] {
-                const core::OnDevice on(dev[0]);
-                if (win_armed && win_ev) { (void) cudaEventSynchronize(win_ev); win_armed = false; }
-                if (up_ev[0]) (void) cudaEventSynchronize(up_ev[0]);
-            },
-            [&] {
-                if (win_armed_r1 && !async[1].retiring_slots.empty() && !done_ev[1].empty() && done_ev[1].back()) {
-                    (void) cudaEventSynchronize(done_ev[1].back());
-                    win_armed_r1 = false;
-                }
-                if (up_ev[1]) (void) cudaEventSynchronize(up_ev[1]);
-            });
+            [&] { const core::OnDevice on(dev[0]); wait(0, win_armed, win_ev); },
+            [&] { wait(1, win_armed_r1, done_ev[1].empty() ? nullptr : done_ev[1].back()); });
+        for (int r = 0; r < 2; ++r) {
+            if (status[r] == cudaSuccess) continue;
+            fail("GPU " + std::to_string(dev[r]) + " expert slot wait: " + cudaGetErrorString(status[r]));
+            return false;
+        }
         for (int r = 0; r < 2; ++r) async[r].recycle_retired();
+        return true;
+    }
+
+    // Incremental per-layer table rebuild (only layers in `mask`).
+    bool place(TpWorker& worker, uint64_t mask, std::string& err) {
+        if (!retire(worker, true)) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            err = error;
+            return false;
+        }
         const size_t mtp_base = mtp ? (size_t) NM * NE : tab_n();
         int mtp_off = 0;
         for (int l = 0; l < NL; ++l) {
@@ -237,6 +251,7 @@ struct TpExpertStore::Impl {
         }
         if (mtp_off > 0 && !shrunk[0] && !shrunk[1])
             basalt::log::warn("basalt mistral5", "tensor-mode experts: %d/%d MTP experts off-card (skipped during drafting)", mtp_off, NE);
+        return true;
     }
 
     bool upload(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, uint64_t mask, bool bg_copy = false) {
@@ -285,7 +300,7 @@ struct TpExpertStore::Impl {
     bool ready(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, bool force) {
         const uint64_t mask = force ? all_layers_mask() : (dirty_mask & all_layers_mask());
         if (mask == 0 && !wait_copy[0] && !wait_copy[1]) return true;
-        if (mask != 0) { place(worker, mask); return upload(st0, st1, worker, err, mask); }
+        if (mask != 0) return place(worker, mask, err) && upload(st0, st1, worker, err, mask);
         bool ok[2] = {true, true};
         std::string e[2];
         worker.run_pair(
@@ -322,31 +337,25 @@ struct TpExpertStore::Impl {
         }
     }
 
-    void settle(TpWorker& worker) {
+    bool settle(TpWorker& worker) {
+        // A later successful sync cannot clear a failed promotion query.
+        { std::lock_guard<std::mutex> lk(err_mu); if (!error.empty()) return false; }
+        bool ok = true;
         for (int r = 0; r < 2; ++r) {
             if (!inflight[r] && !async[r].busy) continue;
             cudaError_t ce = cudaSuccess;
             on_rank(r, worker, [&] { ce = cudaStreamSynchronize(copy_st[r]); });
-            if (ce != cudaSuccess) fail("GPU " + std::to_string(dev[r]) + " expert copies: " + cudaGetErrorString(ce));
+            if (ce != cudaSuccess) {
+                fail("GPU " + std::to_string(dev[r]) + " expert copies: " + cudaGetErrorString(ce));
+                ok = false;
+                continue;
+            }
             inflight[r] = wait_copy[r] = false;
             if (async[r].busy) commit_promo(r);
         }
-        if (async[0].retiring_slots.empty() && async[1].retiring_slots.empty()) return;
-        worker.run_pair(
-            [&] {
-                if (win_armed && !async[0].retiring_slots.empty() && win_ev) {
-                    const core::OnDevice on(dev[0]);
-                    (void) cudaEventSynchronize(win_ev);
-                    win_armed = false;
-                }
-            },
-            [&] {
-                if (win_armed_r1 && !async[1].retiring_slots.empty() && !done_ev[1].empty() && done_ev[1].back()) {
-                    (void) cudaEventSynchronize(done_ev[1].back());
-                    win_armed_r1 = false;
-                }
-            });
-        for (int r = 0; r < 2; ++r) async[r].recycle_retired();
+        if (!ok) return false;
+        { std::lock_guard<std::mutex> lk(err_mu); if (!error.empty()) return false; }
+        return (async[0].retiring_slots.empty() && async[1].retiring_slots.empty()) || retire(worker, false);
     }
 
     void issue(TpWorker& worker) {

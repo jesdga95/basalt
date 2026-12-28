@@ -153,7 +153,7 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
                                                         p.down_off, p.down_bytes);
     if (!p.fill(worker, filled, err)) return false;
     const uint64_t all = p.all_layers_mask();
-    p.place(worker, all);
+    if (!p.place(worker, all, err)) return false;
     if (!p.upload(nullptr, nullptr, worker, err, all)) return false;
     bool synced[2] = {true, true};
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
@@ -216,7 +216,7 @@ bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     const uint64_t main_mask = p.NM < 64 ? ((1ull << p.NM) - 1ull) : ~0ull;
     const uint64_t mask = p.dirty_mask & main_mask;
     if (mask == 0) return true;
-    p.place(worker, mask);
+    if (!p.place(worker, mask, err)) return false;
     return p.upload(nullptr, nullptr, worker, err, mask, /*bg_copy=*/true);
 }
 
@@ -247,13 +247,18 @@ void TpExpertStore::settle_rows(int row0, int kept) {
 bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
     if (failed(err)) return false;
-    p.settle(worker); p.close_logs(); p.learn(); p.issue(worker); p.settle(worker);
+    if (!p.settle(worker)) { failed(err); return false; }
+    p.close_logs();
+    p.learn();
+    p.issue(worker);
+    if (failed(err)) return false;
+    if (!p.settle(worker)) { failed(err); return false; }
     return !failed(err) && p.ready(st0, st1, worker, err, true);
 }
 
 bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) return false;
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return false;
     const uint64_t need[2] = {need_r0, need_r1};
@@ -300,7 +305,7 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) return;
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
             p.evicted[o].emplace_back((int) (idx / p.NE), (int) (idx % p.NE));
@@ -319,7 +324,7 @@ void TpExpertStore::lend_all(TpWorker& worker) {
 
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
     Impl& p = *impl_;
-    p.settle(worker);
+    if (!p.settle(worker)) { failed(err); return false; }
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
     int64_t gained[2] = {0, 0};
