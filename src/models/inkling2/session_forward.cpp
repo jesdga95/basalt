@@ -335,8 +335,8 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     mf.resid = x.resid_;
     mf.out = out;
     mf.tap = tap;
-    // the next visit's input projection into L2 on its own side stream, from when the card's experts are done
-    // through the merge's wait on the CPU pool; it only reads, and joins with the other side streams
+    // the next visit's input projection into L2 on its own side stream: through the merge's wait on the CPU pool, or
+    // beside the down half when the card holds every expert; it only reads, and joins with the other side streams
     const auto fill_next = [&] {
         // a card without the guesses: a wide window's read-ahead of its experts would push the projection out
         if (!k.guess_pf && !guess) return;
@@ -359,6 +359,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             fork_open_ = false;
             experts_finish(ec, mf, rows, k.stream);
         } else {
+            fill_next();   // not before the gate and up half, which it would slow by more than it gains
             experts_down(ec, mf, rows, k.stream);
         }
     } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
