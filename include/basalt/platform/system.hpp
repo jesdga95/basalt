@@ -59,6 +59,10 @@ void low_priority_thread_io();
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
 
+/// Whether the running kernel has an IOMMU in use, read as a non-empty `groups_dir` on Linux. A guest whose passed-through
+/// cards are translated by its host has none, and neither does a machine with the IOMMU off. False on every other OS.
+bool iommu_in_use(const std::string& groups_dir = "/sys/kernel/iommu_groups");
+
 /// Holds a host wake request while alive, keeping the system and display awake so display sleep (Modern Standby) does
 /// not move an integrated GPU's memory out to system memory and the page file while serving. On platforms without such
 /// a request, `acquire` is a no-op returning an inactive guard; on Windows, `acquire` returns an active guard on
