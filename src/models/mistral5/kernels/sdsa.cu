@@ -102,15 +102,19 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
 }
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
-                                int32_t* __restrict__ tail_tags, int write_kv) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache,
+                                const uint8_t* const* __restrict__ row_kv, int64_t cs, int fmt,
+                                int32_t* __restrict__ tail_tags, int32_t* const* __restrict__ row_tail_tags,
+                                int write_kv) {
     bk::pdl_wait();
+    const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int32_t* const tt = row_tail_tags ? row_tail_tags[r] : tail_tags;
     if (!write_kv) {
-        const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        if (tail_tags && g == 0 && lane == 0) kv_tail_invalidate(tail_tags, pos[r]);
+        if (tt && g == 0 && lane == 0) kv_tail_invalidate(tt, pos[r]);
         return;
     }
-    kv_store_stage(k, v, ld, pos, cache, cs, fmt, tail_tags);
+    uint8_t* const dst = row_kv ? const_cast<uint8_t*>(row_kv[r]) : cache;
+    kv_store_stage(k, v, ld, pos, dst, cs, fmt, tt);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -159,9 +163,11 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
 __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                    const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                    const int32_t* __restrict__ pos, int heads, float head_scale,
-                                   uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
+                                   uint8_t* __restrict__ idx, const uint8_t* const* __restrict__ row_idx, int64_t cs,
+                                   float* __restrict__ qf, float* __restrict__ qw) {
     bk::pdl_wait();
-    idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, idx, cs, qf, qw);
+    uint8_t* const dst = row_idx ? const_cast<uint8_t*>(row_idx[blockIdx.x]) : idx;
+    idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, dst, cs, qf, qw);
 }
 
 #include "sdsa_scores.cuh"
@@ -521,20 +527,20 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 }  // namespace
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
-              bool write_kv) {
-    if (rows <= 0 || (!write_kv && !c.tail_tags)) return;
+              bool write_kv, const uint8_t* const* row_kv, int32_t* const* row_tail_tags) {
+    if (rows <= 0 || (!write_kv && !c.tail_tags && !row_tail_tags)) return;
     bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(write_kv ? 128 : 32), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
-                   kv_stride(c), (int) c.fmt, c.tail_tags, write_kv ? 1 : 0);
+                   row_kv, kv_stride(c), (int) c.fmt, c.tail_tags, row_tail_tags, write_kv ? 1 : 0);
     check("kv_store");
 }
 
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream) {
+                 void* stream, const uint8_t* const* row_idx) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 idx_prepare: too many indexer heads");
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
-                   k_bias, eps, pos, heads, head_scale, c.idx, idx_stride(c), qf, qw);
+                   k_bias, eps, pos, heads, head_scale, c.idx, row_idx, idx_stride(c), qf, qw);
     check("idx_prepare");
 }
 

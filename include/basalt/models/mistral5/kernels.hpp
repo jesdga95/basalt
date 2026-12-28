@@ -250,6 +250,8 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                         void* stream, const uint8_t* seg_of = nullptr);
 /// Copy `rows` contiguous rows of `width` floats from `src` to `dsts[r]`.
 void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width, void* stream);
+/// Gather `n_rows` rows of `width` floats (`width % 4 == 0`, 16-byte aligned) from `src[idx[r]]` into `dst[r]`.
+void gather_rows_f32(const float* src, const int32_t* idx, int n_rows, int width, float* dst, void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 enum class GdpCodes { Q8_1, MXFP8 };
@@ -305,17 +307,18 @@ constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t)
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-/// With `write_kv` false (e.g., TP2 rank 1 sharing rank 0's host-VMM KV), skips writing K/V rows.
+/// With `write_kv` false (e.g., TP2 rank 1 sharing rank 0's host-VMM KV), skips writing K/V rows (still invalidates tags).
+/// Optional `row_kv` / `row_tail_tags` (device [rows]) route each row to its own session's cache and VRAM tail tags.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
-              bool write_kv = true);
+              bool write_kv = true, const uint8_t* const* row_kv = nullptr, int32_t* const* row_tail_tags = nullptr);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
 /// [rows][heads][kIdxDim] (the codes' values), and the head weights qw[r][h] = kw[r][kIdxDim + h] * scale(r, h) *
-/// head_scale. kw rows `ld_kw` apart.
+/// head_scale. kw rows `ld_kw` apart. Optional `row_idx` (device [rows]) routes each row to its own session's indexer.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream);
+                 void* stream, const uint8_t* const* row_idx = nullptr);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -372,6 +375,14 @@ struct IdxSeg {
     int row0, rows;
     int64_t keys;
 };
+/// Device-table descriptor for composition-agnostic multi-segment decode indexer scoring (at most 4 rows per segment).
+struct SdsaSeg {
+    const uint8_t* idx = nullptr;
+    int32_t row0 = 0, rows = 0;
+};
+/// Score `nseg` device-table segments (each <= 4 rows, sharing `cs = idx_stride(c)`) into scores [rows][ld].
+void idx_scores_segs_d(const float* qf, const float* qw, const int32_t* pos, const SdsaSeg* segs, int nseg, int heads,
+                       int top_k, int64_t cs, int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Score and select a window into sel [rows][top_k]. Scores hold score_cap floats (enough for any one segment);
 /// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
@@ -454,6 +465,10 @@ void tp_barrier(const basalt::kernels::TpSync& sync, void* stream);
 /// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.
 void tp_accept_row(const int32_t* pick, const int32_t* tok, int rows, const float* h, int width, float* out,
                    int32_t* a_out, void* stream);
+
+/// Multi-segment exact-match acceptance: block s handles GdpSeg segs[s], writing a_out[s] and out[s * width].
+void tp_accept_row_segs(const int32_t* pick, const int32_t* tok, const GdpSeg* segs, int nseg, const float* h,
+                        int width, float* out, int32_t* a_out, void* stream);
 
 /// Fused TP=2 FP32 all-reduce (+ optional elementwise add of `update2`) + 3-stream residual update + RMSNorm reads
 /// (+ optional fused Q8_1 quantization). Replaces `tp_allreduce_f32`/`tp_add_allreduce_f32` + `stream_step` in one
