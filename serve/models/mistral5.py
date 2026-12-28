@@ -114,8 +114,6 @@ class Mistral5Template:
                 segs.append((t, False))
         if not any(m.get("role") == "user" for m in messages):      # the tools and settings lead a user turn: without one,
             messages = frontend.place_late_system(messages, False)  # the system messages after the first are it
-        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-        last_user = users[-1] if users else -1
         head_done = False
         i = 0
         while i < len(messages):
@@ -124,7 +122,7 @@ class Mistral5Template:
             end = i + 1
             while role in ("user", "assistant") and end < len(messages) and messages[end].get("role") == role:
                 end += 1
-            run, first, i = messages[i:end], i, end
+            run, i = messages[i:end], end
             if role == "system":
                 ctl(SYSTEM)
                 for p in _text(m.get("content")):
@@ -154,10 +152,11 @@ class Mistral5Template:
                         data(p)
                 ctl(INST_END)
             elif role == "assistant":
+                keep_thinking = preserve_thinking is not False or end == len(messages)
                 pieces = []                             # text, and (thinking,) for a block kept in the prompt
-                for n, a in enumerate(run, first):
+                for a in run:
                     rc = a.get("reasoning_content")
-                    if rc and (preserve_thinking is not False or n > last_user):
+                    if rc and keep_thinking:
                         pieces.append((rc,))
                     parts = _text(a.get("content"))
                     if None in parts:
