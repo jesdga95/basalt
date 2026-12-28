@@ -81,12 +81,12 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
 
 // Indexes `e`.  With room for one more entry reserved, nothing here allocates.
 ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
-    ++revision_;
-    e->used = ++clock_;
     e->mtime = basalt::platform::file_time_now();
-    e->id = ++next_id_;
-    entries_.push_back(std::move(e));
-    return *entries_.back();
+    auto& entry = *entries_.emplace_back(std::move(e));
+    ++revision_;
+    entry.used = ++clock_;
+    entry.id = ++next_id_;
+    return entry;
 }
 
 // A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
@@ -144,17 +144,22 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         }
     }
     auto job = std::make_shared<Job>();
-    job->image = std::move(image);
-    auto fresh = entry_of(image_source(job->image), bytes);
-    Entry& e = place_locked(std::move(fresh));
-    // The previous snapshot is dropped only after the replacement has been written and indexed (writer()):
-    // dropping it here, at queue time, loses both copies when the write then fails - a writer-lock timeout
-    // included.  The old entry and its file stay until the replacement lands.
-    job->key = e.key;
-    job->name = e.name;
+    auto fresh = entry_of(image_source(image), bytes);
+    job->key = fresh->key;
+    job->name = fresh->name;
     job->bytes = bytes;
-    e.job = job;
+    fresh->job = job;
+    // Both collections allocate. Keep the image with its caller until both own their entries.
     queue_.push_back(job);
+    try {
+        place_locked(std::move(fresh));
+    } catch (...) {
+        queue_.pop_back();
+        throw;
+    }
+    // The writer keeps the prior snapshot until the replacement is written and indexed.
+    static_assert(std::is_nothrow_move_assignable_v<SavedConversation>);
+    job->image = std::move(image);
     queue_bytes_ += bytes;
     cv_.notify_all();
     return true;
