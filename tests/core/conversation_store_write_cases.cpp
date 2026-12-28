@@ -749,29 +749,30 @@ void interrupted_write(const std::string& dir, uint64_t id) {
     }
 }
 
+static SavedConversation extend_from(const SavedConversation& base, const std::vector<int32_t>& ids2,
+                                     const std::vector<size_t>& checks) {
+    SavedConversation next = image(ids2, checks);
+    for (size_t i = 0; i < next.kv.size(); ++i) {
+        ConversationKv& k = next.kv[i];
+        const ConversationKv& old = base.kv[i];
+        k.held_from = old.held_from;
+        ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
+        for (int b = 0; b < 5; ++b) {
+            std::vector<uint8_t> tmp(from[b]->size());
+            from[b]->read(tmp.data(), 0, tmp.size());
+            to[b]->visit(0, tmp.size(), [&](uint8_t* q, size_t c, size_t at) {
+                std::memcpy(q, tmp.data() + at, c);
+                return true;
+            });
+        }
+    }
+    return next;
+}
+
 // Streamed disk re-park with known_blocks skips reading and hashing unchanged prefix blocks while producing
 // bit-identical .bcs files on disk.
 void known_prefix_blocks_skip_reads(const std::string& dir, uint64_t id) {
-    const auto extend_from = [](const SavedConversation& base, const std::vector<int32_t>& ids2,
-                                const std::vector<size_t>& checks) {
-        SavedConversation next = image(ids2, checks);
-        for (size_t i = 0; i < next.kv.size(); ++i) {
-            ConversationKv& k = next.kv[i];
-            const ConversationKv& old = base.kv[i];
-            k.held_from = old.held_from;
-            ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-            const ConversationBuffer* from[5] = {&old.k, &old.v, &old.k_scale, &old.v_scale, &old.pooled};
-            for (int b = 0; b < 5; ++b) {
-                std::vector<uint8_t> tmp(from[b]->size());
-                from[b]->read(tmp.data(), 0, tmp.size());
-                to[b]->visit(0, tmp.size(), [&](uint8_t* q, size_t c, size_t at) {
-                    std::memcpy(q, tmp.data() + at, c);
-                    return true;
-                });
-            }
-        }
-        return next;
-    };
     const auto wrap_prefix_counter = [](ConversationSource& s, int64_t prefix_cells, int64_t ib, uint64_t& prefix_reads,
                                         uint64_t& total_reads) {
         for (auto& layer : s.kv) {
@@ -845,16 +846,7 @@ void known_prefix_blocks_missing_file_fallback(const std::string& dir, uint64_t 
     std::vector<int32_t> ids2 = ids1;
     ids2.resize(18500);
     for (size_t i = ids1.size(); i < ids2.size(); ++i) ids2[i] = (int32_t) (i * 29 + 3);
-    SavedConversation turn2 = image(ids2, {1000});
-    for (size_t i = 0; i < turn2.kv.size(); ++i) {
-        ConversationBuffer* to[5] = {&turn2.kv[i].k, &turn2.kv[i].v, &turn2.kv[i].k_scale, &turn2.kv[i].v_scale, &turn2.kv[i].pooled};
-        const ConversationBuffer* from[5] = {&turn1.kv[i].k, &turn1.kv[i].v, &turn1.kv[i].k_scale, &turn1.kv[i].v_scale, &turn1.kv[i].pooled};
-        for (int b = 0; b < 5; ++b) {
-            std::vector<uint8_t> tmp(from[b]->size());
-            from[b]->read(tmp.data(), 0, tmp.size());
-            to[b]->visit(0, tmp.size(), [&](uint8_t* q, size_t c, size_t at) { std::memcpy(q, tmp.data() + at, c); return true; });
-        }
-    }
+    SavedConversation turn2 = extend_from(turn1, ids2, {1000});
     Store st;
     CHECK(st.open(dir, id, 1ull << 30, err));
     ConversationStore::DiskBlocks wb1;
