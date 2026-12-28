@@ -59,6 +59,8 @@ void test_output_q8() {
             const size_t bytes = bk::native_q8_1_bytes(K, R);
             auto* qa = dev(std::vector<int8_t>(bytes));
             auto* qb = dev(std::vector<int8_t>(bytes));
+            // dev() stages pageable uploads on the default stream. The test stream is non-blocking.
+            failures += cudaStreamSynchronize(nullptr) != cudaSuccess;
             mul_sigmoid(g, u, n, st);
             bk::native_quantize_q8_1(u, qa, K, R, st);
             bk::native_q8_planes_mmvq(w, qa, a, K, E, R, st);
@@ -78,8 +80,8 @@ void test_output_q8() {
                 for (int shift = 1; shift <= R; ++shift) {
                     std::rotate(gate.begin(), gate.begin() + K, gate.end());
                     std::rotate(x.begin(), x.begin() + K, x.end());
-                    same &= basalt::core::device_copy(g, gate.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
-                    same &= basalt::core::device_copy(v, x.data(), n * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+                    same &= cudaMemcpyAsync(g, gate.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                    same &= cudaMemcpyAsync(v, x.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
                     for (int width : {2, 3}) {
                         same &= try_output_q8(w, g, v, qb, b, width, K, E, st);
                         same &= cudaStreamSynchronize(st) == cudaSuccess;
