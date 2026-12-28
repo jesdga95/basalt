@@ -322,7 +322,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             running_view(st, false);
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
-        if (r.progress && (n > kRows || t0 / (64 * kRows) > (t0 - n) / (64 * kRows) || t0 == r.n_tokens)) {
+        // a read with a checkpoint inside may cross a 64-window boundary without landing on it
+        const bool report = r.checkpoint_at >= 0 ? t0 / (64 * kRows) > (t0 - n) / (64 * kRows) : t0 % (64 * kRows) == 0;
+        if (r.progress && (n > kRows || report || t0 == r.n_tokens)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
@@ -334,7 +336,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the prompt failed at the final sync: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
-    cells_valid_ = r.pos + done;   // also of a stopped read: a checkpoint taken on the way can be restored
+    // of a stopped read too where it took a checkpoint inside: that one can be restored
+    if (done == r.n_tokens || r.checkpoint_at >= 0) cells_valid_ = r.pos + done;
     if (done == r.n_tokens) stale_ = false;
     return {};
 }
