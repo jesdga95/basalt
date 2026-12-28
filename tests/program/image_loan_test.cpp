@@ -213,7 +213,7 @@ int main() {
     }
     {   // an encode's slots: a refill that fails leaves everything as it was, however often, and a later one brings them home
         using basalt::program::image_loan_owed;
-        using basalt::program::return_image_loan;
+        using basalt::program::return_loan;
         const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
         std::vector<std::pair<int32_t, int32_t>> lent = out;
         std::vector<int32_t> slot_of = {0, -1, 2, -1};
@@ -221,14 +221,14 @@ int main() {
         int asked = 0;
         for (int k = 0; k < 3; ++k) {
             CHECK(image_loan_owed(false, lent.size(), 0));
-            CHECK(!return_image_loan(lent, slot_of, [&] { ++asked; return false; }));
+            CHECK(!return_loan(lent, slot_of, [&] { ++asked; return false; }));
             CHECK(lent == out && slot_of == off);   // no table entry names a slot whose expert is not back
         }
         // the slots named at the refill are the ones the encode took
-        CHECK(return_image_loan(lent, slot_of, [&] { ++asked; return lent == out && slot_of == off; }));
+        CHECK(return_loan(lent, slot_of, [&] { ++asked; return lent == out && slot_of == off; }));
         CHECK(lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
         CHECK(!image_loan_owed(false, lent.size(), 0));
-        CHECK(return_image_loan(lent, slot_of, [&] { ++asked; return false; }));   // nothing lent: nothing is copied
+        CHECK(return_loan(lent, slot_of, [&] { ++asked; return false; }));   // nothing lent: nothing is copied
         CHECK(asked == 4);
         CHECK(!image_loan_owed(true, 2, 0));       // an encode is using them
         CHECK(!image_loan_owed(false, 2, 1024));   // a prompt read took them over: its buffers lie there
@@ -245,7 +245,7 @@ int main() {
             if (prompt_loan_out(lent.size(), chunk)) return true;
             first_now = -1;
             return !image_loan_owed(false, lent.size(), chunk) ||
-                   basalt::program::return_image_loan(lent, slot_of, [&] { ++asked; return copies; });
+                   basalt::program::return_loan(lent, slot_of, [&] { ++asked; return copies; });
         };
         const auto lend = [&] { lent = out; slot_of = {0, -1, 2, -1}; first_now = 6; asked = 0; };
         for (const bool copies : {true, false}) {   // a refused attach: the loan is a prompt read's, and stays it
@@ -258,6 +258,48 @@ int main() {
         CHECK(cleanup(0, true) && lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
         CHECK(asked == 2);
         CHECK(cleanup(0, false) && cleanup(1024, false) && asked == 2);   // nothing lent: nothing is copied
+    }
+    {   // images alone after a prompt read whose own return failed: each one tries the return again before it borrows
+        using basalt::program::image_loan_owed;
+        using basalt::program::prompt_loan_out;
+        using basalt::program::prompt_loan_owed;
+        using basalt::program::return_loan;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        const std::vector<int32_t> off = {0, -1, 2, -1}, home = {0, 6, 2, 7};
+        std::vector<std::pair<int32_t, int32_t>> lent = out;
+        std::vector<int32_t> slot_of = off;
+        int64_t chunk = 1024;
+        int queued = 0, synced = 0;
+        bool copies = true, sync = true;
+        const auto give_back = [&] {
+            return return_loan(lent, slot_of, [&] { ++queued; return copies && (++synced, sync); });
+        };
+        const auto attach = [&](bool read_open) {   // vis_attach's order
+            if (prompt_loan_owed(read_open, lent.size(), chunk)) {
+                if (!give_back()) return false;
+                chunk = 0;
+            }
+            if (!lent.empty()) return false;
+            chunk = 0;
+            lent = out;
+            slot_of = off;
+            return true;
+        };
+        const auto cleanup = [&] {   // vis_detach's
+            if (prompt_loan_out(lent.size(), chunk)) return true;
+            return !image_loan_owed(false, lent.size(), chunk) || give_back();
+        };
+        const auto kept = [&] { return lent == out && slot_of == off && chunk == 1024; };
+        CHECK(!attach(true) && cleanup() && kept() && queued == 0);   // the read is open: its buffers lie there
+        copies = false;
+        for (int k = 1; k <= 2; ++k) CHECK(!attach(false) && cleanup() && kept() && queued == k && synced == 0);
+        copies = true;
+        sync = false;
+        for (int k = 1; k <= 2; ++k) CHECK(!attach(false) && cleanup() && kept() && queued == 2 + k && synced == k);
+        sync = true;
+        CHECK(attach(false) && lent == out && chunk == 0 && queued == 5);   // home, and borrowed by the image
+        CHECK(cleanup() && lent.empty() && slot_of == home && queued == 6);
+        CHECK(attach(false) && queued == 6 && cleanup() && slot_of == home);   // the next image finds nothing owed
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;

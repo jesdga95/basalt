@@ -63,10 +63,14 @@ bool prompt_loan_out(size_t lent, int64_t lent_chunk) {
     return lent > 0 && lent_chunk > 0;
 }
 
-bool return_image_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
-                       const std::function<bool()>& refill) {
+bool prompt_loan_owed(bool read_open, size_t lent, int64_t lent_chunk) {
+    return !read_open && prompt_loan_out(lent, lent_chunk);
+}
+
+bool return_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
+                 const std::function<bool()>& landed) {
     if (lent.empty()) return true;
-    if (!refill()) return false;
+    if (!landed()) return false;
     for (const auto& [expert, slot] : lent) slot_of[(size_t) expert] = slot;
     lent.clear();
     return true;
