@@ -44,6 +44,10 @@ struct ReaderStats {
     double percentile(double q) const;
 };
 
+/// Minimum eager row-cache index the RAM guard always allows; smaller indexes are negligible next to
+/// the engine's baseline allocations, so a nearly full host does not refuse a 32 KiB test cache.
+inline constexpr uint64_t kIndexGuardFloor = 1ull << 20;
+
 class PleReader {
 public:
     struct Ticket {

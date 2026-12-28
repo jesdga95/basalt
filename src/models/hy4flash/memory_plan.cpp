@@ -83,7 +83,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.ple_mode = req.ple_io.empty() ? "direct" : req.ple_io;
         if (p.host.ple_mode == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
         else p.host.ple = ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
-        if (p.host.ple_mode != "ram" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
+        if (p.host.ple_mode != "ram" && p.host.ple > std::max(platform::ram_budget(nullptr, /*pinned=*/false), ngram::kIndexGuardFloor)) {
             p.reason = "hy4flash: not enough RAM for --ple-row-cache";
             return;
         }

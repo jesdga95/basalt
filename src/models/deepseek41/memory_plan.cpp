@@ -93,7 +93,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (m.pack_.engram.present)
         p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
                                          : ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
-    if (p.host.ple_mode != "ram" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
+    if (p.host.ple_mode != "ram" && p.host.ple > std::max(platform::ram_budget(nullptr, /*pinned=*/false), ngram::kIndexGuardFloor)) {
         p.reason = "deepseek41: not enough RAM for --ple-row-cache";
         return;
     }

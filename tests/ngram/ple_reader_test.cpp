@@ -714,6 +714,23 @@ int window_prefetch_check(const std::string& dir) {
 
 }  // namespace
 
+// A valid but oversized --ple-row-cache must be refused by the RAM guard before the eager index is allocated,
+// in both direct and buffered modes (this check is shared by qwen4exp, hy4flash and deepseek41).
+int guard_check(const std::string& dir) {
+    const std::string path = dir + "/ple_reader_guard.bin";
+    if (!make_table(path, 16, ng::ROW_BYTES)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
+    for (bool buffered : {false, true}) {
+        ng::PleReader rd;
+        std::string err;
+        CHECK(!rd.open(path, HEADER, 16, 8, 1000000000ull, err, ng::ROW_BYTES, buffered)
+              && err.find("not enough RAM") != std::string::npos,
+              "oversized row cache must be refused (buffered=%d): %s", (int) buffered, err.c_str());
+        CHECK(!rd.is_open(), "refused open left PleReader open");
+    }
+    std::remove(path.c_str());
+    return g_fail;
+}
+
 int main(int argc, char** argv) {
     std::string gguf, dir = std::filesystem::temp_directory_path().string(), tokens;
     int rows = 20000;
@@ -749,8 +766,10 @@ int main(int argc, char** argv) {
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         const int window = window_prefetch_check(dir);
+        const int guard = guard_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm
+               : window != 0 ? window : guard;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

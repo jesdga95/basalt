@@ -189,12 +189,6 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, bool ple_buffered, std::s
                 return false;
         } else {
             const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
-            bool known = false;
-            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
-            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
-                err = "not enough RAM for --ple-row-cache";
-                return false;
-            }
             if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes, ple_buffered)) return false;
         }
     }

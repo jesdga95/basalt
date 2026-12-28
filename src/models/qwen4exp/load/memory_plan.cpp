@@ -8,6 +8,7 @@
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
@@ -860,6 +861,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (const uint64_t ple = tensor_bytes(tensors, "per_layer_token_embd.weight"); ple > 0) {
         p.host.ple_mode = ask.req.ple_io;
         if (ask.req.ple_io == "ram") p.host.ple = ple;
+        else p.host.ple = ngram::PleReader::cache_index_bytes((uint32_t) ask.req.ple_row_cache);
     }
     p.host.available = ask.host_available;
 
