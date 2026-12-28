@@ -281,7 +281,7 @@ public:
     /// most used first. The fetches themselves populate the cache, so the caller skips CPU promotions.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
-    int fetch_rows(int layer, Lookup& lk, const int* start);
+    int fetch_rows(int layer, Lookup& lk, const int* start, const std::vector<int>* warm = nullptr);
     bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.

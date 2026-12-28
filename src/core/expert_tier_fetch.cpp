@@ -314,7 +314,9 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, const std::vector<i
     return fetch_impl(layer, lk, use, nullptr, warm);
 }
 
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, const std::vector<int>* warm) {
+    return fetch_impl(layer, lk, nullptr, start, warm);
+}
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
