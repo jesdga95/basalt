@@ -352,8 +352,13 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
         if (ok && blocks_out) {
-            blocks_out->keys = e.blocks;
-            blocks_out->stored_tokens = (int64_t) img.ids->size();
+            try {
+                blocks_out->keys = e.blocks;
+                blocks_out->stored_tokens = (int64_t) img.ids->size();
+            } catch (const std::bad_alloc&) {
+                // The entry is already published. Only the next re-park loses its prefix shortcut.
+                *blocks_out = {};
+            }
         }
         if (!ok) why = "the budget did not hold it: evicted as it was written";
     }
