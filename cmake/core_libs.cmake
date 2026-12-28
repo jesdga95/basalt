@@ -60,6 +60,10 @@ endif()
 # so a non-Blackwell card can serve as the expert tier. Both options may be on at once. Must be set
 # BEFORE the targets that compile these files are defined.
 set(BASALT_PEER_ARCH_FLAGS "")
+if(PEER_TURING)
+  add_compile_definitions(BASALT_PEER_TURING=1)
+  list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_75,code=sm_75")
+endif()
 if(PEER_ADA)
   add_compile_definitions(BASALT_PEER_ADA=1)
   list(APPEND BASALT_PEER_ARCH_FLAGS "--generate-code=arch=compute_89,code=sm_89")

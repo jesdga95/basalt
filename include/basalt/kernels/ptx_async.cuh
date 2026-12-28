@@ -4,6 +4,8 @@
 // always target shared::cta so kernels remain valid on non-cluster launches.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -11,7 +13,7 @@
 namespace basalt::kernels::ptx {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 #else
     (void) p;
@@ -22,6 +24,8 @@ __device__ __forceinline__ uint32_t smem_u32(const void* p) {
 __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_4(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -31,6 +35,8 @@ __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_8(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -40,6 +46,8 @@ __device__ __forceinline__ void cp_async_ca_8(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_16(dst, src);
 #else
     (void) dst;
     (void) src;
@@ -49,6 +57,8 @@ __device__ __forceinline__ void cp_async_ca_16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_async_cg_16(void* dst, const void* src) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_u32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_16(dst, src);
 #else
     (void) dst;
     (void) src;

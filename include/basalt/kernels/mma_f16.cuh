@@ -11,6 +11,10 @@
 // the few scores that huge value took part in.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_arch.cuh"
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -25,27 +29,34 @@ namespace basalt::kernels::mma_f16 {
 /// the largest finite FP16 value: wider input is saturated to it before conversion
 constexpr float kFp16Max = 65504.0f;
 
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 750
 
-/// four 8x8 b16 matrices from shared memory into a warp's MMA A registers
+/// four 8x8 b16 matrices from shared memory into a warp's MMA A registers (sm_75+)
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
 }
 
-/// the same, transposed (the B operand of `row.col`)
+/// the same, transposed (the B operand of `row.col`, sm_75+)
 __device__ __forceinline__ void ldsm4t(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"((uint32_t) __cvta_generic_to_shared(p)));
 }
 
-/// c += a * b, m16n8k16, f16 operands accumulated in f32
+/// c += a * b, m16n8k16, f16 operands accumulated in f32.
+/// Uses native m16n8k16 on sm_80+; decomposes into two Turing m16n8k8 ops on sm_75.
 __device__ __forceinline__ void mma16816h(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::backend::cuda::turing::mma_m16n8k16_f32_f16_emu(c, a, b0, b1);
+#else
+    (void) c; (void) a; (void) b0; (void) b1;
+#endif
 }
 
 /// an F32 as FP16, saturated to FP16's finite range so no MMA operand can be +-Inf (and so never NaN)
@@ -64,21 +75,33 @@ __device__ __forceinline__ uint32_t bf2_to_h2(uint32_t v) {
 /// two E4M3 codes (one uint32_t, the low byte the lower half) times a packed FP16 scale as packed FP16.  E4M3 peaks at
 /// 448, so the product only needs the clamp when the scale itself is large.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const __half2 h = __hmul2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)), scale);
     return *reinterpret_cast<const uint32_t*>(&h);
+#else
+    const uint32_t bits = basalt::backend::cuda::turing::e4m3x2_to_f16x2_bits(static_cast<uint16_t>(codes));
+    const __half2 raw = *reinterpret_cast<const __half2*>(&bits);
+    const __half2 h = __hmul2(raw, scale);
+    return *reinterpret_cast<const uint32_t*>(&h);
+#endif
 }
 
 /// the same with an F32 scale, the product taken in F32 and saturated to FP16: a power-of-two scale no smaller than
 /// 2^-14 keeps every code in FP16's normal range, a smaller one rounds through FP16 subnormals (which `e4m3x2_to_h2`
 /// with a scale already rounded to FP16 loses entirely), and 448 times a large scale saturates instead of overflowing.
 __device__ __forceinline__ uint32_t e4m3x2_to_h2_f32scale(uint32_t codes, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const float2 f = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) codes, __NV_E4M3)));
+#else
+    const uint32_t bits = basalt::backend::cuda::turing::e4m3x2_to_f16x2_bits(static_cast<uint16_t>(codes));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&bits));
+#endif
     const __half2 h = __float22half2_rn(make_float2(
         fminf(fmaxf(f.x * scale, -kFp16Max), kFp16Max), fminf(fmaxf(f.y * scale, -kFp16Max), kFp16Max)));
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // __CUDA_ARCH__ >= 750
 
 /// Per-device cache for `mma_smem_ready`.  Each kernel instantiation owns its own instance (function pointers to
 /// `kernel<true>` and `kernel<false>` share the same C++ type, so a function-local static inside a template on
@@ -89,7 +112,7 @@ struct MmaSmemCache {
 };
 
 /// Raises `kernel`'s dynamic shared-memory limit to `smem_bytes` on the current device and reports whether the
-/// tensor-core path may run there: false on a device below sm_80, and false on a card that rejects the allocation.
+/// tensor-core path may run there: supports sm_75+ (Turing 64 KiB cap enforced) and Ampere/Ada/Hopper/Blackwell.
 /// The answer is cached per device in `cache`, because a card that rejects the opt-in rejects it every time, and a
 /// launch of the fallback kernel must not pay for the query.  A rejected `cudaFuncSetAttribute` leaves the error
 /// latched: it is cleared here so the caller's next CUDA call is not blamed for it.
@@ -97,10 +120,16 @@ template <typename KernelFn>
 inline bool mma_smem_ready(MmaSmemCache& cache, KernelFn kernel, size_t smem_bytes) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
-    const auto cc_ok = [&dev] {
+    const auto cc_ok = [&dev, smem_bytes] {
         int cc_major = 0;
-        return cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-               cc_major >= 8;
+        int cc_minor = 0;
+        if (cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess)
+            return false;
+        const int cc = cc_major * 10 + cc_minor;
+        if (cc < 75) return false;
+        if (cc == 75 && !basalt::backend::cuda::turing::smem_fits_turing(smem_bytes)) return false;
+        return true;
     };
     if (dev >= MmaSmemCache::kMaxDevs) {
         const bool ok = cc_ok() &&

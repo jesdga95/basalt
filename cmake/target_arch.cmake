@@ -23,15 +23,23 @@ endif()
 
 set(BASALT_CUDA_CC "")
 foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-  string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 120-real / 121a are still 120 / 121
-  if(NOT _base MATCHES "^(120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
-    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': basalt builds for one compute capability, 12.0 or 12.1 (peer-arch kernels are compiled separately)")
+  string(REGEX REPLACE "[-a].*$" "" _base "${_a}")     # 75-real / 120-real / 121a are still 75 / 120 / 121
+  if(NOT _base MATCHES "^(75|80|86|89|90|120|121)$" OR (BASALT_CUDA_CC AND NOT _base STREQUAL BASALT_CUDA_CC))
+    message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}': Basalt-T4 builds for one compute capability: 75 (Turing/Tesla T4), 80/86 (Ampere), 89 (Ada), 90 (Hopper), 120 or 121 (Blackwell)")
   endif()
   set(BASALT_CUDA_CC ${_base})
 endforeach()
-# the architecture of the targets that use the FP4 / block-scaled tensor-core instructions
-set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+# sm_120a / sm_121a / sm_90a exist as arch-specific targets; Turing/Ampere/Ada use *-real (no 'a' suffix).
+if(BASALT_CUDA_CC MATCHES "^(90|120|121)$")
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}a-real")
+else()
+  set(BASALT_CUDA_ARCH_A "${BASALT_CUDA_CC}-real")
+endif()
 add_compile_definitions(BASALT_CUDA_CC=${BASALT_CUDA_CC})
+if(BASALT_CUDA_CC STREQUAL "75")
+  add_compile_definitions(BASALT_TURING=1)
+  message(STATUS "basalt-t4: Turing backend enabled (sm_75, Tesla T4, 64 KiB max smem)")
+endif()
 # <cooperative_groups.h> without libcu++: its own type traits, and no <cuda/atomic>, which brings <chrono> and <format>
 # into every kernel file that names a cluster.
 add_compile_definitions($<$<COMPILE_LANGUAGE:CUDA>:_CG_LIMIT_INCLUDED_DEPENDENCIES>)
