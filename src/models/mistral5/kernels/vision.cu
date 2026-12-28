@@ -99,7 +99,7 @@ __device__ void swiglu_stage(const float* gu, int f, uint16_t* out, int r) {
     const float* row = gu + (size_t) r * 2 * f;
     for (int i = threadIdx.x; i < f; i += blockDim.x) {
         const float g = row[i];
-        out[(size_t) r * f + i] = to_f16(g / (1.f + __expf(-g)) * row[f + i]);
+        out[(size_t) r * f + i] = to_f16(g / (1.f + __expf(-g)) * row[f + i] / kVisionSwiGluDivisor);
     }
 }
 

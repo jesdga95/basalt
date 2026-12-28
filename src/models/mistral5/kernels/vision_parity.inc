@@ -120,6 +120,16 @@ void test_vision_products(bool bench) {
     };
     const auto y = product("v_rms_f16", norm, width, (6 * rows + 4) * width);
     const auto z = product("v_swiglu", gate, ff, 10 * rows * ff);
+    // Dense document pages can drive the last layer past the finite FP16 range in either direction.
+    std::vector<float> page(2 * ff, 256.f);
+    page[ff] = 263.f;
+    page[ff + 1] = -263.f;
+    auto* large = dev(page);
+    v_swiglu(large, 1, ff, out, nullptr);
+    const auto high = host(out, 2);
+    expect(f16(high[0]) * kVisionSwiGluDivisor == 67328.f && f16(high[1]) * kVisionSwiGluDivisor == -67328.f,
+           "vision SwiGLU document range");
+    cudaFree(large);
     const auto g = product("v_gelu_f16", gelu, dim, 6 * rows * dim);
     VisionError yn, zn, gn;
     for (int r = 0; r < rows; ++r) {
@@ -128,7 +138,7 @@ void test_vision_products(bool bench) {
         for (int i = 0; i < width; ++i) yn.add(y[r * width + i], x[r * width + i] / std::sqrt(ss / width + 1e-5) * w[i]);
         for (int i = 0; i < ff; ++i) {
             const double u = gu[r * 2 * ff + i];
-            zn.add(z[r * ff + i], u * sig(u) * gu[r * 2 * ff + ff + i]);
+            zn.add(z[r * ff + i], u * sig(u) * gu[r * 2 * ff + ff + i] / kVisionSwiGluDivisor);
         }
         for (int i = 0; i < dim; ++i) {
             const double u = a[r * dim + i];
@@ -136,7 +146,7 @@ void test_vision_products(bool bench) {
         }
     }
     yn.check("v_rms_f16", 0.0006);
-    zn.check("v_swiglu", 0.004);
+    zn.check("v_swiglu", 0.004 / kVisionSwiGluDivisor);
     gn.check("v_gelu_f16", 0.0011);
     for (void* p : {(void*) dx, (void*) dw, (void*) dg, (void*) da, (void*) out}) cudaFree(p);
 }

@@ -64,7 +64,9 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
 - **Vision:** at load time the encoder scales the stored BF16 projection weights by a power of two and converts them to FP16.
   Each layer has one scale. The merger and adapter share another. The products take FP16 activations, accumulate in FP32 and
-  undo the scale before adding the residual. The patch embedding and residual stream stay in FP32. Attention uses FP16 queries,
+  undo the scale before adding the residual. The encoder divides the SwiGLU product by 16 before storing it in FP16
+  and restores the factor in the FP32 down projection so large activations on dense text pages stay finite.
+  The patch embedding and residual stream stay in FP32. Attention uses FP16 queries,
   keys, values and tile probabilities, with FP32 scores, softmax sums and output accumulation.
   On 14 pictures (12,740 output rows, 4 to 3,025 per picture), the mean row cosine per picture was at least 0.9984 and
   relative L2 error ranged from 0.00048 to 0.05073 against the [FP32 CPU reference](../../tools/mistral5_vision_parity.py).

@@ -576,7 +576,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
                 uint16_t* act = (uint16_t*) (r.big + (uint64_t) rc * 2 * F * 4);
                 if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, scale, CUDA_R_32F, false)) break;
                 v_swiglu(gu, rc, F, act, s);
-                if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, scale, CUDA_R_32F, true)) break;
+                if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W,
+                            scale * kVisionSwiGluDivisor, CUDA_R_32F, true)) break;
             }
             if (ok && !cuda_ok(cudaEventRecord(freed[b], s), "recording encoder layer completion", err)) {
                 ok = false;

@@ -393,7 +393,9 @@ void v_qkv_rope(const float* qkv, int rows, int gx, int heads, float theta, uint
 /// Non-causal attention on the head-major FP16 rows. Output is [end - begin][heads][kVisionHeadDim], FP16.
 void v_attention(const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out, int n, int heads, int begin,
                  int end, void* stream);
-/// silu(gu[r][0..f)) * gu[r][f..2f) to FP16 [rows][f].
+// Leave headroom in the FP16 activation. The FP32 down projection restores this factor.
+inline constexpr float kVisionSwiGluDivisor = 16.f;
+/// silu(gu[r][0..f)) * gu[r][f..2f) / kVisionSwiGluDivisor to FP16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (FP16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
 /// four patches (dy, dx) in order, as F.unfold lays them.
