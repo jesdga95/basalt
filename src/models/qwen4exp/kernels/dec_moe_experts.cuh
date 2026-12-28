@@ -9,7 +9,6 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 
-#include <cuda/atomic>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -19,13 +18,12 @@ namespace {
 
 // These counters are local to a single device. The producers fence before atomicAdd.
 __device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
-    return cuda::atomic_ref<unsigned int, cuda::thread_scope_device>(*const_cast<unsigned int*>(word))
-        .load(cuda::memory_order_relaxed);
+    return device_load_relaxed(word);
 }
 
 __device__ __forceinline__ void dm_wait_count(const unsigned int* word, unsigned int want) {
     while (dm_ld(word) < want) __nanosleep(20);
-    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+    fence_acquire_device();
 }
 
 constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
@@ -113,7 +111,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
         if (t0 == 0) t0 = t;
         else if (t - t0 > kDmWaitLimitNs) { dm_abort(w, sm, 1u, phase, g, v, want); return false; }
     }
-    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+    fence_acquire_device();
     return true;
 }
 
@@ -268,10 +266,31 @@ __device__ __forceinline__ bool dm_formats_built(const NativeExpertLayout& L) {
     }
 }
 
+// The phases as dm_experts_any runs them, once a ring each.  Most are functions the kernel calls: a body compiled by
+// itself takes less time than inlined among all the others, and its rows are read as fast or faster.  The gate/up formats
+// that run two rows a warp (gu2.cuh) use every register a thread has here and lose up to 15 % in a call: those are inlined,
+// but for CALLS, the EXL3 packs' kernel, where they are the exception and would take the registers of the EXL3 rows.
+template<int TG, int TU = TG>
+__device__ __noinline__ DmGuItems dm_experts_gu_call(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
+                                                     float* up, unsigned int* done, int b, int nb, bool gu2) {
+    return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+}
+template<bool CALLS, int TG, int TU = TG>
+__device__ __forceinline__ DmGuItems dm_experts_gu_fn(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate,
+                                                      float* up, unsigned int* done, int b, int nb, bool gu2) {
+    if constexpr (kGu2Q2<TG> && !CALLS) return dm_experts_gu<TG, true, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+    else return dm_experts_gu_call<TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2);
+}
+template<int TD>
+__device__ __noinline__ void dm_experts_down_fn(DmShared& sm, const NativeExpertLayout& L, float* gate, float* up, float* out,
+                                                unsigned int* done, int b, int nb, DmGuItems gu, const DmWatch* watch) {
+    dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch);
+}
+
 // dm_experts for the layer's formats, whichever built combination they are: the gate/up phase of its gate/up formats,
 // then the down phase of its down format.
-template<bool Q2 = false>
-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+template<bool CALLS = false>
+__device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
     if (!dm_formats_built(L)) return;
@@ -279,21 +298,21 @@ __device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeE
     if (L.up_type != L.gu_type) {
         switch (L.gu_type * 100 + L.up_type) {
 #define DM_MIX_GU(TG, TU, TD) \
-            case TG * 100 + TU: gu = dm_experts_gu<TG, Q2, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+            case TG * 100 + TU: gu = dm_experts_gu_fn<CALLS, TG, TU>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_MIX(DM_MIX_GU)
 #undef DM_MIX_GU
             default: break;
         }
     } else {
         switch (L.gu_type) {
-#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu<TG, Q2>(sm, xq, L, gate, up, done, b, nb, gu2); break;
+#define DM_GU_CASE(TG) case TG: gu = dm_experts_gu_fn<CALLS, TG>(sm, xq, L, gate, up, done, b, nb, gu2); break;
             DM_GU_FMTS(DM_GU_CASE)
 #undef DM_GU_CASE
             default: break;
         }
     }
     switch (L.d_type) {
-#define DM_D_CASE(TD) case TD: dm_experts_down<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
+#define DM_D_CASE(TD) case TD: dm_experts_down_fn<TD>(sm, L, gate, up, out, done, b, nb, gu, watch); break;
         DM_D_FMTS(DM_D_CASE)
 #undef DM_D_CASE
         default: break;

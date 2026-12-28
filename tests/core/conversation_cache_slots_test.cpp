@@ -206,6 +206,40 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
               "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
     }
+    {   // each destroyed park names what ran short; a spilled one names nothing
+        using Drop = ConversationDrop;
+        const size_t one = image({1, 2, 3}).bytes();
+        std::vector<std::pair<int32_t, Drop>> gone;
+        const auto note = [&](const SavedConversation& e, Drop cause) { gone.emplace_back(e.live.ids.at(0), cause); };
+        ConversationCache count(one * 8, 2);
+        count.on_drop(note);
+        for (int32_t id = 1; id <= 3; ++id) check(count.put(image({id, 2, 3})), "a park within the budget is kept");
+        check(gone == std::vector<std::pair<int32_t, Drop>>{{1, Drop::Count}} && count.dropped() == 1,
+              "the oldest park leaves for the count");
+        gone.clear();
+        for (int32_t id = 4; id <= 7; ++id) count.put_slot(image({id, 2, 3}), 3);
+        check(gone == std::vector<std::pair<int32_t, Drop>>{{4, Drop::Count}}, "an idle slot's park leaves for the slots' count");
+        gone.clear();
+        bool fits = false;
+        check(count.evict_until_fits([&] { return std::exchange(fits, true); }) == 1 &&
+                  gone == std::vector<std::pair<int32_t, Drop>>{{2, Drop::HostRam}}, "a shed names the host's RAM");
+        gone.clear();
+        ConversationCache bytes(one * 2, 8);
+        bytes.on_drop(note);
+        for (int32_t id = 1; id <= 3; ++id) check(bytes.put(image({id, 2, 3})), "a park the budget can hold is kept");
+        bytes.put_slot(image({4, 2, 3}), 8);
+        check(gone == std::vector<std::pair<int32_t, Drop>>{{1, Drop::Budget}, {2, Drop::Budget}},
+              "the oldest parks leave for the budget");
+        gone.clear();
+        bytes.set_spill(true);
+        check(bytes.put(image({5, 2, 3})) && gone.empty() && bytes.take_spilled().size() == 1,
+              "a park handed to the tier below is not dropped");
+        ConversationCache off(0, 0);
+        off.on_drop(note);
+        off.put_slot(image({6, 2, 3}), 1);
+        check(off.drop_untiered_park() && gone == std::vector<std::pair<int32_t, Drop>>{{6, Drop::Replaced}},
+              "the one park kept with no tier leaves for its replacement");
+    }
     {   // a later turn of the same conversation supersedes its earlier copy (drop_superseded), within a budget that
         // holds both checkpointed images: the supersede rule is exercised without tripping the oversized-image rule.
         const size_t one = image({1, 2, 3}).bytes();

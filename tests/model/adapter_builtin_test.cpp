@@ -2,8 +2,10 @@
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/kv_formats.hpp"
@@ -117,6 +119,60 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    if (const model::ModelAdapter* hy4 = model::find_adapter("hy4flash")) {
+        check(hy4->shipped_profiles("hy4flash-42x512") == std::vector<std::string>{"hy4flash-42x512.prof"},
+              "hy4flash 42 x 512 ships its routing order");
+        check(hy4->shipped_profiles("hy41flash-42x512") == std::vector<std::string>{"hy41flash-42x512.prof"},
+              "hy41flash 42 x 512 ships its own routing order");
+        const auto parse_meta = [&](const std::string& text) {
+            core::Json j;
+            std::string perr;
+            check(core::parse_json(text.data(), text.size(), j, perr), "parse test pack metadata");
+            return j;
+        };
+        const core::Json hy4_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{}})");
+        const core::Json hy4_other_rank = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":64}})");
+        const core::Json hy41_meta = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":512},"hf_config":{"dfly_logit_correction_rank":128}})");
+        const core::Json hy41_other_shape = parse_meta(
+            R"({"gguf_kv":{"general.architecture":"hy4flash","hy_v4_flash.block_count":42,"hy_v4_flash.expert_count":256},"hf_config":{"dfly_logit_correction_rank":128}})");
+        check(model::resolve_profile_key(hy4_meta, *hy4) == "hy4flash-42x512",
+              "Hy4-flash metadata resolves to hy4flash-42x512");
+        check(model::resolve_profile_key(hy4_other_rank, *hy4) == "hy4flash-42x512",
+              "Hy4-flash with non-128 rank stays on hy4flash-42x512");
+        check(model::resolve_profile_key(hy41_meta, *hy4) == "hy41flash-42x512",
+              "Hy4.1-flash metadata resolves to hy41flash-42x512");
+        check(model::resolve_profile_key(hy41_other_shape, *hy4) == "hy4flash-42x256",
+              "non-42x512 geometry is not overridden to hy41flash-42x512");
+        if (argc >= 2) {
+            const std::string pdir = argv[1];
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy4flash-42x512")).empty(),
+                  "hy4flash: shipped profile is in data/profiles");
+            check(core::missing_shipped_profile(pdir, hy4->shipped_profiles("hy41flash-42x512")).empty(),
+                  "hy41flash: shipped profile is in data/profiles");
+            std::string prof, perr;
+            check(model::resolve_shipped_profile(hy4_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy4flash-42x512.prof",
+                  "Hy4-flash auto-selects hy4flash-42x512.prof");
+            prof.clear();
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == pdir + "/hy41flash-42x512.prof",
+                  "Hy4.1-flash auto-selects hy41flash-42x512.prof");
+            prof = "/custom/explicit.prof";
+            perr.clear();
+            check(model::resolve_shipped_profile(hy41_meta, *hy4, pdir, prof, perr) &&
+                      prof == "/custom/explicit.prof",
+                  "explicit --expert-profile is preserved for Hy4.1-flash");
+            prof.clear();
+            perr.clear();
+            check(!model::resolve_shipped_profile(hy41_meta, *hy4, pdir + "/nonexistent_dir", prof, perr) &&
+                      perr.find("hy41flash-42x512.prof") != std::string::npos,
+                  "missing Hy4.1-flash shipped profile reports hy41flash-42x512.prof");
+        }
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
@@ -261,7 +317,7 @@ int main(int argc, char** argv) {
         {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
         {"ernie55", {"fp8", "fp16"}, {}},
-        {"gemma4", {"fp16", "fp8"}, {}},
+        {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
         {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},

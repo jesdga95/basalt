@@ -5,13 +5,12 @@
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -69,7 +68,7 @@ __device__ __forceinline__ void cp_async_wait() {
 
 void check_cuda(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // Single-warp expert grouping for pairs <= 32 via hardware match_any.
@@ -506,7 +505,7 @@ void dspark_moe_group(const int32_t* ids, int n_tokens, int k, const int32_t* li
                       void* workspace, void* stream) {
     const int pairs = n_tokens * k;
     if (n_tokens <= 0 || k <= 0 || pairs > kMaxGroupPairs)
-        throw std::invalid_argument("dspark_moe_group: pairs out of range");
+        basalt::throw_invalid("dspark_moe_group: pairs out of range");
     auto* ws = static_cast<MoeGroupWs*>(workspace);
     if (pairs <= 32) {
         kernels::launch_pdl(k_moe_group_warp, dim3(1), dim3(32), 0, (cudaStream_t) stream, ids, pairs, k, live_rows,
@@ -523,7 +522,7 @@ void dspark_moe_gate_up_grouped(const void* gate_w, const void* up_w, int n_in, 
     if (n_in < 1024 || n_in % 1024 != 0 || n_ff <= 0 || n_ff % 32 != 0 || max_pairs <= 0 ||
         max_pairs > kMaxGroupPairs || (reinterpret_cast<uintptr_t>(gate_w) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(up_w) & 15u) != 0u) {
-        throw std::invalid_argument("dspark_moe_gate_up_grouped: shape or alignment");
+        basalt::throw_invalid("dspark_moe_gate_up_grouped: shape or alignment");
     }
     const dim3 grid((unsigned) (n_ff / 32), (unsigned) max_pairs);
     kernels::launch_pdl(k_gate_up_cpasync, grid, dim3(512), 0, (cudaStream_t) stream,
@@ -537,7 +536,7 @@ void dspark_moe_down_grouped(const void* down_w, int n_ff, int n_out, const void
                              int max_pairs, bool has_live, float* d, void* stream) {
     if (n_ff != 2304 || n_out <= 0 || n_out % 16 != 0 || max_pairs <= 0 || max_pairs > kMaxGroupPairs ||
         (reinterpret_cast<uintptr_t>(down_w) & 15u) != 0u) {
-        throw std::invalid_argument("dspark_moe_down_grouped: shape or alignment");
+        basalt::throw_invalid("dspark_moe_down_grouped: shape or alignment");
     }
     const dim3 grid((unsigned) (n_out / 16), (unsigned) max_pairs);
     kernels::launch_pdl(k_down_cpasync<kDownBlks2304>, grid, dim3(256), 0, (cudaStream_t) stream,

@@ -2,10 +2,11 @@
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "basalt/platform/clock.hpp"
 
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>

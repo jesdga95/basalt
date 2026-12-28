@@ -40,24 +40,23 @@ option(BASALT_TEST_INJECTION "Compile the loan-return failure-injection test hoo
 if(BASALT_TEST_INJECTION)
   add_compile_definitions(BASALT_TEST_INJECTION=1)
 endif()
-# The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
-# translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
+# A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
 if(BASALT_NVTX)
   find_path(BASALT_NVTX_INCLUDE_DIR nvtx3/nvToolsExt.h HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} NO_DEFAULT_PATH)
-  if(BASALT_NVTX_INCLUDE_DIR)
-    add_compile_definitions(BASALT_NVTX=1)
-    include_directories(SYSTEM ${BASALT_NVTX_INCLUDE_DIR})
-    # The NVTX headers include <windows.h>, so trace.hpp carries it into engine code: the two defines of
-    # platform/win.hpp keep its min and max macros from breaking std::min and std::max there.
-    if(WIN32)
-      add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
-    endif()
-  else()
+  if(NOT BASALT_NVTX_INCLUDE_DIR)
     message(STATUS "basalt: NVTX off, the CUDA toolkit has no nvtx3/nvToolsExt.h")
   endif()
 endif()
 if(BUILD_TESTING)
   enable_testing()
+endif()
+
+# With Ninja a static library's archive waits for its own files only, not for the archives it names. Ninja starts the
+# files with the longest chain of steps behind them first; without the false steps between archives those are the kernels
+# (their stack sizes are measured before the engine links), in the order their libraries are declared, and the C++
+# files fill the end of the build. Not for Makefiles: `make -j` without a number would start every compile at once.
+if(CMAKE_GENERATOR MATCHES "Ninja")
+  set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
 endif()
 
 # Every test is registered through one of these so it carries a label: `cpu` tests run with no GPU or driver present,
@@ -157,6 +156,7 @@ if(MSVC)
   set(_isa_avx512_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1;-D__AVX512VBMI__=1")
   set(_isa_avx512_novbmi_flags "/arch:AVX512;-D__F16C__=1;-D__AVX512VNNI__=1")
   set(_isa_avx2_flags "/arch:AVX2;-D__F16C__=1")
+  set(_isa_avx2_bmi2_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnni_flags "/arch:AVX2;-D__F16C__=1")
   set(_isa_avxvnniint8_flags "/arch:AVX2;-D__F16C__=1;-D__AVXVNNIINT8__=1")
   set(_isa_avx1_flags "/arch:AVX")
@@ -166,11 +166,13 @@ else()
   # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
   # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
   set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
+  set(_isa_avx2_bmi2_flags "-mavx2;-mfma;-mf16c;-mbmi2;-mno-avx512f")
   set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
   set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/long_compiles.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/artifact_tools.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/core_libs.cmake)
@@ -181,3 +183,6 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_host.cmake)
 endif()
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cpu_prefill_libs.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/tests_prefill_cpu.cmake)
+# Sources compiled together, and the standard library as one precompiled header: after every target.
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/batches.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/precompiled_header.cmake)

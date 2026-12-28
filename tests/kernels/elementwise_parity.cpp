@@ -13,6 +13,7 @@
 //   3. `silu` IS COMPUTED IN DOUBLE then cast, because the Python reference's numpy does.  f32 `expf` differs in the
 //      last bits, and the test measures that rather than asserting it away.
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "dequant_forms.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 

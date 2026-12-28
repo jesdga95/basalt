@@ -115,7 +115,7 @@ model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positi
 
 size_t Session::cell_bytes(int l) const {
     const LayerShape s = g_.shape(l);
-    return (size_t) s.n_kv * s.hd * kv_elem_bytes(m_.kv_type());
+    return (size_t) s.n_kv * (size_t) kv_row_bytes(s.hd, m_.kv_type());
 }
 
 size_t Session::cells_bytes(int64_t positions) const {
@@ -266,8 +266,10 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         graphs_.clear();
         direct_.clear();
+        nocapture_.clear();
         ds_.graphs.clear();
         ds_.direct.clear();
+        ds_.nocapture.clear();
     }
     pooled_.trim(positions, m_.kv_pool());
 }

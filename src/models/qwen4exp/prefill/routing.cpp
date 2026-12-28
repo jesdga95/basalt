@@ -55,7 +55,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
+    if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
@@ -134,13 +134,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
                 if (!in_ahead) ram_bytes += eb;
             }
         }
+        const int64_t red_cap = (ppc->share && ppc->share->can_reduce((int) T)) ? T : 0;
         const PeerDecision dec = balance_peer_layer(
             ppc->rates, fp4_l, peer_excl, ppc->cap_rows, n_main_exp, main_comp_rows, ram_bytes,
-            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share);
+            N * (int64_t) sizeof(float), peer_act_payload_bytes(T, N), cands, cpu_share, red_cap);
         for (int i = 0; i < dec.take; ++i) {
             on_peer[(size_t) cands[(size_t) i].expert] = 1;
             rows_peer += cands[(size_t) i].rows;
         }
+        peer_reduce = dec.reduce;
         rows_local = T * K - rows_peer;
     }
     cpu_select();
@@ -164,6 +166,15 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         const int32_t p = fill[(size_t) e]++;
         slot_h[(size_t) i] = p;
         src_h[(size_t) p] = (int32_t) (i / K);
+    }
+    // Reuse dead m.ids_host to hold routing-weight indices for peer slots only when PeerShare::Reduce won.
+    if (peer_reduce) {
+        const int32_t lo = (int32_t) rows_local;
+        const int32_t hi = (int32_t) (rows_local + rows_peer);
+        for (int64_t i = 0; i < T * K; ++i) {
+            const int32_t p = slot_h[(size_t) i];
+            if (p >= lo && p < hi) m.ids_host[(size_t) p] = (int32_t) i;
+        }
     }
     if (grp_mapped) {
         copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);

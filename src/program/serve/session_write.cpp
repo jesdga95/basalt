@@ -278,7 +278,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // not where --conversation-cache-park-mode stream writes the park from the session
     const auto more = park_checkpoint_bytes(aside.strides, handoff);
     if (more.image && ram_on && !(disk_wants && park_prefers_stream()) &&
-        estimate + more.image + held <= conversations->prefault_room() &&
+        park_strides_fit(*conversations, estimate, more.image, held, !disk.enabled() && !warm_credit) &&
         capture_admit(allocation + more.allocation, floor)) {
         estimate += more.image;
         allocation += more.allocation;
@@ -313,9 +313,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         }
         if (!basalt::program::serve::park_asks_other_route(stored, refused_before)) {
             basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
-                              "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
+                              "evictions=%zu (RAM tier), %s", stored ? "parked" : "skipped",
                               live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                              conversations->size(), conversations->bytes(), conversations->evictions());
+                              conversations->size(), conversations->bytes(), conversations->evictions(),
+                              stored ? "written from the session to disk" : "no disk park kept");
             report_conversations();
             return true;
         }

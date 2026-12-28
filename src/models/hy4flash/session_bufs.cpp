@@ -59,20 +59,27 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
             if (cudaHostGetDevicePointer((void**) &sc.stage_d, sc.stage_h, 0) != cudaSuccess) ok = false;
         }
     }
-    // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows
+    // the prompt path's experts: two staged launches (blobs, rows and bounds), the pairs' outputs, and the quantised rows.
+    // All-STQ cards never enter MMQ prompt paths; skip unused MMQ staging and size xq1/xq2 to the FP16 slices.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
     const size_t stride = m_.expert_stride();
+    const size_t stage_blob_b = scratch_stage_blob_bytes(all_stq, stride, kStageExperts, expert_past());
     for (Scratch::Staged& b : sc.stage) {
-        b.blobs = (uint8_t*) alloc(stride * kStageExperts + expert_past(), ok);
-        if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+        if (stage_blob_b > 0) {
+            b.blobs = (uint8_t*) alloc(stage_blob_b, ok);
+            if (ok) cudaMemset(b.blobs + stride * kStageExperts, 0, expert_past());
+        }
         b.tok = (int32_t*) alloc((size_t) kLaunchRows * 4, ok);
-        b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
-        b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
-        b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+        if (!all_stq) {
+            b.bounds = (int32_t*) alloc((kStageExperts + 1) * 4, ok);
+            b.w_gu = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+            b.w_dn = (const void**) alloc((size_t) kStageExperts * sizeof(void*), ok);
+        }
     }
     const size_t stq_x_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_latent * 2 : 0;
     const size_t stq_h_b = m_.has_stq_layers() ? (size_t) kStqChunkRows * (size_t) g_.n_ff_exp * 2 : 0;
-    sc.xq1 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
-    sc.xq2 = alloc(std::max(mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
+    sc.xq1 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_latent), stq_x_b), ok);
+    sc.xq2 = alloc(scratch_xq_bytes(all_stq, mmq::q8_bytes(kLaunchRows, g_.n_ff_exp), stq_h_b), ok);
     sc.heads_ids = (int32_t*) alloc(((size_t) max_heads_ * kAttRows + kMmqTile) * 4, ok);
     sc.heads_bounds = (int32_t*) alloc((size_t) (max_heads_ + 1) * 4, ok);
     sc.rowptr_d = (const float**) alloc(kLookupK * sizeof(void*), ok);
@@ -100,11 +107,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
         }
         sc.stq_gu = alloc((size_t) kStqChunkRows * 2 * F * 4, ok);
         sc.stq_fused_scr = alloc(bk::exl3_expert_scratch_bytes(kStqFusedRows, L, F), ok);
-        for (int i = 0; i < 2; ++i) {   // one expert's blob per slot, on the card and in pinned memory for the pack reads
-            sc.stq_stage_dev[i] = (uint8_t*) alloc(stride, ok);
-            if (ok && cudaMallocHost((void**) &sc.stq_stage_host[i], stride) == cudaSuccess) sc.pinned.push_back(sc.stq_stage_host[i]);
-            else ok = false;
-        }
+        for (uint8_t*& b : sc.stq_stage_dev) b = (uint8_t*) alloc(stride, ok);   // one expert's blob per slot
         const size_t fpin = sizeof(StqFusedPlan) * (size_t) 2 * g_.n_expert;
         sc.stq_fused_plan = (StqFusedPlan*) alloc(fpin, ok);
         if (ok && cudaHostAlloc((void**) &sc.h_stq_fused_plan, fpin, cudaHostAllocPortable) == cudaSuccess)
@@ -149,10 +152,7 @@ void Session::adopt(Scratch& sc) {
     stq_fused_scr_ = sc.stq_fused_scr;
     stq_fused_plan_ = sc.stq_fused_plan;
     h_stq_fused_plan_ = sc.h_stq_fused_plan;
-    for (int i = 0; i < 2; ++i) {
-        stq_stage_[i].blobs = sc.stq_stage_dev[i];
-        stq_stage_host_[i] = sc.stq_stage_host[i];
-    }
+    for (int i = 0; i < 2; ++i) stq_stage_[i].blobs = sc.stq_stage_dev[i];
 }
 
 // The buffers for `R` rows; false (with nothing left allocated) when the card has no room. With `count` it allocates nothing and
@@ -230,11 +230,13 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     b.steps = (R + A - 1) / A;
     b.meta_h = (int32_t*) pin((int64_t) g_.n_layers * b.steps * 4 * A);
     // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
-    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise
-    const int64_t launch_rows = std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
+    // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise.
+    // All-STQ cards use stq_gu_/xq2_ for routed experts and never enter MMQ or NVFP4 prompt paths, saving ~214 MiB.
+    const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
+    const int64_t launch_rows = all_stq ? 0 : std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
     int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
     const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, (int64_t) R * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
-    const bool fp4_geom = R >= kFp4MinRows && g_.n_expert <= 512 &&
+    const bool fp4_geom = !all_stq && R >= kFp4MinRows && g_.n_expert <= 512 &&
                           (g_.n_latent == 1536 || g_.n_latent == 2048 || g_.n_latent == 2304 || g_.n_latent == 2816) &&
                           (g_.n_ff_exp == 512 || g_.n_ff_exp == 1152 || g_.n_ff_exp == 1536) &&
                           (g_.n_latent % 256) == 0 && ((2 * g_.n_ff_exp) % 256) == 0;
@@ -301,7 +303,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     // the STQ prompt path: the chunk's latent rows in FP16 (its GEMMs gather from them), the per-parity pinned
     // staging of the launches' token rows and of the v8 plans (the streams read them asynchronously), and the
-    // largest Phase-1 batch rows whose grouped-kernel scratch fits gu -- zero extra VRAM, DeepSeek's rule
+    // largest grouped batch whose scratch fits gu
     const bool stq_prompt = m_.has_stq_layers() && R > kMaxWindow;
     int64_t stq_v8_max = 0;
     if (stq_prompt) {
@@ -312,6 +314,11 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             else hi = mid - 1;
         }
         stq_v8_max = lo;
+        // Only the prompt and its size probe need batch slots. The wide decode window also uses make_bufs.
+        if ((count || &b == &big_) && stq_v8_max >= kStqFusedRows && (!tier_ || !tier_->all_on_main())) {
+            const size_t stq_batch_b = (size_t) kStageExperts * m_.expert_stride();
+            for (uint8_t*& blobs : b.stq_batch_blobs) blobs = (uint8_t*) f((int64_t) ((stq_batch_b + 3) / 4));
+        }
     }
     const int64_t engram_in = m_.pack().engram.present
                                   ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
@@ -389,7 +396,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.stq_x_f16 = (uint16_t*) q;
         }
         const int64_t n_pairs = (int64_t) R * g_.n_used;
-        const int64_t v8_words = std::max<int64_t>(kMaxV8Words, (int64_t) 8 * g_.n_expert + 32);
+        const int64_t v8_words = stq_v8_host_words(g_.n_expert);
         for (int i = 0; ok && i < 2; ++i) {
             b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
             b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
@@ -408,6 +415,18 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     cudaDeviceSynchronize();
     return true;
+}
+
+// Whether the current card holds `need` more bytes (ctxp::chunk_fits): always, short of a paging driver. The prompt may take
+// from --vram-reserve-mib, which covers its scratch, as an allocation does elsewhere, but not from the driver's stall floor.
+bool Session::vram_fits(uint64_t need, bool last_resort) {
+    const bool paging = basalt::platform::gpu_memory_pages();
+    size_t avail = 0;
+    if (paging && basalt::core::gpu_mem_info_after_reserve(basalt::core::kPagedRuntimeFloor, &avail, nullptr) != cudaSuccess) {
+        cudaGetLastError();
+        return true;   // no reading: the allocation decides
+    }
+    return ctxp::chunk_fits(paging, need, avail, last_resort);
 }
 
 // The session's row buffers are `b`'s from here on.
@@ -433,6 +452,7 @@ void Session::use(const Bufs& b) {
     gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
     stq_x_f16_ = b.stq_x_f16; stq_v8_max_rows_ = b.stq_v8_max_rows;
     for (int i = 0; i < 2; ++i) {
+        stq_batch_blobs_[i] = b.stq_batch_blobs[i];
         stq_tok_h_[i] = b.stq_tok_h[i];
         stq_v8_h_[i] = b.stq_v8_h[i];
     }

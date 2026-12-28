@@ -2,6 +2,7 @@
 // on a window's rows, and the assistant drafter's drafts.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/core/capture_or_direct.hpp"
 #include "basalt/core/load_progress.hpp"
 
 namespace basalt::models::gemma4 {
@@ -140,7 +141,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
 std::string Session::info_words() const {
-    const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+    const std::string kv = m_.kv_type() == KvType::F4 ? "kv=nvfp4" : m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
     const std::string room = m_.elastic_room_bytes() > 0
         ? " " + core::kv_room_word(core::LoadProgress::cuda(m_.device()), m_.elastic_room_bytes(), m_.elastic_room_tokens()) : std::string();
     core::ExpertTier* t = m_.tier();
@@ -203,14 +204,15 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         auto it = ds_.graphs.find(n);
         if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
+        } else if (ds_.direct.insert(n).second || ds_.nocapture.count(n) != 0) {
             draft_chain(n);
         } else {
             core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "gemma4: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
+            const core::CaptureRun ran = core::capture_or_direct(gr, stream_, [&] { draft_chain(n); },
+                                                                 [&](std::string& e) { return core::capture_dropped(stream_, e); }, err);
+            if (ran == core::CaptureRun::Failed) return {model::Status::Error, "gemma4: the drafter: " + err};
+            if (ran == core::CaptureRun::Captured) ds_.graphs.emplace(n, std::move(gr));
+            else ds_.nocapture.insert(n), note_no_graph();
         }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the drafter: ") + e.what()};

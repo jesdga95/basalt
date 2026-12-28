@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -17,7 +18,6 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
-#include <stdexcept>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -82,7 +82,7 @@ void mhc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const 
                int n_embd, float rms_eps, float hc_eps, int sinkhorn_iters, float* workspace, float* coef,
                void* stream) {
     const int flat = kHcMult * n_embd;
-    if (flat % (kHcSplits * 4) || sinkhorn_iters < 1) throw std::invalid_argument("ernie55 mhc_mixes: geometry");
+    if (flat % (kHcSplits * 4) || sinkhorn_iters < 1) basalt::throw_invalid("ernie55 mhc_mixes: geometry");
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tokens > 8 && (flat % 256) == 0) {
         mhc_mixes_prefill_kernel<<<(n_tokens + 7) / 8, 256, 0, st>>>(
@@ -138,7 +138,7 @@ void situ_glu_f32(const float* gate, const float* up, int n_tokens, int n_ff, fl
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
     if (n_words <= 0) return;
-    if (n_words > kPutWords) throw std::invalid_argument("ernie55 put_words: n_words");
+    if (n_words > kPutWords) basalt::throw_invalid("ernie55 put_words: n_words");
     PutWords w;
     std::memcpy(w.w, src, (size_t) n_words * sizeof(int));
     put_words_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(w, (int*) dst, n_words);
@@ -208,6 +208,44 @@ void weighted_sum_mapped_f32(const float* pair_rows, const int32_t* pair_map, co
     if (n_tokens <= 0) return;
     weighted_sum_mapped_kernel<<<dim3((dim + 255) / 256, n_tokens), 256, 0, (cudaStream_t) stream>>>(
         pair_rows, pair_map, weights, top_k, dim, out);
+}
+
+void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    const int64_t total = rows * n;
+    if (total <= 0) return;
+    gather_f32_to_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, tok, dst, total, n);
+}
+
+void cast_f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
+    if (total <= 0) return;
+    if ((total & 3) == 0 && (((uintptr_t) x & 15) == 0) && (((uintptr_t) dst & 7) == 0)) {
+        const int64_t n4 = total >> 2;
+        cast_f32_to_f16_vec4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const float4*) x, (uint2*) dst, n4);
+    } else {
+        cast_f32_to_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, dst, total);
+    }
+}
+
+void gather_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
+    if (rows <= 0 || n <= 0) return;
+    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+        const int n8 = n >> 3;
+        gather_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+            (const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+    } else {
+        const int64_t total = rows * (int64_t) n;
+        gather_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            x_f16, tok, dst, total, n);
+    }
+}
+
+void situ_glu_interleaved_f16(const float* gu, uint16_t* h, int64_t rows, int n_ff, float beta, float linear_beta,
+                              void* stream) {
+    const int64_t n = rows * n_ff;
+    if (n <= 0) return;
+    situ_glu_interleaved_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        gu, h, n, beta, linear_beta);
 }
 
 namespace {

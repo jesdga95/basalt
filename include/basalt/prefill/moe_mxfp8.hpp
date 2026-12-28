@@ -82,7 +82,8 @@ struct Product {
     bool colmajor_w4 = false;
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
-    /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
+    /// w_rows)) in place of dst. Uses hardware tanh.approx.f32 (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp
+    /// of FP32 tanhf followed by quantize_tokens).
     void* relu2_act = nullptr;
     int64_t relu2_rows = 0;
     float relu2_cap = 0.0f;
