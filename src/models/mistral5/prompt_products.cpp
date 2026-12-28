@@ -118,7 +118,7 @@ void PromptPath::route(const uint16_t* x_hi, const uint16_t* x_lo, int rows, con
                        float* lat, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd;
-    if (first_pending_) issue_initial();
+    if (first_pending_) issue_initial(st);
     gemm_xb(lat_down, g.n_latent, E, x_hi, rows, lat, g.n_latent, false, st);
     gemm_xb(router, g.n_expert, E, x_hi, rows, rlog, g.n_expert, false, st);
     gemm_xb(router, g.n_expert, E, x_lo, rows, rlog, g.n_expert, true, st);

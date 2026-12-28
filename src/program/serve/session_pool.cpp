@@ -247,7 +247,6 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
             std::string e;
             if (capture(image, ids, imgs, {}, adapter, e)) {
                 image.checkpoints = cks;
-                bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());
             } else {
                 basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -282,8 +281,9 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
                               (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
-    else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
-    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
+    else if (to_disk) std::snprintf(where, sizeof where, "queued for disk");
+    else if (stored) std::snprintf(where, sizeof where, "without a new disk save");
+    else std::snprintf(where, sizeof where, "%s", keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     // A write can run windows beside it. Only charge the requester if its decode still spans this park.
     if (requester >= 0 && (size_t) requester < bs.size()) {

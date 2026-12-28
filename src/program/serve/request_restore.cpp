@@ -8,7 +8,7 @@ namespace basalt::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
 // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
-bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) {
+bool Request::starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs) {
     const int64_t L = (int64_t) pre.size();
     if (L < 1 || L > n - 1) return false;
     if (!basalt::core::conversation_ids_equal(pre.data(), pre.size(), ids32.data())) return false;
@@ -17,7 +17,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 
 // Either the held ids are the prompt's first, or they spell the same bytes in other pieces.  The pictures among them are
 // then the prompt's first, and the prompt's next one starts after them.
-HeldMeet Request::meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const {
+HeldMeet Request::meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const {
     const std::vector<ImgKey>& imgs = runtime_.req_imgs;
     const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true,
                                  [this](int32_t id) { return runtime_.token_bytes(id); }, &shared);
@@ -53,7 +53,7 @@ void Request::respell_prompt() {
     if (geni && first_media_pad(ids32.data(), first_image >= 0 ? first_image : n,
                                 runtime_.o.image_pad_id, runtime_.o.video_pad_id) >= 0)
         return;
-    const std::vector<int32_t>* best = nullptr;
+    std::span<const int32_t> best;
     const std::vector<ImgKey>* best_imgs = nullptr;
     HeldMeet meet;
     const bool has_reply_boundary = req_reply > 0 && req_reply <= n;
@@ -66,7 +66,7 @@ void Request::respell_prompt() {
     std::string left_from;
     // Deferred batch-slot admission has not fixed a cell limit yet; admit_room() backs the grown length after respell.
     const int64_t backed = room_admitted_ ? runtime_.admit_backed : ctx;
-    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, const auto& name) {
+    const auto offer = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
         int64_t shared;
         const HeldMeet m = meets(held, imgs, shared);
@@ -78,7 +78,7 @@ void Request::respell_prompt() {
         }
         if (refusal != RespellRefusal::Eligible) return false;
         respell_offer(m, n, want, ctx, req_clip, backed, meet, best_cap);   // Eligible past the check above: commits meet and best_cap
-        best = &held;
+        best = held;
         best_imgs = &imgs;
         from = name();
         return true;
@@ -105,36 +105,38 @@ void Request::respell_prompt() {
     });
     std::vector<int32_t> stored;
     std::vector<ImgKey> stored_imgs;
-    if (runtime_.disk.enabled())
-        runtime_.disk.each_live(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
-            if (offer(held, imgs, [] { return std::string("a conversation on disk"); })) {
-                stored = held;
-                stored_imgs = imgs;
-                best = &stored;
-                best_imgs = &stored_imgs;
-            }
-        });
+    const auto offer_disk = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs) {
+        if (offer(held, imgs, [] { return std::string("a conversation on disk"); })) {
+            stored.assign(held.begin(), held.end());
+            stored_imgs = imgs;
+            best = stored;
+            best_imgs = &stored_imgs;
+        }
+    };
+    if (runtime_.disk.enabled()) runtime_.disk.each_live(want_adapter, offer_disk);
     runtime_.conversations->each_checkpoint(want_adapter, [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) {
         offer(held, imgs, [] { return std::string("a checkpoint parked in RAM"); });
     });
+    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(want_adapter, offer_disk);
     if (left.held > meet.held)
         basalt::log::info("basalt serve",
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) backed);
     if (first_token_timing) {
-        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+        const char* outcome = !best.empty() ? (meet.exact ? "exact" : "same bytes") :
                               longest_shared < 0 ? "no candidate" : "no eligible continuation";
         basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
                           "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
                           (long long) meet.held);
     }
-    if (best == nullptr || !meet.respelled()) return;
+    if (best.empty() || !meet.respelled()) return;
     const int64_t grown = respell_grown(meet, n);
     const int64_t delta = grown - n;
     want = best_cap;
-    const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
-    splice_held(best->data(), meet, ids32.data(), n, ids);
+    const auto checked = best.first(std::min(best.size(), (size_t) n));
+    const int64_t at = std::mismatch(checked.begin(), checked.end(), ids32.begin()).first - checked.begin();
+    splice_held(best.data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
     if (has_reply_boundary) req_reply += delta;

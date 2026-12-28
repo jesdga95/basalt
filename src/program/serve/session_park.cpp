@@ -220,7 +220,6 @@ bool SessionRuntime::park_idle_slot(int b) {
                    disk_has(ids, imgs, cks, adapter);
     // RAM does not admit its image: the disk tier takes it from the session
     bool written = false;
-    size_t written_bytes = 0;
     // Why the disk tier was never asked for it. Said with the RAM figure: without it a conversation that stayed
     // because its model copies its cells, or one under the tier's token floor, reads as a shortage of RAM.
     std::string why_disk;
@@ -232,7 +231,6 @@ bool SessionRuntime::park_idle_slot(int b) {
     }
     if (keep && !to_ram && !on_disk && disk_can_stream) {
         std::string se;
-        written_bytes = least_written(positions);
         bool refused_before = false;
         written = write_streamed(ids, imgs, cks, adapter, guard_park_floor(), "disk write", se,
                                  noted != since, nullptr, &refused_before);
@@ -274,8 +272,8 @@ bool SessionRuntime::park_idle_slot(int b) {
     if (!has_conv) std::snprintf(where, sizeof where, "uncached");
     else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
                                    (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
-    else if (written) std::snprintf(where, sizeof where, "to disk from the session (%.0f MiB)", (double) written_bytes / 1048576.0);
-    else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
+    else if (written) std::snprintf(where, sizeof where, "to disk from the session");
+    else if (on_disk) std::snprintf(where, sizeof where, "without a new disk save");
     else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
     basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                       who.c_str(), (long long) positions, where,
