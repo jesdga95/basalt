@@ -129,6 +129,32 @@ int run_prompt_parts_test() {
         check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
     }
     {
+        using basalt::program::serve::user_turn_boundary;
+        std::vector<int64_t> ids;
+        turn(ids, kSystem, 10);                  // 0..11
+        const int64_t root = (int64_t) ids.size();  // 12
+        turn(ids, kUser, 5);                     // 12..18
+        turn(ids, kReply, 4);                    // 19..24
+        const int64_t u2 = (int64_t) ids.size();    // 25
+        turn(ids, kUser, 6);                     // 25..32
+        const int64_t t_at = (int64_t) ids.size();  // 33
+        turn(ids, kReply, 2);                    // 33..36
+        check(user_turn_boundary(ids, t_at, root, kTurn, kReply) == u2,
+              "user_turn_boundary lands at the last non-reply turn before turn_at");
+        check(user_turn_boundary(ids, t_at, u2, kTurn, kReply) == -1,
+              "user_turn_boundary skips a turn that does not pass floor");
+        check(user_turn_boundary(ids, t_at, root, kTurn, -1) == -1,
+              "user_turn_boundary requires a reply_role token");
+        std::vector<int64_t> one;
+        turn(one, kSystem, 10);
+        const int64_t r1 = (int64_t) one.size();
+        turn(one, kUser, 5);
+        const int64_t t1 = (int64_t) one.size();
+        turn(one, kReply, 2);
+        check(user_turn_boundary(one, t1, r1, kTurn, kReply) == -1,
+              "user_turn_boundary returns -1 when the only user turn starts at root");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});

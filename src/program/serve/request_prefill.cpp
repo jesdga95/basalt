@@ -99,6 +99,16 @@ Flow Request::read_prompt() {
         else if (read_from >= 256 && read_from == system_root(turn_at))
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }
+    // Also stop right before the last non-reply turn (user/tool) when the chain can hold root + user_at + turn_at:
+    // clients that edit text inside the last user message invalidate `turn_at` on the next
+    // request, and without this checkpoint they fall all the way back to `root_at`.
+    const bool keep_user_turn = runtime_.o.prompt_cache >= 3 ||
+                                (runtime_.o.prompt_cache >= 2 && runtime_.admit_slot >= 0);
+    user_at = keep_user_turn
+                  ? user_turn_boundary(ids, turn_at, std::max(resume, root_at),
+                                       runtime_.o.turn_token, runtime_.o.reply_role_token)
+                  : -1;
+
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -116,6 +126,7 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
+    if (user_at == media_at || user_at == media_prefix_at) user_at = -1;
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
@@ -140,7 +151,7 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
+    std::vector<int64_t> stops{root_at, document_at, user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());
