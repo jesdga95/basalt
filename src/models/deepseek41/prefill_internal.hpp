@@ -22,7 +22,7 @@ struct Card {
     std::unique_ptr<PrefillFfn> ffn;
     std::vector<void*> allocs;
     bool batch_open = false;   // this card's ops hold this read's batched attention
-    float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
+    float *x = nullptr, *cur = nullptr, *normed = nullptr, *attn = nullptr, *moe = nullptr,
           *sh = nullptr, *sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *kv_dev = nullptr, *rows_all = nullptr;
     int32_t* ids = nullptr;

@@ -3,8 +3,8 @@
 #include "basalt/platform/memory.hpp"
 
 #include "memory_test_fixture.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>

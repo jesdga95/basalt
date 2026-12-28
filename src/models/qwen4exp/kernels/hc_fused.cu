@@ -10,12 +10,14 @@
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <unordered_map>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -59,7 +61,7 @@ namespace basalt::kernels {
 
 #ifdef HC_FUSED_VARIANT
 bool hc_fused_supported_a3b() { return dev_info().ok; }
-void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = dbg; }
+void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = kKernelStamps ? dbg : nullptr; }
 #else
 bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long* dbg);
@@ -67,7 +69,7 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg);
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 void hc_fused_init() { (void) hc_fused_supported(); }
 void hc_fused_set_debug(unsigned long long* dbg) {
-    g_dbg = dbg;
+    g_dbg = kKernelStamps ? dbg : nullptr;
     hc_fused_set_debug_a3b(dbg);
 }
 #endif
@@ -200,7 +202,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     }
     std::memcpy(L.tm, maps, sizeof L.tm);
     L.nu = up_q8_inline(a) ? CN_MIN_NU : 0;   // whole q8_1 blocks
-    launch_pdl(kKernels[a.i8_down != nullptr ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
+    launch_pdl(read_kernel(g_dbg != nullptr, a.i8_down != nullptr, a.T), dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

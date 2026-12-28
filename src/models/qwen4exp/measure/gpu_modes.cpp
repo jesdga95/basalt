@@ -9,8 +9,8 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"    // session_replay*, session_graphs_free
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <vector>

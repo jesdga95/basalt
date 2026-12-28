@@ -37,6 +37,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/cpu_split.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -53,14 +54,15 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_gemm_lt.hpp"
+#include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
+#include <cublasLt.h>
 
 #include <algorithm>
-#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -91,6 +93,7 @@ public:
     bool build_scratch(Scratch& sc, std::string& err);
     void adopt(Scratch& sc);
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
+    static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
@@ -302,19 +305,17 @@ private:
     // session_engram.cpp
     bool engram(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err);
 
-    // What the Engram reads of a prompt need is known from the token ids alone: every Engram layer's rows for the whole chunk are
-    // asked for before the first layer runs, so the SSD works while the GPU does the layers in between.
+    // Read one Engram layer ahead, so later lookups leave the first layer's reads at the front of the queue.
     struct Prefetch {
         std::vector<float> valid;
         std::vector<uint8_t> raw;    // the rows read here, in order
-        std::vector<int> at;         // [row] its place in raw, or -1 for a row asked for early
+        std::vector<int> at;         // [row] its place in raw, or -1 - k for early_[k]
         ngram::PleReader::Ticket tk;
         bool issued = false, collected = false;
     };
     std::vector<Prefetch> pf_;
     int64_t pf_pos0_ = 0;
     int pf_R_ = 0;
-    std::vector<int> pf_own_;
     // Next prompt chunk's first Engram layer pre-issued while the current chunk finishes layers after its last Engram layer.
     Prefetch next_pf_;
     int64_t next_pf_pos0_ = 0;
@@ -322,19 +323,17 @@ private:
     int64_t next_chunk_pos0_ = 0;
     int next_chunk_R_ = 0;
     const int32_t* next_chunk_toks_ = nullptr;
-    // A decode window's rows are known before it runs: the anchor's when the drafter starts, each draft's as the heads make it.
-    // Their Engram rows are asked for then (every Engram layer's rows of a window row in one ticket), so they land during the
-    // draft instead of during layer 0; the window takes a row whose position, token and two tokens before match.
+    // Start the first Engram layer's reads as the drafter produces the anchor and each draft.
+    // The verifier reuses a row only when the position, token and two preceding tokens match.
     struct EarlyRow {
         int64_t pos = 0;
         int32_t tok = 0, p1 = 0, p2 = 0;
         float valid = 1.f;
-        std::vector<uint8_t> raw;    // [Engram layer][column][row bytes]
+        std::vector<uint8_t> raw;    // [column][row bytes]
         ngram::PleReader::Ticket tk;
         bool collected = false;
     };
     std::vector<EarlyRow> early_;
-    std::vector<int> early_of_;      // [window row] its early row, or -1
     int64_t early_pos_ = -1;         // the window the drafter is making
     int32_t early_tok_[kMaxWindow] = {};
 
@@ -373,16 +372,21 @@ private:
 
     // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
     // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
-    // landed. Ring threads and the main thread take the buffers one at a time.
+    // landed. Ring threads and the main thread take the buffers one at a time: file_mu_ is held while a batch is out (an STQ
+    // layer's whole pack share, moe_prompt_stq). A file that refuses direct reads is read through its cache by FileReads
+    // itself, so file_open fails only without the RAM or the thread, and the prompt with it.
     core::FileReads file_reads_;
     uint8_t* file_host_[2] = {};
     cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
     int file_next_ = 0;
     std::mutex file_mu_;
     std::atomic<int64_t> n_stage_file_{0};
-    std::atomic<double> t_file_ms_{0};
+    std::atomic<double> t_file_ms_{0};   // the time the launches stood waiting for the reads, not the reads' own
     bool file_open(std::string& err);
     void file_close();
+    int file_card() const;
+    int file_buffer(int card, std::string& err);
+    bool file_fence(int card, int h, cudaStream_t s, std::string& err);
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err);
     void ring_start(int tl, int R);
     bool ring_ready(int tl, int R);
@@ -442,6 +446,17 @@ private:
     bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
+    bool warm_routes_ = false;
+    std::vector<int> warm_ids_;
+    bool warm_experts(int tl, int rows, std::string& err);
+    // The host may still be reading this layer's hint as the card publishes the next.
+    // Alternate the unused tail of the mapped id buffer and the two prompt events.
+    static int hint_offset(int tl) {
+        static_assert(kLookupK >= 3 * kSoloK);
+        return (1 + (tl & 1)) * kSoloK;
+    }
+    cudaEvent_t hint_event(int tl) const { return (tl & 1) ? ids_done_ : ids_ev_; }
+    void moe_router(int l, int R, int32_t* ids, float* weights, bool lossy);
     void moe_head(int l, int R, bool prompt);
     void moe_tail(int l, int R);
 
@@ -498,10 +513,9 @@ private:
     bool await_ids(std::string& err);
 
     // While a layer's weighted sum waits for the CPU's and the second card's rows, the card's memory idles once its own experts
-    // are done: the next layer's two largest products, its attention gate and output (the head after the last layer), are read
-    // into L2 meanwhile, up to kReadAheadBytes, so those products read L2 instead of memory. The requests start behind the
-    // card's experts and stop once the wait is over; they change no result.
-    static constexpr uint64_t kReadAheadBytes = 56ull << 20;
+    // are done. Read the next layer's attention gate, query expansion and output weights into L2 in order of use, up to
+    // kReadAheadBytes. The final layer reads the vocabulary head. The requests stop once the wait is over.
+    static constexpr uint64_t kReadAheadBytes = 80ull << 20;
     void read_ahead(int l, uint32_t word, cudaStream_t st);
     bool moe_group(int l, int tl, const kernels::NativeExpertLayout& lay, int g0, int G, std::string& err);
     template <class Put>
@@ -616,16 +630,16 @@ private:
     float* ex_rows_ = nullptr;
     // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
     // intermediate, and the stream and events that overlap them
-    uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
+    uint16_t *stq_dq_gu_[kStqDqSlots] = {}, *stq_dq_dn_[kStqDqSlots] = {};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
-    uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
-    cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
+    uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
-    int64_t stq_v8_max_rows_ = 0;   // the largest Phase-1 batch rows whose scratch fits gu (adopt)
+    int64_t stq_v8_max_rows_ = 0;   // the largest grouped batch whose scratch fits gu
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -641,7 +655,7 @@ private:
     // the L2 read-ahead during a MoE layer's wait (read_ahead): its stream, the event it starts behind, the mark it stops at
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
-    cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
+    cublasLtHandle_t stq_lt_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
     uint32_t* ra_mark_ = nullptr;
@@ -699,7 +713,7 @@ private:
     struct CardState {
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
-        cublasHandle_t blas = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
+        cublasLtHandle_t stq_lt = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
         uint64_t stq_stage_seq = 0, stq_dq_seq = 0;   // the staging and dequant ring slots' sequence counters
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;

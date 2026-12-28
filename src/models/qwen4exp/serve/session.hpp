@@ -3,6 +3,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "fixed_prefix.hpp"
 #include "basalt/core/head_draws.hpp"
 #include <limits>
 
@@ -14,6 +15,8 @@ public:
     static constexpr int kBetweenRowsPeer = 4096;   ///< with a peer card (= Engine::kBesideChunkFloor)
     static constexpr int kAloneRows = 65536;    ///< a read's part while none does (prefill_alone_rows)
     static constexpr int kAloneMinRows = 16384; ///< the fewest rows of such a part (prefill_alone_min_rows)
+    static constexpr int kBesideMinRows = 2048;   ///< beside the windows, the fewest rows of a longer read's chunk
+    static constexpr int kBesideOnePartRows = 1024;   ///< beside the windows, a read shorter than this goes whole
     Session(Engine& e, int b);
     ~Session() override;
     Session(const Session&) = delete;
@@ -29,12 +32,19 @@ public:
     int prefill_alone_rows() const override;
     // a short part's chunks run the experts below the streamed chunk's size, on another path with other bits
     int prefill_alone_min_rows() const override { return kAloneMinRows; }
-    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }   // between rounds, never beside
-    int64_t prefill_between_min_rows() const override {
-        const int w = prefill_window_rows();
-        return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
-    }
+    int prefill_running_min_rows() const override;
+    /// Beside the rounds while Engine::read_beside_ok holds (checked at every chunk), else between them.
+    int prefill_beside_rows() const override;
+    void prefill_from(int64_t pos, bool pictures) override { read_from_ = pos; read_pictures_ = pictures; }
+    bool prefill_beside_paced() const override { return false; }
+    void beside_service() override { e_.mail_.service(); }
+    int64_t prefill_between_min_rows() const override;
     int64_t prompt_checkpoint_rows() const override;
+    std::optional<int64_t> fixed_prompt_prefix_cut(int64_t from, int64_t before) const override {
+        if (!e_.tp.active || !e_.pf_parts.empty() || e_.o.prompt_cache_every != 0) return std::nullopt;
+        return fixed_prefix_cut(from, before, e_.sp.chunk(), e_.tp.sp.chunk(), e_.o.short_read,
+                                prefill_mixed_images());
+    }
     bool shares_prompt_prefixes() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
@@ -56,6 +66,7 @@ public:
     int window_limit(int64_t pos) const override;
     bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
+    bool fold_read_tail(const int32_t* tokens, int rows) override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
@@ -97,6 +108,7 @@ public:
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
+    basalt::model::Result running_restore_begin(int64_t pos) override;
     size_t cells_bytes(int64_t positions) const override;
     bool reuses_restored_cells() const override { return true; }
     size_t cells_capture_bytes(int64_t positions, const basalt::core::ConversationKvReuse* reuse) const override;
@@ -122,13 +134,15 @@ public:
 
     // pictures
     bool reads_patches() const override;
-    void images_begin(const std::vector<ImageKvHold>& holds) override { e_.vis_kv_holds = holds; }
+    void images_begin(const std::vector<ImageKvHold>& holds) override;
     basalt::model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                        basalt::model::ImageGrid& grid) override;
     basalt::model::Result encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
                                             size_t second_bytes, basalt::model::ImageEncoding& first,
                                             basalt::model::ImageEncoding& second) override;
-    bool pairs_images() const override { return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr; }
+    bool pairs_images() const override {
+        return e_.o.vision_in_engine && e_.tp.active && e_.aux_vis_enc != nullptr && e_.aux_vis_command;
+    }
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid,
@@ -171,6 +185,10 @@ private:
     friend class Engine;
     Engine& e_;
     const int b_;
+    // the GDN fold's generation of the slot's state when this session took it (a zero at position 0 or a restore): a keep
+    // names it, and the verifier refuses one whose slot changed hands since
+    uint32_t gen_ = 0;
+    void bind_gen();
     basalt::core::HeadDraws draws_;
     void* bias_buffer_ = nullptr;   // draws_ takes this slot's buffer on the head card at its first biased request
     basalt::kernels::SamplerParams sampling(const basalt::model::DecodeRequest& r) const {
@@ -180,6 +198,12 @@ private:
         sp.logit_bias = draws_.bias();
         return sp;
     }
+    int64_t read_from_ = INT64_MAX;   ///< prefill_from (a picture before it keeps the read between the windows)
+    bool read_pictures_ = false;      ///< prefill_from: the request brings pictures, which keep it there too
+    /// Engine::read_beside_ok for this slot's read; else `why`.
+    bool beside_ok(std::string& why) const;
+    /// A chunk of this slot's read on the read's worker, beside the windows (Engine::slot_read_beside).
+    basalt::model::Result prefill_beside(const basalt::model::PrefillRequest& r);
     // its segment of the last window: first row, rows, position, whether the drafts were its drafter's, the rows kept
     int r0_ = 0, rows_ = 0, kept_ = 0;
     int64_t pos0_ = 0;

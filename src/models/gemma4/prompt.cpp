@@ -1,6 +1,7 @@
 // src/models/gemma4/prompt.cpp - the prompt path of a Gemma 4 session (prompt.hpp).
 #include "models/gemma4/prompt.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/model/beside.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
@@ -24,8 +25,6 @@ namespace fp8 = basalt::prefill::fp8;
 namespace fp4 = basalt::prefill::fp4;
 namespace mx8 = basalt::prefill::mxfp8;
 namespace fp4d = basalt::prefill::fp4_dense;
-
-constexpr int kTypeMxfp8 = 46;
 
 // One allocation carved into the chunk\x27s buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -63,7 +62,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
         for (int l = 0; l < g.n_layers; ++l)
             if (g.shape(l).one) one = std::max(one, (size_t) g.shape(l).n_kv * g.shape(l).hd);
     k16_ = one ? c.take<uint16_t>((size_t) context * one) : nullptr;
-    v16_ = one && kv == KvType::F8 ? c.take<uint16_t>((size_t) context * one) : nullptr;
+    v16_ = one && kv != KvType::F16 ? c.take<uint16_t>((size_t) context * one) : nullptr;
     if (!g.moe()) return;
     const size_t NE = (size_t) g.n_expert, P = C * (size_t) g.n_used, Fe = (size_t) g.n_ff_exp;
     tabs_ = c.take<unsigned long long>((size_t) g.n_layers * NE);
@@ -164,20 +163,53 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
     core::ExpertTier* tier = m.tier();
     if (!tier) return true;
     if (!m.experts()->prompt_begin(st, err)) return false;
-    // every copy lands (the promotions the last window queued too); with experts off the card, the copies beside the
-    // homes give the staging its room (and when copies are lendable, lend if KV took VRAM)
-    if (m.stage_experts() > 0) tier->shrink();
+    // every copy lands (the promotions the last window queued too); with experts off the card, lend only the ext_
+    // segments the prompt's staging actually needs (falling back to a full shrink when partial lend does not fit,
+    // and lending base copies below if KV took VRAM in copies-only mode)
     tier->settle();
     const int NE = g.n_expert;
-    int most = 0;
-    for (int attempt = 0;; ++attempt) {
-        ram_.assign((size_t) g.n_layers, {});
-        most = 0;
+    const auto most_off = [&] {
+        int hi = 0;
         for (int l = 0; l < g.n_layers; ++l) {
             int n = 0;
             for (int e = 0; e < NE; ++e) n += tier->locate(l, e).dev == nullptr;
-            most = std::max(most, n);
+            hi = std::max(hi, n);
         }
+        return hi;
+    };
+    int most = most_off();
+    if (m.stage_experts() > 0 && most > 0 && tier->mapped_ext() > 0) {
+        bool shrunk_full = false;
+        const uint64_t floor = std::max<uint64_t>(m.pool_spare(), tier->free_floor());
+        for (int round = 0; round < 6; ++round) {
+            const uint64_t need = 2 * (uint64_t) most * m.stage_slot() + 4096;
+            size_t free_b = 0, total_b = 0;
+            const bool measured = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+            if (measured && free_b >= need + floor) break;
+            // Preserve the base cache for decode. Only an actual staging allocation failure below can borrow it.
+            const uint64_t miss = measured ? need + floor - free_b : 0;
+            if (measured && !tier->frozen() && tier->partial_lend() && miss <= (uint64_t) tier->mapped_ext() &&
+                tier->lend_bytes(miss)) {
+                lent_ = true;
+                tier->settle();
+                most = most_off();
+                continue;
+            }
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+            shrunk_full = true;
+            break;
+        }
+        if (!shrunk_full && most > m.stage_experts()) {
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+        }
+    }
+    for (int attempt = 0;; ++attempt) {
+        ram_.assign((size_t) g.n_layers, {});
+        most = most_off();
         if (most > m.stage_experts()) {
             if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
             if (m.stage_experts() > 0) tier->grow();
@@ -193,6 +225,11 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         cudaGetLastError();
         if (staging_) { cudaFree(staging_); staging_ = nullptr; }
         stage_n_ = 0;
+        if (attempt == 0 && tier->main_card_homes() > 0 && tier->mapped_ext() > 0) {
+            tier->shrink();
+            tier->settle();
+            continue;
+        }
         if (attempt >= 2 || tier->frozen() || tier->main_card_homes() > 0) {
             if (lent_) { std::string e; tier->reclaim(e, /*restore=*/true); lent_ = false; }
             if (m.stage_experts() > 0) tier->grow();
@@ -314,9 +351,9 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
         if (s.one && k16_) {   // its keys rotated once into fp16, read in place with the values
-            const bool f8 = m.kv_type() == KvType::F8;
-            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
-            a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
+            const bool unpack_v = m.kv_type() != KvType::F16;
+            derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, unpack_v ? v16_ : nullptr, st);
+            a.kv = {k16_, unpack_v ? v16_ : a.kv.k, a.kv.cap, 0, unpack_v ? 0 : a.kv.cs};
             a.sh.one = false;
             a.kv_type = KvType::F16;
         } else if (s.one) {   // the same, as many keys at a time as the chunk's spent buffers hold

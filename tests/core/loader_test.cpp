@@ -11,6 +11,7 @@
 #include "basalt/core/ram_table.hpp"
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
@@ -21,7 +22,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -731,6 +731,35 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+void retained_descriptor(const TestFile& f) {
+    using basalt::platform::OpenedFile;
+    std::weak_ptr<const OpenedFile> hold;
+    std::vector<uint8_t> dst(100000);
+    {
+        Loader loader;
+        {
+            const auto file = OpenedFile::open(f.path);
+            check(file != nullptr, "open the owned descriptor");
+            if (!file) return;
+            hold = file;
+            LoadPlan source;
+            LoadItem it;
+            it.file = source.file(f.path, file);
+            it.off = 5000;
+            it.bytes = dst.size();
+            it.host = dst.data();
+            source.add(it);
+            LoadPlan plan;
+            plan.append(source);
+            std::string err;
+            check(loader.run(plan, err) && std::memcmp(dst.data(), f.bytes.data() + 5000, dst.size()) == 0,
+                  "an appended plan reads the owned descriptor");
+        }
+        check(!hold.expired(), "the loader cache retains the descriptor after the plan releases it");
+    }
+    check(hold.expired(), "destroying the loader releases the cached descriptor");
+}
+
 void page_cache_policy() {
     constexpr uint64_t GiB = 1ull << 30;
     constexpr uint64_t kUnlimited = ~uint64_t{0};
@@ -773,6 +802,7 @@ int main() {
     memory_sources(f);
     steps(f);
     descriptor(f);
+    retained_descriptor(f);
     page_cache_policy();
     device(f);
     pinned_fallback(f);

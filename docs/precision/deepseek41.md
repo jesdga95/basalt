@@ -21,7 +21,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
 | Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles: W16 types 192..212 (n24..64) and 213..216 (sub-24 n16..22) with a 16-bit codeword window; W18 types 217..227 (n44..64) with an 18-bit window; 1.00 to 4.00 bpw; a pack may mix both windows per expert | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
-| Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
+| Engram table | IQ4_NL, Q2_0, Q4_K, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
 | Norms, router, hyper-connections | F32 | fp32 |
 | Window rows (the latest 128 latents) | E4M3, a power-of-two scale per 32 values (`--kv fp16`: fp16) | decoded to fp16; fp16 tensor-core MMA flushed to fp32 per 32-dim / 16-key tile, fp32 softmax and merge (~3e-4 rel RMS vs fp32) |
@@ -57,11 +57,11 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run MMQ products (q8_1, int8 mma, fp32 accumulation). Against decode they change numerics:
+Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats and multi-card peer/split paths). Against decode they change numerics:
 
 | Part | Change |
 |---|---|
-| Routed experts in prompt chunks | a different int8 reduction order |
+| Routed experts in prompt chunks | different int8 activation quantization and reduction order (`moe_iq` per-32 INT8 vs MMQ `q8_1`) |
 | Shared expert | about 1e-3 per layer |
 | Attention projections | about 2e-3 relative RMS per layer |
 | Compressed rows | the same packed rows as decode (bitwise on random inputs); selected ids identical |
@@ -106,7 +106,8 @@ read's end (20 × 127 + 128) therefore stops at layer 20's compressor. `--no-pro
 - The math is the same: an 8K read matches a full read bit for bit in the layer outputs, the last prompt token and 60 generated tokens.
 - In a real read the rounding moves. The last prompt row against a full read: KL 2.4e-6, 1.7e-4 and 7.7e-5 at 8K, 32K and 64K. Another
   chunk size on a full read moves the same row by KL 3.2e-5, 8.4e-4 and 1.2e-3.
-- State is saved or resumed only at a read's end.
+- After skipping rows toward a read's end, state can be saved and a reply decoded from 128 positions before that end onward. A read
+  that gave way sooner can go on only to that end or a later one.
 
 ## Verify windows
 
@@ -188,6 +189,8 @@ The [published reference](quality.md#the-bf16-reference) is **1017 BF16**. Again
 (median 0.10294, p99 3.6053) and top-1 agreement was 80.24%. These measure both the checkpoint change and
 quantization. Isolating quantization error requires a 1214 reference.
 
+Switching IQ/`Q2_K` prompt routed experts from `moe_mmq` to the INT8 tensor-core `moe_iq` kernel stays within noise against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 chunks / 25,500 rows, `--kv fp8 --diag-tier-frozen`, pinned placement 235 VRAM / 149 RAM homes per layer, 80.7% VRAM / 19.3% CPU): mean KLD `0.40044 -> 0.40036` (paired `-0.00008`, chunk-paired bootstrap 95% CI `-0.00221` to `+0.00209`), median `0.10587 -> 0.10511`, p99 `3.6537 -> 3.6388`, top-1 `80.23% -> 80.17%` (`-0.06` pp, 95% CI `-0.29` to `+0.16`), and PPL `3.3791 -> 3.3844` (ratio `1.00158`, 95% CI `0.99846` to `1.00471`).
+
 One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
 The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
 
@@ -223,6 +226,14 @@ Reproduce the WikiText-2 KLD row for any tier with:
 ```sh
 basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kv fp16 --ple-io direct --kld 100 --kld-base dsv41-1214-base.kld
 ```
+
+On a single card while spilling (`fetch_spill_hits`), staging ready pinned RAM hits through non-evicting fetch scratch moves STQ decode work from the CPU (`q15`) to the GPU (`fp32`) without evicting permanent VRAM slots. On a spilling `1214` STQ pack (`--kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0`, identical `30` VRAM / `55` RAM / `299` file homes per layer, `6,120,000` lookups, `0.0% -> 24.2%` bus copy, `38.2% -> 14.1%` CPU, `13.9%` file), a 100-chunk (`25,500`-row) cross-base check against the published `1017` BF16 reference (`dsv41-bf16-base.kld`, SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, base PPL `2.7314` — absolute KLD is higher than the native `1214` table above because of the `1214`-vs-`1017` base mismatch) yields statistically zero paired delta: mean KLD `0.44466 -> 0.44423` (paired `-0.00042 ± 0.00055`, 2,000 whole-chunk bootstrap 95% CI `-0.00150` to `+0.00071`), median `0.10700 -> 0.10726`, p99 `4.0816 -> 4.0554`, top-1 `78.64% -> 78.63%` (`-0.01 ± 0.09` pp, 95% CI `-0.18` to `+0.16`, net `-3` of `25,500` rows), and PPL `3.5044 -> 3.5055` (PPL/BF16 ratio `1.28303 -> 1.28341`, `+0.00038 ± 0.00109`, 95% CI `-0.00173` to `+0.00242`). This is consistent with a matched 16-chunk (`4,080`-row) `1214` reference check (base PPL `2.2030`): mean KLD `0.32821 -> 0.33006` (paired `+0.00185 ± 0.00175`, 95% CI `-0.00151` to `+0.00515`), top-1 `84.71% -> 84.68%` (`-0.02 ± 0.23` pp, 95% CI `-0.49` to `+0.39`), and PPL/base `1.27508 -> 1.27272` (`-0.00236 ± 0.00343`, 95% CI `-0.00929` to `+0.00427`).
+
+```sh
+basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kld 100 --kld-t 1 --kld-base dsv41-bf16-base.kld -- --kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0
+```
+
+Ranking spilling RAM tier victims by decayed lookup count (`look_score`, active only when `homes_.file > 0` and `!visit_reads_`) shifts which experts stay resident in RAM versus refilling from disk without changing expert arithmetic. On the same pinned spilling `1214` STQ setup (`30` VRAM / `76` RAM / `278` file homes per layer, `6,120,000` lookups, `647,397 -> 610,664` file reads, `file 10.6% -> 10.0%`), a 100-chunk (`25,500`-row) paired check against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, base PPL `2.7314`) shows statistically zero delta: mean KLD `0.44464 -> 0.44480` (paired `+0.00016 ± 0.00059`, 2,000 whole-chunk bootstrap 95% CI `-0.00105` to `+0.00128`), median `0.10721 -> 0.10738`, p99 `4.0706 -> 4.0740`, top-1 `78.65% -> 78.63%` (`-0.03 ± 0.08` pp, 95% CI `-0.17` to `+0.12`, net `-7` of `25,500` rows), and PPL `3.5072 -> 3.5085` (ratio `1.00038`, 95% CI `0.99859` to `1.00204`).
 
 ## Lossy routing flags
 

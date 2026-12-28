@@ -7,7 +7,6 @@
 // grammar accepts, and only a state with no allowed token at all ends the request. Nothing here knows a GPU or an OS.
 #pragma once
 
-#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -15,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 
@@ -96,6 +96,14 @@ public:
     DraftRefinement refine_drafts(int32_t* drafts, int n_in, int max_k, bool allow_append = true,
                                   bool allow_extend = true, bool record_stats = true, int max_extend_kept = -1);
 
+    /// Drafts to keep in the verify window after refine_drafts(). For a sampled neural draft that was pruned with
+    /// nothing appended, keep the first refused draft in the window so its acceptance test and masked redraw stay
+    /// unbiased; scan() still refuses it and never emits it.
+    static int window_drafts(const DraftRefinement& r, int max_n, bool sampled_neural) noexcept {
+        if (sampled_neural && r.pruned && !r.added) return r.kept + 1 < max_n ? r.kept + 1 : max_n;
+        return r.n;
+    }
+
     /// Tokenizes uniquely forced grammar continuations from the current state into out[0..max_k) without mutating
     /// *this; returns the number of tokens written.
     int propose_drafts(int max_k, int32_t* out) const;
@@ -163,6 +171,7 @@ private:
     // 1: fed, 0: not allowed
     bool feed(int32_t token) { return feed_state(state_, token); }
     bool feed_state(State& s, int32_t token) const;
+    bool guard_call_tokens(const State& s) const;
     // A form with call_start: what a token does before the grammar's own trigger sees it, and the text it leaves behind.
     Hold hold_call(State& s, int32_t token, const std::string& b) const;
     void note_said(State& s, int32_t token, const std::string& b) const;
@@ -196,6 +205,7 @@ private:
     bool hold_calls_ = false;               // the form has a call_start: a call is held from its message's start
     bool text_only_ = false;     // no grammar and no calls: every block of a reply of blocks is a text block
     bool allow_think_ = true;    // a reply of blocks may think
+    bool close_string_ = false;  // the last scan() refused a call marker or EOS inside a headerless JSON tool string
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, drafts_pruned_ = 0, drafts_proposed_ = 0, ns_ = 0;
 };
 

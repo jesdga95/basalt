@@ -1,8 +1,8 @@
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +23,7 @@
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::FileCache;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -186,11 +187,12 @@ static void test_mapped_elsewhere() {
     check(cached.fd >= 0, "cannot open a cached descriptor");
     char head[64];
     check(pread_all(cached.fd, head, sizeof head, page + 5) && head[0] == 'B', "the cached read failed");
-    for (bool mapped : {false, true}) {
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
         DirectFile f;
         std::string error;
-        call_ok(f.open(fx.name, error, 2, mapped), error, "open beside a mapping");
+        call_ok(f.open(fx.name, error, 2, cache), error, "open beside a mapping");
         check(f.size() == file_bytes, "size mismatch beside a mapping");
+        if (cache == FileCache::Use) check(!f.bypasses_cache(), "a cached open bypasses the cache");
         const unsigned reads = pages + 1 + past_end;   // the short last page, whole pages, then past the end
         std::memset(fx.memory, 0, (size_t) reads * page);
         for (unsigned i = 0; i < reads; ++i) {
@@ -229,6 +231,37 @@ static void test_mapped_elsewhere() {
 
 #if defined(_WIN32)
 // ----------------------------------------------------------------------------------- Windows stress tests
+
+// One burst can finish before the first waiter returns. Each waiter has room for just one result.
+static void test_buffered_waiters() {
+    constexpr unsigned count = 8;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(count, 'w');
+    DirectFile f;
+    std::string error;
+    call_ok(f.open(fx.name, error, 4, FileCache::Use), error, "open for buffered waiters");
+    check(!f.bypasses_cache(), "expected buffered reads");
+    std::atomic<unsigned> ready{0};
+    Completion results[count]{};
+    int received[count]{};
+    std::vector<std::jthread> readers;
+    for (unsigned i = 0; i < count; ++i) readers.emplace_back([&, i] {
+        ++ready;
+        received[i] = f.wait(&results[i], 1, 5000);
+    });
+    while (ready.load() != count) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    for (unsigned i = 0; i < count; ++i)
+        call_ok(f.submit((uint64_t) i * page, fx.at(i), page, i, error), error, "submit to buffered waiters");
+    readers.clear();
+    bool seen[count]{};
+    for (unsigned i = 0; i < count; ++i) {
+        const Completion& c = results[i];
+        check(received[i] == 1 && c.ok && c.bytes == page, "buffered waiter missed a read");
+        check(c.tag < count && !seen[c.tag], "buffered waiter got a repeated or invalid tag");
+        seen[c.tag] = true;
+    }
+}
 
 /// The same descriptor serves concurrent positional reads without mixing offsets, including a short final sector.
 static void test_unbuffered_descriptor() {
@@ -692,6 +725,7 @@ int main() {
         test_deep_batch_without_descriptors();
 #endif
 #if defined(_WIN32)
+        test_buffered_waiters();
         test_unbuffered_descriptor();
 #else
         test_buffered_fallback_on_tmpfs();

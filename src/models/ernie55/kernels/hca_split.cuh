@@ -10,6 +10,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,7 +21,6 @@
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::ernie55 {
 
@@ -662,7 +662,7 @@ void hca_qkv_rope_commit(float* q, const float* kv_in, const float* kv_norm_w, c
                          int n_heads, int head_dim, float rms_eps, const RopeTable& rt, float* kv_rot, int win_cap,
                          uint8_t* win_cache, bool fp8, void* stream) {
     if (n_tokens <= 0) return;
-    if (n_tokens > win_cap) throw std::invalid_argument("ernie55 hca_qkv_rope_commit: rows");
+    if (n_tokens > win_cap) basalt::throw_invalid("ernie55 hca_qkv_rope_commit: rows");
     const int n_qb = (n_heads + 7) / 8;
     const size_t smem = (size_t) (head_dim + 16) * sizeof(float);
     bk::launch_pdl(hca_qkv_rope_commit_kernel, dim3(n_qb + 1, n_tokens), dim3(256), smem, (cudaStream_t) stream, q, kv_in,
@@ -672,7 +672,7 @@ void hca_qkv_rope_commit(float* q, const float* kv_in, const float* kv_norm_w, c
 void hca_post_rope_q8(const float* in, const float* mix, const int32_t* pos, int n_tokens, int n_heads, int head_dim,
                       int heads_per_group, const RopeTable& rt, void* xq, void* stream) {
     if (n_tokens <= 0) return;
-    if (head_dim % 128 || n_heads % heads_per_group) throw std::invalid_argument("ernie55 hca_post_rope_q8: geometry");
+    if (head_dim % 128 || n_heads % heads_per_group) basalt::throw_invalid("ernie55 hca_post_rope_q8: geometry");
     bk::launch_pdl(hca_post_rope_q8_kernel, dim3(head_dim / 128, n_heads, n_tokens), dim3(128), 0, (cudaStream_t) stream, in,
                    mix, pos, n_heads, head_dim, heads_per_group, n_tokens, rt, (Q81*) xq);
 }

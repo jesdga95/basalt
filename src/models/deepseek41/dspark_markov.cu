@@ -1,13 +1,12 @@
 // src/models/deepseek41/dspark_markov.cu - fused Markov gather, confidence, bias and argmax kernels for the
 // DSpark drafter (see dspark_kernels.hpp).
+#include "basalt/throw.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -121,7 +120,7 @@ __device__ __forceinline__ void finalize_batch_argmax(const float (&sv)[kDsparkM
 
 void check_cuda(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // Precomputes per-lane partial sums of conf_w[0..n_hidden) . hcout[s, i] so the fused Markov kernel completes
@@ -611,7 +610,7 @@ void dspark_conf_h(const float* w, const float* hcout, int h_rows_per_slot, int 
 void dspark_markov_step_greedy(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                                const float* conf_hp_row, const int32_t* tok_in, int n_vocab, int32_t* tok_out,
                                float* conf_out, void* workspace, void* stream) {
-    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_step_greedy: empty vocab");
+    if (n_vocab <= 0) basalt::throw_invalid("dspark_markov_step_greedy: empty vocab");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
     const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
     k_markov_step_greedy<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
@@ -625,7 +624,7 @@ void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, con
                                      int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                      int conf_stride, float* dconf_batch, void* workspace, void* stream) {
     if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
-        throw std::invalid_argument("dspark_markov_step_greedy_batch: shape");
+        basalt::throw_invalid("dspark_markov_step_greedy_batch: shape");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
     auto* ws = static_cast<FusedMarkovWs*>(workspace);
     auto st = (cudaStream_t) stream;
@@ -653,7 +652,7 @@ void dspark_markov_step_greedy_batch(const uint16_t* w1, const uint16_t* w2, con
 void dspark_markov_bias_conf(const uint16_t* w1, const uint16_t* w2, const float* logits, const float* conf_w_tail,
                              const float* conf_hp_row, const int32_t* tok_in, int n_vocab, float* col, float* conf_out,
                              void* stream) {
-    if (n_vocab <= 0) throw std::invalid_argument("dspark_markov_bias_conf: empty vocab");
+    if (n_vocab <= 0) basalt::throw_invalid("dspark_markov_bias_conf: empty vocab");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(1, (n_vocab + 31) / 32));
     const bool aligned4 = (reinterpret_cast<uintptr_t>(logits) & 15u) == 0u;
     k_markov_bias_conf<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
@@ -666,7 +665,7 @@ void dspark_markov_bias_conf_batch(const uint16_t* w1, const uint16_t* w2, const
                                    int tok_stride, int step_i, int n_vocab, int n_slots, int slot_logit_rows,
                                    int conf_stride, float* col_batch, float* dconf_batch, void* stream) {
     if (n_vocab <= 0 || n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
-        throw std::invalid_argument("dspark_markov_bias_conf_batch: shape");
+        basalt::throw_invalid("dspark_markov_bias_conf_batch: shape");
     const int blocks = std::min(kMaxMarkovBlocks, std::max(n_slots, (n_vocab + 31) / 32));
     k_markov_bias_conf_batch<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
         w1, w2, logits, conf_w_tail, conf_hp, dtok_batch, tok_stride, step_i, n_vocab, n_slots, slot_logit_rows,

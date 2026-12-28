@@ -4,14 +4,13 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -143,7 +142,15 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
             const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
             const char* src = (const char*) r.p[i] + ro;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            // The gate is consumed first. Keep later ranges through the intervening attention products.
+            if (i > 0) {
+                uint64_t policy;
+                asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
+                asm volatile("cp.async.bulk.prefetch.L2.global.L2::cache_hint [%0], %1, %2;"
+                             : : "l"(src), "r"((unsigned) take), "l"(policy) : "memory");
+            } else {
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+            }
 #endif   // an sm_89 peer build: the main card's read-ahead never runs there
             last = src + take - 16;
             o += take;
@@ -326,7 +333,7 @@ void mul_sigmoid(const float* g, float* x, int n, void* stream) {
 void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, void* act, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) x) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
-        throw std::invalid_argument("mul_sigmoid_q8_planes: alignment or cols");
+        basalt::throw_invalid("mul_sigmoid_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
@@ -338,7 +345,7 @@ void mul_sigmoid_q8_planes(const float* g, const float* x, int rows, int cols, v
 void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* act, void* stream) {
     if (rows <= 0 || cols <= 0) return;
     if ((cols & 63) != 0 || (((uintptr_t) g | (uintptr_t) u) & 15u) != 0 || ((uintptr_t) act & 3u) != 0)
-        throw std::invalid_argument("swiglu_q8_planes: alignment or cols");
+        basalt::throw_invalid("swiglu_q8_planes: alignment or cols");
     const int64_t nblocks = (int64_t) rows * (cols >> 5);
     const int64_t sc_ld = basalt::prefill::q8::act_scale_ld(rows);
     const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
@@ -348,7 +355,7 @@ void swiglu_q8_planes(const float* g, const float* u, int rows, int cols, void* 
 }
 
 void f32_gemm_rows(const float* x, const float* w, int rows, int cols, float scale, int n_tok, float* y, void* stream) {
-    if (cols % 4) throw std::invalid_argument("f32_gemm_rows: cols");
+    if (cols % 4) basalt::throw_invalid("f32_gemm_rows: cols");
     if (rows <= 0 || n_tok <= 0) return;
     rows_gemv_kernel<<<dim3((rows + 7) / 8, n_tok), 256, 0, (cudaStream_t) stream>>>(x, w, rows, cols, scale, y);
     if (!stream) cudaStreamSynchronize(nullptr);
@@ -420,7 +427,7 @@ __global__ void __launch_bounds__(512) add_norm_hc_post_kernel(const float* __re
 
 void add_norm_hc_post(const float* a, const float* b, const float* w, float eps, const float* x, const float* coef, int coef_stride,
                       int n_tokens, int E, float* out, void* stream) {
-    if (E != 3072) throw std::invalid_argument("add_norm_hc_post: the model's width is 3072");
+    if (E != 3072) basalt::throw_invalid("add_norm_hc_post: the model's width is 3072");
     if (n_tokens <= 0) return;
     // a decode window's few rows spread over 4 blocks each (one round of loads a thread, on 4x the SMs); a prompt chunk's rows
     // fill the card already, so a block takes a whole row and the norm is read once a row
@@ -488,13 +495,20 @@ __global__ void k_f32_to_f16_scalar_kernel(const float* __restrict__ x, uint16_t
 
 // a launch's rows gathered from the chunk's fp16 latent rows: eight values a thread on the fast path (a uint4 load
 // and store each), one a thread otherwise
-__global__ void k_gather_f16_to_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
-                                                uint4* __restrict__ dst, int64_t rows, int n8) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n8) return;
-    const int64_t r = blockIdx.y;
-    if (r >= rows) return;
-    dst[(size_t) r * (size_t) n8 + (size_t) c] = x[(size_t) tok[r] * (size_t) n8 + (size_t) c];
+__global__ void k_gather_f16_to_f16_vec8_exact_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                      uint4* __restrict__ dst, int n8) {
+    const int64_t r = blockIdx.x;
+    const int c = threadIdx.x;
+    dst[r * (int64_t) n8 + c] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
+}
+
+__global__ void k_gather_f16_to_f16_vec8_1d_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                   uint4* __restrict__ dst, int64_t total, int n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n8;
+    const int c = (int) (i - r * n8);
+    dst[i] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
 }
 
 __global__ void k_gather_f16_to_f16_scalar_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ tok,
@@ -507,7 +521,7 @@ __global__ void k_gather_f16_to_f16_scalar_kernel(const uint16_t* __restrict__ x
 }
 
 void swa_meta(const int32_t* pos0, int R, int window, int arows, int32_t* meta, void* stream) {
-    if (R < 0 || R > arows || window <= 0) throw std::invalid_argument("swa_meta: invalid bounds");
+    if (R < 0 || R > arows || window <= 0) basalt::throw_invalid("swa_meta: invalid bounds");
     if (R == 0) return;
     swa_meta_kernel<<<(unsigned) ((R + 31) / 32), 32, 0, (cudaStream_t) stream>>>(pos0, R, window, arows, meta);
 }
@@ -549,10 +563,16 @@ void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
 
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     if (rows <= 0 || n <= 0) return;
-    if ((n & 7) == 0 && rows <= 65535 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
         const int n8 = n >> 3;
-        k_gather_f16_to_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0,
-                                          (cudaStream_t) stream>>>((const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+        if (n8 <= 512 && (n8 & 31) == 0 && rows <= 65535) {
+            k_gather_f16_to_f16_vec8_exact_kernel<<<(unsigned) rows, (unsigned) n8, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, n8);
+        } else {
+            const int64_t total = rows * (int64_t) n8;
+            k_gather_f16_to_f16_vec8_1d_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, total, n8);
+        }
     } else {
         const int64_t total = rows * (int64_t) n;
         k_gather_f16_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
@@ -561,7 +581,7 @@ void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst,
 }
 
 void put_words(const void* src, void* dst, int n_words, void* stream) {
-    if (n_words < 1) throw std::invalid_argument("put_words: n_words");
+    if (n_words < 1) basalt::throw_invalid("put_words: n_words");
     if (n_words <= kPutWords) {
         PutWords<kPutWords> s;
         std::memcpy(s.w, src, (size_t) n_words * 4);
@@ -617,7 +637,7 @@ void fill_streams(const float* e, int n, int n_tok, float* x, void* stream) {
 
 void engram_norm_e4m3(const uint8_t* raw, const float* norm_w, const float* valid, int n_tok, int n_cols, int W,
                       float* out, void* stream) {
-    if (W < 1 || W > kEngramNormMaxW) throw std::invalid_argument("engram_norm_e4m3: W");
+    if (W < 1 || W > kEngramNormMaxW) basalt::throw_invalid("engram_norm_e4m3: W");
     const int pairs = n_tok * n_cols;
     if (pairs <= 0) return;
     const int blocks = (pairs + kEngramNormWarps - 1) / kEngramNormWarps;
@@ -763,11 +783,11 @@ void hy4_launch_q8x_nc(Q8xArgs a, const Q8xMat* mats, int n, int ncols, cudaStre
 
 void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream) {
     if (n < 1 || n > kQ8xMats || ncols < 1 || ncols > 8 || (n_in != 3072 && n_in != 6144))
-        throw std::runtime_error("hy4flash q8x_mmvq: matrices, columns or width");
+        basalt::throw_runtime("hy4flash q8x_mmvq: matrices, columns or width");
     Q8xArgs a{};
     a.n = n;
     for (int i = 0; i < n; ++i) {
-        if (mats[i].n_out <= 0) throw std::runtime_error("hy4flash q8x_mmvq: rows");
+        if (mats[i].n_out <= 0) basalt::throw_runtime("hy4flash q8x_mmvq: rows");
         a.w[i] = static_cast<const Q80B*>(mats[i].w);
         a.x[i] = static_cast<const Q81B*>(mats[i].x);
         a.y[i] = mats[i].y;

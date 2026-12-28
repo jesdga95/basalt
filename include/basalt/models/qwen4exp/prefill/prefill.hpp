@@ -107,9 +107,9 @@ public:
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the block input of layer
-    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from
-    /// 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
+    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd as bf16
+    /// (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
         df_taps_ = taps;
@@ -119,7 +119,7 @@ public:
         df_hc_mean_ = hc_mean;
     }
     /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
-    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
+    void set_dflash2_taps_ring(std::vector<uint16_t*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
         df_taps_ring_ = std::move(ring);
         df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
         df_ld_ = ld;
@@ -128,9 +128,9 @@ public:
         df_hc_mean_ = hc_mean;
         df_tap_slot_ = 0;
     }
-    float* last_dflash2_taps() const { return df_taps_; }
+    uint16_t* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
     /// The rows of a chunk of T the taps hold (its last ones).
@@ -202,6 +202,7 @@ public:
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
+    bool uses_fused_fp4(int64_t rows) const;
 
     /// Positions [pos0, pos0 + n) holding `tokens`; `ss.ple_prev` must be the two tokens before pos0 (oldest
     /// first, -1 for none) and is advanced to the last two of these.
@@ -211,6 +212,10 @@ public:
     /// `tokens[from, to)` (the prompt's later parts) are read into the row cache on a thread, so the runs that read
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
+
+    /// On: the runs go beside other work on the card, so none waits for the whole device: no new product size is warmed
+    /// (that allocates and frees), and the first layer's checkpoint waits for the run's own stream.
+    void set_beside(bool on) { beside_ = on; }
 
     const PrefillStats& stats() const { return stats_; }
 
@@ -271,6 +276,7 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+    uint64_t stage_reserve_bytes = 0;  ///< device bytes to leave free when adding temporary disk KV stages
     /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
     /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
     std::function<bool(int64_t done)> keep_here;
@@ -282,21 +288,24 @@ public:
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the
     /// previous stage instead of embedding the tokens; a stage that does not end at the last layer copies its rows
-    /// to pinned host buffers (two, allocated by `init`) and runs `next` on them - on a thread, so the next stage
-    /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`, or
-    /// between runs (a successor set after `init` needs `reserve_hand_off` first).
+    /// to host hand-off buffers (two, page-locked with pageable fallback, allocated by `init`) and runs `next` on them -
+    /// on a thread, so the next stage reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last
+    /// stage.  Set before `init`, or between runs (a successor set after `init` needs `reserve_hand_off` first).
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next);
-    /// The two pinned hand-off buffers for chunks of up to `rows` tokens, for a successor set after `init`.
+    /// The two host hand-off buffers (page-locked, or pageable fallback when pinning is refused) for chunks of up to
+    /// `rows` tokens, for a successor set after `init`.
     bool reserve_hand_off(int64_t rows, std::string& err);
     /// Layer split: the first stage keeps a run's last chunk - it reads that chunk's layers and neither hands it on nor
     /// reports it - for its card to read the later layers too (`continue_in_place`) once the later stages are done.
     void set_keep_last(bool on) { keep_last_ = on; }
     /// The next run reads the rows this stage's own buffers hold (the chunk it kept), not tokens or a hand-off.
     void continue_in_place() { rows_in_place_ = true; hand_in_ = nullptr; }
-    /// A later stage: the hand-off buffer it read its last chunk from (pinned host, the stage before's), or null.
+    /// A later stage: the hand-off buffer it read its last chunk from (host, page-locked or pageable fallback, the stage
+    /// before's), or null.
     const float* hand_in() const { return hand_in_; }
-    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, pinned host, null before any), and the rows of
-    /// the full residual width each holds.  A run writes a chunk's rows at the start of one of them.
+    /// A stage that hands chunks on: its hand-off buffer `b` (0 or 1, host, page-locked or pageable fallback, null
+    /// before any), and the rows of the full residual width each holds.  A run writes a chunk's rows at the start of
+    /// one of them.
     float* hand_buffer(int b) const;
     int64_t hand_rows() const;
 
@@ -314,15 +323,16 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int adapter_ = -1;
     int64_t head_chunk_ = 0;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
-    std::vector<float*> df_taps_ring_;
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<uint16_t*> df_taps_ring_;
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     bool df_hc_mean_ = false;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
-    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, page-locked or pageable)
+    bool beside_ = false;               ///< set_beside
     bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
@@ -337,5 +347,12 @@ private:
     std::unique_ptr<Impl> impl_;
     PrefillStats stats_;
 };
+
+/// Allocates a layer-split hand-off buffer: tries portable page-locked host memory first and falls back to 4 KiB
+/// aligned pageable memory only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are propagated
+/// via `err` without clearing the runtime error state. Paired with `free_hand_off_buffer`.
+bool alloc_hand_off_buffer(float*& ptr, bool& pinned, size_t bytes, int index, std::string& err,
+                           int simulated_pin_error = 0);
+void free_hand_off_buffer(float*& ptr, bool& pinned);
 
 }  // namespace basalt::prefill

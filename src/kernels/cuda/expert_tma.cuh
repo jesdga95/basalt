@@ -45,30 +45,16 @@ struct TmaCfg {
 
 namespace tma {
 
-__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) {
-    asm volatile("{\n.reg .pred done;\nwait_%=:\n"
-                 "mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1, %2;\n"
-                 "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u)
-                 : "memory");
-}
-__device__ __forceinline__ void bar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
-}
+__device__ __forceinline__ void bar_init(uint64_t* b, uint32_t n) { ptx::mbarrier_init(b, n); }
+__device__ __forceinline__ void bar_wait(uint64_t* b, uint32_t phase) { ptx::mbarrier_wait(b, phase); }
+__device__ __forceinline__ void bar_arrive(uint64_t* b) { ptx::mbarrier_arrive(b); }
 // the barrier's arrival once every cp.async this thread issued has landed (counted in the barrier's arrivals)
-__device__ __forceinline__ void cp_arrive(uint64_t* b) {
-    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(b)) : "memory");
-}
+__device__ __forceinline__ void cp_arrive(uint64_t* b) { ptx::cp_async_mbarrier_arrive(b); }
 // a stage's generic-proxy reads ordered before its async-proxy refill
-__device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-__device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
-}
+__device__ __forceinline__ void fence_reads() { ptx::fence_proxy_async_cta(); }
+__device__ __forceinline__ void bar_expect_tx(uint64_t* b, uint32_t bytes) { ptx::mbarrier_expect_tx(b, bytes); }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t bytes, uint64_t* b, uint64_t pol) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint [%0], [%1], %2, [%3], %4;"
-                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)), "l"(pol) : "memory");
+    ptx::bulk_g2s_hint(dst, src, bytes, b, pol);
 }
 // Coherent 128-bit global load (no .nc): reads activation rows written by the preceding kernel in the PDL chain.
 __device__ __forceinline__ uint4 ld_global_u4(const void* p) {
@@ -256,23 +242,23 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
 
 /// The producer warps: every item of this block (item = tile * nblk + row block), stage after stage, then the end mark. `pre`: the first
 /// item's first weights are issued before the wait for the previous kernel (constant data).
-template<bool GU, class C, bool PDL = true>
+template<bool GU, class C>
 __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
-                                        const NativeExpertLayout& L, const void* __restrict__ X, int nblk, bool pre) {
+                                        const NativeExpertLayout& L, const void* __restrict__ X, int nblk, bool pre, bool pdl) {
     int s = 0;
     uint32_t ph = 0;
     __shared__ int t3[C::PW][3];
-    bool waited = !pre;
+    bool waited = !pre || !pdl;
     for (int item = blockIdx.x;; item += gridDim.x)
         if (produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3[(int) (threadIdx.x >> 5) - C::CW],
                                 [&](int) {
                                     if (!waited) {   // the first activations come from the previous kernel
-                                        if constexpr (PDL) pdl_wait();
+                                        pdl_wait();
                                         waited = true;
                                     }
                                 }) < 0)
             break;
-    if (!waited) { if constexpr (PDL) pdl_wait(); }
+    if (!waited) pdl_wait();
 }
 
 /// The consumer warps' side of one item from stage s: its header, then the products and the stores. GU: h rows
@@ -334,19 +320,19 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 /// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. X: the token rows,
 /// f16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
 /// call's work items (tiles x 2 n_ff / ROWS); each block walks the items blockIdx.x + i gridDim.x.
-template<int K, class C, bool PDL = true>
+template<int K, class C>
 __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
-                                                        uint16_t* __restrict__ H) {
+                                                        uint16_t* __restrict__ H, bool pdl) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
     uint64_t* empty = full + C::NS;
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     tma::init_bars<C>(full, empty);
-    if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }   // the plan
+    if (pdl) { pdl_wait(); pdl_launch_dependents(); }   // the plan
     __syncthreads();
     if ((int) (threadIdx.x >> 5) >= C::CW) {
-        tma::produce<true, C, PDL>(smem, full, empty, P, L, X, nblk, false);
+        tma::produce<true, C>(smem, full, empty, P, L, X, nblk, false, pdl);
         return;
     }
     int s = 0;
@@ -355,16 +341,16 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
     for (int item = blockIdx.x;; item += gridDim.x)
         if (tma::consume_item<true, C>(smem, full, empty, P, L, X16, item % nblk, s, ph, H, nullptr) < 0) break;
 #else
-    (void) P; (void) L; (void) X; (void) H;
+    (void) P; (void) L; (void) X; (void) H; (void) pdl;
     __trap();
 #endif
 }
 
 /// Down on the pipeline: writes rows dst[e] [n_embd] (fp32) of the entries as down_kernel (no finish). A programmatic
 /// dependent of gate/up: the plan and the first item's weights before its wait.
-template<int K, class C, bool PDL = true>
+template<int K, class C>
 __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
-                                                     float* __restrict__ out) {
+                                                     float* __restrict__ out, bool pdl) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(128) uint8_t smem[];
     uint64_t* full = reinterpret_cast<uint64_t*>(smem + C::NS * C::SLOT);
@@ -373,17 +359,17 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
     tma::init_bars<C>(full, empty);   // the plan came before gate/up
     __syncthreads();
     if ((int) (threadIdx.x >> 5) >= C::CW) {
-        tma::produce<false, C, PDL>(smem, full, empty, P, L, H, nblk, true);
-        if constexpr (PDL) pdl_launch_dependents();
+        tma::produce<false, C>(smem, full, empty, P, L, H, nblk, true, pdl);
+        if (pdl) pdl_launch_dependents();
         return;
     }
-    if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }   // before any write
+    if (pdl) { pdl_wait(); pdl_launch_dependents(); }   // before any write
     int s = 0;
     uint32_t ph = 0;
     for (int item = blockIdx.x;; item += gridDim.x)
         if (tma::consume_item<false, C>(smem, full, empty, P, L, H, item % nblk, s, ph, nullptr, out) < 0) break;
 #else
-    (void) P; (void) L; (void) H; (void) out;
+    (void) P; (void) L; (void) H; (void) out; (void) pdl;
     __trap();
 #endif
 }

@@ -1,15 +1,16 @@
 // A peer card's share of a window with adapters: every routed row gets its own token's adapter, by its own expert, on the
 // values its down product read; the base's rows keep their bits.  The expected rows come from the kernels themselves, one
-// entry at a time.  Needs a second card (exit 77 without).
+// entry at a time.  Needs a second card of this build's architecture (exit 77 without).
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -151,6 +152,10 @@ void run(int device) {
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return 77;
+    int major = 0, minor = 0;   // the engine refuses these adapters beside an older peer card, which has no kernel for them
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, n - 1) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, n - 1) != cudaSuccess || !cuda_cc_is_ours(major, minor))
+        return 77;
     try {
         run(n - 1);
     } catch (const std::exception& e) {
