@@ -5,6 +5,8 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/sync_yield.hpp"
+#include "basalt/core/send_stats.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -282,6 +284,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(cs_);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -363,15 +366,29 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        const double pool_ms = ms_since(b);
+        ms_pool += pool_ms;
+        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency and this layer's plan volume
+            basalt::core::send_stats::feed_layer(static_cast<int64_t> (pool_ms * 1e6));
+            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
+        }
     }
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
     if (tail_sample && !sample_rows(R, err, false)) return false;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(cs_);
+    // spin-then-sleep wait (sync_yield.hpp): the batch window's terminal drain, as in solo Verifier::run_end.
+    basalt::core::wait_stats::set_window_hints(R, 0);   // always set: the per-size predictor reads it whether or not the collector is on
+    const cudaError_t se = basalt::core::sync_yield::stream_sync_window(cs_);
     ms_stage_run += ms_since(run0);
+    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the
+    // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
+    if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
+        basalt::core::send_stats::exec_resolve();
+        basalt::core::send_stats::window_end();
+    }
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
@@ -458,7 +475,8 @@ bool Verifier::commit_slots_end(std::string& err) {
         const OnDevice on_device(device_);
         commit_pending_ = false;
         if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
+        // the GDN commit join is a per-window drain too: guarded like the window's terminal wait so it does not park
+        const cudaError_t se = basalt::core::sync_yield::stream_sync(cs_);
         if (fold_ != nullptr) fold_commit_end(se == cudaSuccess);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }

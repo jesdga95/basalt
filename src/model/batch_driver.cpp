@@ -1,5 +1,6 @@
 // src/model/batch_driver.cpp - decode_batch for any model (batch_driver.hpp).
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/core/sync_yield.hpp"
 
 namespace basalt::model {
 
@@ -124,7 +125,8 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     cudaError_t synced = cudaSuccess;
     {
         core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-        synced = cudaStreamSynchronize(st);
+        core::wait_stats::set_window_hints(w.rows, 0);   // always set: the per-size predictor reads it whether or not the collector is on
+        synced = core::sync_yield::stream_sync_window(st);   // spin-then-sleep wait (sync_yield.hpp)
     }
     end.open = false;
     if (!batch_end(synced) || synced != cudaSuccess)
@@ -230,7 +232,11 @@ Result BatchSession::decode_batch_stage1(ModelSession* const* peers, const Decod
             return {Status::Error, who + ": " + err};
     }
     if (together && !batch_draw_all(v1, picks.data(), err)) return {Status::Error, who + ": " + err};
-    const cudaError_t synced = cudaStreamSynchronize(st1);
+    cudaError_t synced = cudaSuccess;
+    {
+        core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the stage-1 window's sync
+        synced = core::sync_yield::stream_sync_window(st1);   // spin-then-sleep wait (sync_yield.hpp)
+    }
     end.open = false;
     if (!batch_end(synced) || synced != cudaSuccess)
         return {Status::Error, who + (synced == cudaSuccess ? ": the window was stopped" : ": the batch window failed")};
