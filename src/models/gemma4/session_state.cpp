@@ -266,7 +266,7 @@ model::Result Session::kv_back(int64_t positions) {
                         basalt::log::warn("basalt gemma4", "the KV caches took expert slots at %lld positions: %s",
                                           (long long) want, r.c_str());
                 }
-                continue;   // this card is backed; the next card grows beside it
+                break;   // this card is backed; the next card grows beside it
             }
             if (!pooled_[c].usable() || pooled_[c].growth(want) > m_.kv_pool(c).pool.free() || !tier || tier->frozen() ||
                 tier->main_card_homes() > 0 || attempt == 3 || lent_all) {

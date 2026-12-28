@@ -106,25 +106,28 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     const bool ok = synced == cudaSuccess;
+    bool good = ok;
+    if (m_.split()) {
+        // Check both cards before committing anything: a failure on the second card (or in its
+        // experts) must leave every participant stale, not valid up to a window that failed.
+        std::string err;
+        for (int c = 0; c < 2; ++c) {
+            set_card(c);
+            if (!ok) {
+                if (TierExperts* ex = m_.experts(c)) ex->abort_window();
+                cudaStreamSynchronize(stream_);
+            } else {
+                if (cudaStreamSynchronize(stream_) != cudaSuccess) good = false;
+                if (TierExperts* ex = m_.experts(c); ex && ex->failed(err)) good = false;
+            }
+        }
+        set_card(0);
+    }
     for (const auto& [s, end] : batch_cells_) {
-        if (ok) s->cells_valid_ = end;
-        s->stale_ = !ok;
+        if (good) s->cells_valid_ = end;
+        s->stale_ = !good;
     }
     batch_cells_.clear();
-    if (!m_.split()) return ok;
-    bool good = ok;
-    std::string err;
-    for (int c = 0; c < 2; ++c) {
-        set_card(c);
-        if (!ok) {
-            if (TierExperts* ex = m_.experts(c)) ex->abort_window();
-            cudaStreamSynchronize(stream_);
-        } else {
-            if (cudaStreamSynchronize(stream_) != cudaSuccess) good = false;
-            if (TierExperts* ex = m_.experts(c); ex && ex->failed(err)) good = false;
-        }
-    }
-    set_card(0);
     return good;
 }
 

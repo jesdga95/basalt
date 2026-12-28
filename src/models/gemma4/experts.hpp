@@ -63,6 +63,11 @@ public:
     void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
+#ifdef BASALT_TEST_INJECTION
+    /// Test-only (BASALT_TEST_INJECTION builds): the next end_window reports an expert failure, so a batch's
+    /// second-card check fails after the forward, as a late card failure would.
+    void arm_end_window_failure_for_test();
+#endif
 
 private:
     struct Impl;

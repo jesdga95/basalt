@@ -57,6 +57,9 @@ struct TierExperts::Impl {
     core::DoorbellNap nap;
     mutable std::mutex err_mu;
     std::string error;
+#ifdef BASALT_TEST_INJECTION
+    bool fail_next_end_window = false;
+#endif
 
     ~Impl() {
         if (server.joinable()) {
@@ -341,6 +344,12 @@ void TierExperts::issue_copies() {
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
     Impl& p = *impl_;
+#ifdef BASALT_TEST_INJECTION
+    if (p.fail_next_end_window) {
+        p.fail_next_end_window = false;
+        p.fail("injected end-window failure (BASALT_TEST_INJECTION)");
+    }
+#endif
     if (!p.off) return;
     p.log_rows = rows;
     if (const cudaError_t ce = cudaMemcpyAsync(p.h_log, p.d_log, (size_t) p.n_layers * p.max_pairs * sizeof(int32_t),
@@ -376,5 +385,9 @@ bool TierExperts::failed(std::string& err) const {
     err = "gemma4: experts off the card: " + impl_->error;
     return true;
 }
+
+#ifdef BASALT_TEST_INJECTION
+void TierExperts::arm_end_window_failure_for_test() { impl_->fail_next_end_window = true; }
+#endif
 
 }  // namespace basalt::models::gemma4
