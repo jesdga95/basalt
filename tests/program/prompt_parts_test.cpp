@@ -130,12 +130,6 @@ int run_prompt_parts_test() {
     }
     {
         using basalt::program::serve::user_turn_boundary;
-        using basalt::program::serve::inline_user_checkpoint;
-        check(inline_user_checkpoint(7, 38, 16) == 23 && inline_user_checkpoint(7, 39, 16) == 39,
-              "inline capture preserves whole recurrence groups relative to the read start");
-        check(inline_user_checkpoint(7, 22, 16) == -1 && inline_user_checkpoint(7, -1, 16) == -1 &&
-                  inline_user_checkpoint(7, 39, 0) == -1,
-              "no inline capture for a partial first group, missing turn or disabled adapter");
         std::vector<int64_t> ids;
         turn(ids, kSystem, 10);                  // 0..11
         const int64_t root = (int64_t) ids.size();  // 12

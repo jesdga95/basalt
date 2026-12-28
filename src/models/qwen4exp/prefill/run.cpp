@@ -11,30 +11,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <string>
 
 namespace basalt::prefill {
 using namespace detail;
-
-void Prefill::ensure_inline_snap(const core::SessionState& ss) {
-    if (!impl_ || !impl_->g || ss.gdn_alloc <= 0) return;
-    core::ConversationStateSizes z;
-    std::string zerr;
-    if (!core::conversation_session_sizes(*impl_->g, ss, z, zerr)) return;
-    const size_t qsa_stride = z.tail + z.dead + z.block_pos;
-    const size_t bytes = z.gdn + (ss.ple_hist ? z.ple : 0) + (size_t) ss.qsa_alloc * qsa_stride;
-    if (bytes == 0 || inline_snap_bytes_ >= bytes) return;
-    const core::OnDevice on(impl_->device);
-    void* raw = nullptr;
-    if (cudaMalloc(&raw, bytes) == cudaSuccess) {
-        if (inline_snap_dev_ != nullptr) (void) cudaFree(inline_snap_dev_);
-        inline_snap_dev_ = raw;
-        inline_snap_bytes_ = bytes;
-    } else {
-        (void) cudaGetLastError();
-    }
-}
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
@@ -117,37 +97,7 @@ bool Prefill::Run::execute() {
         }
     }
     bool grouped_handled = false;
-    // Set up single-pass inline running-state snapshot if requested for an interior position.
-    if (owner.inline_ck && owner.inline_ck_pos > pos0 && owner.inline_ck_pos <= pos0 + n &&
-        first_stage && owner.next_ == nullptr && !owner.on_stage_chunk && !owner.keep_last_ &&
-        m.tp_sync == nullptr && LB == 0 && (!ss.ple_hist || ple_on)) {
-        std::string zerr;
-        if (core::conversation_session_sizes(g, ss, snap.z, zerr) && ss.gdn_alloc > 0) {
-            snap.ple_off = snap.z.gdn;
-            snap.qsa_off = snap.ple_off + (ss.ple_hist ? snap.z.ple : 0);
-            snap.qsa_stride = snap.z.tail + snap.z.dead + snap.z.block_pos;
-            snap.bytes = snap.qsa_off + (size_t) ss.qsa_alloc * snap.qsa_stride;
-            if (!owner.beside_ && snap.bytes > 0 && owner.inline_snap_bytes_ < snap.bytes) {
-                void* raw = nullptr;
-                if (cudaMalloc(&raw, snap.bytes) == cudaSuccess) {
-                    if (owner.inline_snap_dev_ != nullptr) (void) cudaFree(owner.inline_snap_dev_);
-                    owner.inline_snap_dev_ = raw;
-                    owner.inline_snap_bytes_ = snap.bytes;
-                } else {
-                    (void) cudaGetLastError();   // optional snapshot skipped when VRAM is tight
-                }
-            }
-            if (snap.bytes > 0 && owner.inline_snap_bytes_ >= snap.bytes && owner.inline_snap_dev_ != nullptr) {
-                snap.dev = static_cast<uint8_t*>(owner.inline_snap_dev_);
-                snap.pos = owner.inline_ck_pos;
-                const int64_t k = snap.pos - pos0;
-                snap.prev[0] = k >= 2 ? (int32_t) tokens[k - 2] : (k == 1 ? prev0[1] : prev0[0]);
-                snap.prev[1] = (int32_t) tokens[k - 1];
-                snap.active = true;
-            }
-        }
-    }
-    const bool grouped_ok = snap.active ? true : execute_grouped(grouped_handled);
+    const bool grouped_ok = execute_grouped(grouped_handled);
     if (grouped_handled) return grouped_ok;
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         // The drain names an error at the boundary it was first seen at, and fails the read on it; a clean drain
@@ -190,15 +140,6 @@ bool Prefill::Run::finish() {
     if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
         err = "prefill: a CUDA error was pending after the last layer";
         return false;
-    }
-    if (snap.active && snap.gdn_done == ss.gdn_alloc && snap.qsa_done == ss.qsa_alloc &&
-        (!ss.ple_hist || snap.ple_done)) {
-        core::RunningState rs;
-        rs.head.assign(core::kRunningHeadBytes, 0);
-        std::memcpy(rs.head.data(), snap.prev, 2 * sizeof(int32_t));
-        rs.regions = {{snap.dev, snap.bytes}};
-        rs.stream = m.cs;
-        if (!owner.inline_ck(snap.pos, rs, err)) return false;
     }
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;

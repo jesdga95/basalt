@@ -65,7 +65,6 @@ void Prefill::release() {
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
-    if (inline_snap_dev_ != nullptr) { cudaFree(inline_snap_dev_); inline_snap_dev_ = nullptr; inline_snap_bytes_ = 0; }
     impl_->tok_dev = nullptr;
     impl_->hist = nullptr;
     impl_->ident_table = nullptr;

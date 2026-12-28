@@ -125,12 +125,6 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
     return at;
 }
 
-/// Keep whole recurrence groups from the start of this read. Replay the partial group on an edit.
-inline int64_t inline_user_checkpoint(int64_t at, int64_t user_at, int spacing) {
-    if (spacing <= 0 || user_at <= at || user_at - at < spacing) return -1;
-    return at + (user_at - at) / spacing * spacing;
-}
-
 /// Start of the last non-reply turn immediately before `turn_at` (e.g. the last user or tool message),
 /// strictly past `floor`; -1 for none.  A client that appends or strips an ephemeral tail inside that
 /// message invalidates the checkpoint at `turn_at`, so keeping this point prevents falling back to root.

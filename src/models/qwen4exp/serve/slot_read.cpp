@@ -228,14 +228,6 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     const auto read_prompt = [&] {
         PromptRead rd(*this, &view, ids, last, b);
         loan_part_complete_ = false;
-        const bool inline_ck = r.checkpoint && r.checkpoint_pos > r.pos && r.checkpoint_pos < r.pos + r.n_tokens &&
-                               !tp.active && stages.empty() && !multi_gpu && mrope_host.empty();
-        sp.inline_ck_pos = inline_ck ? r.checkpoint_pos : -1;
-        sp.inline_ck = inline_ck ? r.checkpoint : nullptr;
-        struct ClearInlineCk {
-            basalt::prefill::Prefill& sp;
-            ~ClearInlineCk() { sp.inline_ck_pos = -1; sp.inline_ck = nullptr; }
-        } clear_inline_ck{sp};
         const bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
         loan_part_complete_ = ok;
         // the read advanced the PLE hash's token window on the view: it is the slot's
@@ -281,9 +273,7 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        int T = (int) std::min<int64_t>(W, b - q);
-        const bool ck_here = r.checkpoint && r.checkpoint_pos > q && r.checkpoint_pos <= q + T;
-        if (ck_here) T = (int) (r.checkpoint_pos - q);
+        const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];
@@ -311,11 +301,6 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
             if (!ok) return false;
         }
         q += T;
-        if (ck_here && q == r.checkpoint_pos) {
-            basalt::core::RunningState rs;
-            if (!slot_running_state(self.slot(), q, true, rs, e)) return false;
-            if (!r.checkpoint(q, rs, e)) return false;
-        }
         if (r.progress) r.progress((int) (q - a));
     }
     return ver.wait_commit(e);
@@ -476,9 +461,6 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;
     bool ok = true, claimed = false, viewed = false, no_room = false;
-    bool beside_ck_ready = false;
-    int64_t beside_ck_pos = -1;
-    basalt::core::RunningState beside_ck_rs;
     mail_.run([&] {
         note_beside({});
         const auto refused = [&](const basalt::model::Result& res) {
@@ -521,20 +503,6 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         df_read_sess = b;
         sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
         sp.set_beside(true);
-        if (r.checkpoint && r.checkpoint_pos > r.pos && r.checkpoint_pos <= r.pos + r.n_tokens &&
-            !tp.active && stages.empty() && !multi_gpu && mrope_host.empty()) {
-            sp.ensure_inline_snap(view);
-            sp.inline_ck_pos = r.checkpoint_pos;
-            sp.inline_ck = [&](int64_t pos, const basalt::core::RunningState& st, std::string&) {
-                beside_ck_pos = pos;
-                beside_ck_rs = st;
-                beside_ck_ready = true;
-                return true;
-            };
-        } else {
-            sp.inline_ck_pos = -1;
-            sp.inline_ck = nullptr;
-        }
         read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
         loan_part_complete_ = false;
     });
@@ -543,8 +511,6 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
     }
     mail_.run([&] {
-        sp.inline_ck = nullptr;
-        sp.inline_ck_pos = -1;
         loan_part_complete_ = ok;
         if (viewed) {   // else the view is an earlier read's
             slot.ple_prev[0] = view.ple_prev[0];
@@ -553,7 +519,6 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         }
         sp.set_beside(false);
         read_others_ = false;
-        if (ok && beside_ck_ready) ok = r.checkpoint(beside_ck_pos, beside_ck_rs, e);
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
         // a read that had to lend cache slots gives them back before the next window
         bool lent = false;

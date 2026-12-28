@@ -39,19 +39,6 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
-    const auto& snap = run.snap;
-    const bool snap_here = snap.active && snap.pos > p0 && snap.pos <= p0 + T;
-    const int64_t snap_t = snap_here ? snap.pos - p0 : T;
-    const auto snap_gdn_state = [&]() -> bool {
-        const size_t bytes = (size_t) gdn_floats * sizeof(float);
-        uint8_t* dst = snap.dev + (size_t) (gdn_index - ss.gdn_ord0) * bytes;
-        if (cudaMemcpyAsync(dst, state, bytes, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
-            err = std::string("prefill inline GDN snapshot: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        ++run.snap.gdn_done;
-        return true;
-    };
     if (!g.native_dense) {
         // the norm writes ssm_out's int8 activations into the bound plane; under TP each token's scale is the full
         // row's (both ranks' heads), and the product's FP32 partial goes to the all-reduce
@@ -64,40 +51,16 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             hook.exchange = tp_amax_exchange;
             basalt::kernels::gdn_row_amax_hook(&hook);
         }
-        int8_t* yq = (int8_t*) plane;
-        float* yq_sc = i8::plane_scales(plane, T, K);
-        uint16_t* yh = adapted(l, Proj::Out) ? m.yn : nullptr;
-        if (snap_here && snap_t < T) {
-            gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                                m.gdn_work, m.y, snap_t, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, yq, yq_sc, yh);
-            if (!snap_gdn_state()) return false;
-            gdn_recurrence_bf16(state, conv, m.qkv + snap_t * C, (const float*) wc->data, m.gate + snap_t * HV,
-                                m.beta + snap_t * HV, m.z + snap_t * ZV, (const float*) wnm->data, EPS, m.gdn_work,
-                                m.y + snap_t * ZV, T - snap_t, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV,
-                                yq + snap_t * K, yq_sc + snap_t, yh ? yh + snap_t * ZV : nullptr);
-        } else {
-            gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                                m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, yq, yq_sc, yh);
-            if (snap_here && !snap_gdn_state()) return false;
-        }
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
+                            i8::plane_scales(plane, T, K), adapted(l, Proj::Out) ? m.yn : nullptr);
         if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
         if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
     } else {
         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
-        if (snap_here && snap_t < T) {
-            gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                                m.gdn_work, m.y, snap_t, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
-            if (!snap_gdn_state()) return false;
-            gdn_recurrence_bf16(state, conv, m.qkv + snap_t * C, (const float*) wc->data, m.gate + snap_t * HV,
-                                m.beta + snap_t * HV, m.z + snap_t * ZV, (const float*) wnm->data, EPS, m.gdn_work,
-                                m.y + snap_t * ZV, T - snap_t, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV,
-                                nullptr, nullptr, m.yn + snap_t * ZV);
-        } else {
-            gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                                m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
-            if (snap_here && !snap_gdn_state()) return false;
-        }
+        gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, m.yn);
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
             return false;
     }

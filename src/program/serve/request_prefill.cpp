@@ -99,15 +99,19 @@ Flow Request::read_prompt() {
         else if (read_from >= 256 && read_from == system_root(turn_at))
             document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     }
-    // Also stop right before the last non-reply turn (user/tool) when the chain can hold root + user_at + turn_at:
-    // clients that edit text inside the last user message invalidate `turn_at` on the next
-    // request, and without this checkpoint they fall all the way back to `root_at`.
+    // An edit inside the last user/tool message invalidates turn_at. Keep a rollback point before it.
     const bool keep_user_turn = runtime_.o.prompt_cache >= 3 ||
                                 (runtime_.o.prompt_cache >= 2 && runtime_.admit_slot >= 0);
-    user_at = keep_user_turn
-                  ? user_turn_boundary(ids, turn_at, std::max(resume, root_at),
+    const bool live_reply = from_live && !turn_anchor && !resumed_partial && read_from > 0;
+    user_at = keep_user_turn && runtime_.check_pool > 0 && !ppl && req_score < 0
+                  ? user_turn_boundary(ids, turn_at, std::max(resume - (live_reply ? 1 : 0), root_at),
                                        runtime_.o.turn_token, runtime_.o.reply_role_token)
                   : -1;
+    // The first user turn belongs to the root policy, even if the system prompt is too short to cache.
+    if (read_from == 0 && user_at > 0 &&
+        (user_at == 1 || user_at == root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                                  1, runtime_.o.system_role_token)))
+        user_at = -1;
 
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
@@ -153,13 +157,20 @@ Flow Request::read_prompt() {
     }
     const int read_slot = std::max(slot_b, 0);
     const auto& ses = runtime_.slot_session(read_slot);
-    const int64_t lag = ses.checkpoint_lag_rows();
-    // When the session supports inline single-pass checkpoints (or retains running state in its rings for `lag` rows),
-    // keep `user_at` out of `stops` so the read is not split into two prefill passes (or forced into a short tail).
-    const bool inline_user_at =
-        user_at > at && user_at < n - 1 && ppl == nullptr && runtime_.req_imgs.empty() &&
-        (ses.inline_checkpoint_grid() > 0 || (lag > 0 && n - 1 - user_at <= lag));
-    std::vector<int64_t> stops{root_at, document_at, inline_user_at ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
+    // Do not split an append just to read the reply terminator. Replay a short gap from a retained
+    // turn instead. After a long reply the live state itself is the nearest complete prefix.
+    const int64_t short_rows = ses.prompt_fold_turn_limit();
+    if (user_at >= at && at > 0 && runtime_.req_imgs.empty() && user_at - at <= short_rows) {
+        const bool nearby = std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+            const int64_t pos = (int64_t) c.ids.size();
+            return !is_stride(c) && pos <= user_at && user_at - pos <= short_rows;
+        });
+        if (nearby) user_at = -1;
+        else if (live_reply) user_at = at;
+    }
+    // Only a model that retains complete past states can save one after passing its position.
+    const bool lag_user = user_at > at && runtime_.req_imgs.empty() && n - 1 - user_at <= ses.checkpoint_lag_rows();
+    std::vector<int64_t> stops{root_at, document_at, lag_user ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
     std::sort(stops.begin(), stops.end());

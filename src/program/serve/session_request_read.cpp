@@ -276,7 +276,14 @@ void SessionRequest::limit_parts() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     const bool as_text = rt_.session().prefill_pictures_as_text();
-    if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    if (at == read_from) {
+        // Snapshot the live reply before the first read advances the session, not inside a prefill.
+        if (user_at == at && !rt_.checkpoint_at(at, ConvCheckpoint::kTurnEnd, ids)) {
+            emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+            return Flow::error;
+        }
+        rt_.prefault_during_prefill(n, rt_.active_slot());
+    }
     // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
     // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
     int64_t ck_to = part_checkpoint(to) ? to : -1;
@@ -572,12 +579,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.others = rt_.batch_running();
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             std::optional<ConvCheckpoint> pass;
-            const int64_t lag = rt_.session().checkpoint_lag_rows();
-            const int spacing = rt_.session().inline_checkpoint_grid();
-            const bool want_user_at =
-                user_at > at && user_at <= end && user_at != ck_to &&
-                runtime_.req_imgs.empty() && ppl == nullptr && runtime_.check_pool > 0;
-            const bool lag_user_at = want_user_at && spacing == 0 && lag > 0 && end - user_at <= lag;
             if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
                 root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
                 document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
@@ -598,29 +599,6 @@ Flow SessionRequest::read_to(int64_t to) {
                     std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
                     return basalt::core::running_copy_out(st, pass->state_a.data(), error);
                 };
-            } else if (const auto cut = inline_user_checkpoint(at, user_at, spacing); want_user_at && cut > at) {
-                pr.checkpoint_pos = cut;
-                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
-                    if (pass || pos != pr.checkpoint_pos) return true;
-                    const size_t bytes = st.bytes();
-                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
-                    runtime_.ckd_finish();
-                    try {
-                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
-                        pass->state_a.resize(bytes);
-                    } catch (const std::bad_alloc&) {
-                        pass.reset();
-                        return true;
-                    }
-                    pass->source = checkpoint_source(pos, root_at, turn_at, pr.checkpoint_pos, document_at, media_at,
-                                                     media_prefix_at);
-                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
-                    if (st.peer_regions.empty() && st.further.empty() && !st.regions.empty()) {
-                        const std::vector<basalt::core::SaveSegment> seg{{pass->state_a.data() + st.head.size(), st.regions}};
-                        return runtime_.ckd.save(seg, (cudaStream_t) st.stream, pass->state_a.data(), error);
-                    }
-                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
-                };
             }
             bool failed = false;
             {
@@ -629,17 +607,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
                 mark_first_phase(FirstTokenTiming::Read);
             }
-            if (failed) {
-                if (pass && runtime_.ckd.pending() == pass->state_a.data()) runtime_.ckd_finish();
-                return Flow::error;
-            }
+            if (failed) return Flow::error;
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
-            else if (pass && runtime_.ckd.pending() == pass->state_a.data()) runtime_.ckd_finish();
-            if (lag_user_at && r.ok() && !runtime_.halted() &&
-                !rt_.checkpoint_at(user_at,
-                                   checkpoint_source(user_at, root_at, turn_at, user_at, document_at, media_at,
-                                                     media_prefix_at),
-                                   ids)) {
+            if (r.ok() && give_way.tokens == 0 && !runtime_.halted() && user_at > at && user_at <= end &&
+                user_at != ck_to && end - user_at <= rt_.session().checkpoint_lag_rows() &&
+                !rt_.checkpoint_at(user_at, ConvCheckpoint::kTurnEnd, ids)) {
                 emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
                 return Flow::error;
             }
