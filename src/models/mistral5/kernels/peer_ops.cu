@@ -23,20 +23,7 @@ void check(const char* what) {
     if (e != cudaSuccess) basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
-__device__ float block_sum(float v) {
-    __shared__ float ws[kThreads / 32];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-    if (lane == 0) ws[warp] = v;
-    __syncthreads();
-    if (warp == 0) {
-        v = lane < (kThreads / 32) ? ws[lane] : 0.f;
-        for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffffu, v, d);
-        if (lane == 0) ws[0] = v;
-    }
-    __syncthreads();
-    return ws[0];
-}
+#include "row_sum.cuh"
 
 __global__ void __launch_bounds__(kThreads) latent_combine_add_kernel(const float* __restrict__ e,
                                                                       const int32_t* __restrict__ ids_local,
