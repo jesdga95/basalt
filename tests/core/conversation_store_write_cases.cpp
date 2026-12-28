@@ -813,6 +813,21 @@ void write_ahead_limits_and_release(const std::string& dir, uint64_t id) {
     {
         Store st;
         st.set_row_cells(4);
+        const std::string path = dir + "-fault";
+        CHECK(st.open(path, id, 1ull << 30, err));
+        auto broken = source(src);
+        broken.kv.front().parts[0].read = [](uint64_t, uint8_t*, uint64_t) -> bool { throw std::bad_alloc{}; };
+        CHECK(!st.write_block(broken, 0, err, 2) && err == "conversation store: allocation failed");
+        basalt::platform::FileLock probe;
+        CHECK(basalt::platform::try_lock_file(path + "/.shared/writer", probe));
+        if (probe.handle != -1) CHECK(!st.write_block(source(src), 0, err, 2));
+        basalt::platform::unlock_file(probe);
+        CHECK(st.stats().counted == 0 && ConversationStoreFixture::ahead_holds(st) == 0);
+        remove_dir(path);
+    }
+    {
+        Store st;
+        st.set_row_cells(4);
         CHECK(st.open(dir + "-abort", id, 1ull << 30, err));
         CHECK(st.write_block(source(src), 0, err, 7));
         CHECK(files_of(dir + "-abort", 'b').size() == 1 && ConversationStoreFixture::ahead_holds(st) == 1);

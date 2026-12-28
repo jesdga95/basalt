@@ -439,20 +439,24 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     if (!wl.owns_lock()) { error = "conversation store: writer busy"; return false; }
     Aligned stage(kStage);
     if (!stage.p) { error = "conversation store: no write buffer"; return false; }
-    basalt::platform::FileLock taken;
-    if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
+    // A speculative block can always fall back to the turn-end write.
+    struct WriterGuard {
+        basalt::platform::FileLock lock;
+        ~WriterGuard() { basalt::platform::unlock_file(lock); }
+    } writer;
+    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, writer.lock)) {
         error = "conversation store: cannot lock the store for writing";
         return false;
     }
     {
-        std::lock_guard<std::mutex> lk(mu_);
         DirLock dl(*this);
+        if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
+        std::lock_guard<std::mutex> lk(mu_);
         refresh_locked();
     }
     number_blocks(srcs);
     std::vector<uint64_t> hashes;
     if (!hash_srcs(srcs, stage, hashes)) {
-        basalt::platform::unlock_file(taken);
         error = "conversation store: cannot read the block to write";
         return false;
     }
@@ -465,7 +469,6 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         if (pit != parts_.end()) {
             ++pit->second.refs;
             hold_ahead_locked(name, lease);
-            basalt::platform::unlock_file(taken);
             return true;
         }
     }
@@ -475,10 +478,7 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     h.layer_lo = img.layer_lo;
     h.layer_hi = img.layer_hi;
     const std::string path = dir_ + "/" + name, tmp = temp_path(path);
-    if (!write_container(tmp, h, srcs, &hashes, stage, file_bytes, error)) {
-        basalt::platform::unlock_file(taken);
-        return false;
-    }
+    if (!write_container(tmp, h, srcs, &hashes, stage, file_bytes, error)) return false;
     // Check the store and volume limits before publishing the block: a speculative block must not push the store
     // over its budget or the volume below its floor, and a refusal must leave nothing behind.
     bool room = true;
@@ -495,13 +495,9 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     }
     if (!room) {
         basalt::platform::remove_file(tmp);
-        basalt::platform::unlock_file(taken);
         return false;
     }
-    if (!place(tmp, path, error)) {
-        basalt::platform::unlock_file(taken);
-        return false;
-    }
+    if (!place(tmp, path, error)) return false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         PartFile& pf = parts_[name];
@@ -510,7 +506,6 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         pf.mtime = basalt::platform::file_time_now();
         hold_ahead_locked(name, lease);
     }
-    basalt::platform::unlock_file(taken);
     return true;
 } catch (const std::bad_alloc&) {
     error = "conversation store: allocation failed";
