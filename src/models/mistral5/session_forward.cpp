@@ -50,6 +50,18 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
+bool Session::prepare_cold_window(int64_t first, int rows, bool draft_only) {
+    if (!cold_slot_ || std::any_of(cold_layers_.begin(), cold_layers_.end(),
+                                   [](const auto& layer) { return layer->spilled(); }))
+        return false;
+    const size_t first_layer = draft_only ? caches_.size() : 0;
+    const size_t end_layer = draft_only ? cold_layers_.size() : caches_.size();
+    for (size_t i = first_layer; i < end_layer; ++i)
+        cold_layers_[i]->prepare_write(first, rows, stream_);
+    return std::none_of(cold_layers_.begin(), cold_layers_.end(),
+                        [](const auto& layer) { return layer->spilled(); });
+}
+
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     batch_logits_ = nullptr;
     TierExperts* ex = m_.experts();
@@ -58,9 +70,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     const int64_t keys = keys_of(pos0 + rows - 1);
     bool ok = true;
     try {
+        cold_prepared_ = prepare_cold_window(pos0, rows, false);
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
+            body(w_, rows, head, keys, true, -1, vhead);
+        } else if (cold_slot_ && !cold_prepared_) {
+            embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true, -1, vhead);
         } else {
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows, vhead, adapted_);
@@ -102,6 +118,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         err = e.what();
         ok = false;
     }
+    cold_prepared_ = false;
     // A failed launch can leave a group's event pointing at the preceding window.
     // Do not release promotions or publish a choice log against that stale event.
     if (!ok || !check(err) || ex->failed(err)) {
@@ -240,7 +257,7 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 // weights into w.qf and w.qw unless `keys_only`. In a batch window (`state` the layer's cache index) each segment's rows go
 // to its session's cache; the products run over every row.
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                        bool keys_only, bool xq, int state) {
+                        bool keys_only, bool xq, int state, int64_t first) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, kv_rows = 2LL * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
@@ -264,6 +281,17 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
         mx8(w, s.idx_q, w.xln, rows, w.iq);
     }
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
+    if (c.pages && !cold_prepared_) {
+        auto& layer = *cold_layers_.at(state < 0 ? caches_.size() : (size_t) state);
+        if (first < 0) {
+            int32_t position;
+            if (cudaMemcpyAsync(&position, pos, sizeof(position), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+                cudaStreamSynchronize(stream_) != cudaSuccess)
+                throw std::runtime_error("cannot read the SDSA cold KV write position");
+            first = position;
+        }
+        layer.prepare_write(first, rows, stream_);
+    }
     const auto keys_of_rows = [&](const SdsaCache& sc, int r0, int n) {
         const float* key = w.proj + (size_t) r0 * ld + k_off;
         kv_store(key, key + g_.head_dim, ld, pos + r0, n, sc, stream_);
@@ -280,22 +308,55 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state, int64_t prompt_end) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    sdsa_keys(w, s, c, x, rows, pos, false, xq, state, prompt_end > 0 ? prompt_end - rows : -1);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const bool rows_f32 = !use_q8 || touched(w, At::Out);   // an adapter's step reads the attention's rows, not their codes
-    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv) {
+    const auto window_attend = [&](int r0, int n, const SdsaCache& sc, int64_t kb, const uint8_t* const* row_kv,
+                                  const int32_t* selected) {
         const float* q = w.proj + (size_t) r0 * ld;
         if (rows_f32)
-            sdsa_attend(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
+            sdsa_attend(q, ld, pos + r0, selected, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr, w.att + (size_t) r0 * qd, stream_, row_kv);
         else
-            sdsa_attend_q8_1(q, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
+            sdsa_attend_q8_1(q, ld, pos + r0, selected, n, g_.n_head, g_.top_k, scale, sc, kb, w.attn_scr,
                              static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_, row_kv);
     };
     float* att = w.att;
+    auto* layer = c.pages ? cold_layers_.at(state < 0 ? caches_.size() : (size_t) state).get() : nullptr;
+    const auto read_pages = [&](int first, int count, const auto& run) {
+        if (!layer || !layer->spilled()) {
+            run(first, count, w.sel);
+            return;
+        }
+        const auto run_staged = [&](int row, int size, const int32_t* selected) {
+            try {
+                run(row, size, selected);
+            } catch (...) {
+                try { layer->finish_read(stream_); } catch (...) {}
+                throw;
+            }
+            layer->finish_read(stream_);
+        };
+        if (layer->prepare_read_all(stream_)) {
+            run_staged(first, count, w.sel);
+            return;
+        }
+        // Large spill sets only stage the keys selected for this row.
+        std::vector<int32_t> positions((size_t) count), keys_cpu((size_t) count * g_.top_k);
+        if (cudaMemcpyAsync(positions.data(), pos + first, positions.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                            stream_) != cudaSuccess ||
+            cudaMemcpyAsync(keys_cpu.data(), w.sel, keys_cpu.size() * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                            stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+            throw std::runtime_error("cannot read SDSA cold KV selections");
+        for (int i = 0; i < count; ++i) {
+            const size_t offset = (size_t) i * g_.top_k;
+            layer->prepare_read(positions[i], keys_cpu.data() + offset, g_.top_k, stream_);
+            run_staged(first + i, 1, w.sel + offset);
+        }
+    };
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         uint32_t* k_panels = nullptr;
         uint32_t* k_panels_hi = nullptr;
@@ -405,8 +466,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                           w.sel + (size_t) (r0 - g0) * g_.top_k, kc_scr, stream_);
                 }
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
+                read_pages(g0, gn, [&](int row, int count, const int32_t* selected) {
+                    sdsa_attend_rows(w.proj + (size_t) row * ld, ld, pos + row, selected, count, g_.n_head, g_.top_k,
+                                     scale, att_sc, att + (size_t) row * qd, stream_, !layer || layer->all_in_vram());
+                });
             }
             if (k_panels_hi) { k_panels = nullptr; q_panels = nullptr; }   // tail rows fall back safely to idx_scores
             start_row = nr_panel;
@@ -449,17 +512,32 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
                                kb, scores, kb, stream_);
                 }
                 idx_topk(scores, kb, pos + r0, n, g_.top_k, kb, selected, w.top_scr, stream_);
-                if (use_q8) window_attend(r0, n, sc, kb, nullptr);
+                if (use_q8) read_pages(r0, n, [&](int row, int count, const int32_t* selected) {
+                    window_attend(row, count, sc, kb, nullptr, selected);
+                });
             }
             if (!use_q8) {   // a prompt chunk: a block per row, no chunk scratch
                 prompt_->stage_kv_wait(stream_);
-                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, att_sc,
-                                 att + (size_t) g0 * qd, stream_);
+                read_pages(g0, gn, [&](int row, int count, const int32_t* selected) {
+                    sdsa_attend_rows(w.proj + (size_t) row * ld, ld, pos + row, selected, count, g_.n_head, g_.top_k,
+                                     scale, att_sc, att + (size_t) row * qd, stream_, !layer || layer->all_in_vram());
+                });
             }
         }
     };
     if (segs_.empty() || state == -1) {
-        attend(c, 0, rows, keys);
+        if (layer && !use_q8) {
+            try {
+                layer->stage_ram_for_prefill(stream_);
+                attend(c, 0, rows, keys);
+            } catch (...) {
+                try { layer->unstage_ram_for_prefill(stream_); } catch (...) {}
+                throw;
+            }
+            layer->unstage_ram_for_prefill(stream_);
+        } else {
+            attend(c, 0, rows, keys);
+        }
     } else {
         // The graph key already includes the ordered sessions, widths and key buckets. Positions remain staged
         // device data, including each step of a batched MTP chain. Only the indexer tiles; attention stays whole.
@@ -472,7 +550,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
         idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
         const SdsaCache& c0 = seg_cache(segs_[0], state);
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+        window_attend(0, rows, c0, most,
+                      m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap, w.sel);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);

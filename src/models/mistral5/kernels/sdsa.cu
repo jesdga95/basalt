@@ -77,14 +77,14 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
 
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __device__ void kv_store_stage(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                               const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, uint8_t* const* pages, int64_t cs, int fmt) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
     const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * cs;
+    uint8_t* row = pages ? sdsa_page_row(pages, cs, pos[r]) : cache + (size_t) pos[r] * cs;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -99,9 +99,9 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
 }
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, uint8_t* const* pages, int64_t cs, int fmt) {
     bk::pdl_wait();
-    kv_store_stage(k, v, ld, pos, cache, cs, fmt);
+    kv_store_stage(k, v, ld, pos, cache, pages, cs, fmt);
 }
 
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
@@ -324,11 +324,11 @@ template <KvFmt F, int MAX_H = kSdsaMaxHeads>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
     int heads, int top_k, float scale, const uint8_t* __restrict__ cache0,
-    const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks, Part* __restrict__ parts,
+    const uint8_t* const* __restrict__ row_cache, uint8_t* const* pages, int64_t cs, int chunks, Part* __restrict__ parts,
     float* __restrict__ outs, int r0) {
     bk::pdl_wait();
     const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + blockIdx.y] : cache0;
-    attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs,
+    attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, pages, (size_t) cs, chunks, parts, outs,
                                         nullptr, r0);
 }
 
@@ -337,15 +337,15 @@ constexpr int kRowBlocksPerSm = 2;
 template <KvFmt F, int MAX_H = kSdsaMaxHeads>
 __global__ void __launch_bounds__(kAttnThreads, kRowBlocksPerSm) attend_rows_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
-    attend_tiles_stage<F, true, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr,
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, uint8_t* const* pages, int64_t cs, float* __restrict__ out, int r0) {
+    attend_tiles_stage<F, true, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, pages, (size_t) cs, 1, nullptr, nullptr,
                                        out, r0);
 }
 
 template <KvFmt F, int MAX_H = kSdsaMaxHeads>
 __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, uint8_t* const* pages, int64_t cs, float* __restrict__ out, int r0) {
     const int r = r0 + (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
@@ -357,17 +357,25 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_small_kernel(
     if constexpr (kCanTc) {
         if (nk > kAttnChunk) return;
     }
-    attend_tiles_stage<F, true, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, 1, nullptr, nullptr,
+    attend_tiles_stage<F, true, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, pages, (size_t) cs, 1, nullptr, nullptr,
                                        out, r0);
 }
 
 template <KvFmt F, int MAX_H>
-void launch_attend_rows_tc(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
-                           int top_k, float scale, const uint8_t* kv, int64_t cs, float* out, cudaStream_t st) {
-    static_assert(kAttnChunk == 64, "sdsa_attend_tc threshold must match kAttnChunk");
-    launch_attend_rows_tc_only<F, MAX_H>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, cs, out, st);
-    attend_rows_small_kernel<F, MAX_H><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-        q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+void launch_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
+                           int top_k, float scale, const uint8_t* kv, uint8_t* const* pages, int64_t cs, float* out, cudaStream_t st,
+                        bool allow_tc) {
+    if constexpr (F != KvFmt::Bf16) {
+        if (allow_tc) {
+            static_assert(kAttnChunk == 64, "sdsa_attend_tc threshold must match kAttnChunk");
+            launch_attend_rows_tc_only<F, MAX_H>(q, ld_q, pos, sel, rows, heads, top_k, scale, kv, pages, cs, out, st);
+            attend_rows_small_kernel<F, MAX_H><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+                q, ld_q, pos, sel, heads, top_k, scale, kv, pages, cs, out, 0);
+            return;
+        }
+    }
+    attend_rows_kernel<F, MAX_H><<<(unsigned) rows, kAttnThreads, 0, st>>>(
+        q, ld_q, pos, sel, heads, top_k, scale, kv, pages, cs, out, 0);
 }
 
 template <bool Q8>
@@ -456,26 +464,26 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
             case KvFmt::Fp8:
                 if (h8)
                     bk::launch_pdl(attend_kernel<KvFmt::Fp8, 8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
-                                   heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 else
                     bk::launch_pdl(attend_kernel<KvFmt::Fp8, kSdsaMaxHeads>, agrid, dim3(kAttnThreads), 0, st, q, ld_q,
-                                   pos, sel, heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   pos, sel, heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 break;
             case KvFmt::Int8:
                 if (h8)
                     bk::launch_pdl(attend_kernel<KvFmt::Int8, 8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
-                                   heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 else
                     bk::launch_pdl(attend_kernel<KvFmt::Int8, kSdsaMaxHeads>, agrid, dim3(kAttnThreads), 0, st, q, ld_q,
-                                   pos, sel, heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   pos, sel, heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 break;
             case KvFmt::Bf16:
                 if (h8)
                     bk::launch_pdl(attend_kernel<KvFmt::Bf16, 8>, agrid, dim3(kAttnThreads), 0, st, q, ld_q, pos, sel,
-                                   heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 else
                     bk::launch_pdl(attend_kernel<KvFmt::Bf16, kSdsaMaxHeads>, agrid, dim3(kAttnThreads), 0, st, q, ld_q,
-                                   pos, sel, heads, top_k, scale, c.kv, row_kv, cs, chunks, parts, outs, r0);
+                                   pos, sel, heads, top_k, scale, c.kv, row_kv, c.pages, cs, chunks, parts, outs, r0);
                 break;
         }
         const dim3 mgrid((unsigned) heads, (unsigned) n);
@@ -489,8 +497,12 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
-                   (int) c.fmt);
+    const auto st = (cudaStream_t) stream;
+    // Mapped host writes must be ordered before subsequent attention reads.
+    if (c.pages)
+        kv_store_kernel<<<rows, 128, 0, st>>>(k, v, ld, pos, c.kv, c.pages, kv_stride(c), (int) c.fmt);
+    else
+        bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, st, k, v, ld, pos, c.kv, nullptr, kv_stride(c), (int) c.fmt);
     check("kv_store");
 }
 
@@ -666,29 +678,21 @@ int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream) {
+                      float scale, const SdsaCache& c, float* out, void* stream, bool allow_tc) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend_rows: too many heads");
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
-    const bool h8 = heads <= 8;
+    const auto launch = [&]<KvFmt F>() {
+        if (heads <= 8)
+            launch_attend_rows<F, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, c.pages, cs, out, st, allow_tc);
+        else
+            launch_attend_rows<F, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, c.pages, cs, out, st, allow_tc);
+    };
     switch (c.fmt) {
-        case KvFmt::Fp8:
-            if (h8) launch_attend_rows_tc<KvFmt::Fp8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Fp8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            break;
-        case KvFmt::Int8:
-            if (h8) launch_attend_rows_tc<KvFmt::Int8, 8>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            else launch_attend_rows_tc<KvFmt::Int8, kSdsaMaxHeads>(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, cs, out, st);
-            break;
-        case KvFmt::Bf16:
-            if (h8)
-                attend_rows_kernel<KvFmt::Bf16, 8><<<(unsigned) rows, kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads,
-                                                                                             top_k, scale, c.kv, cs, out, 0);
-            else
-                attend_rows_kernel<KvFmt::Bf16, kSdsaMaxHeads><<<(unsigned) rows, kAttnThreads, 0, st>>>(
-                    q, ld_q, pos, sel, heads, top_k, scale, c.kv, cs, out, 0);
-            break;
+        case KvFmt::Fp8:  launch.template operator()<KvFmt::Fp8>(); break;
+        case KvFmt::Int8: launch.template operator()<KvFmt::Int8>(); break;
+        case KvFmt::Bf16: launch.template operator()<KvFmt::Bf16>(); break;
     }
     check("sdsa_attend_rows");
 }

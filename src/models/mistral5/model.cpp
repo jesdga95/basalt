@@ -36,7 +36,14 @@
 
 #include <cuda_runtime.h>
 
+#include "models/mistral5/cold_kv.hpp"
+
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
 #include <cstdio>
 #include <iterator>
 
@@ -47,6 +54,22 @@ namespace {
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
+
+bool cold_kv_requested() {
+    const char* setting = std::getenv("BASALT_MISTRAL5_SDSA_COLD_KV");
+    return setting && std::strcmp(setting, "1") == 0;
+}
+
+uint64_t cold_mib(const char* name, uint64_t fallback) {
+    const char* value = std::getenv(name);
+    if (!value) return fallback << 20;
+    const char* end = value + std::strlen(value);
+    uint64_t mib = 0;
+    const auto result = std::from_chars(value, end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > (std::numeric_limits<uint64_t>::max() >> 20))
+        throw std::invalid_argument(std::string("invalid ") + name);
+    return mib << 20;
+}
 
 bool automatic_placement(const model::LoadRequest& req) {
     return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
@@ -90,7 +113,14 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const bool kv_host_vmm = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const uint64_t full_row = cell_bytes(g, kv, mtp);
     const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
-    const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
+    const bool cold = cold_kv_requested() && z.slots == 1 && req.gpus.mode == program::GpuMode::One && !req.kv_host_vmm;
+    const uint64_t vram_row = kv_host_vmm || cold ? idx_row : full_row;
+    if (cold) {
+        const uint64_t tables = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) *
+                                ((context + kSdsaPageTokens - 1) / kSdsaPageTokens) * sizeof(uint8_t*);
+        const uint64_t hot = cold_mib("BASALT_MISTRAL5_SDSA_COLD_KV_VRAM_MIB", 128);
+        z.cold_vram_bytes = std::min(hot, free_b) + tables;
+    }
     z.kv_per_token = vram_row;
     z.kv_host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) context : 0;
     z.cells = vram_row * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
@@ -109,7 +139,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
     z.pool = z.cells + all_states;
     const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
-    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom + z.cold_vram_bytes;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -134,8 +164,8 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     // PromptPath::begin(), so beside_homes reserves only the session/KV/scratch room (not the 8K prompt chunk). Beside a
     // second card a prompt closes all of them, and loads them again before its first token: the prompt room stays free there.
     const uint64_t room = sizing.fill_prompt_room ? res.copies : res.homes;
-    res.beside_homes = room > kModuleRoom ? room - kModuleRoom : 0;
-    res.modules = kModuleRoom;
+    res.modules = kModuleRoom + sizing.cold_vram_bytes;
+    res.beside_homes = room > res.modules ? room - res.modules : 0;
     return res;
 }
 
@@ -460,6 +490,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
+    if (cold_kv_requested() && (req.gpus.mode != program::GpuMode::One || req.gpus.cards.size() > 1 ||
+                                req.sessions > 1 || req.kv_host_vmm))
+        return fail("SDSA cold KV requires a single GPU and session and cannot be combined with --kv-resident host");
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
@@ -597,7 +630,22 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
+    Sizing sz;
+    try {
+        sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
+        if (cold_kv_requested()) {
+            const uint64_t ram = cold_mib("BASALT_MISTRAL5_SDSA_COLD_KV_RAM_MIB", 6144);
+            const uint64_t hot = cold_mib("BASALT_MISTRAL5_SDSA_COLD_KV_VRAM_MIB", 128);
+            const uint64_t prefill = cold_mib("BASALT_MISTRAL5_SDSA_COLD_KV_PREFILL_VRAM_MIB", 1024);
+            if (!ram || hot > total_b) return fail("invalid SDSA cold KV memory budget");
+            std::vector<uint32_t> row_bytes((size_t) g.sdsa_layers(), uint32_t(kv_row_bytes(kv_)));
+            if (mtp_) row_bytes.push_back(uint32_t(kv_row_bytes(KvFmt::Bf16)));
+            cold_kv_ = std::make_unique<ColdKvPool>(std::move(row_bytes), g.top_k, want, ram, hot, prefill,
+                                                  std::getenv("BASALT_MISTRAL5_SDSA_COLD_KV_NVME_DIR"));
+        }
+    } catch (const std::exception& e) {
+        return fail(e.what());
+    }
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;

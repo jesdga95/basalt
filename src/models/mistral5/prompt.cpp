@@ -332,7 +332,7 @@ bool PromptPath::ping_direct_peers(std::string& err) {
     return true;
 }
 
-bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks) {
+bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err, int pass_chunks, int64_t cold_rows) {
     if (!ping_direct_peers(err)) return false;
     last_peer_ping_ = std::chrono::steady_clock::now();
     rows = std::max(rows, expect_);
@@ -340,9 +340,18 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     const int total_rows = pass_chunks > 1 ? pass_chunks * want : rows;
+    auto* cold = m_.cold_kv();
+    cold_rows = std::max<int64_t>(cold_rows, total_rows);
+    uint64_t cold_stage = cold ? cold->prefill_stage_reserve(cold_rows) : 0;
     if (began_ && !aged_ && rows_ >= want && (pass_chunks <= 1 || pass_cap() >= pass_chunks) &&
-        tier_epoch_ == m_.tier()->backing_epoch() && take_open(st, total_rows)) return true;
-    if (began_ && !end(st, err)) return false;
+        cold_stage <= cold_stage_requested_ && tier_epoch_ == m_.tier()->backing_epoch() &&
+        take_open(st, total_rows)) return true;
+    if (began_) {
+        if (!end(st, err)) return false;
+        if (cold) cold_stage = cold->prefill_stage_reserve(cold_rows);
+    }
+    // A large cold prefill competes for the same VRAM as the prompt buffers.
+    uint64_t cold_room = cold_stage ? cold->prefill_limit() + cold->hot_budget() : 0;
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
@@ -452,15 +461,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             const uint64_t avail_full = full_free > tier->free_floor() ? full_free - tier->free_floor() : 0;
             const int most_full = tier->most_off_without_ext(NL);
             const uint64_t staging_full = banks_ * (uint64_t) stage_of(most_full) * slot;
-            if (avail_full < own + extra + staging_full) {
+            if (avail_full < own + extra + staging_full + cold_room) {
                 skip_shrink = true;
-                full_short_b = own + extra + staging_full - avail_full;
+                full_short_b = own + extra + staging_full + cold_room - avail_full;
             } else {
                 const uint64_t stream_b = (uint64_t) rows_ * pass_row_bytes(g);
                 const uint64_t tail_b = (uint64_t) tail_rows * pass_row_bytes(g);
                 int target_pass = 1;
                 if (most_full > 0 && !routed_ && rows > rows_) {
-                    const uint64_t held_full = tier->free_floor() + (own > sav ? own - sav : 0) + staging_full + tail_b;
+                    const uint64_t held_full = tier->free_floor() + (own > sav ? own - sav : 0) + staging_full + tail_b + cold_room;
                     target_pass = room_chunks(full_free, held_full, stream_b, whole(), kMaxPass);
                 }
                 const uint64_t pass_need = (uint64_t) (target_pass - 1) * stream_b + tail_b;
@@ -468,7 +477,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             }
         }
         const uint64_t need = prompt_need(own, sav, loan_extra, staging, most > 0 ? staging + kStageRoom : 0, avail,
-                                          lent_b, tier->free_floor(), direct_staging);
+                                          lent_b, tier->free_floor(), direct_staging) + cold_room;
         if (avail >= need) break;
         if (boundary_ < 0 && m_.reclaim_idle_kv(nullptr, 0, idle_kv_prompt_need_vram(need, lent_b), tier->free_floor(), false)) {
             round = -1;
@@ -477,7 +486,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            if (tier->lend_ext(own + loan_extra + cold_room, NL, slot, routed_ ? kRoutedStage : 0)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -523,6 +532,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             tier->shrink();
             tier->settle();
             most = most_off();
+            round = -1;
+            continue;
+        }
+        if (!lent && cold_room) {
+            cold_room = 0;
             round = -1;
             continue;
         }
@@ -573,7 +587,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
         // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
+        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g) + cold_room;
         free_b += tier->lent_bytes();
         pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
@@ -589,7 +603,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (direct_staging && loan > 0 && loan <= sav) {
         size_t free_out = 0, total_out = 0;
         const uint64_t pass_est = ((uint64_t) (pass - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g);
-        need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est;
+        need_outside = tier->free_floor() + (stage_n_ > 0 ? staging_bytes() : 0) + (own > sav ? own - sav : 0) + pass_est + cold_room;
         if (core::gpu_mem_info(&free_out, &total_out) == cudaSuccess) free_out_b = free_out;
         else (void) cudaGetLastError();
     }
@@ -637,6 +651,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
+    uint8_t* cold_loan = nullptr;
+    uint64_t cold_bytes = 0;
     // A direct host KV read can stall an entire pass. Give one layer priority over the optional
     // scan buffers, before lent_copy assigns the remaining prefix to displaced experts.
     if (m_.kv_host_vmm() && !protect && boundary_ < 0 && bufs_.base && bufs_.left && m_.context() > 0) {
@@ -657,10 +673,25 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             kv_stage_cap_ = bytes;
             kv_stage_loan_ = true;
         }
+    } else if (cold_stage && !protect && bufs_.base) {
+        cold_bytes = std::min(cold->prefill_limit(), bufs_.left) & ~uint64_t(255);
+        if (cold_bytes) {
+            bool ok = true;
+            cold_loan = static_cast<uint8_t*>(bufs_.take((size_t) cold_bytes, ok));
+        }
     }
     uint64_t untouched = 0;
-    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
-    if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
+    const uint64_t scratch_margin = kMargin + (cold_room > cold_bytes ? cold_room - cold_bytes : 0);
+    if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, scratch_margin, untouched, err)) return false;
+    if (!alloc_gdp_tc_buf(protect, untouched, scratch_margin, untouched, err)) return false;
+    if (cold && !cold_bytes && !protect && bufs_.base) {
+        cold_bytes = std::min({cold->prefill_limit(), bufs_.left, untouched}) & ~uint64_t(255);
+        if (cold_bytes) {
+            bool ok = true;
+            cold_loan = static_cast<uint8_t*>(bufs_.take((size_t) cold_bytes, ok));
+            untouched = std::min(untouched, bufs_.left);
+        }
+    }
     int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
@@ -740,8 +771,19 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    if (cold) {
+        size_t free = 0, total = 0;
+        const uint64_t keep = tier->free_floor() + cold->hot_budget() + kMargin;
+        if (core::gpu_mem_info(&free, &total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            free = 0;
+        }
+        // Only one SDSA layer uses the read workspace at a time.
+        cold->begin_prefill(free > keep ? free - keep : 0, cold_loan, cold_bytes, cold_stage);
+    }
     ext_guard.active = false;
     tier_epoch_ = tier->backing_epoch();
+    cold_stage_requested_ = cold_stage;
     began_ = true;
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
     room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
@@ -753,6 +795,14 @@ bool PromptPath::end(cudaStream_t st, std::string& err, bool defer_peer) {
         const bool has_def = m_.tier() && m_.tier()->has_deferred_restore();
         return core::drain_deferred_on_end(began_, defer_peer, has_def,
                                            [&] { return restore_tier(st, err, /*boundary=*/-1, /*defer_peer=*/false); });
+    }
+    if (auto* cold = m_.cold_kv()) {
+        try {
+            cold->end_prefill(st);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
     }
     began_ = aged_ = false;
     tier_epoch_ = 0;

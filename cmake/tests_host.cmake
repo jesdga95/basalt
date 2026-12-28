@@ -785,3 +785,21 @@ endif()
 # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
 # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
 basalt_gpu_test(NAME cuda_device_selftest COMMAND basalt-device --selftest)
+
+add_executable(cold_kv_store_test tests/core/cold_kv_store_test.cpp tests/core/cold_kv_store_disk_test.cpp
+  src/core/cold_kv_store.cpp src/core/cold_kv_store_pages.cpp)
+target_include_directories(cold_kv_store_test PRIVATE src)
+target_link_libraries(cold_kv_store_test PRIVATE platform Threads::Threads warnings)
+basalt_embed_manifest(cold_kv_store_test)
+basalt_cpu_test(NAME cold_kv_store_test COMMAND cold_kv_store_test --no-bench)
+set_tests_properties(cold_kv_store_test PROPERTIES TIMEOUT 120)
+
+add_executable(mistral5_cold_kv_test tests/core/mistral5_cold_kv_test.cpp
+  src/models/mistral5/cold_kv.cpp src/core/cold_kv_store.cpp src/core/cold_kv_store_pages.cpp)
+target_include_directories(mistral5_cold_kv_test PRIVATE include src ${_gpu_include_directories})
+target_link_libraries(mistral5_cold_kv_test PRIVATE platform Threads::Threads warnings)
+target_compile_options(mistral5_cold_kv_test PRIVATE
+  "$<IF:$<CXX_COMPILER_ID:MSVC>,/FI${CMAKE_CURRENT_SOURCE_DIR}/tests/core/cuda_host_stub.hpp,SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/cuda_host_stub.hpp>")
+basalt_embed_manifest(mistral5_cold_kv_test)
+basalt_cpu_test(NAME mistral5_cold_kv_test COMMAND mistral5_cold_kv_test)
+set_tests_properties(mistral5_cold_kv_test PROPERTIES TIMEOUT 120)

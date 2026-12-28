@@ -41,6 +41,66 @@ void test_attend_and_q8_parity(cudaStream_t st) {
             expect(bf == br, msg);
         }
 
+        // The legacy strided device rows and the mapped host pages use the
+        // same format and the same selection. Exercise writes and all readers.
+        const size_t page_bytes = kSdsaPageTokens * kv_row_bytes(fmt);
+        const size_t pages = ((size_t) n_keys + kSdsaPageTokens - 1) / kSdsaPageTokens;
+        void *host_pages = nullptr, *device_pages = nullptr;
+        ck(cudaHostAlloc(&host_pages, pages * page_bytes, cudaHostAllocMapped | cudaHostAllocPortable), "mapped SDSA pages");
+        ck(cudaHostGetDevicePointer(&device_pages, host_pages, 0), "mapped SDSA page address");
+        std::vector<uint8_t*> page_table(pages);
+        for (size_t i = 0; i < pages; ++i) page_table[i] = static_cast<uint8_t*>(device_pages) + i * page_bytes;
+        auto* device_table = dev(page_table);
+        SdsaCache mapped{nullptr, nullptr, fmt, (int64_t) (kv_row_bytes(fmt) + 16), 0, device_table};
+        kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) n_keys, mapped, st);
+        sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, mapped, n_keys, d_scr, d_out_rows, st);
+        sdsa_attend_q8_1(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, mapped, n_keys, d_scr, d_q8_fused, st);
+        ck(cudaStreamSynchronize(st), "mapped SDSA decode");
+        const auto flat = host(d_out, (size_t) 16 * kHeads * kSdsaHeadDim);
+        const auto paged = host(d_out_rows, flat.size());
+        expect(std::memcmp(flat.data(), paged.data(), flat.size() * sizeof(float)) == 0, "mapped SDSA decode is bit-exact");
+        expect(host(static_cast<const uint8_t*>(d_q8_fused), q8_bytes) == host(static_cast<const uint8_t*>(d_q8_ref), q8_bytes),
+               "mapped SDSA fused Q8_1 is bit-exact");
+        sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, mapped, d_out_rows, st, false);
+        ck(cudaStreamSynchronize(st), "mapped SDSA prefill");
+        const auto mapped_prompt = host(d_out_rows, flat.size());
+        sdsa_attend_rows(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, cache, d_out_rows, st, false);
+        ck(cudaStreamSynchronize(st), "flat SDSA prefill fallback");
+        const auto flat_prompt = host(d_out_rows, flat.size());
+        expect(std::memcmp(mapped_prompt.data(), flat_prompt.data(), flat.size() * sizeof(float)) == 0,
+               "mapped SDSA prefill is bit-exact");
+        // Replay the same graph after updating a mapped table entry to
+        // point at device memory. The launches see the table's new contents.
+        auto* hot = zeros<uint8_t>(page_bytes);
+        auto* retarget = hot;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "capture paged SDSA");
+        {
+            const basalt::kernels::PdlScope pdl(true);
+            const size_t pass = (size_t) n_keys / 2;
+            kv_store(d_k, d_v, kSdsaHeadDim, d_all_pos, (int) pass, mapped, st);
+            kv_store(d_k + pass * kSdsaHeadDim, d_v + pass * kSdsaHeadDim, kSdsaHeadDim, d_all_pos + pass,
+                     (int) (n_keys - pass), mapped, st);
+            sdsa_attend(d_q, ld_q, d_qpos, d_sel, 16, kHeads, kTop, scale, mapped, n_keys, d_scr, d_out_rows, st);
+        }
+        ck(cudaStreamEndCapture(st, &graph), "finish paged SDSA capture");
+        ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate paged SDSA");
+        for (unsigned replay = 0; replay < 2; ++replay) {
+            std::memset(host_pages, 0, pages * page_bytes);
+            if (replay)
+                ck(cudaMemcpyAsync(device_table + (n_keys - 1) / kSdsaPageTokens, &retarget,
+                                   sizeof(retarget), cudaMemcpyHostToDevice, st), "update device page table");
+            ck(cudaGraphLaunch(exec, st), "replay paged SDSA");
+            ck(cudaStreamSynchronize(st), "wait for paged SDSA replay");
+            expect(host(d_out_rows, flat.size()) == flat, "graph paged SDSA matches flat rows after retargeting");
+        }
+        cudaGraphExecDestroy(exec);
+        cudaGraphDestroy(graph);
+        cudaFree(hot);
+        cudaFree(device_table);
+        cudaFreeHost(host_pages);
+
         // Row-independence: row 3 (sparse 2048 keys) alone vs inside 16-row call
         sdsa_attend(d_q + 3 * ld_q, ld_q, d_qpos + 3, d_sel + 3 * kTop, 1, kHeads, kTop, scale, cache, n_keys, d_scr, d_out1, st);
         ck(cudaStreamSynchronize(st), "row independence");

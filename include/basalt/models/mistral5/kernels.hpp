@@ -270,6 +270,7 @@ __host__ __device__
 constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
+inline constexpr int kSdsaPageTokens = 32;
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
@@ -281,8 +282,9 @@ struct SdsaCache {
     int64_t cs = 0;
     /// Optional independent stride for `idx` when split from `kv` (e.g., hybrid idx-in-VRAM + kv-in-host-VMM); 0 uses `cs`.
     int64_t idx_cs = 0;
+    uint8_t* const* pages = nullptr;  ///< stable device-visible table for paged K/V
 };
-constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
+constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs && !c.pages ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
@@ -373,9 +375,9 @@ void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const in
 int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
                    bool decouple_scores = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
-/// no chunk split), no scratch.
+/// no chunk split), no scratch. Disable TC if any K/V page used by the launch is mapped host memory.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream);
+                      float scale, const SdsaCache& c, float* out, void* stream, bool allow_tc = true);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

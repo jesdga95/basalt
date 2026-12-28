@@ -36,12 +36,15 @@ void CUDART_CB report_live(void* arg) {
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                           const model::PrefillCallbacks& callbacks, int base,
+                           const model::PrefillCallbacks& callbacks, int base, int64_t cold_rows,
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
+    if (!grouped && cold_slot_ && m_.cold_kv()->can_spill())
+        for (const auto& layer : cold_layers_)
+            rows = std::min(rows, layer->write_rows_limit(pos0));
     const bool tail = !grouped && rows <= chunk_from();
-    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
+    if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, cold_rows)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
         if (prompt_->began() && m_.tier()->ext_lent_bytes() > 0 && !prompt_end(err)) return false;
@@ -287,7 +290,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0)) return {model::Status::Error, "mistral5: " + err};
+        const int64_t cold_rows = int64_t(std::max(r.total_tokens, r.n_tokens)) - t0;
+        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err, r, t0, cold_rows))
+            return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         t0 += n;
@@ -506,7 +511,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err, callbacks, t0))
+        if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err, callbacks, t0, n_rows - t0))
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;

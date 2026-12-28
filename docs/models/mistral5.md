@@ -174,6 +174,16 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   (e.g., `133` -> `185` experts/layer on a 32 GiB card). Tradeoff: reads over PCIe add latency during long-context prefill
   and decode (~`10%` prefill and ~`14–31%` decode slower depending on placement and context length), so use it when you need
   more VRAM for experts or longer contexts rather than peak single-slot speed.
+- **Hybrid SDSA KV:** set `BASALT_MISTRAL5_SDSA_COLD_KV=1` to enable the paged KV cache for one card and one
+  session. The indexer and the K/V page table stay in VRAM. The K/V pages use hot VRAM, pinned RAM and optional
+  direct I/O. This option is off by default and is incompatible with `--kv-resident host`.
+  - `BASALT_MISTRAL5_SDSA_COLD_KV_RAM_MIB` defaults to 6144.
+  - `BASALT_MISTRAL5_SDSA_COLD_KV_VRAM_MIB` defaults to 128.
+  - `BASALT_MISTRAL5_SDSA_COLD_KV_PREFILL_VRAM_MIB` defaults to 1024. Prefill returns its temporary pages
+    to the resident tiers before returning the workspace. Prefill also uses this budget to batch-copy mapped RAM
+    pages into a shared workspace sized for one SDSA layer. Pages that exceed the available workspace are read
+    directly from RAM. Set `BASALT_MISTRAL5_SDSA_COLD_KV_PREFILL_STAGE=0` to disable these copies.
+  - Set `BASALT_MISTRAL5_SDSA_COLD_KV_NVME_DIR` to a direct-I/O-capable local directory to allow spill.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

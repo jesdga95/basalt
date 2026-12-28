@@ -20,6 +20,7 @@
 #include "basalt/adapter/apply.hpp"
 #include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/cold_kv.hpp"
 #include "models/mistral5/places.hpp"
 
 #include <cuda_runtime.h>
@@ -331,6 +332,11 @@ private:
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
     /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
     static constexpr int kMtpState = -2;
+    bool prepare_cold_window(int64_t first, int rows, bool draft_only);
+    void trim_cold(int64_t positions);
+    uint64_t cold_slot_ = 0;
+    std::vector<std::unique_ptr<ColdKvLayer>> cold_layers_;
+    bool cold_prepared_ = false;
     struct Seg {
         Session* s;
         int row0, rows;
@@ -382,7 +388,7 @@ private:
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1);
+                   bool keys_only, bool xq = false, int state = -1, int64_t first = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
@@ -394,7 +400,7 @@ private:
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
-                      const model::PrefillCallbacks& callbacks, int base,
+                      const model::PrefillCallbacks& callbacks, int base, int64_t cold_rows,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
     bool prompt_end(std::string& err, bool defer_peer = false);

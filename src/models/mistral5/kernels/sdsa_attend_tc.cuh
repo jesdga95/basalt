@@ -164,7 +164,7 @@ __device__ __forceinline__ void tc_quant_p1(float w, float inv, uint8_t& c_hi, u
 }
 
 template <int PART, bool ALIGNED16>
-__device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[4], const uint8_t* __restrict__ cache,
+__device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[4], const uint8_t* __restrict__ cache, uint8_t* const* pages,
                                               size_t rb, const int32_t* __restrict__ sel_r, int32_t t_base, int nt,
                                               int tid, bool use_sel) {
     const int k0 = tid >> 4;
@@ -174,33 +174,33 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
     const bool v1 = k1 < nt;
     const int32_t idx0 = v0 ? (use_sel ? __ldg(sel_r + t_base + k0) : (t_base + k0)) : 0;
     const int32_t idx1 = v1 ? (use_sel ? __ldg(sel_r + t_base + k1) : (t_base + k1)) : 0;
-    const uint8_t* row0 = cache + (size_t) idx0 * rb + PART * kTcD;
-    const uint8_t* row1 = cache + (size_t) idx1 * rb + PART * kTcD;
+    const uint8_t* row0 = v0 ? sdsa_kv_row(cache, pages, rb, idx0) + PART * kTcD : nullptr;
+    const uint8_t* row1 = v1 ? sdsa_kv_row(cache, pages, rb, idx1) + PART * kTcD : nullptr;
     const int sc0 = tc_swz(k0, col);
     const int sc1 = tc_swz(k1, col);
     if constexpr (ALIGNED16) {
-        tc_cp_async16(&dst[k0][sc0], row0 + col, v0 ? 16 : 0);
-        tc_cp_async16(&dst[k1][sc1], row1 + col, v1 ? 16 : 0);
+        tc_cp_async16(&dst[k0][sc0], v0 ? row0 + col : nullptr, v0 ? 16 : 0);
+        tc_cp_async16(&dst[k1][sc1], v1 ? row1 + col : nullptr, v1 ? 16 : 0);
         if constexpr (PART == 0) {
             if (tid < kTcKeys) {
                 const bool vs = tid < nt;
                 const int32_t idxs = vs ? (use_sel ? __ldg(sel_r + t_base + tid) : (t_base + tid)) : 0;
-                tc_cp_async16(&sc[tid][0], cache + (size_t) idxs * rb + 2 * kTcD, vs ? 16 : 0);
+                tc_cp_async16(&sc[tid][0], vs ? sdsa_kv_row(cache, pages, rb, idxs) + 2 * kTcD : nullptr, vs ? 16 : 0);
             }
         }
     } else {
 #pragma unroll
         for (int w = 0; w < 4; ++w) {
-            tc_cp_async4(&dst[k0][sc0 + 4 * w], row0 + col + 4 * w, v0 ? 4 : 0);
-            tc_cp_async4(&dst[k1][sc1 + 4 * w], row1 + col + 4 * w, v1 ? 4 : 0);
+            tc_cp_async4(&dst[k0][sc0 + 4 * w], v0 ? row0 + col + 4 * w : nullptr, v0 ? 4 : 0);
+            tc_cp_async4(&dst[k1][sc1 + 4 * w], v1 ? row1 + col + 4 * w : nullptr, v1 ? 4 : 0);
         }
         if constexpr (PART == 0) {
             if (tid < kTcKeys) {
                 const bool vs = tid < nt;
                 const int32_t idxs = vs ? (use_sel ? __ldg(sel_r + t_base + tid) : (t_base + tid)) : 0;
-                const uint8_t* sp = cache + (size_t) idxs * rb + 2 * kTcD;
+                const uint8_t* sp = vs ? sdsa_kv_row(cache, pages, rb, idxs) + 2 * kTcD : nullptr;
 #pragma unroll
-                for (int w = 0; w < 4; ++w) tc_cp_async4(&sc[tid][w], sp + 4 * w, vs ? 4 : 0);
+                for (int w = 0; w < 4; ++w) tc_cp_async4(&sc[tid][w], vs ? sp + 4 * w : nullptr, vs ? 4 : 0);
             }
         }
     }
@@ -209,14 +209,14 @@ __device__ __forceinline__ void tc_issue_part(uint8_t (*dst)[kTcD], float (*sc)[
 
 template <KvFmt F, int MAX_H, bool ALIGNED16>
 __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, float scale,
-                                    const uint8_t* __restrict__ cache, size_t rb, const int32_t* __restrict__ sel_r,
+                                    const uint8_t* __restrict__ cache, uint8_t* const* pages, size_t rb, const int32_t* __restrict__ sel_r,
                                     int32_t nk, float* __restrict__ out, int r, AttnTcSmem<MAX_H>& sm, bool use_sel) {
     const int tid = (int) threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int grp = warp >> 2, wq = warp & 3;
 
     // Prefetch tile 0 K + scales immediately so L2 latency overlaps Q quantization.
-    tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, rb, sel_r, 0, min(kTcKeys, nk), tid, use_sel);
+    tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, pages, rb, sel_r, 0, min(kTcKeys, nk), tid, use_sel);
 
     // Quantize Q as 2-term residual split (Q_hi + Q_lo) per (head, 128-half) directly into resident sm.q_hi/q_lo.
     // Keeping Q in SMEM frees 16-32 registers per thread so 3-4 CTAs/SM fit with zero spills.
@@ -271,7 +271,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
         __syncthreads();   // K[t0] + sc[t0] ready; Q ready (iter 0); prev PV done reading sm.v/p/alpha/p_scale
 
         const int nt_cur = min(kTcKeys, nk - t0);
-        tc_issue_part<1, ALIGNED16>(sm.v, sm.sc, cache, rb, sel_r, t0, nt_cur, tid, use_sel);
+        tc_issue_part<1, ALIGNED16>(sm.v, sm.sc, cache, pages, rb, sel_r, t0, nt_cur, tid, use_sel);
 
         // QK^T: 4 m16n8k32 steps over grp's 128 dims (Q_hi + Q_lo streamed from SMEM, sharing each K load).
         {
@@ -399,7 +399,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
 
         const int32_t t_next = t0 + kTcKeys;
         if (t_next < nk) {
-            tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, rb, sel_r, t_next, min(kTcKeys, nk - t_next), tid, use_sel);
+            tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, pages, rb, sel_r, t_next, min(kTcKeys, nk - t_next), tid, use_sel);
         }
 
         // PV: 4 m16n8k32 N-tiles (32 dims) per warp, K[t0+32] + sc[t0+32] in flight.
@@ -484,7 +484,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
 template <KvFmt F, int MAX_H, bool ALIGNED16 = true>
 __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                      const int32_t* __restrict__ sel, int heads, int top_k, float scale,
-                                     const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out, int r0,
+                                     const uint8_t* __restrict__ cache, uint8_t* const* pages, size_t rb, float* __restrict__ out, int r0,
                                      AttnTcSmem<MAX_H>& sm) {
     const int r = r0 + (int) blockIdx.x;
     const int32_t n = pos[r] + 1;
@@ -492,24 +492,20 @@ __device__ void attend_rows_tc_stage(const float* __restrict__ q, int64_t ld_q, 
     if (nk <= 0) return;
     const float* qr = q + (size_t) r * ld_q;
     const int32_t* sel_r = sel + (size_t) r * top_k;
-    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, rb, sel_r, nk, out, r, sm, n > top_k);
+    attend_rows_tc_impl<F, MAX_H, ALIGNED16>(qr, heads, scale, cache, pages, rb, sel_r, nk, out, r, sm, n > top_k);
 }
 
-// Fast-path for TP=2 Mistral 5 (heads == 8, 16B-aligned cache, n > top_k): recomputes lane masks per phase to hit
-// REG:64, STACK:0, LOCAL:0 at 4 CTAs/SM in 24,352 B SMEM (vs 3 CTAs/SM in the general kernel).
-template <KvFmt F>
-__device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
-                                            const int32_t* __restrict__ sel, int top_k, float scale,
-                                            const uint8_t* __restrict__ cache, size_t rb, float* __restrict__ out,
-                                            AttnTcSmem<8>& sm) {
-    const int32_t n = pos[blockIdx.x] + 1;
-    if (n <= top_k || top_k <= kAttnChunk) return;
+// The aligned TP=2 path recomputes lane masks per phase to limit register pressure.
+template <KvFmt F, bool USE_SEL>
+__device__ void attend_rows_tc_h8_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ sel,
+                                       int r, int nk, float scale, const uint8_t* __restrict__ cache, size_t rb,
+                                       float* __restrict__ out, AttnTcSmem<8>& sm) {
     const int tid = (int) threadIdx.x;
-    tc_issue_part<0, true>(sm.k, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, 0, min(kTcKeys, top_k), tid,
-                           true);
+    const int32_t* sel_r = USE_SEL ? sel + (size_t) r * nk : nullptr;
+    tc_issue_part<0, true>(sm.k, sm.sc, cache, nullptr, rb, sel_r, 0, min(kTcKeys, nk), tid, USE_SEL);
     {
         const int warp = tid >> 5, lane = tid & 31;
-        const float* qr = q + (size_t) blockIdx.x * ld_q;
+        const float* qr = q + (size_t) r * ld_q;
         const float scale_log2 = scale * kTcLog2e;
         constexpr float kQMax = (F == KvFmt::Int8) ? 127.0f : 448.0f;
 #pragma unroll
@@ -543,13 +539,18 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
     constexpr float kInvPMax = 1.0f / kPMax;
     constexpr float kPLoScale = (F == KvFmt::Int8) ? (1.0f / 254.0f) : (1.0f / 16.0f);
 
-    for (int32_t t0 = 0; t0 < top_k; t0 += kTcKeys) {
+    for (int32_t t0 = 0; t0 < nk; t0 += kTcKeys) {
+        int tile_tid = tid;
+        if constexpr (!USE_SEL) {
+            // Recompute tile addresses inside the dense loop instead of keeping them live between tiles.
+            asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tile_tid));
+        }
         tc_cp_async_wait_all();
         __syncthreads();
-        const int nt_cur = min(kTcKeys, top_k - t0);
-        tc_issue_part<1, true>(sm.v, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, t0, nt_cur, tid, true);
+        const int nt_cur = min(kTcKeys, nk - t0);
+        tc_issue_part<1, true>(sm.v, sm.sc, cache, nullptr, rb, sel_r, t0, nt_cur, tile_tid, USE_SEL);
         {
-            const int grp = tid >> 7, wq = (tid >> 5) & 3, g = (tid >> 2) & 7, t = tid & 3;
+            const int grp = tile_tid >> 7, wq = (tile_tid >> 5) & 3, g = (tile_tid >> 2) & 7, t = tile_tid & 3;
             const int kb = wq * 8 + g, kk = wq * 8 + 2 * t;
             const float ks_0 = sm.sc[kk][grp], ks_1 = sm.sc[kk + 1][grp];
             const float qs_hi0 = sm.qs_hi[grp][g], qs_lo0 = sm.qs_lo[grp][g];
@@ -593,7 +594,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         }
         __syncthreads();
         {
-            const int sm_h = tid >> 4, sm_kp = (tid & 15) * 2;
+            const int sm_h = tile_tid >> 4, sm_kp = (tile_tid & 15) * 2;
             if (sm_h < 8) {
                 const float2 s0 = *reinterpret_cast<const float2*>(&sm.s[0][sm_h][sm_kp]);
                 const float2 s1 = *reinterpret_cast<const float2*>(&sm.s[1][sm_h][sm_kp]);
@@ -619,7 +620,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 *reinterpret_cast<uint16_t*>(&sm.p_lo[0][sm_h][sm_kp]) = (uint16_t) l00 | ((uint16_t) l01 << 8);
                 *reinterpret_cast<uint16_t*>(&sm.p_hi[1][sm_h][sm_kp]) = (uint16_t) h10 | ((uint16_t) h11 << 8);
                 *reinterpret_cast<uint16_t*>(&sm.p_lo[1][sm_h][sm_kp]) = (uint16_t) l10 | ((uint16_t) l11 << 8);
-                if ((tid & 15) == 0) {
+                if ((tile_tid & 15) == 0) {
                     const float a = (mo == -INFINITY) ? 0.f : tc_exp2(mo - mn);
                     sm.alpha[sm_h] = a;
                     sm.l[sm_h] = sm.l[sm_h] * a + ps;
@@ -632,11 +633,11 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         tc_cp_async_wait_all();
         __syncthreads();
         const int32_t t_next = t0 + kTcKeys;
-        if (t_next < top_k)
-            tc_issue_part<0, true>(sm.k, sm.sc, cache, rb, sel + (size_t) blockIdx.x * top_k, t_next,
-                                   min(kTcKeys, top_k - t_next), tid, true);
+        if (t_next < nk)
+            tc_issue_part<0, true>(sm.k, sm.sc, cache, nullptr, rb, sel_r, t_next,
+                                   min(kTcKeys, nk - t_next), tile_tid, USE_SEL);
         {
-            const int grp = tid >> 7, wq = (tid >> 5) & 3, g = (tid >> 2) & 7, t = tid & 3;
+            const int grp = tile_tid >> 7, wq = (tile_tid >> 5) & 3, g = (tile_tid >> 2) & 7, t = tile_tid & 3;
             const int r4 = g & 3, g4 = g & 4;
             const float a0 = sm.alpha[g], ps0 = sm.p_scale[grp][g];
             const uint32_t ph[4] = {*reinterpret_cast<const uint32_t*>(&sm.p_hi[grp][g][4 * t]), 0u,
@@ -672,7 +673,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         }
     }
     const int grp = tid >> 7, wq = (tid >> 5) & 3, g = (tid >> 2) & 7, t = tid & 3;
-    float* out_r = out + (size_t) blockIdx.x * 8 * kTcD;
+    float* out_r = out + (size_t) r * 8 * kTcD;
     const float inv_l0 = 1.0f / sm.l[g];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -685,9 +686,10 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
 template <KvFmt F, int MAX_H = kSdsaMaxHeads, bool ALIGNED16 = true, bool SKIP_SEL = false>
 __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
-    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out, int r0) {
+    int heads, int top_k, float scale, const uint8_t* __restrict__ cache, uint8_t* const* pages, int64_t cs, float* __restrict__ out, int r0) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
-    const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
+    const int r = (int) blockIdx.x + (SKIP_SEL ? 0 : r0);
+    const int32_t n = pos[r] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if constexpr (F == KvFmt::Int8
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
@@ -695,8 +697,15 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
 #endif
     ) {
         if (nk <= 64 || (SKIP_SEL && n > top_k)) return;
-        attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, out, r0,
-                                                  *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem));
+        auto& sm = *reinterpret_cast<AttnTcSmem<MAX_H>*>(dyn_smem);
+        if constexpr (SKIP_SEL) {
+            static_assert(MAX_H == 8 && ALIGNED16);
+            attend_rows_tc_h8_stage<F, false>(q, ld_q, nullptr, r, n, scale, cache,
+                                              (size_t) cs, out, sm);
+        } else {
+            attend_rows_tc_stage<F, MAX_H, ALIGNED16>(q, ld_q, pos, sel, heads, top_k, scale, cache,
+                                                      pages, (size_t) cs, out, r0, sm);
+        }
     }
 }
 
@@ -709,9 +718,12 @@ __global__ void __launch_bounds__(kTcThreads, 4) attend_rows_tc_h8_sel_kernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
                   || F == KvFmt::Fp8
 #endif
-    )
-        attend_rows_tc_h8_sel_stage<F>(q, ld_q, pos, sel, top_k, scale, cache, (size_t) cs, out,
-                                       *reinterpret_cast<AttnTcSmem<8>*>(dyn_smem));
+    ) {
+        const int r = (int) blockIdx.x;
+        if (pos[r] + 1 <= top_k || top_k <= kAttnChunk) return;
+        attend_rows_tc_h8_stage<F, true>(q, ld_q, sel, r, top_k, scale, cache, (size_t) cs, out,
+                                         *reinterpret_cast<AttnTcSmem<8>*>(dyn_smem));
+    }
 }
 
 template <typename K, int MAX_H>
@@ -725,11 +737,12 @@ inline void optin_tc_smem(K kernel) {
 
 template <KvFmt F, int MAX_H>
 inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows,
-                                       int heads, int top_k, float scale, const uint8_t* kv, int64_t cs, float* out,
+                                       int heads, int top_k, float scale, const uint8_t* kv, uint8_t* const* pages, int64_t cs, float* out,
                                        cudaStream_t st) {
     const bool a16 = ((((uintptr_t) kv) | (size_t) cs) & 15u) == 0u;
     if constexpr (MAX_H == 8) {
-        if (a16 && heads == 8) {
+        // Only strided KV uses the split TP path. Paged KV uses the general kernel.
+        if (a16 && heads == 8 && !pages) {
             static std::atomic<int> s[64];
             int dev = 0;
             if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64 && !s[dev].load(std::memory_order_acquire)) {
@@ -740,7 +753,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
             attend_rows_tc_h8_sel_kernel<F><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
                 q, ld_q, pos, sel, top_k, scale, kv, cs, out);
             attend_rows_tc_kernel<F, 8, true, true><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<8>), st>>>(
-                q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+                q, ld_q, pos, sel, heads, top_k, scale, kv, pages, cs, out, 0);
             return;
         }
     }
@@ -753,7 +766,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
             s[dev].store(1, std::memory_order_release);
         }
         attend_rows_tc_kernel<F, MAX_H, true, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+            q, ld_q, pos, sel, heads, top_k, scale, kv, pages, cs, out, 0);
     } else {
         static std::atomic<int> s[64];
         int dev = 0;
@@ -763,7 +776,7 @@ inline void launch_attend_rows_tc_only(const float* q, int64_t ld_q, const int32
             s[dev].store(1, std::memory_order_release);
         }
         attend_rows_tc_kernel<F, MAX_H, false, false><<<(unsigned) rows, kTcThreads, sizeof(AttnTcSmem<MAX_H>), st>>>(
-            q, ld_q, pos, sel, heads, top_k, scale, kv, cs, out, 0);
+            q, ld_q, pos, sel, heads, top_k, scale, kv, pages, cs, out, 0);
     }
 }
 

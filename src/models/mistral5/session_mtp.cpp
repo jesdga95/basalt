@@ -28,15 +28,22 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
-    for (int r0 = 0; r0 < rows; r0 += w.R) {
-        const int n = std::min(w.R, rows - r0);
+    for (int r0 = 0; r0 < rows;) {
+        int n = std::min(w.R, rows - r0);
+        if (cold_slot_) n = std::min(n, cold_layers_.back()->write_rows_limit(pos0 + r0));
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
         else stage(w, next + r0, n, pos0 + r0);
         embed_rows(m_.embedding(), w.io, n, E, w.xr, stream_);
         mtp_concat(w.xr, h + (size_t) r0 * E, mt.enorm, mt.hnorm, g_.rms_eps, n, E, w.proj, stream_);   // proj: 2 E a row and more
         mx8(w, mt.eh, w.proj, n, w.xf);
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
-        sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
+        try {
+            sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true, false, kMtpState, pos0 + r0);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+        r0 += n;
     }
     return check(err);
 }
@@ -328,10 +335,14 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0(), m_.experts()->off_card());
+    struct ResetCold { bool& prepared; ~ResetCold() { prepared = false; } } reset{cold_prepared_};
     try {
+        cold_prepared_ = prepare_cold_window(pos - 1, n, true);
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
-        if (it != ds_.graphs.end()) {
+        if (cold_slot_ && !cold_prepared_) {
+            draft_chain(n, keys);
+        } else if (it != ds_.graphs.end()) {
             if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
         } else if (ds_.direct.insert(key).second || ds_nocapture_.count(key) != 0) {
             draft_chain(n, keys);

@@ -97,6 +97,7 @@ struct MtpWeights {
 inline constexpr const char* kNoAdapters = "--adapter: this model's --gpu-mode tensor takes no adapter";
 
 struct Sizing;
+class ColdKvPool;
 class TierExperts;
 class PromptPath;
 class TpPromptPath;
@@ -147,6 +148,7 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
+    ColdKvPool* cold_kv() const { return cold_kv_.get(); }
     bool kv_host_vmm() const { return kv_host_vmm_; }
     uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
@@ -295,6 +297,7 @@ private:
     std::vector<BlockWeights> blocks_[2];
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
+    std::unique_ptr<ColdKvPool> cold_kv_;
     bool kv_host_vmm_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
@@ -375,7 +378,7 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
-    uint64_t kv_per_token = 0, kv_host_bytes = 0;
+    uint64_t kv_per_token = 0, kv_host_bytes = 0, cold_vram_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
 };

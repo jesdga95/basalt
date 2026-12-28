@@ -17,13 +17,20 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
+
+namespace {
+constexpr int kColdTransferRows = 1024;
+static_assert(kColdTransferRows % kSdsaPageTokens == 0);
+}
 
 namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
@@ -253,6 +260,12 @@ uint64_t Session::release_idle_kv_locked() {
     return freed;
 }
 
+void Session::trim_cold(int64_t positions) {
+    if (!cold_slot_) return;
+    for (auto& layer : cold_layers_) layer->trim(positions);
+    m_.cold_kv()->trim(cold_slot_, positions);
+}
+
 void Session::kv_trim(int64_t positions) {
     if (m_.tp2()) {
         kv_trim_tp2(positions);
@@ -264,8 +277,10 @@ void Session::kv_trim(int64_t positions) {
         if (positions == 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
     }
-    if (positions >= backed_) return;
+    if (positions >= backed_ && !cold_slot_) return;
     cudaStreamSynchronize(stream_);
+    trim_cold(positions);
+    if (positions >= backed_) return;
     const uint64_t had = pk_.backing();
     if (idle_kv_keep_on_trim(positions, m_.slots(), pk_.usable(), m_.vram_loan())) {
         {
@@ -532,6 +547,53 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         kv.push_back(std::move(k));
         return {};
     };
+    if (cold_slot_) {
+        try {
+            for (size_t i = 0; i < cold_layers_.size(); ++i) {
+                const size_t stride = (size_t) kv_layer_cs_[i];
+                core::ConversationKv k;
+                k.format = kCellFormat;
+                k.page_size = 1;
+                k.cells = positions;
+                k.head_dim = stride;
+                k.k.resize_for_overwrite((size_t) positions * stride, pool);
+                void* pinned = nullptr;
+                if (positions && cudaMallocHost(&pinned, size_t(std::min<int64_t>(positions, kColdTransferRows)) * stride)
+                                     != cudaSuccess)
+                    throw std::runtime_error("cannot allocate SDSA cold KV transfer buffer");
+                const std::unique_ptr<void, decltype(&cudaFreeHost)> staging(pinned, cudaFreeHost);
+                auto* buffer = static_cast<uint8_t*>(staging.get());
+                // Drain outstanding D2H copies before the staging memory is freed.
+                struct DrainOnError {
+                    cudaStream_t stream;
+                    bool pending = false;
+                    ~DrainOnError() { if (pending) (void) cudaStreamSynchronize(stream); }
+                } drain{stream_};
+                for (int64_t pos = 0; pos < positions; pos += kColdTransferRows) {
+                    const int rows = int(std::min<int64_t>(positions - pos, kColdTransferRows));
+                    drain.pending = true;
+                    for (int start = 0; start < rows; start += kSdsaPageTokens) {
+                        cold_layers_[i]->snapshot_page((pos + start) / kSdsaPageTokens,
+                            buffer + size_t(start) * stride, std::min(rows - start, kSdsaPageTokens), true, stream_);
+                    }
+                    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                        throw std::runtime_error("cannot read SDSA cold KV pages");
+                    drain.pending = false;
+                    const size_t offset = size_t(pos) * stride;
+                    if (!k.k.visit(offset, size_t(rows) * stride, [&](uint8_t* dest, size_t n, size_t at) {
+                            std::copy_n(buffer + (at - offset), n, dest);
+                            return true;
+                        }))
+                        throw std::runtime_error("cannot save SDSA cold KV pages");
+                    core::progress_beat();
+                }
+                kv.push_back(std::move(k));
+            }
+        } catch (const std::exception& e) {
+            return {model::Status::Error, e.what()};
+        }
+        return save_one(idx_cells_, idx_cs_, "indexer cells");
+    }
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
             if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
@@ -577,6 +639,41 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return {model::Status::Error, std::string("mistral5: writing the ") + what + " back failed"};
         return {};
     };
+    if (cold_slot_) {
+        try {
+            for (size_t i = 0; i < cold_layers_.size(); ++i) {
+                const size_t stride = (size_t) kv_layer_cs_[i];
+                std::vector<uint8_t> page((size_t) kSdsaPageTokens * stride);
+                for (int64_t pos = 0; pos < positions; pos += kSdsaPageTokens) {
+                    const size_t offset = (size_t) pos * stride;
+                    const int rows = (int) std::min<int64_t>(positions - pos, kSdsaPageTokens);
+                    if (!kv[i].k.visit(offset, (size_t) rows * stride, [&](const uint8_t* src, size_t n, size_t at) {
+                            std::copy_n(src, n, page.data() + (at - offset));
+                            return true;
+                        }))
+                        throw std::runtime_error("cannot restore SDSA cold KV page");
+                    cold_layers_[i]->restore_page_ram(pos / kSdsaPageTokens, page.data(), rows);
+                    if ((pos + rows) % kColdTransferRows == 0 || pos + rows == positions) core::progress_beat();
+                }
+            }
+            trim_cold(positions);
+            m_.cold_kv()->publish_tables(stream_);
+            if (cudaStreamSynchronize(stream_) != cudaSuccess)
+                throw std::runtime_error("cannot publish SDSA cold KV pages");
+        } catch (const std::exception& e) {
+            stale_ = true;
+            // Restoring may have evicted RAM pages that belonged to other slots.
+            try { m_.cold_kv()->publish_tables(stream_); } catch (...) {}
+            (void) cudaStreamSynchronize(stream_);
+            return {model::Status::Error, e.what()};
+        }
+        if (auto result = load_one(cold_layers_.size(), idx_cells_, idx_cs_, "indexer cells"); !result.ok()) {
+            stale_ = true;
+            return result;
+        }
+        cells_valid_ = positions;
+        return {};
+    }
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
             if (model::Result r = load_one(i, kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;

@@ -410,6 +410,7 @@ Session::~Session() {
     }
     if (stream_) cudaStreamSynchronize(stream_);
     m_.unregister_session(this);
+    trim_cold(0);
     if (backed_ > 0 || pk_.backed() > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
@@ -435,7 +436,30 @@ bool Session::init(std::string& err) {
     // each layer's K/V rows in its own contiguous host NUMA VMM array so prompt prefill can DMA a layer's whole K/V
     // slice sequentially into VRAM instead of issuing tens of millions of scattered PCIe reads.
     const bool mtp = m_.mtp() != nullptr;
-    if (m_.kv_host_vmm()) {
+    if (auto* pool = m_.cold_kv()) {
+        const size_t n = (size_t) g_.sdsa_layers() + (mtp ? 1 : 0);
+        std::vector<void*> at;
+        idx_cs_ = pk_.add_cells(std::vector<uint64_t>(n, kIdxRowBytes), m_.context(), at, err, false);
+        if (!idx_cs_) return false;
+        idx_cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
+        cold_slot_ = pool->new_slot();
+        caches_.resize((size_t) g_.sdsa_layers());
+        kv_layers_.resize(n, nullptr);  // Share the host-VMM checkpoint format.
+        try {
+            for (size_t i = 0; i < n; ++i) {
+                const bool draft = i == caches_.size();
+                const auto fmt = draft ? KvFmt::Bf16 : m_.kv_fmt();
+                auto layer = std::make_unique<ColdKvLayer>(*pool, cold_slot_, uint32_t(i), fmt, m_.context());
+                (draft ? mtp_cache_ : caches_[i]) = SdsaCache{nullptr, (uint8_t*) at[i], fmt, 0, idx_cs_,
+                                                              layer->device_table()};
+                kv_layer_cs_.push_back((int64_t) kv_row_bytes(fmt));
+                cold_layers_.push_back(std::move(layer));
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    } else if (m_.kv_host_vmm()) {
         const int n_kv = g_.sdsa_layers() + (mtp ? 1 : 0);
         std::vector<uint64_t> idx_per((size_t) n_kv, (uint64_t) kIdxRowBytes);
         kv_layers_.clear();
