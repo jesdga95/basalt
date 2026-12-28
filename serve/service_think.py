@@ -7,9 +7,16 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.prompt import CTX_SLACK, overflow_error
 from serve.service_core import WRAP_SOFT_MAX, pass_effective
 
-_NGRAM_N = 5                # 5-token shingles separate structured tables/code from real loops
+_NGRAM_N = 5                # 5-token shingles spot short phrase loops and shuffled short-phrase loops
+_NGRAM_LONG_N = 20          # longer span fallback when the trailing window has no line structure
 _NGRAM_MIN_WINDOW = 512     # minimum trailing reasoning window for n-gram stagnation
-_NGRAM_PCT = 92             # trigger when >= 92% of trailing 5-grams appeared in recent history
+_NGRAM_PCT = 92             # short 5-gram repeat threshold (%) before checking longer-span progress
+_LONG_NGRAM_PCT = 60        # longer 20-gram repeat threshold (%) for single-line / long-paragraph text
+_SPAN_REPEAT_PCT = 75       # repeated character share (%) over lines/blocks confirming multi-line stagnation
+_LINE_MIN_COUNT = 8         # minimum completed non-empty lines in the trailing window for row-progress check
+_BLOCK_MIN_COUNT = 4        # minimum multi-line paragraphs or indented records for block-progress check
+_LINE_MAX_CHARS = 512       # cap per-line buffer so an unsplit line cannot grow without bound
+_LONG_CHECK_STRIDE = 32     # amortize lazy longer-span confirmation while 5-grams stay saturated
 
 
 def at_text_boundary(parser, detok) -> bool:
@@ -39,8 +46,77 @@ def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     return pass_sampling, phase_thinking
 
 
+def _repeated_unit_share(prior: list[str], recent: list[str]) -> tuple[int, int]:
+    """(repeated_chars, total_chars) for `recent` text units against `prior` and earlier entries in `recent`."""
+    seen = set(prior)
+    rep = tot = 0
+    for unit in recent:
+        ch = len(unit)
+        tot += ch
+        if unit in seen:
+            rep += ch
+        else:
+            seen.add(unit)
+    return rep, tot
+
+
+def _split_paragraphs(lines: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Group non-empty stripped lines separated by blank lines into (end_tok, paragraph) pairs."""
+    out: list[tuple[int, str]] = []
+    cur: list[str] = []
+    end_pos = 0
+    for pos, raw in lines:
+        s = raw.strip()
+        if not s:
+            if cur:
+                out.append((end_pos, "\n".join(cur)))
+                cur.clear()
+        else:
+            cur.append(s)
+            end_pos = pos
+    if cur:
+        out.append((end_pos, "\n".join(cur)))
+    return out
+
+
+def _split_indented_blocks(lines: list[tuple[int, str]], min_indent: int) -> list[tuple[int, str]]:
+    """Group indented records (e.g., pretty JSON objects or YAML items) into (end_tok, block) pairs."""
+    out: list[tuple[int, str]] = []
+    cur: list[str] = []
+    end_pos = 0
+    has_child = False
+    for pos, raw in lines:
+        if not raw.strip():
+            continue
+        ind = len(raw) - len(raw.lstrip())
+        s = raw.rstrip()
+        if ind <= min_indent:
+            if cur and has_child:
+                # Include a closing delimiter line (e.g. `},`) with the record it closes
+                if s.lstrip()[:1] in "})]":
+                    cur.append(s)
+                    out.append((pos, "\n".join(cur)))
+                    cur, has_child = [], False
+                else:
+                    out.append((end_pos, "\n".join(cur)))
+                    cur, end_pos, has_child = [s], pos, False
+            elif cur:
+                out.append((end_pos, "\n".join(cur)))
+                cur, end_pos = [s], pos
+            else:
+                cur, end_pos = [s], pos
+        else:
+            cur.append(s)
+            end_pos = pos
+            has_child = True
+    if cur:
+        out.append((end_pos, "\n".join(cur)))
+    return out
+
+
 class ThinkWatch:
-    """Reads a reply's thinking for a loop: one token repeated, repeated token 5-grams, or code blocks piling up."""
+    """Reads a reply's thinking for a loop: one token repeated, stagnant n-grams without longer-span progress,
+    or code blocks piling up."""
 
     def __init__(self, limit: int = 256):
         self.limit = limit
@@ -49,11 +125,18 @@ class ThinkWatch:
         self._window = max(_NGRAM_MIN_WINDOW, limit * 3) if limit else 0
         self._history = self._window * 4
         self._threshold = (self._window * _NGRAM_PCT + 99) // 100
+        self._tok_n = 0
+        self._since_nl = 0
+        self._ids: deque[int] = deque(maxlen=self._history)
         self._tail: deque[int] = deque(maxlen=_NGRAM_N)
         self._hist: deque[tuple[int, ...]] = deque()
         self._hist_cnt: dict[tuple[int, ...], int] = {}
         self._rep_win: deque[int] = deque()
         self._rep_hits = 0
+        self._line_buf = ""
+        self._lines: deque[tuple[int, str]] = deque(maxlen=self._history)   # (tok_n, raw_line_without_nl)
+        self._long_checked_at = -_LONG_CHECK_STRIDE
+        self._long_stagnant = False
 
     def token(self, t, reasoning: bool) -> None:
         """One generated token, read while the parser is (or is not) inside the thinking."""
@@ -61,12 +144,15 @@ class ThinkWatch:
             return
         if not reasoning:
             self.run_n = 0
-            if self._tail:
+            if self._tok_n or self._line_buf:
                 self._reset_ngram()
             return
         tid = int(t)
         self.run_n = self.run_n + 1 if tid == self.run_id else 1
         self.run_id = tid
+        self._tok_n += 1
+        self._since_nl += 1
+        self._ids.append(tid)
         self._tail.append(tid)
         if len(self._tail) < _NGRAM_N:
             return
@@ -87,13 +173,87 @@ class ThinkWatch:
         if len(self._rep_win) > self._window:
             self._rep_hits -= self._rep_win.popleft()
 
+    def _feed_lines(self, piece: str) -> None:
+        """Buffer completed lines (preserving blank lines and indentation) for lazy longer-span checks."""
+        if not piece:
+            return
+        if "\n" not in piece:
+            if len(self._line_buf) < _LINE_MAX_CHARS:
+                self._line_buf += piece[:_LINE_MAX_CHARS - len(self._line_buf)]
+            return
+        self._since_nl = 0
+        parts = (self._line_buf + piece).split("\n")
+        self._line_buf = parts[-1][:_LINE_MAX_CHARS]
+        for raw in parts[:-1]:
+            self._lines.append((self._tok_n, raw[:_LINE_MAX_CHARS]))
+        while self._lines and self._tok_n - self._lines[0][0] > self._history:
+            self._lines.popleft()
+
+    def _no_long_span_progress(self) -> bool:
+        """Confirm that the trailing window lacks progress over longer spans (blocks, lines, or 20-grams)."""
+        if self._tok_n - self._long_checked_at < _LONG_CHECK_STRIDE:
+            return self._long_stagnant
+        self._long_checked_at = self._tok_n
+        cutoff = self._tok_n - self._window
+        lines = list(self._lines)
+        recent_raw = [ln for pos, ln in lines if pos > cutoff]
+        recent_nonempty = [ln.strip() for ln in recent_raw if ln.strip()]
+
+        if len(recent_nonempty) >= _LINE_MIN_COUNT and self._since_nl < self._window // 2:
+            # 1. Multi-line paragraphs separated by blank lines (e.g., bulleted records vs shuffled short phrases)
+            if any(not ln.strip() for ln in recent_raw):
+                paras = _split_paragraphs(lines)
+                r_paras = [b for pos, b in paras if pos > cutoff]
+                if len(r_paras) >= _BLOCK_MIN_COUNT:
+                    p_paras = [b for pos, b in paras if pos <= cutoff]
+                    rep, tot = _repeated_unit_share(p_paras, r_paras)
+                    if tot > 0 and rep * 100 < tot * _SPAN_REPEAT_PCT:
+                        self._long_stagnant = False
+                        return False
+            # 2. Indented multi-line records (e.g., pretty JSON objects or YAML items)
+            indents = {len(ln) - len(ln.lstrip()) for ln in recent_raw if ln.strip()}
+            if len(indents) >= 2:
+                min_ind = min(indents)
+                blocks = _split_indented_blocks(lines, min_ind)
+                r_blocks = [b for pos, b in blocks if pos > cutoff]
+                if len(r_blocks) >= _BLOCK_MIN_COUNT and any("\n" in b for b in r_blocks):
+                    p_blocks = [b for pos, b in blocks if pos <= cutoff]
+                    rep, tot = _repeated_unit_share(p_blocks, r_blocks)
+                    if tot > 0 and rep * 100 < tot * _SPAN_REPEAT_PCT:
+                        self._long_stagnant = False
+                        return False
+            # 3. Line-by-line rows (e.g., truth tables, CSV, Markdown tables)
+            prior_nonempty = [ln.strip() for pos, ln in lines if pos <= cutoff and ln.strip()]
+            rep, tot = _repeated_unit_share(prior_nonempty, recent_nonempty)
+            self._long_stagnant = tot > 0 and rep * 100 >= tot * _SPAN_REPEAT_PCT
+            return self._long_stagnant
+
+        # 4. Single-line / long-paragraph fallback: check 20-gram repetition on the bounded token ring
+        arr = tuple(self._ids)
+        n2 = _NGRAM_LONG_N
+        if len(arr) < self._window + n2:
+            self._long_stagnant = False
+            return False
+        start_tail = len(arr) - self._window
+        seen = {arr[i:i + n2] for i in range(0, start_tail - n2 + 1)}
+        rep = 0
+        tot = self._window - n2 + 1
+        for i in range(start_tail, len(arr) - n2 + 1):
+            g = arr[i:i + n2]
+            if g in seen:
+                rep += 1
+            else:
+                seen.add(g)
+        self._long_stagnant = rep * 100 >= tot * _LONG_NGRAM_PCT
+        return self._long_stagnant
+
     def loop_reason(self) -> str:
         """Why the thinking's token stream has looped ("" when it has not, or when disabled)."""
         if not self.limit:
             return ""
         if self.run_n >= self.limit:
             return f"repeated one token {self.run_n} times"
-        if len(self._rep_win) == self._window and self._rep_hits >= self._threshold:
+        if len(self._rep_win) == self._window and self._rep_hits >= self._threshold and self._no_long_span_progress():
             return f"repeated {_NGRAM_N}-grams ({self._rep_hits}/{self._window} tokens)"
         return ""
 
@@ -101,27 +261,37 @@ class ThinkWatch:
         """Why the thinking has stalled on code blocks ("" when it has not) after this piece of text."""
         if not reasoning:
             self.reset_fences()
-        elif max_codeblocks and piece:
-            scan = self.carry + piece
-            pos = 0
-            while True:
-                idx = scan.find("```", pos)
-                if idx < 0:
-                    break
-                self.fences += 1
-                pos = idx + 3
-            rem = scan[pos:]
-            self.carry = rem[-2:] if rem.endswith("`") else ""
-            if (self.fences // 2) >= max_codeblocks and (self.fences % 2) == 0:
-                return f"completed {self.fences // 2} code blocks"
+        else:
+            if self.limit and piece:
+                self._feed_lines(piece)
+            if max_codeblocks and piece:
+                scan = self.carry + piece
+                pos = 0
+                while True:
+                    idx = scan.find("```", pos)
+                    if idx < 0:
+                        break
+                    self.fences += 1
+                    pos = idx + 3
+                rem = scan[pos:]
+                self.carry = rem[-2:] if rem.endswith("`") else ""
+                if (self.fences // 2) >= max_codeblocks and (self.fences % 2) == 0:
+                    return f"completed {self.fences // 2} code blocks"
         return ""
 
     def _reset_ngram(self) -> None:
+        self._tok_n = 0
+        self._since_nl = 0
+        self._ids.clear()
         self._tail.clear()
         self._hist.clear()
         self._hist_cnt.clear()
         self._rep_win.clear()
         self._rep_hits = 0
+        self._line_buf = ""
+        self._lines.clear()
+        self._long_checked_at = -_LONG_CHECK_STRIDE
+        self._long_stagnant = False
 
     def reset_fences(self) -> None:
         self.fences, self.carry = 0, ""

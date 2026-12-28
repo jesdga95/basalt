@@ -340,6 +340,34 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(len(self.engine.prompts), 2)
 
+    def test_truth_table_in_the_thinking_stays_one_pass(self):
+        """Distinct truth-table rows and multi-line records repeat short 5-grams but keep progressing."""
+        from itertools import product
+        self.engine.max_context = 16384
+        # 1. Six-input truth table (row-per-line)
+        self.engine.THOUGHT = "".join(
+            "| " + " | ".join(row) + " |\n" for row in product("01", repeat=6)
+        )
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 1)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 2. Pretty-printed JSON records (every individual line repeats, full object changes)
+        self.engine.THOUGHT = "[\n" + ",\n".join(
+            "  {\n" + ",\n".join(f'    "x{j}": {v}' for j, v in enumerate(r)) + "\n  }"
+            for r in product("01", repeat=5)
+        ) + "\n]"
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        # 3. Single-line binary enumeration without newlines
+        self.engine.THOUGHT = ", ".join("".join(row) for row in product("01", repeat=7))
+        code, b = self.openai(max_tokens=4800)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(len(self.engine.prompts), 3)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+
     def test_thinking_max_codeblocks_wraps_after_nth_block(self):
         self.svc.thinking_loop_tokens = 0
         self.svc.thinking_max_codeblocks = 3
