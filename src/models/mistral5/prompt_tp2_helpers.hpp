@@ -61,6 +61,8 @@ struct TpRankPf {
     void* gdp_xq_h = nullptr;       // side-stream MoE hidden planes aliased inside dead_pool
     float* gdp_ex_rows = nullptr;   // side-stream MoE outputs aliased inside dead_pool
     void* sp_plane[2] = {};         // sequence-parallel: two slice-compact MXFP8 planes [R][E] (sp_plane_bytes)
+    float* sp_ex_gdp = nullptr;     // sequence-parallel: GDP MoE output alias [w.xr .. sp_plane[1]]
+    float* sp_ex_sdsa = nullptr;    // sequence-parallel: SDSA deferred MoE output alias [w.routed .. p.xb]
     float* sp_iq = nullptr;         // sequence-parallel: 1-slice indexer query scratch [sl_cap][idx_heads * idx_dim]
     uint8_t* sp_idx_pack = nullptr; // sequence-parallel: gathered 672B/row packed indexer keys/queries/weights [R]
     uint16_t* sp_peer_ab = nullptr; // sequence-parallel: peer rank's head-sharded gdp.ab weights [n_gdp][abw][E]
@@ -111,11 +113,11 @@ void lay_tp_pf_work(Work& w, const Geometry& g, int R, int64_t context, bool nee
     w.proj = (float*) a(proj_b);
     w.rlog = w.proj;                                            // disjoint: rlog used only in route_pf before experts/mixer
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    const int64_t ex_n = sp ? std::min<int64_t>(R, 256) * g.n_used * g.n_latent : P * g.n_latent;
+    const int64_t ex_n = P * g.n_latent;
     const int64_t conv_n = std::max<int64_t>({(int64_t) R * g.gdp.conv_cols(), att, ex_n});
     w.conv = f(conv_n);
     w.att = w.conv;
-    w.ex_rows = w.conv;                                         // SDSA path: latent_peer_sum finishes before sdsa starts
+    w.ex_rows = w.conv;                                         // SDSA path and SP qkv_in_routed: latent_peer_sum finishes before sdsa starts
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));
     const int64_t out = std::max<int64_t>((int64_t) R * g.gdp.out_cols(), idx);
     w.go = f(out), w.gn = f(out);
@@ -137,8 +139,9 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t R = rows, E = g.n_embd, P = R * g.n_used, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * E);
     lay_tp_pf_work(p.w, g, rows, m.context(), need_xln, a, sp ? sp_stream_rows(rows) : 0, sp);
-    // In SP mode, w.xr/w.xa/p.xb/p.xb_slice only hold one slice (<= 2048 rows at R<=16384) and experts use w.proj +
-    // fused scatter-add into w.lat, slashing dead_pool by ~500 MiB/card (keeping 256-row fallback room for tiny tails).
+    // In SP mode, w.xr/w.xa/p.xb/p.xb_slice only hold one slice (<= 2048 rows at R<=16384), and w.proj holds experts'
+    // xq_h. Expert outputs write into contiguous aliases in dead_pool for deterministic latent_peer_sum:
+    // sp_ex_sdsa = [w.routed .. p.xb] for SDSA !qkv_in_routed, and sp_ex_gdp = [w.xr .. sp_plane[1]] for GDP.
     const int64_t sl_cap = sp ? sp_slice_cap(rows) : R;
     p.sl_cap = sl_cap;
     const size_t xq_b = mx::act_bytes(R, wide);
@@ -146,21 +149,30 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
     const size_t top_b = align256(std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, m.context()), 256));
     const size_t xq_tot = std::max(xq_b, sc_b + sel_b + top_b);
-    const size_t dead_sum = 2 * align256((size_t) sl_cap * E * 4) + 2 * align256((size_t) R * E * 4) +
-                            align256((size_t) R * LT * 4) + align256(xq_tot) + align256((size_t) sl_cap * E * 2);
+    const size_t routed_b = align256((size_t) R * E * 4);
+    const size_t mid_raw = 2 * align256((size_t) sl_cap * E * 4) + align256((size_t) R * E * 4) +
+                           align256((size_t) R * LT * 4) + align256(xq_tot) + align256((size_t) sl_cap * E * 2);
+    const size_t sp_pl_b = sp ? align256(sp_plane_bytes(R, E)) : 0;
+    const size_t sp_ex_b = sp ? align256((size_t) R * g.n_used * LT * 4) : 0;
+    const size_t sdsa_pad = sp && sp_ex_b > routed_b + mid_raw ? sp_ex_b - (routed_b + mid_raw) : 0;
+    const size_t mid_b = mid_raw + sdsa_pad;
+    const size_t gdp_pad = sp && sp_ex_b > mid_b + 2 * sp_pl_b ? sp_ex_b - (mid_b + 2 * sp_pl_b) : 0;
+    const size_t dead_sum = routed_b + mid_b + 2 * sp_pl_b + gdp_pad;
     const int64_t gdp_r = sp ? std::min<int64_t>(R, 256) : R;
     const size_t gdp_xh_b = align256(ExpertBufs::hidden_bytes(g, (int) gdp_r));
     const size_t gdp_ex_b = align256((size_t) gdp_r * g.n_used * LT * 4);
     uint8_t* dead_pool = static_cast<uint8_t*>(a(std::max(dead_sum, gdp_xh_b + gdp_ex_b)));
     size_t dcur = 0;
     auto take_d = [&](size_t b) -> uint8_t* { uint8_t* q = dead_pool + dcur; dcur += align256(b); return q; };
-    p.w.xr = reinterpret_cast<float*>(take_d((size_t) sl_cap * E * 4));
-    p.w.xa = reinterpret_cast<float*>(take_d((size_t) sl_cap * E * 4));
-    p.w.xf = p.w.xa;
-    p.w.upd = reinterpret_cast<float*>(take_d((size_t) R * E * 4));
     p.w.routed = reinterpret_cast<float*>(take_d((size_t) R * E * 4));
     p.w.hn = p.w.routed;
     if (!need_xln) p.w.xln = p.w.routed;
+    p.sp_ex_sdsa = sp ? p.w.routed : nullptr;
+    p.w.xr = reinterpret_cast<float*>(take_d((size_t) sl_cap * E * 4));
+    p.sp_ex_gdp = sp ? p.w.xr : nullptr;
+    p.w.xa = reinterpret_cast<float*>(take_d((size_t) sl_cap * E * 4));
+    p.w.xf = p.w.xa;
+    p.w.upd = reinterpret_cast<float*>(take_d((size_t) R * E * 4));
     p.w.latn = reinterpret_cast<float*>(take_d((size_t) R * LT * 4));
     uint8_t* xq_base = take_d(xq_tot);
     p.xq = xq_base;
@@ -168,6 +180,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.w.sel = reinterpret_cast<int32_t*>(xq_base + sc_b);
     p.w.top_scr = xq_base + sc_b + sel_b;
     p.xb = reinterpret_cast<uint16_t*>(take_d((size_t) sl_cap * E * 2));
+    if (sdsa_pad) (void) take_d(sdsa_pad);
     p.gdp_xq_h = dead_pool;
     p.gdp_ex_rows = reinterpret_cast<float*>(dead_pool + gdp_xh_b);
     p.bounds1 = (int32_t*) a(8);
@@ -189,8 +202,8 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
     if (sp) {
-        p.sp_plane[0] = a(sp_plane_bytes(R, E));
-        p.sp_plane[1] = a(sp_plane_bytes(R, E));
+        p.sp_plane[0] = take_d(sp_pl_b);
+        p.sp_plane[1] = take_d(sp_pl_b);
         p.sp_iq = (float*) a((size_t) sl_cap * g.idx_heads * g.idx_dim * 4);
         p.sp_idx_pack = (uint8_t*) a((size_t) R * (size_t) kSpIdxPackBytes);
         int n_gdp = 0;
@@ -257,8 +270,8 @@ inline void free_rank_pf(TpRankPf& p) {
     p.bufs.clear();
     if (p.staging) cudaFree(p.staging);
     p.staging = nullptr, p.blas_ws = nullptr, p.stage_n = 0, p.w = Work{}, p.eb = ExpertBufs{}, p.plan_rows = 0;
-    p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_iq = nullptr, p.sp_idx_pack = nullptr, p.sp_peer_ab = nullptr,
-    p.sp_ab_send = nullptr;
+    p.sp_plane[0] = p.sp_plane[1] = nullptr, p.sp_ex_gdp = p.sp_ex_sdsa = nullptr, p.sp_iq = nullptr,
+    p.sp_idx_pack = nullptr, p.sp_peer_ab = nullptr, p.sp_ab_send = nullptr;
     p.pass_streams.clear(); p.pass_io.clear(); p.ram.clear();
 }
 
@@ -664,9 +677,6 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
                     reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
                     (int64_t) W * g.n_used, w.ex_rows, st, colmajor_dn);
-    expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
-                    reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
-                    (int64_t) W * g.n_used, w.lat, st, colmajor_dn, false, w.rw);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);
