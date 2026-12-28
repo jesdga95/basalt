@@ -4,6 +4,7 @@ import http.client
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
@@ -70,6 +71,18 @@ class TextService(unittest.TestCase):
         want = len(ByteTokenizer().encode(self.engine.seen_text, parse_special=True))
         self.assertEqual(usage["prompt_tokens"], want)
         self.assertIn("<|im_start|>user\nhi<|im_end|>", self.engine.seen_text)
+
+    def test_lone_surrogates_in_chat_content_reach_both_prompt_paths_as_replacement_text(self):
+        request = self.chat("broken \ud83d, intact 🚀, and broken \udfff", max_tokens=8)
+        expected = "broken �, intact 🚀, and broken �"
+        for takes_text in (True, False):
+            with self.subTest(takes_text=takes_text), mock.patch.object(self.engine, "takes_text", takes_text):
+                status, body = self.post("/v1/chat/completions", request)
+                self.assertEqual(status, 200, body)
+                self.assertIn(expected, self.engine.tok.decode(self.engine.last_prompt))
+        status, body = self.post("/apply-template", request)
+        self.assertEqual(status, 200, body)
+        self.assertIn(expected, json.loads(body)["prompt"])
 
     def test_anthropic_message_start_has_the_counted_input_tokens(self):
         status, body = self.post("/v1/messages", {"model": "basalt", "max_tokens": 8, "stream": True,
