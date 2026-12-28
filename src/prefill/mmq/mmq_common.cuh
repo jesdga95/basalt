@@ -19,7 +19,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <memory>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -287,12 +286,14 @@ struct ggml_cuda_pool_alloc {
 // Scratch memory for the launches of one device.
 struct ggml_backend_cuda_context {
     int device;
-    std::unique_ptr<ggml_cuda_pool> pools[GGML_CUDA_MAX_DEVICES];
+    ggml_cuda_pool * pools[GGML_CUDA_MAX_DEVICES] = {};   // owned
 
     explicit ggml_backend_cuda_context(int device) : device(device) {}
     ~ggml_backend_cuda_context();
+    ggml_backend_cuda_context(const ggml_backend_cuda_context &) = delete;
+    ggml_backend_cuda_context & operator=(const ggml_backend_cuda_context &) = delete;
 
-    static std::unique_ptr<ggml_cuda_pool> new_pool_for_device(int device);
+    static ggml_cuda_pool * new_pool_for_device(int device);
 
     ggml_cuda_pool & pool(int device) {
         if (pools[device] == nullptr) {

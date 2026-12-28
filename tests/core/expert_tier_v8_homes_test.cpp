@@ -6,6 +6,7 @@
 // with a uniform layer, and a RAM tier in size classes that spills within a budget while large homes give way to small
 // experts.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"

@@ -9,6 +9,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -18,7 +19,6 @@
 #include <atomic>
 #include <bit>
 #ifdef BASALT_PLE_CAPTURE_SEAM
-#include <chrono>
 #endif
 #include <condition_variable>
 #include <limits>

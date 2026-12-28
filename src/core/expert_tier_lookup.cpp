@@ -2,6 +2,7 @@
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/lab_clock.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 

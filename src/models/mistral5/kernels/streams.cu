@@ -8,6 +8,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
+#include "basalt/throw.hpp"
 #include "../../../kernels/cuda/sm_count_cache.hpp"
 #include "q8_1_put.cuh"
 
@@ -17,8 +18,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -472,11 +471,11 @@ __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict
 
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
-    if (n % 32 != 0) throw std::runtime_error("mistral5 relu2_q8_1: a multiple of 32 values");
+    if (n % 32 != 0) basalt::throw_runtime("mistral5 relu2_q8_1: a multiple of 32 values");
     bk::launch_pdl(relu2_q8_1_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, y,
                    static_cast<Q81*>(yq), n, cap);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 relu2_q8_1: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 relu2_q8_1: %s", cudaGetErrorString(e));
 }
 
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
@@ -484,7 +483,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     if (rows <= 0) return;
     if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || n_reads < 0 || n_reads > 2 ||
         (write && !update))
-        throw std::runtime_error("mistral5 stream_step: width, reads or update");
+        basalt::throw_runtime("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     bool special_out = false;
     bool any_q = false;
@@ -494,7 +493,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
                                   (!update2 || (reinterpret_cast<uintptr_t>(update2) & 15u) == 0u)));
     for (int j = 0; j < n_reads; ++j) {
         if (reads[j].out_bf16_lo && !reads[j].out_bf16)
-            throw std::runtime_error("mistral5 stream_step: out_bf16_lo requires out_bf16");
+            basalt::throw_runtime("mistral5 stream_step: out_bf16_lo requires out_bf16");
         a.read[j] = reads[j];
         special_out = special_out || reads[j].out_bf16 || reads[j].out_bf16_lo || reads[j].out_mx;
         any_q = any_q || (reads[j].out_q != nullptr);
@@ -541,7 +540,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 stream_step: %s", cudaGetErrorString(e));
 }
 
 namespace {
@@ -568,7 +567,7 @@ void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width
     if (rows <= 0 || width <= 0) return;
     bk::launch_pdl(copy_rows_to_ptrs_kernel, dim3((unsigned) rows), dim3(256), 0, (cudaStream_t) stream, src, dsts, width);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 copy_rows_to_ptrs: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 copy_rows_to_ptrs: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5

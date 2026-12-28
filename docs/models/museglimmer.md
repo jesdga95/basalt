@@ -13,6 +13,9 @@ tower's included, and `convert.py --verify` checks that ([model file](../model-f
 
 ### STQ packs
 
+On one card you can [use a separate LoRA trained on another quantization](../configuration/adapters.md#using-a-lora-with-another-quantization)
+of the same Muse Glimmer checkpoint.
+
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
 allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
 section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and

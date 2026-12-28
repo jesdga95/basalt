@@ -6,10 +6,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/lab_small_reads.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>

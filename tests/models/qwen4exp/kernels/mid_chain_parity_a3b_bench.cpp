@@ -3,11 +3,13 @@
 
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/kernels/stamps.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
 
 #include <algorithm>
+#include <random>
 #include <vector>
 
 namespace mid_chain_parity_test {
@@ -17,15 +19,16 @@ namespace mid_chain_parity_test {
 // stream without the recurrence), today's dense_tc_pair, and dense_tc over the same bytes as one projection; then the chain's
 // phase times from its stamps.  Timing only: the inputs are random and nothing is compared.  `ty` is the three
 // projections' type: Q6_K, or the int8-row form (--i8), which also times the output projection in the chain against the
-// chain without it followed by dense_tc, and has no stamping instance.
-int a3b_bench(int ty) {
+// chain without it followed by dense_tc, and has no stamping instance. tq: another type for the qkv projection (--qkv),
+// so that the kernel with run-time types runs; then neither the one-projection launch nor the stamps.
+int a3b_bench(int ty, int tq) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N;
     const int TM = K::kMidChainMaxT, NL = 48, reps = 20;
     K::mid_chain_init();
-    K::mid_chain_ready(N, ty, ty, ty);
-    K::mid_chain_ready(N, ty, ty, ty, true);
+    K::mid_chain_ready(N, tq, ty, ty);
+    K::mid_chain_ready(N, tq, ty, ty, true);
     std::mt19937 rng(23);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
@@ -41,13 +44,14 @@ int a3b_bench(int ty) {
         }
         CK(cudaMemcpy(xq, h.data(), h.size(), cudaMemcpyHostToDevice));
     }
-    struct L3 { uint8_t *wq, *wz, *wo, *wcat; K::DecRecArgs rec; };
+    struct L3 { uint8_t *wq, *wz, *wo, *wcat; size_t wcat_bytes; K::DecRecArgs rec; };
     std::vector<L3> ls(NL);
     for (auto& l : ls) {
-        auto hq = rand_weights_host(ty, NQ, N, rng), hz = rand_weights_host(ty, NZ, N, rng);
+        auto hq = rand_weights_host(tq, NQ, N, rng), hz = rand_weights_host(ty, NZ, N, rng);
         l.wq = upload(hq); l.wz = upload(hz); l.wo = upload(rand_weights_host(ty, NO, NO_IN, rng));
         hq.insert(hq.end(), hz.begin(), hz.end());
         l.wcat = upload(hq);
+        l.wcat_bytes = hq.size();
         K::DecRecArgs& a = l.rec;
         a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
         a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
@@ -65,15 +69,15 @@ int a3b_bench(int ty) {
     }
     auto margs = [&](const L3& l, int T, int ord) {
         K::MidChainArgs a;
-        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = ty;
+        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = tq; a.type_z = a.type_o = ty;
         a.rec = l.rec; a.bo = bo; a.ord = ord;
         a.out = K::mid_chain_out_exact(ty, l.wo, ZV, N);
         return a;
     };
     if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
-    const double pair_mb = (double) (NQ + NZ) * (ty == K::kNativeI8Row ? N + 4 : N / 256 * 210) / 1e6;
-    std::printf("Qwen4-35B-A3B mid chain (type %d pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
-                ty, pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
+    const double pair_mb = (double) (ls[0].wcat_bytes) / 1e6;
+    std::printf("Qwen4-35B-A3B mid chain (types %d/%d pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
+                tq, ty, pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cudaEvent_t e0, e1;
@@ -82,7 +86,7 @@ int a3b_bench(int ty) {
     const char* names[] = {"mid_chain (pair + recurrence)", "mid_chain pair only", "dense_tc_pair (today's pair kernel)", "dense_tc, same bytes as one projection",
                            "mid_chain, output projection in it", "mid_chain without it, then dense_tc", "dense_tc_pair, dec_gdn_rec, dense_tc"};
     std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
-    const bool dense_ok = K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
+    const bool dense_ok = tq == ty && K::dense_tc_supported(ty, N, NQ + NZ, ls[0].wcat);
     for (const int T : {1, 2, 3, 4, 5, 6, 7, 8}) {
         for (int m = 0; m < kModes; ++m) {
             if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
@@ -99,9 +103,9 @@ int a3b_bench(int ty) {
                     K::mid_chain(a, s);
                     if (m == kChainThenDense) K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
                 } else if (m == kOldPair) {
-                    K::dense_tc_pair(ty, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
+                    K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
                 } else if (m == kUnfused) {
-                    K::dense_tc_pair(ty, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
+                    K::dense_tc_pair(tq, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
                     K::dec_gdn_rec(ls[i].rec, T, s);
                     K::dense_tc(ty, ls[i].wo, yq, bo, ZV, NO, T, s);
                 } else {
@@ -123,7 +127,7 @@ int a3b_bench(int ty) {
             CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
         }
     }
-    if (ty == K::kNativeI8Row) {   // no stamping instance for the int8-row form
+    if (ty == K::kNativeI8Row || tq != ty || !K::kKernelStamps) {   // no stamping instance for the int8-row form
         const cudaError_t e = cudaDeviceSynchronize();
         std::printf("a3b bench: %s\n", cudaGetErrorString(e));
         return e == cudaSuccess ? 0 : 1;

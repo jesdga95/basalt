@@ -4,11 +4,11 @@
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/ggml/ggml.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

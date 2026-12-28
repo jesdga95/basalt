@@ -2,8 +2,8 @@
 #pragma once
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 

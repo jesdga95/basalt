@@ -226,6 +226,12 @@ Reproduce the WikiText-2 KLD row for any tier with:
 basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kv fp16 --ple-io direct --kld 100 --kld-base dsv41-1214-base.kld
 ```
 
+On a single card while spilling (`fetch_spill_hits`), staging ready pinned RAM hits through non-evicting fetch scratch moves STQ decode work from the CPU (`q15`) to the GPU (`fp32`) without evicting permanent VRAM slots. On a spilling `1214` STQ pack (`--kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0`, identical `30` VRAM / `55` RAM / `299` file homes per layer, `6,120,000` lookups, `0.0% -> 24.2%` bus copy, `38.2% -> 14.1%` CPU, `13.9%` file), a 100-chunk (`25,500`-row) cross-base check against the published `1017` BF16 reference (`dsv41-bf16-base.kld`, SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, base PPL `2.7314` — absolute KLD is higher than the native `1214` table above because of the `1214`-vs-`1017` base mismatch) yields statistically zero paired delta: mean KLD `0.44466 -> 0.44423` (paired `-0.00042 ± 0.00055`, 2,000 whole-chunk bootstrap 95% CI `-0.00150` to `+0.00071`), median `0.10700 -> 0.10726`, p99 `4.0816 -> 4.0554`, top-1 `78.64% -> 78.63%` (`-0.01 ± 0.09` pp, 95% CI `-0.18` to `+0.16`, net `-3` of `25,500` rows), and PPL `3.5044 -> 3.5055` (PPL/BF16 ratio `1.28303 -> 1.28341`, `+0.00038 ± 0.00109`, 95% CI `-0.00173` to `+0.00242`). This is consistent with a matched 16-chunk (`4,080`-row) `1214` reference check (base PPL `2.2030`): mean KLD `0.32821 -> 0.33006` (paired `+0.00185 ± 0.00175`, 95% CI `-0.00151` to `+0.00515`), top-1 `84.71% -> 84.68%` (`-0.02 ± 0.23` pp, 95% CI `-0.49` to `+0.39`), and PPL/base `1.27508 -> 1.27272` (`-0.00236 ± 0.00343`, 95% CI `-0.00929` to `+0.00427`).
+
+```sh
+basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kld 100 --kld-t 1 --kld-base dsv41-bf16-base.kld -- --kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0
+```
+
 ## Lossy routing flags
 
 What the flags do: [quality](quality.md#lossy-routing-flags). Here k is 6, so `--route-tail-skip` takes R 1 to 5 (bare 5), and

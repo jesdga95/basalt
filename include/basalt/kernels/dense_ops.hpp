@@ -132,6 +132,11 @@ void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 /// dyn_conv2's rows as bf16 rows [T][H] in `out` (bitwise dyn_conv2 then wgemm::pack).
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs = nullptr);
+/// Fused dyn_conv2_add(x -> res) followed by RMSNorm(res[norm_row0..T), norm_w, eps) -> xn (optional fp32) and out16 (bf16).
+/// Bitwise identical to dyn_conv2_add then wgemm::norm_pack<float>.
+void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* res,
+                             const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
+                             int norm_row0 = 0, void* stream = nullptr, const WindowSegs* segs = nullptr);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
@@ -158,11 +163,11 @@ struct SelectorRows {
 /// score's softmax share at temperature 1, whichever is picked).  `pairs` (device, candidate_path_pair_floats): every
 /// predecessor's dots first, all positions at once, then a walk that only reads them - the same bits as the walk
 /// alone (null) that computes each position's dots after the pick before it.  More positions than a grid's height: the
-/// walk alone.
+/// walk alone.  `draw_dev` (device), when given, is read in place of `draw` as the walk runs (a captured graph's).
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream, const float* u_scale = nullptr, const float* c_scale = nullptr, float* pairs = nullptr,
-                    const SelectorRows& sel = {});
+                    const SelectorRows& sel = {}, const CandidateDraw* draw_dev = nullptr);
 size_t candidate_path_pair_floats(int n, int top);
 /// candidate_path for `nslots` blocks in one launch: slot s takes lp_rows + s * lp_slot, h + s * h_slot, anchor + s *
 /// anchor_slot and writes ids / conf at s * out_slot; every slot's result is that of its own candidate_path call.

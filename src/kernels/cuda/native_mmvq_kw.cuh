@@ -12,6 +12,7 @@
 #include "native_mmvq_multi.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,8 +20,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -262,7 +261,7 @@ inline bool run(int type, const void* w, const void* x, float* y, int n_in, int 
         const int blocks = sms() * a_sm;
         const long long stride = (long long) rows * groups;
         const cudaError_t e = T <= 8 ? launch<F, NB, NW, 1, D>(w, x, y, rows, groups, T, stride, blocks, s) : launch<F, NB, NW, 2, D>(w, x, y, rows, groups, T, stride, blocks, s);
-        if (e != cudaSuccess) throw std::runtime_error(std::string("native MMVQ stream launch: ") + cudaGetErrorString(e));
+        if (e != cudaSuccess) throw_runtime("native MMVQ stream launch: %s", cudaGetErrorString(e));
         return true;
     });
 }

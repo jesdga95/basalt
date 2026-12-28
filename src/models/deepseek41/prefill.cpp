@@ -12,6 +12,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/deepseek41/prefill.hpp"
 
 #include "basalt/artifact/dequant.hpp"
@@ -35,7 +36,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <chrono>
 #include <cstdio>
 #include <thread>
 #include <type_traits>

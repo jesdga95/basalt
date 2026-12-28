@@ -95,7 +95,7 @@ inline uint64_t window_units(const Geometry& g, uint64_t context, int tokens) {
     const uint64_t context_rows = n_pool * (T + (uint64_t) g.kpool);
     // cudaMalloc's per-block rounding, counted for every block grow() asks for.
     const uint64_t rounding = (T + 1 + (g.nextn > 0 ? 2 : 0)) * 64;
-    return T * (per_token + n_pool) + context_rows + per_window + rounding;
+    return T * per_token + context_rows + per_window + rounding;
 }
 
 /// The 4-byte units a window of `tokens` takes for its KDA runs: kKdaRows tokens' conv rows and fronts at most, and

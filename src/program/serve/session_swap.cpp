@@ -8,6 +8,7 @@
 #include <cctype>
 #include <filesystem>
 #include <iomanip>
+#include <sstream>
 
 namespace basalt::program::serve {
 

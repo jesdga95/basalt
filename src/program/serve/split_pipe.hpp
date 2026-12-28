@@ -5,9 +5,9 @@
 #include "state.hpp"
 
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
