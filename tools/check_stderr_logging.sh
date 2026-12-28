@@ -28,7 +28,7 @@ while IFS= read -r row; do
   [[ "${code}" =~ ${pattern} ]] || continue
   hits["${path}"]=$(( ${hits["${path}"]:-0} + 1 ))
 done < <(git grep -nE "${pattern}" -- src include \
-           ':!*parity*' ':!*_test.*' ':!*_bench.*' ':!src/kernels/cpu/ggml' ':!include/basalt/log.hpp' || true)
+           ':!*parity*' ':!*_test.*' ':!*_bench.*' ':!src/kernels/cpu/ggml' ':!include/basalt/log.hpp' ':!src/platform/log.cpp' || true)
 
 status=0
 for path in "${!hits[@]}"; do

@@ -32,12 +32,6 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kTypeF32 = 0;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeNvfp4Planes = 45;
-
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
     return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
@@ -381,6 +375,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
+        if (std::max(req.sessions, 1) > 1 && split_cards.cards.size() == 2) split_cards.main_first = false;
         split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0, kv_host_vmm_ ? want : 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
@@ -417,8 +412,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         placement =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
-        // With device KV, leave a resident input table until the other allocations reveal the actual remaining VRAM.
-        defer_embd = !req.kv_host_vmm && mem_err == cudaSuccess && !placement.map_embd_host;
+        // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
+        defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
     // Keep the input first in the file reads even when its allocation comes last.
@@ -639,6 +634,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
         const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
         const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        if (defer_embd) {   // the table leaves the card before any global layer does
+            const TensorRef* t = pack_.find("token_embd.weight");
+            const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
+            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b > table ? free_b - table : 0)) {
+                if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
+                placement.try_map_embedding(*t, host_pinnable);
+            }
+            if (!load_embd()) return fail(err);
+            if (auto r = measure(); !r.ok()) return r;
+            defer_embd = false;
+        }
         if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;

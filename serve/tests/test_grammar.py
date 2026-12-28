@@ -14,7 +14,7 @@ from serve.api.grammar import engine_key, grammar_spec  # noqa: E402
 from serve.config import GRAMMAR_DEFAULT, build_parser, grammar_words  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
+from serve.frontend import ChatTemplate, openai_to_messages  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
@@ -119,7 +119,8 @@ class GrammarOff(Fixture, unittest.TestCase):
                                        "tools": [{"name": "get_weather", "strict": True,
                                                   "input_schema": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual(g["tools"][0]["function"],
+                         {"name": "get_weather", "description": "", "parameters": FN["parameters"], "strict": True})
 
     def test_anthropic_tools_without_strict(self):
         self.assertIsNone(self.sent("/v1/messages", {"model": "basalt", "max_tokens": 50, "messages": [{"role": "user", "content": "hi"}],
@@ -129,7 +130,60 @@ class GrammarOff(Fixture, unittest.TestCase):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather", "strict": True,
                                                                    "parameters": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
-        self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+        self.assertEqual(g["tools"][0]["function"],
+                         {"name": "get_weather", "description": "", "parameters": FN["parameters"], "strict": True})
+
+    def test_responses_additional_and_discovered_strict_tools_enable_grammar(self):
+        strict_fn = {"type": "function", "name": "get_weather", "description": "weather", "strict": True,
+                     "parameters": FN["parameters"]}
+        g = self.sent("/v1/responses", {
+            "model": "basalt",
+            "input": [{"type": "additional_tools", "tools": [strict_fn]}, {"role": "user", "content": "hi"}],
+        })
+        self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "auto"})
+
+        g2 = self.sent("/v1/responses", {
+            "model": "basalt",
+            "tools": [{"type": "tool_search", "execution": "client"}],
+            "input": [
+                {"role": "user", "content": "hi"},
+                {"type": "tool_search_call", "call_id": "s1", "arguments": {"query": "weather"}},
+                {"type": "tool_search_output", "call_id": "s1", "tools": [
+                    {"type": "namespace", "name": "wx", "tools": [strict_fn]},
+                ]},
+            ],
+        })
+        self.assertIsNotNone(g2)
+        by_name = {t["function"]["name"]: t["function"] for t in g2["tools"]}
+        self.assertEqual(by_name["wx.get_weather"],
+                         {"name": "wx.get_weather", "description": "weather", "parameters": FN["parameters"], "strict": True})
+        self.assertTrue(by_name["tool_search"]["parameters"].get("additionalProperties"))
+
+    def test_chat_tools_guards_forced_opening_for_normalized_strict_tool(self):
+        from serve.models.glm5next import CALL, KEY, Glm5Next
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                      grammar=False, dialect=Glm5Next())
+        req_fn = {**FN, "parameters": {**FN["parameters"], "required": ["city"]}}
+        choice = {"type": "function", "name": "get_weather"}
+        _, _, unguarded = svc.chat_tools(choice, [req_fn], None)
+        _, _, guarded = svc.chat_tools(choice, [{**req_fn, "strict": True}], None)
+        self.assertEqual(unguarded, CALL + "get_weather" + KEY)
+        self.assertEqual(guarded, CALL + "get_weather")
+
+    def test_chat_outer_strict_tool_keeps_parameters_closed(self):
+        inner = dict(FN)
+        _, normalized, _ = openai_to_messages({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "strict": True, "function": inner}],
+        })
+        self.assertNotIn("strict", inner)
+        self.assertEqual(normalized, [{**FN, "strict": True}])
+        g = self.chat(tools=[{"type": "function", "strict": True, "function": inner}])
+        self.assertEqual(g, {"kind": "tools", "tools": [STRICT_TOOL], "tool_choice": "auto"})
+        explicit_false = {"type": "function", "strict": True, "function": {**FN, "strict": False}}
+        g2 = self.chat(tools=[explicit_false])
+        self.assertTrue(g2["tools"][0]["function"]["parameters"].get("additionalProperties"))
 
     def test_strict_json_format_with_plain_tools(self):
         g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))
@@ -176,12 +230,72 @@ class GrammarOn(Fixture, unittest.TestCase):
                                                    "input_schema": FN["parameters"]}], "tool_choice": {"type": "any"}})
         self.assertEqual(g, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": {"type": "any"}})
 
+    def test_anthropic_strict_tools_keep_parameters_closed(self):
+        g = self.sent("/v1/messages", self.anthropic(tools=[
+            {"name": "strict_eager", "description": "eager", "strict": True, "input_schema": FN["parameters"]},
+            {"name": "strict_deferred", "description": "later", "strict": True, "defer_loading": True,
+             "input_schema": FN["parameters"]},
+            {"name": "loose_tool", "description": "loose", "strict": False, "input_schema": FN["parameters"]},
+        ]))
+        by_name = {t["function"]["name"]: t["function"] for t in g["tools"]}
+        self.assertEqual(by_name["strict_eager"],
+                         {"name": "strict_eager", "description": "eager", "parameters": FN["parameters"], "strict": True})
+        self.assertEqual(by_name["strict_deferred"],
+                         {"name": "strict_deferred", "description": "later", "parameters": FN["parameters"], "strict": True})
+        self.assertNotIn("strict", by_name["loose_tool"])
+        self.assertTrue(by_name["loose_tool"]["parameters"].get("additionalProperties"))
+
     def test_responses_tools(self):
         g = self.sent("/v1/responses", {"model": "basalt", "input": "hi", "tools": [{"type": "function", "name": "get_weather",
                                                                    "description": "weather",
                                                                    "parameters": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
         self.assertEqual(g["tools"], [TOOL_ADDITIONAL])
+
+    def test_responses_strict_tools_keep_parameters_closed(self):
+        g = self.sent("/v1/responses", {
+            "model": "basalt",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "strict_top", "description": "top", "strict": True,
+                 "parameters": FN["parameters"]},
+                {"type": "function", "name": "loose_top", "description": "loose", "strict": False,
+                 "parameters": FN["parameters"]},
+                {"type": "namespace", "name": "crm", "description": "CRM", "tools": [
+                    {"type": "function", "name": "strict_ns", "description": "ns", "strict": True,
+                     "parameters": FN["parameters"]},
+                    {"type": "function", "name": "loose_ns", "description": "ns",
+                     "parameters": FN["parameters"]},
+                ]},
+            ],
+        })
+        by_name = {t["function"]["name"]: t["function"] for t in g["tools"]}
+        self.assertEqual(by_name["strict_top"],
+                         {"name": "strict_top", "description": "top", "parameters": FN["parameters"], "strict": True})
+        self.assertEqual(by_name["crm.strict_ns"],
+                         {"name": "crm.strict_ns", "description": "CRM\n\nns", "parameters": FN["parameters"], "strict": True})
+        self.assertNotIn("strict", by_name["loose_top"])
+        self.assertTrue(by_name["loose_top"]["parameters"].get("additionalProperties"))
+        self.assertNotIn("strict", by_name["crm.loose_ns"])
+        self.assertTrue(by_name["crm.loose_ns"]["parameters"].get("additionalProperties"))
+
+    def test_responses_strict_empty_and_omitted_parameters(self):
+        g = self.sent("/v1/responses", {
+            "model": "basalt",
+            "input": "hi",
+            "tools": [
+                {"type": "function", "name": "strict_omitted", "strict": True},
+                {"type": "function", "name": "strict_null", "strict": True, "parameters": None},
+                {"type": "function", "name": "strict_empty", "strict": True, "parameters": {}},
+                {"type": "function", "name": "loose_empty", "parameters": {}},
+            ],
+        })
+        by_name = {t["function"]["name"]: t["function"] for t in g["tools"]}
+        self.assertEqual(by_name["strict_omitted"]["parameters"], {"type": "object", "properties": {}})
+        self.assertEqual(by_name["strict_null"]["parameters"], {"type": "object", "properties": {}})
+        self.assertEqual(by_name["strict_empty"]["parameters"], {})
+        self.assertEqual(by_name["loose_empty"]["parameters"],
+                         {"type": "object", "properties": {}, "additionalProperties": True})
 
     def test_responses_json_object(self):
         self.assertEqual(self.sent("/v1/responses", {"model": "basalt", "input": "hi", "text": {"format": {"type": "json_object"}}}),
@@ -569,6 +683,14 @@ class GrammarSpec(unittest.TestCase):
         # missing schema on active json_schema raises KeyError before tool_choice validation
         with self.assertRaises(KeyError):
             grammar_spec(True, [TOOL], "sometimes", [TOOL], {"type": "json_schema", "json_schema": {"name": "s"}})
+
+    def test_non_boolean_strict_opens_parameters(self):
+        for bad in ("false", "true", 1, None):
+            tool = {**FN, "strict": bad}
+            with self.subTest(strict=bad):
+                self.assertIsNone(grammar_spec(False, [tool], "auto", [tool], None))
+                got = grammar_spec(True, [tool], "auto", [tool], None)
+                self.assertTrue(got["tools"][0]["function"]["parameters"].get("additionalProperties"))
 
 
 if __name__ == "__main__":

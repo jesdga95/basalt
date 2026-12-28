@@ -26,6 +26,8 @@
 
 namespace basalt::models::mistral5 {
 
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
 // The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
@@ -113,6 +115,7 @@ public:
     model::PeerHooks* peer() const override;
 
     const Pack& pack() const { return pack_; }
+    int fd() const { return fd_; }   ///< the pack's descriptor, for positional reads through the file cache
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const Geometry& geo() const { return pack_.geo; }

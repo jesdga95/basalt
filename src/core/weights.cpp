@@ -2,6 +2,7 @@
 #include "basalt/core/weights.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -9,7 +10,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -326,7 +326,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
             }
             cur_base = pack.files[r.file].offset;
             cur_size = pack.files[r.file].bytes;
-            cur_plan_file = plan.file(pack.files[r.file].path);
+            cur_plan_file = plan.file(pack.files[r.file]);
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms

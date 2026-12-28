@@ -18,9 +18,9 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <optional>
@@ -32,7 +32,7 @@ namespace wg = basalt::kernels::wgemm;
 namespace {
 
 // A lane's buffers: tap and scratch rows, lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
-// widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
+// widest of a commit's staged taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
     Dflash2Drafter::TapLayout taps;
@@ -100,7 +100,7 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
         if (c.hc_mean && x.u == 0) { err = "dflash2: layer 0 has no hc_mean"; return false; }
         c.targets.push_back((int) x.u);
     }
-    if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
+    if (c.block < 2 || c.block > Dflash2Config::kMaxBlock || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
         c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
@@ -419,15 +419,15 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
                 cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess && d != nullptr) {
                 std::memset(h, 0, tap_bytes);
                 lane1_taps_host_ = h;
-                ln.taps = (float*) d;
+                ln.taps = (uint16_t*) d;
             } else {
                 if (h != nullptr) cudaFreeHost(h);
                 (void) cudaGetLastError();
-                ln.taps = (float*) dev(tap_bytes, ok);
+                ln.taps = (uint16_t*) dev(tap_bytes, ok);
                 if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
             }
         } else {
-            ln.taps = (float*) dev(tap_bytes, ok);
+            ln.taps = (uint16_t*) dev(tap_bytes, ok);
             // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
             if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
         }
@@ -500,6 +500,11 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         q_p_ = q_p_bank_[0];
     }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
+    d_solo_draw_ = (kernels::CandidateDraw*) dev(sizeof(kernels::CandidateDraw), ok);
+    if (ok && (cudaHostAlloc((void**) &h_solo_, sizeof(SoloIo), cudaHostAllocMapped) != cudaSuccess ||
+               cudaHostGetDevicePointer((void**) &m_solo_, h_solo_, 0) != cudaSuccess))
+        ok = false;
+    if (ok) *h_solo_ = SoloIo{};
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||

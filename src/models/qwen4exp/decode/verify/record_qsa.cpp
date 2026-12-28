@@ -94,7 +94,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && N == 2560 &&
+    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
     const bool use_q8 = v_.q8_scratch_ != nullptr && s.idx_dim == 128 && (v_.batch_rec_ || st.idx_q8 != nullptr);
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
@@ -108,8 +108,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope ps(pdl);   // after the hc read
             if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
+        // the key and value projections side by side in one launch, where no adapter adds its rows behind either
+        const bool kv_pair = !v_.batch_rec_ && !touched(l, Proj::K) && !touched(l, Proj::V) &&
+                             wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
+                             dense_sk_supported((int) N, n, (int) (NKV * HD), (int) (NKV * HD), wk->native_data, wv->native_data,
+                                                v_.xq_);
         cudaEventRecord(v_.qev_[0], cs);
-        for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
+        cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
+        if (!kv_pair) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
+        cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
         if (v_.batch_rec_) {
             {
                 PdlScope pz(pdl, true);
@@ -157,20 +164,24 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             }
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
-        {
+        if (kv_pair) {   // both in one launch
             PdlScope pz(pdl, true);
-            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[1]);
-            adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
+            dense_sk(wk->native_data, v_.kcur_, (int) (NKV * HD), wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n,
+                     v_.qs_[0]);
+        } else {
+            {
+                PdlScope pz(pdl, true);
+                dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, v_.qs_[1]);
+                adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
+            }
+            cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+            {
+                PdlScope pz(pdl, true);
+                dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, v_.qs_[0]);
+                adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
+            }
+            cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         }
-        cudaEventRecord(v_.qev_[1], v_.qs_[1]);
-        {
-            PdlScope pz(pdl, true);
-            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[0]);
-            adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
-        }
-        cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
             QsaDecKvPost ka = kv_post_args();
             ka.part = 1;

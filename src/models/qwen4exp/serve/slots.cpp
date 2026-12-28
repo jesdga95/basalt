@@ -382,7 +382,7 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         e.clear();
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        const int64_t keep = trim_keep_cells(o.batch, b, positions, kv_floor, cells_needed(u, positions), kKvGrowCells);
         if (!kv_release_side(kv_side(k), u, keep, e, false, positions <= 0 && b > 0)) {
             // the string carries its own "elastic KV: " prefix when it has one; errors that never had it - an
             // "expert loan residency:" refusal, say - keep the wrapper's context

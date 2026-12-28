@@ -382,8 +382,8 @@ const DevInfo& dev_info() {
                 d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
             for (int t = 0; t < MAXT && d.ok; ++t) {
-                for (int f = 0; f < 4 && d.ok; ++f)
-                    d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                for (int f = 0; f < (kKernelStamps ? 4 : 2) && d.ok; ++f)
+                    d.ok = cudaFuncSetAttribute(read_kernel(f >> 1 != 0, (f & 1) != 0, t + 1), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
                 d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             }

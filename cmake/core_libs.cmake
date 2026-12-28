@@ -2,10 +2,10 @@
 # Included from the top-level CMakeLists.txt at its place in the order.
 
 # ---- plan ----------------------------------------------------------
-# Also header-only: the planner holds no state, so its decision is arithmetic you can check by hand.
+# Also header-only: the planner holds no state, so its decision is arithmetic you can check by hand. `platform` prints its refusals.
 add_library(plan INTERFACE)
 target_include_directories(plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(plan INTERFACE warnings)
+target_link_libraries(plan INTERFACE platform warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
@@ -15,14 +15,35 @@ endif()
 # ---- platform (host OS boundary) ------------------------------------
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
+# ---- trace (profiler ranges) ------------------------------------------
+# The one file with the NVTX headers, which compile the whole library into every file that includes them.
+add_library(trace STATIC src/core/trace.cpp)
+target_include_directories(trace PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(trace PUBLIC warnings ${CMAKE_DL_LIBS})
+if(BASALT_NVTX AND BASALT_NVTX_INCLUDE_DIR)
+  target_compile_definitions(trace PRIVATE BASALT_NVTX=1)
+  target_include_directories(trace SYSTEM PRIVATE ${BASALT_NVTX_INCLUDE_DIR})
+  if(WIN32)   # the NVTX headers include <windows.h>
+    target_compile_definitions(trace PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+  endif()
+endif()
+
+# ---- core_host (the parts of core that need no GPU runtime) -----------
+add_library(core_host STATIC src/core/conversation_buffer.cpp src/core/conversation_cache.cpp src/core/conversation_memory.cpp
+                             src/core/conversation_pool.cpp src/core/conversation_prefault.cpp src/core/diag.cpp
+                             src/core/kv_floor.cpp src/core/load_progress.cpp src/core/protocol.cpp src/core/tier_policy.cpp)
+target_include_directories(core_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(core_host PUBLIC platform warnings)
+
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/card_link_probe.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
+                             src/core/cell_copy.cpp src/core/gpu_mem_info.cpp src/core/pdl.cpp src/core/window_sync.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
 # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
-target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
+target_link_libraries(core PUBLIC core_host model_file artifact platform trace warnings ${_gpu_runtime_target})
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)
@@ -55,16 +76,13 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/core/card_link_probe.cu
     src/prefill/mmq/quantize_swiglu.cu
     src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_x_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_x_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_vram.cu
-    src/models/qwen4exp/kernels/pk_moe.cu
+    src/models/qwen4exp/kernels/dec_moe_peer.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_mix.cu
+    src/models/qwen4exp/kernels/dec_moe_peer_exl3.cu
+    tests/models/qwen4exp/kernels/dec_moe_peer_math.cu
     src/prefill/moe_mmq.cu
     src/prefill/mmq/mmq_host.cu
+    src/prefill/mmq/mmq_fixup.cu
     src/prefill/mmq/quantize.cu
     src/prefill/mmq/instances/mmq_q2_0.cu
     src/prefill/mmq/instances/mmq_iq1_s.cu
@@ -87,9 +105,15 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/iq_grouped_down.cu
+    src/kernels/cuda/iq_mmvq.cu
     src/kernels/cuda/expert_plan.cu
     src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
+    src/kernels/cuda/exl3_pair_rates.cu
+    src/kernels/cuda/exl3_pair_w4.cu
+    src/kernels/cuda/exl3_pair_w5.cu
+    src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
     src/kernels/cuda/sampler.cu
@@ -110,6 +134,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/elementwise.cu
                         src/kernels/cuda/bf16_gemv.cu
                         src/kernels/cuda/native_mmvq.cu
+                        src/kernels/cuda/native_mmvq_kquant.cu
                         src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/native_mmvq_wide_q80.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
@@ -121,7 +146,10 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
                         src/kernels/cuda/iq_kernels.cu
+                        src/kernels/cuda/iq_grouped_down.cu
+                        src/kernels/cuda/iq_mmvq.cu
                         src/kernels/cuda/gdn_window.cu
+                        src/kernels/cuda/gdn_window_seg.cu
                         src/kernels/cuda/gdn_commit.cu
                         src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/dense_ops.cu
@@ -133,6 +161,10 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/exl3_pair_rates.cu
+                        src/kernels/cuda/exl3_pair_w4.cu
+                        src/kernels/cuda/exl3_pair_w5.cu
+                        src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
                         src/kernels/cuda/tp_rows.cu
@@ -154,7 +186,7 @@ add_library(stq_dense_kernels STATIC src/kernels/cuda/stq_dense.cu src/kernels/c
   src/kernels/cuda/stq_prompt.cu src/kernels/cuda/stq_prompt_mxfp8.cu)
 set_target_properties(stq_dense_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(stq_dense_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(stq_dense_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(stq_dense_kernels PUBLIC $<LINK_ONLY:core> ${_gpu_runtime_target})
 # the session core: what every model's session answers the same way (a head row's requests)
 add_library(session_core STATIC src/core/head_draws.cpp)
 target_include_directories(session_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
@@ -186,6 +218,7 @@ endif()
 endif()
 # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu
+    src/kernels/cuda/native_mmvq_kquant.cu
     src/kernels/cuda/native_mmvq_wide_q80.cu
     src/kernels/cuda/native_mmvq_wide_kquant.cu
     src/kernels/cuda/native_bf16.cu
@@ -218,6 +251,7 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/models/qwen4exp/kernels/q5k_head.cu
       src/models/qwen4exp/kernels/q80_vhead.cu
       src/kernels/cuda/native_mmvq.cu
+      src/kernels/cuda/native_mmvq_kquant.cu
       src/kernels/cuda/native_mmvq_mx.cu
       src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
       src/kernels/cuda/native_mmvq_wide_kquant.cu
@@ -230,14 +264,15 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_complement.cpp src/core/expert_source_homes.cpp src/core/arena_expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/peer_experts_run.cpp src/core/conversation_store.cpp src/core/conversation_store_format.cpp src/core/conversation_store_load.cpp src/core/conversation_store_write.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_ext.cpp src/core/expert_tier_fetch.cpp
   src/core/expert_tier_lend.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_peer.cpp
   src/core/expert_tier_places.cpp src/core/expert_tier_plan.cpp src/core/expert_tier_promo_stage.cpp
-  src/core/expert_tier_ram.cpp src/core/expert_tier_share.cpp src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp
+  src/core/expert_tier_ram.cpp src/core/expert_tier_restore.cpp src/core/expert_tier_share.cpp
+  src/core/expert_tier_shared_ram.cpp src/core/expert_tier_split.cpp src/core/ram_classes.cpp
   src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
@@ -288,6 +323,13 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
   set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
 
+  add_executable(deferred_restore_test tests/core/deferred_restore_test.cpp)
+  target_include_directories(deferred_restore_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(deferred_restore_test PRIVATE warnings)
+  basalt_embed_manifest(deferred_restore_test)
+  basalt_cpu_test(NAME deferred_restore_test COMMAND deferred_restore_test)
+  set_tests_properties(deferred_restore_test PROPERTIES TIMEOUT 60)
+
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)
@@ -326,13 +368,10 @@ if(BUILD_TESTING)
     tests/core/host_vmm_limit_test.cpp
     tests/core/cell_copy_layout_test.cpp
     tests/core/resident_pack_room_test.cpp)
-  target_link_libraries(core_header_tests PRIVATE platform)
+  target_link_libraries(core_header_tests PRIVATE core_host)
   basalt_cpu_test(NAME core_header_tests COMMAND core_header_tests)
-  # conversation_memory.cpp asks the platform layer for the free RAM, so the probe comes along; it needs the system
-  # allocator and the OS memory query, and nothing from the GPU runtime.
-  add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
-  target_include_directories(conversation_memory_test PRIVATE include)
-  target_link_libraries(conversation_memory_test PRIVATE platform)
+  add_executable(conversation_memory_test tests/core/conversation_memory_test.cpp)
+  target_link_libraries(conversation_memory_test PRIVATE core_host)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)

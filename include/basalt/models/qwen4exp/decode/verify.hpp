@@ -36,11 +36,11 @@
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <chrono>
 #include <map>
 #include <cstdint>
 #include <string>
@@ -101,8 +101,8 @@ public:
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
     /// drains instead of staying resident, then wait up to `timeout_ms` for its streams.  For the paths that give up on
     /// the engine (a timed-out window, the serve watchdog): the window then ran on whatever the flags guarded, so this
-    /// verifier refuses every later window.  True when the streams finished.
-    bool release_gpu_waits(int timeout_ms);
+    /// verifier refuses every later window.  Returns cudaSuccess on completion, cudaErrorNotReady on timeout or the stream query error.
+    cudaError_t release_gpu_waits(int timeout_ms);
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -359,7 +359,7 @@ public:
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
@@ -368,7 +368,7 @@ public:
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
 
     Verifier* next_stage() const { return next_; }
     /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
@@ -460,7 +460,7 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
     bool df_hc_mean_ = false;
@@ -603,6 +603,7 @@ private:
     /// The zero-doorbell graph's routed-expert counts [n_layers * n_expert] (device, ever growing): the plan kernels add
     /// one per routed entry, the server's expert map reads them (route_tally_read) since the host never sees the routing.
     uint32_t* tally_ = nullptr;
+    uint32_t* route_done_ = nullptr;   ///< the arrivals of native_router_pair_plan_2048's blocks, zero between launches
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;
