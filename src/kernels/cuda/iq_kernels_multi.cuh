@@ -198,7 +198,7 @@ struct IqGridWords {
 template<int TY, int NC>
 __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                          const block_q8_1* __restrict__ x, float* __restrict__ y,
-                                                         int n_in, int n_out, int ncols) {
+                                                         int n_in, int n_out, int ncols, int ld_y) {
     pdl_wait();
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
@@ -214,7 +214,7 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
         row_dot_multi<TY, NC>(wr, x, off, n, nb, lane, s);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
-            if (c < n && lane == c) y[(size_t) (c0 + c) * n_out + row] = s[c];
+            if (c < n && lane == c) y[(size_t) (c0 + c) * ld_y + row] = s[c];
     }
 }
 
