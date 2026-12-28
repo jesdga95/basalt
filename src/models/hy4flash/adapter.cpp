@@ -5,6 +5,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/json_scan.hpp"
@@ -136,10 +137,23 @@ public:
 
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8", true}, {"nvfp4", true}, {"f32"}}; }
 
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&,
+                    program::CommonOptions& o, int&) const override {
+        if (row.id == model::Flag::ple_row_cache) {
+            o.engram_cache_rows = value.number;
+            return true;
+        }
+        return false;
+    }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;
         if (o.ple_io != "direct" && o.ple_io != "buffered" && o.ple_io != "ram") {
             basalt::log::error("basalt hy4flash", "--ple-io %s: direct (the default), buffered or ram", o.ple_io.c_str());
+            return 2;
+        }
+        if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
+            basalt::log::error("basalt hy4flash", "--ple-row-cache must fit an unsigned 32-bit row count");
             return 2;
         }
         dfly_finish_flags(o);

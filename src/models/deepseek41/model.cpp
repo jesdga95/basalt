@@ -140,7 +140,7 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
-bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
+bool DsModel::load(core::LoadPlan& plan, bool ple_ram, bool ple_buffered, std::string& err) {
     // dense tensors to the device; the token embedding and the Engram table stay in the file
     uint64_t total = 0;
     const int dense_file = plan.file_fd(embd_fd_);
@@ -195,7 +195,7 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
                 err = "not enough RAM for --ple-row-cache";
                 return false;
             }
-            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes, ple_buffered)) return false;
         }
     }
     return true;
@@ -731,8 +731,8 @@ std::string DsModel::gpu_report(int card) const {
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
-    if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
-        return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
+    if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "buffered" && req.ple_io != "ram")
+        return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct, buffered or ram"};
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
         return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
@@ -824,7 +824,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     const bool split_ok = split_open(req.gpus, err);
     req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
     if (!split_ok) return {model::Status::Error, "deepseek41: " + err};
-    if (!load(reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(reads, req.ple_io == "ram", req.ple_io == "buffered", err)) return {model::Status::Error, "deepseek41: " + err};
     for (int c = 0; adapters() != nullptr && c < cards(); ++c) {
         core::OnDevice here(card_device(c));
         if (!bank_.upload(err) || !bank_.holds(0, g.n_layers, true, err)) return {model::Status::Error, "deepseek41: " + err};

@@ -426,6 +426,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (req.paths.empty()) return {model::Status::Error, "hy4flash: no model path"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "buffered" && req.ple_io != "ram")
         return {model::Status::Error, "hy4flash: --ple-io " + req.ple_io + ": direct, buffered or ram"};
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
+        return {model::Status::Error, "hy4flash: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
@@ -623,7 +625,7 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
             if (!engram_ram_.open(path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, reads, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes,
+        } else if (!engram_->open(path, e.file_offset, e.rows, 256, (uint32_t) req.ple_row_cache, err, e.row_bytes,
                                   req.ple_io == "buffered")) {
             return {model::Status::Error, "hy4flash: " + err};
         }

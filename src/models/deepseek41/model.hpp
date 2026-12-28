@@ -238,7 +238,7 @@ private:
     std::string split_part(size_t card) const override;
 
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
-    bool load(core::LoadPlan& reads, bool ple_ram, std::string& err);
+    bool load(core::LoadPlan& reads, bool ple_ram, bool ple_buffered, std::string& err);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;

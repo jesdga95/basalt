@@ -102,8 +102,8 @@ public:
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt deepseek41")) return code;
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
-        if (o.ple_io != "direct" && o.ple_io != "ram") {
-            basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
+        if (o.ple_io != "direct" && o.ple_io != "buffered" && o.ple_io != "ram") {
+            basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default), buffered or ram", o.ple_io.c_str());
             return 2;
         }
         if (o.engram_cache_rows < 0 || o.engram_cache_rows > UINT32_MAX) {
