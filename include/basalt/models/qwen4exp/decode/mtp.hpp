@@ -268,6 +268,8 @@ public:
     /// which other sequences' windows change.  The drafter stays as this leaves it while `out` is read, apart from other
     /// sequences' windows when it is not shared.
     bool store_source(int id, int64_t cells, ConversationKvSource& out, std::string& err);
+    /// Cells below `cells` whose bytes in store_source(id, ...) stay unchanged as the sequence grows.
+    int64_t immutable_source_cells(int id, int64_t cells) const;
     /// Before a conversation snapshot reads `kv_state()` as the main sequence's draft K/V: with KV streaming beside
     /// stores, the main sequence in the working state and its pages from the ring over the host copy the snapshot
     /// reads.  A no-op otherwise.

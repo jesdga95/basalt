@@ -343,6 +343,19 @@ bool MtpDrafter::store_source(int id, int64_t cells, ConversationKvSource& out, 
     return true;
 }
 
+int64_t MtpDrafter::immutable_source_cells(int id, int64_t cells) const {
+    if (dead_ || cells <= 0) return 0;
+    if (n_stores_ == 0) return cells;
+    if (id < 0 || id > n_stores_) return 0;
+    const int64_t ps = shapes_of(*g_).page_size, ring = store_ring_[(size_t) id];
+    const int64_t mapped = store_mapped(id);
+    const int64_t n1 = std::min<int64_t>({store_pages_[(size_t) id], (cells + ps - 1) / ps,
+                                          mapped < ring ? mapped : INT64_MAX});
+    if (ring < store_pages_[(size_t) id])
+        return std::min(cells, std::max<int64_t>(0, n1 - ring) * ps);
+    return std::min(cells, n1 * ps);
+}
+
 bool MtpDrafter::ring_to_host(std::string& err) {
     if (st_.kv_mode != 2 || n_stores_ == 0) return true;
     const OnDevice on_device(device_);

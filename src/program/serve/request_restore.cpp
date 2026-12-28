@@ -419,8 +419,9 @@ Flow Request::restore() {
             basalt::log::warn("basalt serve", "conversation cache: %lld tokens on disk not read: %s", (long long) wanted,
                               why ? "the match left the disk tier while RAM was made for it"
                                   : basalt::core::conversation_refusal(why).c_str());
-        } else if (!runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr)) {
+        } else if (incoming_disk_blocks = {}, !runtime_.disk.load(on_disk, image, de, in_files ? &incoming_kv : nullptr, &incoming_disk_blocks)) {
             incoming_kv.reset();
+            incoming_disk_blocks = {};
             basalt::log::warn("basalt serve", "conversation cache: reading from disk failed (%s); the file is "
                               "dropped", de.c_str());
         } else {
@@ -563,6 +564,7 @@ Flow Request::restore() {
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
+                runtime_.limit_disk_prefix(std::max(slot_b, 0), 0);
                 runtime_.slot_session(slot_b).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
@@ -653,6 +655,7 @@ Flow Request::restore() {
         }
     }
     if (resume == 0) {
+        runtime_.limit_disk_prefix(std::max(own_slot, 0), 0);
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
@@ -665,6 +668,7 @@ Flow Request::restore() {
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
+    runtime_.limit_disk_prefix(std::max(own_slot, 0), read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

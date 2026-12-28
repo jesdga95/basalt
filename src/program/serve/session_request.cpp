@@ -256,7 +256,9 @@ bool SessionRequest::release_room() {
     if (rt_.session().trim_kv(n + 4096) > 0) rt_.kv_ceiling_note();
     // a pooled session's cells past this request's prompt and first window go back to the pool, and the experts
     // take the room they leave
-    rt_.session().kv_trim(std::min<int64_t>(n + max_window(), runtime_.o.max_context));
+    const int64_t keep = std::min<int64_t>(n + max_window(), runtime_.o.max_context);
+    rt_.limit_disk_prefix(rt_.active_slot(), keep);
+    rt_.session().kv_trim(keep);
     rt_.session().kv_room_take();
     return true;
 }
@@ -326,6 +328,11 @@ Flow SessionRequest::restore_image() {
     if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
     if (r.ok()) r = rt_.session().set_history(incoming->live.ids.data(), positions);
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
+    rt_.limit_disk_prefix(rt_.active_slot(), 0);
+    if (r.ok() && !incoming_disk_blocks.keys.empty())
+        rt_.set_disk_prefix(rt_.active_slot(), runtime_.disk.identity(), incoming->adapter, incoming->geometry,
+                            incoming->layer_lo, incoming->layer_hi, incoming->live.ids, incoming->live.imgs,
+                            incoming_disk_blocks, rt_.session().disk_immutable_cells(positions));
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
         if (sized && incoming_lent) {

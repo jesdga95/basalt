@@ -45,6 +45,8 @@ struct ConversationSource {
     std::vector<const ConversationCheckpoint*> checkpoints;
     std::array<ConversationBytes, 5> live;   ///< the live running state, in the order of a checkpoint's parts
     std::vector<ConversationKvSource> kv;    ///< main layers followed by the draft layer
+    /// Verified content keys of whole prefix blocks 0 .. known_blocks.size() - 1 whose source bytes are unchanged.
+    std::vector<uint64_t> known_blocks;
 
     /// The state it holds: the live running state, the K/V and the checkpoints' states.
     uint64_t bytes() const {
