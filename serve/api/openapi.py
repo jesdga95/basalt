@@ -264,7 +264,7 @@ def _schemas() -> dict:
             "required": ["input"], "additionalProperties": True},
         "ResponseObject": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "response"}, "created_at": {"type": "integer"},
-            "status": {"type": "string", "enum": ["completed", "failed", "in_progress"]},
+            "status": {"type": "string", "enum": ["completed", "failed", "in_progress", "incomplete"]},
             "error": {"type": ["object", "null"]}, "incomplete_details": {"type": ["object", "null"]},
             "model": {"type": "string"}, "output": {"type": "array", "items": {"type": "object"}},
             "usage": _ref("Usage"), "store": {"type": "boolean"}}},
