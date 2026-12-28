@@ -256,6 +256,7 @@ public:
 
     int n_slots() const { return n_slots_; }
     int n_qsa_layers() const { return n_qsa_layers_; }
+
     int64_t ring_blocks() const { return ring_blocks_; }
     int64_t staging_blocks() const { return staging_blocks_; }
     int64_t max_blocks() const { return max_blocks_; }
@@ -325,7 +326,7 @@ private:
     void handle_prefetch_request(uint32_t layer, uint32_t count);
     void pump_prefetch_cqes(bool block_all);
     bool pf_has_inflight() const { return pf_.runs_completed < pf_.runs_submitted; }
-    void resolve_with_prefetch(uint32_t layer, uint32_t count);
+    void resolve_with_prefetch(uint32_t layer, uint32_t count, bool multi_owner = false);
 
     basalt::platform::DirectFile file_;
     std::string file_path_;

@@ -249,8 +249,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 
 bool slot_state_remap(SessionState& s, std::string& err) {
     // the state's ranges were backed again, zeroed (mode 0 page tables are the shared identity, outside them;
-    // mode 1 resets its residency map and disk state so a fresh slot starts empty without disturbing peer slots
-    // in a shared pool).
+    // mode 1 resets its residency map and disk state so a fresh slot starts empty).
     bool reset = false;
     if (s.kv_disk != nullptr) {
         if (s.kv_disk->n_slots() > 1) s.kv_disk->reset_slot(s.kv_disk_slot);

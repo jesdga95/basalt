@@ -495,34 +495,29 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.shared_owner = -1;
     st.owns_shared_pool = false;
     if (p.mode == 1) {
-        if (borrow_shared) {
-            st.shared_map = share_pool->shared_map;
-            st.shared_owner = shared_owner;
-            st.owns_shared_pool = false;
-            std::string berr;
-            if (!basalt::kernels::kv_shared_bind_owner(st.shared_map, shared_owner, st.page_table, nullptr, &berr)) {
-                basalt::log::error("basalt", "QSA shared KV: %s", berr.c_str());
-                qsa_state_release(st);
-                return 0;
+        if (borrow_shared || own_shared) {
+            if (borrow_shared) {
+                st.shared_map = share_pool->shared_map;
+                st.shared_owner = shared_owner;
+            } else {
+                st.shared_map.page_tables = c.take<int32_t*>((uint64_t) g_kv_shared_slots);
+                st.shared_map.slot_owner = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.slot_block = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.miss_owner = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.miss_block = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
+                st.shared_map.ctl = c.take<int32_t>((uint64_t) basalt::kernels::kKvCtlInts);
+                st.shared_map.n_blocks = pages;
+                st.shared_map.n_slots = p.slots;
+                st.shared_map.n_owners = g_kv_shared_slots;
+                st.shared_owner = 0;
+                st.owns_shared_pool = true;
+                cudaMemset(st.shared_map.page_tables, 0, (size_t) g_kv_shared_slots * sizeof(int32_t*));
             }
-        } else if (own_shared) {
-            st.shared_map.page_tables = c.take<int32_t*>((uint64_t) g_kv_shared_slots);
-            st.shared_map.slot_owner = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.slot_block = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.miss_owner = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.miss_block = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
-            st.shared_map.ctl = c.take<int32_t>((uint64_t) basalt::kernels::kKvCtlInts);
-            st.shared_map.n_blocks = pages;
-            st.shared_map.n_slots = p.slots;
-            st.shared_map.n_owners = g_kv_shared_slots;
-            st.shared_owner = 0;
-            st.owns_shared_pool = true;
-            cudaMemset(st.shared_map.page_tables, 0, (size_t) g_kv_shared_slots * sizeof(int32_t*));
             std::string berr;
-            if (!basalt::kernels::kv_shared_bind_owner(st.shared_map, 0, st.page_table, nullptr, &berr)) {
+            if (!basalt::kernels::kv_shared_bind_owner(st.shared_map, st.shared_owner, st.page_table, nullptr, &berr)) {
                 basalt::log::error("basalt", "QSA shared KV: %s", berr.c_str());
                 qsa_state_release(st);
                 return 0;
@@ -702,35 +697,32 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
                         : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
     const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
+    // A shared VRAM pool holds live pages of peer slots: never memset its pools when zeroing one slot; evict below.
     const auto clear = [&](void* at, size_t row) {
-        if (pages <= 0) return;
+        if (pages <= 0 || st.shared_map.ctl != nullptr) return;
         if (st.page_mul > 1 && st.kv_group != nullptr)
             cudaMemset2DAsync(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row, 0, (size_t) s.n_head_kv * s.page_size * row,
                               (size_t) pages, cs);
         else cudaMemsetAsync(at, 0, rows * row, cs);
     };
-    // A shared VRAM pool holds live pages of peer slots: never memset its pools when zeroing one slot; evict only
-    // this slot's pages below.
-    if (st.shared_map.ctl == nullptr) {
-        if (st.kv_hybrid) {
-            clear(st.k_q, s.head_dim);
-            clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
-            clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        } else if (st.kv_k8v5) {
-            clear(st.k_q80, basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
-            clear(st.v_q51, basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
-        } else if (st.kv_q4) {
-            clear(st.k_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-            clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        } else if (st.kv_int8) {
-            clear(st.k_q, s.head_dim);
-            clear(st.v_q, s.head_dim);
-            clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
-            clear(st.v_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
-        } else {
-            clear(st.k_pool, s.head_dim * 2);
-            clear(st.v_pool, s.head_dim * 2);
-        }
+    if (st.kv_hybrid) {
+        clear(st.k_q, s.head_dim);
+        clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+        clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+    } else if (st.kv_k8v5) {
+        clear(st.k_q80, basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
+        clear(st.v_q51, basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
+    } else if (st.kv_q4) {
+        clear(st.k_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+        clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+    } else if (st.kv_int8) {
+        clear(st.k_q, s.head_dim);
+        clear(st.v_q, s.head_dim);
+        clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+        clear(st.v_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+    } else {
+        clear(st.k_pool, s.head_dim * 2);
+        clear(st.v_pool, s.head_dim * 2);
     }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole

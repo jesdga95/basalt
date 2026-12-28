@@ -22,8 +22,6 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
-constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;
-constexpr uint32_t kMaxCoalesceBlocks = 64;
 constexpr int kDirectWorkers = 4;
 
 template <typename T>
@@ -269,10 +267,7 @@ void KvDiskBacking::release() {
     platform::DirectFile::free_aligned(h_flush_buf_);
     h_flush_buf_ = nullptr;
 
-    if (d_ring_owners_ != nullptr) {
-        cudaFree(d_ring_owners_);
-        d_ring_owners_ = nullptr;
-    }
+    if (d_ring_owners_ != nullptr) { cudaFree(d_ring_owners_); d_ring_owners_ = nullptr; }
     if (d_ring_blocks_ != nullptr) {
         cudaFree(d_ring_blocks_);
         d_ring_blocks_ = nullptr;
@@ -413,12 +408,8 @@ bool KvDiskBacking::flush_committed(int layer, int64_t upto_blocks, std::string&
 
 bool KvDiskBacking::flush_slot_layers(int slot_id, int64_t upto_blocks, std::string& err, int64_t min_batch) {
     if (!wait_async_flush(err)) return false;
-    if (slot_id < 0 || slot_id >= n_slots_) {
-        err = "kv_disk: invalid slot_id in flush_slot_layers";
-        return false;
-    }
-    const int lo = slot_id * n_qsa_layers_;
-    const int hi = lo + n_qsa_layers_;
+    if (slot_id < 0 || slot_id >= n_slots_) { err = "kv_disk: invalid slot_id in flush_slot_layers"; return false; }
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
     for (int l = lo; l < hi; ++l) {
         if (!layers_[(size_t) l].registered) continue;
         if (upto_blocks - layers_[(size_t) l].flushed_blocks < min_batch) continue;
@@ -431,27 +422,318 @@ bool KvDiskBacking::flush_all_layers(int64_t upto_blocks, std::string& err, int6
     return flush_slot_layers(0, upto_blocks, err, min_batch);
 }
 
+bool KvDiskBacking::write_staged_blocks(int layer, int64_t blk0, int64_t n, std::string& err) {
+    LayerState& L = layers_[(size_t) layer];
+    if (half_scale_elems_ > 0) {
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t blk = blk0 + i;
+            std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                        h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            std::memcpy(L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
+                        h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+        }
+    }
+    if (!file_.write_all(file_offset(layer, blk0), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
+        latch_error(err);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(cnt_mu_);
+        counters_.disk_writes += (uint64_t) n;
+        counters_.bytes_written += (uint64_t) n * page_bytes_;
+        counters_.write_batches += 1;
+    }
+    return true;
+}
+
+bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
+                                     std::string& err) {
+    if (!wait_async_flush(err)) return false;
+    if (count <= 0) return true;
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
+        err = "kv_disk: invalid layer in flush_from_stage";
+        return false;
+    }
+    const LayerState& L = layers_[(size_t) layer];
+    if (!L.registered || b0 < 0 || b0 + count > max_blocks_) {
+        err = "kv_disk: invalid range in flush_from_stage";
+        return false;
+    }
+
+    const KvDiskDev dev = dev_for_layer(layer);
+    int64_t off = 0;
+    while (off < count) {
+        const int64_t n = std::min<int64_t>(staging_blocks_, count - off);
+        kv_disk_pack_from_stage(stage, off, n, dev, stream);
+        const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+        if (se != cudaSuccess) {
+            err = std::string("kv_disk: stage pack sync: ") + cudaGetErrorString(se);
+            latch_error(err);
+            return false;
+        }
+        if (!write_staged_blocks(layer, b0 + off, n, err)) return false;
+        off += n;
+    }
+
+    publish_flushed(layer, b0 + count);
+    return true;
+}
+
+bool KvDiskBacking::wait_async_flush(std::string& err) {
+    if (!async_flush_fut_.valid()) return true;
+    const bool ok = async_flush_fut_.get();
+    if (!ok && err.empty()) err = async_flush_err_;
+    async_flush_err_.clear();
+    return ok;
+}
+
+bool KvDiskBacking::begin_flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count,
+                                           void* compute_stream, void* copy_stream, void* ready_ev, void* pack_ev,
+                                           std::string& err) {
+    if (!wait_async_flush(err)) return false;
+    if (count <= 0) return true;
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_ ||
+        !layers_[(size_t) layer].registered || b0 < 0 || b0 + count > max_blocks_) {
+        err = "kv_disk: invalid layer or range in begin_flush_from_stage";
+        return false;
+    }
+    auto* const cs = static_cast<cudaStream_t>(compute_stream);
+    auto* const copy_s = static_cast<cudaStream_t>(copy_stream);
+    auto* const rev = static_cast<cudaEvent_t>(ready_ev);
+    auto* const pev = static_cast<cudaEvent_t>(pack_ev);
+    if (cs == nullptr || copy_s == nullptr || rev == nullptr || pev == nullptr) {
+        err = "kv_disk: null stream or event in begin_flush_from_stage";
+        return false;
+    }
+    if (cudaEventRecord(rev, cs) != cudaSuccess || cudaStreamWaitEvent(copy_s, rev, 0) != cudaSuccess) {
+        err = std::string("kv_disk: ordering async stage flush: ") + cudaGetErrorString(cudaGetLastError());
+        latch_error(err);
+        return false;
+    }
+    const KvDiskDev dev = dev_for_layer(layer);
+    int64_t off = 0;
+    while (off + staging_blocks_ < count) {
+        const int64_t n = staging_blocks_;
+        kv_disk_pack_from_stage(stage, b0 + off, n, dev, copy_s);
+        const cudaError_t se = cudaStreamSynchronize(copy_s);
+        if (se != cudaSuccess) {
+            err = std::string("kv_disk: async stage pack sync: ") + cudaGetErrorString(se);
+            latch_error(err);
+            return false;
+        }
+        if (!write_staged_blocks(layer, b0 + off, n, err)) return false;
+        publish_flushed(layer, b0 + off + n);
+        off += n;
+    }
+
+    const int64_t blk0 = b0 + off;
+    const int64_t n = count - off;
+    kv_disk_pack_from_stage(stage, blk0, n, dev, copy_s);
+    if (cudaEventRecord(pev, copy_s) != cudaSuccess) {
+        err = std::string("kv_disk: recording async stage pack: ") + cudaGetErrorString(cudaGetLastError());
+        latch_error(err);
+        return false;
+    }
+    int cuda_dev = -1;
+    (void) cudaGetDevice(&cuda_dev);
+    async_flush_err_.clear();
+    async_flush_fut_ = std::async(std::launch::async, [this, cuda_dev, layer, blk0, n, pev]() -> bool {
+        if (cuda_dev >= 0) (void) cudaSetDevice(cuda_dev);
+        const cudaError_t se = cudaEventSynchronize(pev);
+        if (se != cudaSuccess) {
+            async_flush_err_ = std::string("kv_disk: async stage pack wait: ") + cudaGetErrorString(se);
+            latch_error(async_flush_err_);
+            return false;
+        }
+        if (!write_staged_blocks(layer, blk0, n, async_flush_err_)) return false;
+        publish_flushed(layer, blk0 + n);
+        return true;
+    });
+    return true;
+}
+
+bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream,
+                                    std::string& err, int64_t first_block) {
+    if (!wait_async_flush(err)) return false;
+    if (n_blocks <= first_block) return true;
+    drain_prefetch();
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
+        err = "kv_disk: invalid layer in stage_to_device";
+        return false;
+    }
+    const LayerState& L = layers_[(size_t) layer];
+    if (!L.registered || n_blocks > max_blocks_) {
+        err = "kv_disk: invalid range in stage_to_device";
+        return false;
+    }
+
+    const KvDiskDev dev = dev_for_layer(layer);
+    const int64_t disk_end = std::min(n_blocks, L.flushed_blocks);
+    int64_t off = first_block;
+    while (off < disk_end) {
+        const int64_t n = std::min<int64_t>(staging_blocks_, disk_end - off);
+        if (!file_.read_all(file_offset(layer, off), h_stage_codes_, (uint32_t) (n * page_bytes_), err)) {
+            latch_error(err);
+            return false;
+        }
+        if (half_scale_elems_ > 0) {
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t blk = off + i;
+                std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
+                            L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
+                            L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
+        }
+        kv_disk_unpack_to_stage(stage, off, n, dev, stream);
+        const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+        if (se != cudaSuccess) {
+            err = std::string("kv_disk: stage unpack sync: ") + cudaGetErrorString(se);
+            latch_error(err);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lk(cnt_mu_);
+            counters_.disk_reads += (uint64_t) n;
+            counters_.bytes_read += (uint64_t) n * page_bytes_;
+            counters_.read_batches += 1;
+        }
+        off += n;
+    }
+
+    while (off < n_blocks) {
+        const int64_t n = std::min<int64_t>(staging_blocks_, n_blocks - off);
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t blk = off + i;
+            const int64_t slot = blk % ring_blocks_;
+            uint8_t* dst = h_stage_codes_ + (size_t) i * page_bytes_;
+            std::memcpy(dst, L.ring_k + (size_t) slot * (size_t) half_code_bytes_, (size_t) half_code_bytes_);
+            std::memcpy(dst + half_code_bytes_, L.ring_v + (size_t) slot * (size_t) half_code_bytes_,
+                        (size_t) half_code_bytes_);
+            if (half_scale_elems_ > 0) {
+                std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
+                            L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
+                            L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
+        }
+        kv_disk_unpack_to_stage(stage, off, n, dev, stream);
+        const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+        if (se != cudaSuccess) {
+            err = std::string("kv_disk: ring stage unpack sync: ") + cudaGetErrorString(se);
+            latch_error(err);
+            return false;
+        }
+        off += n;
+    }
+    return true;
+}
+
+bool KvDiskBacking::stage_selected(int layer, const QsaAttnPools& stage, const QsaAttnPools& resident,
+                                   int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids,
+                                   const int32_t* steps, uint32_t* block_mask, void* stream, std::string& err) {
+    if (!wait_async_flush(err)) return false;
+    if (n_blocks <= 0) return true;
+    drain_prefetch();
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_ ||
+        !layers_[(size_t) layer].registered || n_blocks > layers_[(size_t) layer].flushed_blocks) {
+        err = "kv_disk: invalid layer or range in stage_selected";
+        return false;
+    }
+    // after a failed request the resident map can name slots whose data never arrived
+    if (has_error()) {
+        err = "kv_disk: an earlier request failed: " + last_error();
+        return false;
+    }
+    const auto cs = static_cast<cudaStream_t>(stream);
+    auto sync = [&](const char* what) {
+        const cudaError_t e = cudaStreamSynchronize(cs);
+        if (e == cudaSuccess) return true;
+        err = std::string("kv_disk: ") + what + ": " + cudaGetErrorString(e);
+        latch_error(err);
+        return false;
+    };
+    std::vector<uint32_t> mask((size_t) ((n_blocks + 31) / 32));
+    if (!kv_disk_select_blocks(stage, resident, shapes_, n_blocks, rows, cap, ids, steps, block_mask, stream, fmt_) ||
+        cudaMemcpyAsync(mask.data(), block_mask, mask.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess) {
+        err = "kv_disk: selecting the blocks to read";
+        latch_error(err);
+        return false;
+    }
+    if (!sync("selected blocks sync")) return false;
+
+    const KvDiskDev dev = dev_for_layer(layer);
+    int64_t n = 0;
+    auto load = [&]() {
+        handle_read_batch((uint32_t) layer, (uint32_t) n);
+        if (has_error()) {
+            err = last_error();
+            return false;
+        }
+        kv_disk_unpack_selected(stage, n, dev, stream);
+        n = 0;
+        return sync("selected unpack sync");   // the next batch reuses the staging buffers
+    };
+    int64_t next = 0;   // the block after the last one listed
+    for (size_t w = 0; w < mask.size(); ++w)
+        for (uint32_t bits = mask[w]; bits != 0; bits &= bits - 1) {
+            const int64_t block = (int64_t) w * 32 + std::countr_zero(bits);
+            // the blocks of a short gap are read too: one longer read costs less than two
+            if (next == 0 || block - next > kKvDiskMaxGapBlocks) next = block;
+            for (; next <= block; ++next) {
+                h_miss_blocks_[n] = h_miss_slots_[n] = (int32_t) next;
+                if (++n == staging_blocks_ && !load()) return false;
+            }
+        }
+    return n == 0 || load();
+}
+
+bool KvDiskBacking::copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
+                                            std::string& err) {
+    if (!wait_async_flush(err)) return false;
+    if (!initialized_.load(std::memory_order_acquire) || layer < 0 || layer >= n_layers_) {
+        err = "kv_disk: invalid layer in copy_tail_block_to_ring";
+        return false;
+    }
+    const LayerState& L = layers_[(size_t) layer];
+    if (!L.registered || block_id < 0 || block_id >= max_blocks_) {
+        err = "kv_disk: invalid block in copy_tail_block_to_ring";
+        return false;
+    }
+    const KvDiskDev dev = dev_for_layer(layer);
+    kv_disk_pack_from_stage(stage, block_id, 1, dev, stream);
+    const cudaError_t se = cudaStreamSynchronize(static_cast<cudaStream_t>(stream));
+    if (se != cudaSuccess) {
+        err = std::string("kv_disk: tail pack sync: ") + cudaGetErrorString(se);
+        latch_error(err);
+        return false;
+    }
+    const int64_t slot = block_id % ring_blocks_;
+    std::memcpy(L.ring_k + (size_t) slot * (size_t) half_code_bytes_, h_stage_codes_, (size_t) half_code_bytes_);
+    std::memcpy(L.ring_v + (size_t) slot * (size_t) half_code_bytes_, h_stage_codes_ + half_code_bytes_,
+                (size_t) half_code_bytes_);
+    if (half_scale_elems_ > 0) {
+        std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_, (size_t) half_scale_bytes_);
+        std::memcpy(L.ring_vs + (size_t) slot * (size_t) half_scale_elems_, h_stage_scales_ + half_scale_elems_,
+                    (size_t) half_scale_bytes_);
+    }
+    return true;
+}
+
 bool KvDiskBacking::prepare_slot_decode_pos(int slot_id, int64_t pos, int64_t page_size, bool& rewound,
                                             std::string& err) {
     rewound = false;
     if (!wait_async_flush(err)) return false;
     if (!initialized_.load(std::memory_order_acquire) || pos < 0 || page_size <= 0) return true;
-    if (slot_id < 0 || slot_id >= n_slots_) {
-        err = "kv_disk: invalid slot_id in prepare_slot_decode_pos";
-        return false;
-    }
+    if (slot_id < 0 || slot_id >= n_slots_) { err = "kv_disk: invalid slot_id in prepare_slot_decode_pos"; return false; }
     const int64_t blk = pos / page_size;
     const bool partial = (pos % page_size) != 0;
-    const int lo = slot_id * n_qsa_layers_;
-    const int hi = lo + n_qsa_layers_;
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
     bool drained = false;
     for (int l = lo; l < hi; ++l) {
         LayerState& L = layers_[(size_t) l];
         if (!L.registered || blk >= L.flushed_blocks) continue;
-        if (!drained) {
-            drain_prefetch();
-            drained = true;
-        }
+        if (!drained) { drain_prefetch(); drained = true; }
         rewound = true;
         if (partial) {
             if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) page_bytes_, err)) {
@@ -507,14 +789,10 @@ void KvDiskBacking::reset_state() {
 }
 
 void KvDiskBacking::reset_slot(int slot_id) {
-    {
-        std::string ignored;
-        (void) wait_async_flush(ignored);
-    }
+    { std::string ignored; (void) wait_async_flush(ignored); }
     if (slot_id < 0 || slot_id >= n_slots_) return;
     drain_prefetch();
-    const int lo = slot_id * n_qsa_layers_;
-    const int hi = lo + n_qsa_layers_;
+    const int lo = slot_id * n_qsa_layers_, hi = lo + n_qsa_layers_;
     for (int l = lo; l < hi && l < (int) layers_.size(); ++l) {
         publish_flushed(l, 0);
         reset_prefetch_device(l, 0);
@@ -700,168 +978,7 @@ void KvDiskBacking::worker_loop() {
 }
 
 void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count, bool multi_owner) {
-    if (!multi_owner && prefetch_enabled()) {
-        resolve_with_prefetch(layer, count);
-        return;
-    }
-    if (error_latched_.load(std::memory_order_acquire)) {
-        h_doorbell_->failed = 1;
-        return;
-    }
-    if (count == 0 || (int64_t) count > staging_blocks_ ||
-        (multi_owner ? (layer >= (uint32_t) n_qsa_layers_ || h_miss_owners_ == nullptr)
-                     : (layer >= (uint32_t) n_layers_))) {
-        latch_error("kv_disk: invalid read request metadata");
-        return;
-    }
-    if (!multi_owner && !layers_[(size_t) layer].registered) {
-        latch_error("kv_disk: read requested for unregistered layer");
-        return;
-    }
-
-    bool read_ok = true;
-    std::string first_err;
-    uint32_t next_run = 0;
-    uint32_t scales_done = 0;
-    uint32_t completed_runs = 0;
-    std::string err;
-
-    miss_scratch_.resize(count);
-    uint64_t prev_key = 0;
-    bool sorted = true;
-    for (uint32_t i = 0; i < count; ++i) {
-        int32_t stream_id = (int32_t) layer;
-        if (multi_owner) {
-            const int32_t owner = h_miss_owners_[i];
-            if (owner < 0 || owner >= n_slots_) {
-                latch_error("kv_disk: read requested for out-of-range owner " + std::to_string(owner));
-                return;
-            }
-            stream_id = owner * n_qsa_layers_ + (int32_t) layer;
-            if (!layers_[(size_t) stream_id].registered) {
-                latch_error("kv_disk: read requested for unregistered slot layer");
-                return;
-            }
-        }
-        const int32_t blk = h_miss_blocks_[i];
-        if (blk < 0 || (int64_t) blk >= layers_[(size_t) stream_id].flushed_blocks) {
-            latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
-            return;
-        }
-        const uint64_t key = ((uint64_t) (uint32_t) stream_id << 32) | (uint64_t) (uint32_t) blk;
-        if (i > 0 && key < prev_key) sorted = false;
-        prev_key = key;
-        miss_scratch_[i] = MissEntry{key, h_miss_slots_[i]};
-    }
-    if (!sorted) {
-        std::sort(miss_scratch_.begin(), miss_scratch_.end(),
-                  [](const MissEntry& a, const MissEntry& b) { return a.key < b.key; });
-    }
-
-    run_scratch_.clear();
-    for (uint32_t r = 0; r < count;) {
-        const uint64_t start_key = miss_scratch_[r].key;
-        uint32_t len = 1;
-        while (r + len < count && len < kMaxCoalesceBlocks &&
-               miss_scratch_[r + len].key == start_key + (uint64_t) len) {
-            ++len;
-        }
-        run_scratch_.push_back(((uint64_t) r << 32) | (uint64_t) len);
-        r += len;
-    }
-    const uint32_t n_runs = (uint32_t) run_scratch_.size();
-
-    platform::ReadRequest reqs[kMaxReadInFlight];
-    platform::Completion comps[128];
-
-    while (completed_runs < n_runs) {
-        if (read_ok && next_run < n_runs && (next_run - completed_runs) < kMaxReadInFlight) {
-            const uint32_t room = kMaxReadInFlight - (next_run - completed_runs);
-            const uint32_t want = std::min<uint32_t>(n_runs - next_run, room);
-            for (uint32_t i = 0; i < want; ++i) {
-                const uint32_t r_idx = next_run + i;
-                const uint32_t start = (uint32_t) (run_scratch_[r_idx] >> 32);
-                const uint32_t n_blks = (uint32_t) (run_scratch_[r_idx] & 0xFFFFFFFFull);
-                const uint64_t k0 = miss_scratch_[start].key;
-                const int stream_id = (int) (k0 >> 32);
-                const int32_t blk0 = (int32_t) (k0 & 0xFFFFFFFFull);
-                reqs[i] = platform::ReadRequest{
-                    file_offset(stream_id, blk0),
-                    h_stage_codes_ + (size_t) start * page_bytes_,
-                    n_blks * (uint32_t) page_bytes_,
-                    (uint64_t) r_idx,
-                };
-            }
-            const size_t n_acc = file_.submit_batch(reqs, want, err);
-            next_run += (uint32_t) n_acc;
-            if (n_acc < want) {
-                read_ok = false;
-                if (first_err.empty()) first_err = "kv_disk: DirectFile::submit_batch failed: " + err;
-            }
-        }
-
-        const uint32_t scales_target = (next_run < n_runs) ? (uint32_t) (run_scratch_[next_run] >> 32) : count;
-        if (scales_done < scales_target) {
-            for (; scales_done < scales_target; ++scales_done) {
-                const MissEntry& e = miss_scratch_[scales_done];
-                const int stream_id = (int) (e.key >> 32);
-                const int32_t blk = (int32_t) (e.key & 0xFFFFFFFFull);
-                if (!sorted) h_miss_slots_[scales_done] = e.slot;
-                if (half_scale_elems_ > 0) {   // FP16 has no scale tables (and a null staging scale buffer)
-                    const LayerState& Ls = layers_[(size_t) stream_id];
-                    std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
-                                Ls.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                    std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
-                                Ls.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-                }
-            }
-        }
-
-        if (completed_runs == next_run && !read_ok) break;
-
-        const int n = file_.wait(comps, 128, 5000);
-        if (n < 0) {
-            read_ok = false;
-            if (first_err.empty()) first_err = "kv_disk: DirectFile::wait failed";
-            break;
-        }
-        if (n == 0) {
-            if (stop_requested_.load(std::memory_order_acquire)) {
-                read_ok = false;
-                if (first_err.empty()) first_err = "kv_disk: worker stopped during pending read";
-                break;
-            }
-            continue;
-        }
-        for (int j = 0; j < n; ++j) {
-            if (comps[j].tag == platform::DirectFile::WAKE_TAG) continue;
-            const uint64_t r_idx = comps[j].tag;
-            const uint32_t expect = (r_idx < (uint64_t) n_runs)
-                                        ? (uint32_t) (run_scratch_[(size_t) r_idx] & 0xFFFFFFFFull) *
-                                              (uint32_t) page_bytes_
-                                        : 0u;
-            if (!comps[j].ok || expect == 0 || comps[j].bytes != expect) {
-                read_ok = false;
-                if (first_err.empty()) {
-                    first_err = "kv_disk: short or failed disk read (bytes=" + std::to_string(comps[j].bytes) +
-                                ", " + platform::os_error_text(comps[j].os_error) + ")";
-                }
-            }
-            ++completed_runs;
-        }
-    }
-
-    if (!read_ok) {
-        latch_error(first_err);
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lk(cnt_mu_);
-        counters_.disk_reads += (uint64_t) count;
-        counters_.bytes_read += (uint64_t) count * page_bytes_;
-        counters_.read_batches += 1;
-    }
+    resolve_with_prefetch(layer, count, multi_owner);
 }
 
 }  // namespace basalt::kernels
