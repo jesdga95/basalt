@@ -204,6 +204,12 @@ class ConfigCheck(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["errors"],
                          [{"path": "models[0].draft-vocab", "message": f"file not found: {vocab}"}])
 
+    def test_draft_vocab_file_scope_comes_from_the_flag_table(self):
+        doc = {"version": 2, "models": [{"model": self.pack("qwen4exp"), "draft-vocab": "missing.bin"}]}
+        facts = config.flag_table.facts(config.ENGINE_FLAGS["draft-vocab"])
+        with mock.patch.dict(facts, file_check_models=[]):
+            self.assertEqual(self.check(doc), [])
+
     def test_disabled_draft_vocab_and_edited_text_do_not_check_a_file(self):
         model = self.pack("mistral5")
         doc = {"version": 2, "models": [{"model": model, "draft-vocab": "none"}]}

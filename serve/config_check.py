@@ -21,7 +21,8 @@ import stat
 import struct
 import sys
 
-from serve.config import (ModelEntry, build_parser, check_engine_flags, check_engine_values, engine_flags_of,
+from serve import flag_table
+from serve.config import (ENGINE_FLAGS, ModelEntry, build_parser, check_engine_flags, check_engine_values, engine_flags_of,
                           engine_groups, load_config_file, model_settings)
 from tools.model_file import ModelFile
 
@@ -43,6 +44,7 @@ def raising_parser() -> argparse.ArgumentParser:
 def draft_vocab_file_problems(models: list[ModelEntry]) -> list[str]:
     """Check the effective path for engines that always open the explicit draft vocabulary."""
     errors = []
+    file_check_models = flag_table.facts(ENGINE_FLAGS["draft-vocab"]).get("file_check_models", ())
     # A regular file could be replaced with a FIFO between stat and open.
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     for entry in models:
@@ -60,8 +62,7 @@ def draft_vocab_file_problems(models: list[ModelEntry]) -> list[str]:
         except (OSError, ValueError, KeyError, TypeError, OverflowError, struct.error):
             continue  # model-file errors belong to the engine start
 
-        # Qwen4 opens an explicit draft vocabulary even if drafting is off.
-        if arch != "qwen4exp":
+        if arch not in file_check_models:
             continue
         setting, value = entry.draft_vocab
         path = os.path.join(os.getcwd(), value)  # only for display; launch and check use the original spelling
