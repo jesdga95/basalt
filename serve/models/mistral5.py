@@ -241,6 +241,12 @@ class Mistral5Parser:
         self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
 
+    def set_forced_opening(self, opening: str) -> None:
+        """Keep a named choice in effect for every call in the reply."""
+        name = opening.removeprefix(CALL).removesuffix(ARGS)
+        if name:
+            self.tools_offered.intersection_update((name,))
+
     def _emit(self, out: list, kind: str, text: str) -> None:
         if not text:
             return
