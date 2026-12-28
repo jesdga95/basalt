@@ -11,6 +11,13 @@
 
 namespace basalt::core::policy {
 
+/// Only move homes to a faster peer if its reserved slots cover them without increasing RAM or file placement.
+inline int decode_homes(int experts, int top_k, int homes, int peer_slots, double main_rate, double peer_rate) {
+    if (!(main_rate > 0.0 && peer_rate > main_rate)) return homes;
+    const int target = (int) std::llround(experts * (main_rate / (main_rate + peer_rate)));
+    return std::min(homes, std::max({top_k, target, experts - peer_slots}));
+}
+
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
 constexpr uint64_t kPieceBytes = 1ull << 20;    // largest single promotion copy
 constexpr int kPeerGapPieces = 3;               // second card exchange pieces per layer: about what one head leaves its bus

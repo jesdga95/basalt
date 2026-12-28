@@ -147,6 +147,12 @@ int main() {
     check_ram_victims();
     check_spill_misses();
 
+    CHECK(decode_homes(128, 8, 100, 120, 1., 3.) == 32);
+    CHECK(decode_homes(128, 8, 100, 40, 1., 3.) == 88);
+    CHECK(decode_homes(128, 8, 100, 16, 1., 3.) == 100);
+    CHECK(decode_homes(128, 8, 100, 128, 1., 99.) == 8);
+    CHECK(decode_homes(128, 8, 100, 128, 3., 1.) == 100);
+    CHECK(decode_homes(128, 8, 100, 128, 0., 1.) == 100);
     // admission window: only a repeat inside the window counts, the first miss never does
     CHECK(!repeat_miss(0, 100, kPromoteWindow));
     CHECK(repeat_miss(10 + 1, 10 + kPromoteWindow, kPromoteWindow));
