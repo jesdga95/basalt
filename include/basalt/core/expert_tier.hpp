@@ -702,7 +702,9 @@ private:
 
     /// Shared canonical RAM region (pool replicas): valid when shared_held_. The owner populates it once
     /// (including the in-place sparse-down transform) and publishes readiness; attachers map the same region.
-    /// Every expert lives at shared_layer_off_[layer] + e * blob_bytes, for the tier's whole lifetime.
+    /// A uniform layer's expert e lives at shared_layer_off_[layer] + e * blob_bytes; a per-expert layer's at
+    /// shared_layer_off_[layer] + place_off_[layer][e] (the cumulative size of its experts), for the tier's whole
+    /// lifetime.
     core::SharedRamRegion shared_ram_;
     bool shared_held_ = false;
     bool shared_owner_ = false;
