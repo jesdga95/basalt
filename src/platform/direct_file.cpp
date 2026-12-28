@@ -262,14 +262,14 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere, int backing_fd) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
     close();
     if (!valid_workers(workers, err)) return false;
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
     // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
     // at a time, and its cached reads still run side by side.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
+    const DWORD buffering = cache == FileCache::Bypass ? FILE_FLAG_NO_BUFFERING : 0;
     const DWORD flags = buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
     impl_->no_buffering = buffering != 0;
     impl_->writable = false;

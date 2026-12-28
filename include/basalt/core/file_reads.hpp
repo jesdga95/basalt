@@ -3,7 +3,7 @@
 // A lookup or visit to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
 // through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
 // so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
-// the RAM tier for memory; on Windows, where the pack is also mapped, that is the tier's choice (see open). A file
+// the RAM tier for memory; whether they do is the caller's choice (see open). A file
 // system that refuses unbuffered reads is read through the file cache instead.
 #pragma once
 
@@ -37,14 +37,13 @@ public:
     FileReads& operator=(const FileReads&) = delete;
 
     /// `fd` identifies the open pack and supplies reads through the file cache. `path` names it in diagnostics.
-    /// `mapped_elsewhere` (the default):
-    /// the process also maps the pack, so Windows reads it through the file cache, concurrently
-    /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
-    /// tier whose RAM is sized to what the machine has left.
-    bool open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere = true);
+    /// The process also maps the pack, so `Bypass` runs one read at a time on NTFS: it is for a tier whose RAM is sized
+    /// to what the machine has left.
+    bool open(const std::string& path, int fd, std::string& err,
+              platform::FileCache cache = platform::FileCache::BypassOnLinux);
     bool is_open() const { return thread_.joinable(); }
-    /// Whether the reads go around the file cache: on Windows only when opened with `mapped_elsewhere` false (the reads
-    /// are asynchronous either way); a file that refused the direct open reads through `fd`.
+    /// Whether the reads go around the file cache: as `open` asked (the reads are asynchronous either way);
+    /// a file that refused the direct open reads through `fd`.
     bool unbuffered() const { return direct_.bypasses_cache(); }
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
