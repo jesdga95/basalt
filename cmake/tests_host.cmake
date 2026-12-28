@@ -278,7 +278,7 @@ target_compile_definitions(expert_tier_grow_test PRIVATE BASALT_TEST_TMPDIR="${C
 target_link_libraries(expert_tier_grow_test PRIVATE expert_tier ${_gpu_runtime_target})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(expert_tier_grow_test PRIVATE BASALT_TEST_BULK_SYNC_FAILURE=1)
-    target_link_options(expert_tier_grow_test PRIVATE "-Wl,--wrap=cudaStreamSynchronize")
+    target_link_options(expert_tier_grow_test PRIVATE "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventSynchronize")
 endif()
 basalt_embed_manifest(expert_tier_grow_test)
 basalt_gpu_test(NAME expert_tier_grow_test COMMAND expert_tier_grow_test)

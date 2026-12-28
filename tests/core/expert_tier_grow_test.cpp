@@ -37,6 +37,13 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
     return result;
 }
+static std::atomic_int fail_event_sync = 0;   // the nth wait from now reports a failure
+extern "C" cudaError_t __real_cudaEventSynchronize(cudaEvent_t event);
+extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event) {
+    const cudaError_t result = __real_cudaEventSynchronize(event);
+    if (result == cudaSuccess && fail_event_sync > 0 && --fail_event_sync == 0) return cudaErrorUnknown;
+    return result;
+}
 #endif
 
 static int g_fail = 0;
@@ -216,6 +223,38 @@ int main() {
             CHECK(std::memcmp(visits.host_blob(0, good), data.data() + offset + good * blob, blob) == 0);
         }
     }
+
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+    // Two promotions land in one lookup and the wait for the second fails: neither may be served, then or after a settle.
+    {
+        auto spec = make_spec(0, false, "test-failed-landing");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        spec.admit_uses = 1;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (!open) return 1;
+        const int ids[2] = {kExperts - 2, kExperts - 1};
+        core::ExpertTier::Lookup lk;
+        tier.begin_token();
+        CHECK(tier.lookup(0, ids, 2, lk, err) && !lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1]);
+        tier.promote(0, lk);
+        tier.pump(-1, core::ExpertTier::kAllPieces);
+        const auto served = [&] { return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0; };
+        CHECK(!served());
+        fail_event_sync = 2;
+        CHECK(!tier.lookup(0, ids, 2, lk, err));
+        CHECK(fail_event_sync == 0 && tier.tier_failed() && !served());
+        tier.settle();
+        CHECK(!served());
+        fail_event_sync = 0;
+        err.clear();
+    }
+#endif
 
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
