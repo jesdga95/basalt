@@ -1,9 +1,12 @@
 // src/model/batch_driver.cpp - decode_batch for any model (batch_driver.hpp).
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/mixed_batch.hpp"
 
 namespace basalt::model {
 
 Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) {
+    if (n <= 0 || peers == nullptr || reqs == nullptr || peers[0] == nullptr)
+        return {Status::Error, "invalid batch inputs"};
     if (n == 1) return peers[0]->decode_window(reqs[0]);
     const std::string who = batch_name();
     std::vector<BatchSession*> ss;
@@ -15,6 +18,11 @@ Result BatchSession::decode_batch(ModelSession* const* peers, const DecodeReques
     }
     if (ss[0] != this) return {Status::Error, who + ": a batch runs on its first session"};
     if (std::any_of(ss.begin(), ss.end(), [](const BatchSession* s) { return !s->batch_ready(); })) {
+        if (std::all_of(ss.begin(), ss.end(), [](const BatchSession* s) {
+                return s->batch_ready() || s->isolate_unready();
+            })) {
+            return decode_mixed(peers, reqs, n, [&](int i) { return ss[(size_t) i]->batch_ready(); });
+        }
         for (int i = 0; i < n; ++i)
             if (Result r = peers[i]->decode_window(reqs[i]); !r.ok()) return r;
         return {};
