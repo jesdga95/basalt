@@ -4,8 +4,9 @@
 
 BLOBS holds one file per matrix, `L.ffn_gate.stq`, `L.ffn_up.stq` and `L.ffn_down.stq` for every drafter layer L, each the
 engine's dense STQ blob: the pair-major trellis [rows/32][K/16][2][n] uint16, then suh[K] and svh[rows] fp16, of the table
-pair1-w16-v1 (tools/convert/stq.py). The rate follows from the file's size. PACK must be an STQ pack; every other tensor's
-bytes move unchanged, and PACK itself is only read. The drafter shapes drafts alone: the text model checks every one.
+pair1-w16-v1 (tools/convert/stq.py). The rate follows from the file's size. Encode them from the drafter release that PACK
+holds: the NVFP4 and BF16 assistant releases have different weights. PACK must be an STQ pack; every other tensor's bytes
+move unchanged, and PACK itself is only read. The drafter shapes drafts alone: the text model checks every one.
 """
 from __future__ import annotations
 
