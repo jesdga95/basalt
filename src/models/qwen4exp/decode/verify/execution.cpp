@@ -1,7 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/sync_yield.hpp"
-#include "basalt/core/send_stats.hpp"
 #include "basalt/kernels/wait_abort_text.hpp"
 #include "basalt/platform/clock.hpp"
 #include "common.hpp"
@@ -343,7 +342,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
-    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(cs_);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
@@ -531,10 +529,6 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             ms_host += ms_since(tp);
         }
         *flag = want;
-        if (basalt::core::send_stats::enabled()) {   // send side: the CPU's feed latency (ring -> flag) and this layer's plan volume
-            basalt::core::send_stats::feed_layer(static_cast<int64_t> (ms_since(b) * 1e6));
-            basalt::core::send_stats::expert_plan(sink_.counts[0], sink_.counts[1], sink_.counts[2]);
-        }
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -612,16 +606,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // (sync_yield.hpp): a pause-paced spin catches a window that is about to finish without a park
     // or a wake, and past SpinWait's budget the loop sleeps between its checks - the core is free for the expert
     // workers and every other runnable thread, and a prompt sleep notices the GPU's finish within a few microseconds.
-    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_end(cs_);
     basalt::core::wait_stats::set_window_hints(T, pos0);   // always set: the per-size predictor reads it whether or not the collector is on
     const cudaError_t se = basalt::core::sync_yield::stream_sync_window(cs_);
     gm.mark(-1);
-    // On a failed drain the terminal event never completes, so resolving would block on it (hang until the
-    // stall watchdog) and record a bogus sample: only a successful drain closes the send-stats window.
-    if (se == cudaSuccess && basalt::core::send_stats::enabled()) {   // send side: this window's GPU execution and expert send volume
-        basalt::core::send_stats::exec_resolve();
-        basalt::core::send_stats::window_end();
-    }
     const bool ple_ok = ple_async_join(err);
     const bool dm_ok = dm_end(err);
     if (!ple_ok || !window_intact(err) || !dm_ok) return false;
