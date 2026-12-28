@@ -429,6 +429,59 @@ class Format(Base):
                 self.assertEqual(e.exception.code, 400)
 
 
+class PreserveReasoning(Base):
+    def rendered_prompt(self, body):
+        before = len(self.engine.requests)
+        text = self.post(body, path="/apply-template")["prompt"]
+        self.assertEqual(len(self.engine.requests), before)
+        reply = self.post(body)["choices"][0]["message"]
+        self.assertEqual(reply["reasoning_content"], "Easy.")
+        self.assertEqual(self.prompt(), text)
+        return text
+
+    def test_opt_out_keeps_only_the_current_assistant_group(self):
+        self.serve(ANSWER)
+        user = {"role": "user", "content": "Look up the weather and the time."}
+        first = {"role": "assistant", "content": "Checking weather.", "reasoning_content": "History-one.",
+                 "tool_calls": [{"id": "weather", "type": "function", "function": {
+                     "name": "get_weather", "arguments": '{"city":"Paris"}'}}]}
+        second = {"role": "assistant", "content": None, "reasoning": "History-two.",
+                  "tool_calls": [{"id": "clock", "type": "function", "function": {"name": "time", "arguments": "{}"}}]}
+        weather = {"role": "tool", "tool_call_id": "weather", "content": "Sunny."}
+        clock = {"role": "tool", "tool_call_id": "clock", "content": "Noon."}
+        history = [user, first, weather, second, clock]
+        tail = [{"role": "assistant", "content": "Good", "reasoning": "Current-one."},
+                {"role": "assistant", "content": "weather.", "reasoning_content": "Current-two."}]
+        plain = [user, {"role": "assistant", "content": "First answer.", "reasoning": "Earlier."},
+                 {"role": "user", "content": "Go on."}]
+        old = ("History-one.", "History-two.")
+        current = ("Current-one.", "Current-two.")
+        cases = (
+            ("tool_results", history, old, ()),
+            ("assistant_prefill", history + tail, old, current),
+            ("pending_call", history[:-1], old[:1], old[1:]),
+            ("late_system", history + tail + [{"role": "system", "content": "Report the results."}], old + current, ()),
+            ("plain_turn", plain, ("Earlier.",), ()),
+            ("plain_prefill", plain + tail, ("Earlier.",), current),
+        )
+        for label, messages, earlier, active in cases:
+            for effort in ("high", "max"):
+                with self.subTest(label=label, effort=effort):
+                    body = {"messages": messages, "tools": TOOLS, "reasoning_effort": effort}
+                    default = self.rendered_prompt(body)
+                    keep = self.rendered_prompt({**body, "chat_template_kwargs": {"preserve_reasoning": True}})
+                    drop = self.rendered_prompt({**body, "chat_template_kwargs": {"preserve_reasoning": False}})
+                    self.assertEqual(default, keep)
+                    for thought in (*earlier, *active):
+                        self.assertEqual(default.count(f"[THINK]{thought}[/THINK]"), 1)
+                    without_history = [
+                        {key: value for key, value in m.items()
+                         if key not in ("reasoning", "reasoning_content") or value not in earlier}
+                        for m in messages
+                    ]
+                    self.assertEqual(drop, self.rendered_prompt({**body, "messages": without_history}))
+
+
 class Prompt(unittest.TestCase):
     def test_tools_and_settings_come_before_the_first_user_turn(self):
         out = Mistral5Template().render([{"role": "system", "content": "S"}, {"role": "user", "content": "x"}],
