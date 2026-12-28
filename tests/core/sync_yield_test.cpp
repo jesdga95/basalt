@@ -1,0 +1,133 @@
+// tests/core/sync_yield_test.cpp - the guarded wait's wait-state machine: the fallback phase's pacing (where a
+// short sleep is not prompt the phase cannot sleep, and its checks must stay paced) and the predictive sleep's
+// outcomes against the live rings.  CPU only: the queries are stand-in lambdas returning cuda's status codes -
+// no stream, no device.
+#include "basalt/core/sync_yield.hpp"
+
+#include "basalt/platform/system.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <thread>
+
+static int g_fail = 0;
+#define CHECK(c)                                                                          \
+    do {                                                                                  \
+        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+    } while (0)
+
+namespace {
+
+namespace ch = std::chrono;
+
+namespace wait_stats = basalt::core::wait_stats;
+using basalt::core::sync_yield::detail::predictive_sleep;
+using basalt::core::sync_yield::detail::PredictResult;
+
+// Each predictive scenario runs on its own thread, joined before the next starts: the rings are thread_local,
+// so a scenario's samples must not leak into the next one's prediction, and g_fail is only ever touched one
+// thread at a time (the join orders them).
+
+// The regime guard: with the wake costs spread as wide as the drain durations, prediction would not pay -
+// predictive_sleep declines (RegimeSkip) without ever querying, and the caller slivers instead.
+void regime_guard_declines() {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 8; ++i) wait_stats::observe_drain(1000, kind);                 // 8 identical 1us drains: spread 0
+    for (int i = 0; i < 8; ++i) wait_stats::note_wake_delay(i % 2 ? 20000000 : 0);     // 0/20ms alternating: spread 10ms
+    CHECK(wait_stats::regime_skip(kind));
+    int calls = 0;
+    const auto t0 = ch::steady_clock::now();
+    const auto outcome = predictive_sleep(t0, kind, [&]() -> cudaError_t { ++calls; return cudaErrorNotReady; });
+    CHECK(outcome == PredictResult::RegimeSkip);
+    CHECK(calls == 0);   // the decline happens before any query
+}
+
+// The cap expiring: the ring says the drain ends in ~1us, the query never succeeds, and the catch tail ends at
+// the cap instead of spinning - Mispredicted after one query and one sliver, not a long spin.
+void cap_expiry_mispredicts() {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 4; ++i) wait_stats::observe_drain(1000, kind);   // 4 x 1us drains: the cap quantile is ~1us
+    int calls = 0;
+    const auto t0 = ch::steady_clock::now();
+    const auto outcome = predictive_sleep(t0, kind, [&]() -> cudaError_t { ++calls; return cudaErrorNotReady; });
+    const double us = ch::duration<double, std::micro>(ch::steady_clock::now() - t0).count();
+    CHECK(outcome == PredictResult::Mispredicted);
+    CHECK(calls == 1);
+    CHECK(us < 1000.0);   // bounded: one sliver past the cap, not a spin
+}
+
+// The drain already there: no sleep runs (the target is past) and the first probe catches it - a plain catch,
+// not an overshoot (there was no wake to beat).
+void already_done_catches() {
+    const auto kind = wait_stats::WaitKind::kGeneric;   // empty rings: wake target 0, no sleep
+    int calls = 0;
+    const auto t0 = ch::steady_clock::now();
+    const auto outcome = predictive_sleep(t0, kind, [&]() -> cudaError_t { ++calls; return cudaSuccess; });
+    CHECK(outcome == PredictResult::Caught);
+    CHECK(calls == 1);
+}
+
+// The overshoot: the ring says ~100us, the sleep runs, and the query succeeds at the first probe - the drain
+// beat the wake.  The wait slept (the lower bound) and woke on target (no LateWake): a ~100us sleep's wake
+// lands well inside the 250us late-wake tolerance.
+void fast_drain_overshoots() {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 4; ++i) wait_stats::observe_drain(100000, kind);   // 4 x 100us drains
+    int calls = 0;
+    const auto t0 = ch::steady_clock::now();
+    const auto outcome = predictive_sleep(t0, kind, [&]() -> cudaError_t { ++calls; return cudaSuccess; });
+    const double us = ch::duration<double, std::micro>(ch::steady_clock::now() - t0).count();
+    CHECK(outcome == PredictResult::Overshot);
+    CHECK(calls == 1);
+    CHECK(us >= 50.0);    // it really slept toward the ~100us target
+    CHECK(us < 5000.0);
+}
+
+// The tail catch: the wake lands on target but the drain is not there yet - the sliver-paced tail meets it a
+// few checks later and returns Caught (the sleep ran, so this is a catch, not an overshoot).  One slow sample
+// in the ring keeps the cap quantile wide past the wake, so the tail gets its checks.
+void tail_catches() {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 3; ++i) wait_stats::observe_drain(1000000, kind);   // 3 x 1ms drains
+    wait_stats::observe_drain(2000000, kind);   // one 2ms: the cap quantile stays wide past the ~1ms wake
+    int calls = 0;
+    const auto t0 = ch::steady_clock::now();
+    const auto outcome = predictive_sleep(t0, kind, [&]() -> cudaError_t {
+        ++calls;
+        return calls < 3 ? cudaErrorNotReady : cudaSuccess;   // lands two slivers into the tail
+    });
+    const double us = ch::duration<double, std::micro>(ch::steady_clock::now() - t0).count();
+    CHECK(outcome == PredictResult::Caught);
+    CHECK(calls == 3);
+    CHECK(us >= 500.0);    // it slept toward the ~1ms wake before the tail ran
+    CHECK(us < 10000.0);
+}
+
+// The fallback interval is paced by the sleep phase's own budget: N consecutive intervals take at least N times
+// kSleepPhaseUs - a hot loop that checked the stream on every yield would take far less - and not so long that a
+// window finishing between checks would go unnoticed for milliseconds.
+void fallback_is_paced() {
+    constexpr int kCalls = 200;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < kCalls; ++i) basalt::core::sync_yield::detail::fallback_interval();
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    CHECK(us >= kCalls * static_cast<double>(basalt::core::sync_yield::kSleepPhaseUs));
+    CHECK(us < kCalls * 1000.0);
+}
+
+}  // namespace
+
+int main() {
+    // As the engine does at startup (src/program/cli/startup.cpp): ask for the tight timer slack, so the
+    // scenarios run on the production dispatch.  If it fails the fallback path runs - both are valid waits.
+    basalt::platform::tighten_timer_slack();
+    std::thread(regime_guard_declines).join();
+    std::thread(cap_expiry_mispredicts).join();
+    std::thread(already_done_catches).join();
+    std::thread(fast_drain_overshoots).join();
+    std::thread(tail_catches).join();
+    fallback_is_paced();
+    if (g_fail) return 1;
+    std::printf("sync_yield_test: all passed\n");
+    return 0;
+}
