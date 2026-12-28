@@ -2,6 +2,8 @@
 // CPU test can drive them with synthetic id streams.
 #pragma once
 
+#include "basalt/platform/direct_file.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -108,6 +110,14 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
     const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
     return (whole_room / t) * n + (whole_room % t) * n / t;
+}
+
+/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
+/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
+/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
+    if (ram_given && spilled <= room) return platform::FileCache::Use;
+    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
 }
 
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage

@@ -35,12 +35,11 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere, int depth) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache) {
     fd_ = fd;
-    depth_ = std::clamp(depth, 1, kDepth);
     std::string why;
-    if (direct_.open(path, why, std::min(kReaders, depth_), mapped_elsewhere, fd)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * (size_t) depth_, kAlign);
+    if (direct_.open(path, why, kReaders, cache, fd)) {
+        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
         if (stage_ == nullptr) {
             err = "cannot allocate the file read buffers";
             return false;
@@ -188,8 +187,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     std::string err;
     // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
     int free_buf[kDepth];
-    int available = depth_;
-    for (int i = 0; i < available; ++i) free_buf[i] = i;
+    int available = kDepth;
+    for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
     const auto refill = [&]() {
         while (available && next < pieces_.size()) {
             platform::ReadRequest requests[kDepth];

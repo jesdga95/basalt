@@ -89,7 +89,7 @@ public:
     bool open(const std::string& path, int fd, int depth, std::string& err, bool bounce = true) {
         depth_ = std::clamp(depth, 1, kMost);
         fd_ = fd;
-        if (!file_.open(path, err, depth_, /*mapped_elsewhere=*/true)) return false;
+        if (!file_.open(path, err, depth_, platform::FileCache::BypassOnLinux)) return false;
         if (bounce) buf_ = (uint8_t*) platform::alloc_aligned(kBuf * (size_t) depth_, kAlign);
         if (bounce && buf_ == nullptr) {
             err = "cannot allocate the lab's read buffers";
