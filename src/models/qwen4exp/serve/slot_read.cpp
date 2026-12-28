@@ -422,8 +422,16 @@ bool kernels_loaded_at_start() {
 }
 }  // namespace
 
+bool Engine::kv_in_host() const {
+    return g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
+}
+
 void Engine::split_read_share() {
-    if (!beside_card() || mtp_on || !kernels_loaded_at_start()) return;   // no read goes beside the windows
+    // no read of this start can go beside the windows (read_beside_ok): no share, and no word of one. The cache's full size
+    // counts, not its live one: the elastic KV shrinks it and gives the slots back
+    if (!beside_card() || mtp_on || !kernels_loaded_at_start() || kv_in_host() || !xcache.segmented() ||
+        xcache.full_slots() < g.n_layers * g.n_expert)
+        return;
     std::string why;
     if (basalt::core::green::init_half(why)) read_share_ = basalt::core::green::stream();
     if (read_share_ != nullptr)
@@ -438,7 +446,7 @@ bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
     why.clear();
     if (!beside_card())
         why = "the model is not on one card";
-    else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
+    else if (kv_in_host()) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
     else if (adapter_of(b) >= 0) why = "the request's adapter";
     // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load

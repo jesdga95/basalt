@@ -823,7 +823,10 @@ private:
     void* read_share_ = nullptr;          ///< the stream such a chunk runs on, on a share of the card's SMs; null: the prompt path's own
     /// Whether this start can read beside windows at all: several slots, the model on one card.
     bool beside_card() const;
-    /// Splits off the share, once at the start. Without one a chunk runs on the whole card.
+    /// Whether the K/V is in host memory (--kv-resident).
+    bool kv_in_host() const;
+    /// Splits off the share, once at the start, when the card can hold every expert and the K/V. Without one a chunk runs on
+    /// the whole card.
     void split_read_share();
     /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
     /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter,
