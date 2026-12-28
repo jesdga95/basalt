@@ -387,6 +387,7 @@ private:
     void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool vis_loan_return(std::string& e);
     bool aux_vis_attach(int64_t tokens, std::string& e);
     void aux_vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
@@ -804,6 +805,8 @@ private:
     bool read_back(int b, int64_t positions, std::string& e);   // the cells a prompt read writes; false with kv_short: no room
     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool loan_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool prompt_loan_return(std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);

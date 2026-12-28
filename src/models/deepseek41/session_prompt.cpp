@@ -57,7 +57,7 @@ static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     settle();   // lab: LAB_PIPE
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -246,7 +246,7 @@ model::Result Session::prefill_group(model::ModelSession* const* ss, const model
     for (int i = 0; i < n; ++i) {
         s[(size_t) i] = static_cast<Session*>(ss[i]);
         Session& c = *s[(size_t) i];
-        if (!prefillp::may_resume(rq[i].pos, (int64_t) c.hist_.size(), c.whole_from_)) return {model::Status::Error, kSkippedRows};
+        if (!c.can_resume(rq[i].pos, rq[i].pos + rq[i].n_tokens + std::max<int64_t>(rq[i].rows_after, 0))) return {model::Status::Error, kSkippedRows};
         c.sync_rewind(rq[i].pos);
         if (!c.flush_features(rq[i].pos, err)) return {model::Status::Error, err};
         c.in_prompt_ = false;
@@ -455,7 +455,9 @@ void Session::images_done() {
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks& callbacks) {
     settle();   // lab: LAB_PIPE
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
+    // way again before the text after it.
+    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;

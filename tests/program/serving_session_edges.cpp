@@ -267,6 +267,63 @@ void serving_session_edges() {
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
         fixture.finish();
     }
+    for (const int slot : {0, 1}) {
+        // A read that gave way with rows left short of its stop: its own request goes on from it, also past a cut another
+        // held prompt adds before that stop; once that request has gone, a prompt that ends sooner is read from the start.
+        for (const bool gone : {false, true}) {
+            Fixture fixture(true, 0, 2);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            session->window_rows_ = 2048;
+            session->leaves_rows = true;
+            const std::vector<int32_t> long_prompt(20001, 9);
+            const auto owner = fixture.hold(long_prompt);
+            session->on_read = [&] { rt.in_lines.push_back("BYIELD " + std::to_string(slot)); };
+            fixture.admit(slot, owner);
+            session->on_read = {};
+            check(rt.bs[(size_t) slot].partial && rt.bs[(size_t) slot].ids.size() == 2048, "the read gives way after a chunk");
+            std::vector<int32_t> other(long_prompt.begin(), long_prompt.begin() + 6000);
+            other.insert(other.end(), 100, 8);
+            const auto handle = fixture.hold(other);
+            if (gone) {
+                rt.prompt_command("PFREE " + std::to_string(owner));
+                check(fixture.admit(slot, handle) == 0, "a sooner stop does not go on from the part read");
+            } else {
+                check(fixture.admit(slot, owner) == 2048, "the request goes on from its part");
+            }
+            check(rt.bs[(size_t) slot].active, "the prompt is read and decodes");
+            fixture.finish();
+        }
+        // What may go on from the part once its request has gone, by the tokens after it: a stop as far as the read's own, or
+        // past it. One token more is decoded with no read before it. An earlier checkpoint stays usable.
+        struct Case { int64_t more; bool checkpoint, goes_on; };
+        for (const Case c : {Case{1, false, false}, Case{2, false, false}, Case{17953, false, true}, Case{18053, false, true},
+                             Case{1, true, false}, Case{500, true, false}}) {
+            Fixture fixture(true, 0, 2);
+            auto& rt = *fixture.runtime;
+            auto* session = fixture.sessions[(size_t) slot];
+            session->window_rows_ = 2048;
+            session->leaves_rows = true;
+            if (c.checkpoint) {
+                fixture.admit(slot, fixture.hold(std::vector<int32_t>(1000, 9)));
+                fixture.finish();
+            }
+            const auto owner = fixture.hold(std::vector<int32_t>(20001, 9));
+            session->on_read = [&] { rt.in_lines.push_back("BYIELD " + std::to_string(slot)); };
+            const int64_t kept = fixture.admit(slot, owner);
+            session->on_read = {};
+            check((kept > 0) == c.checkpoint, "the long read starts at the checkpoint, when there is one");
+            const auto held = rt.bs[(size_t) slot].ids;
+            check(rt.bs[(size_t) slot].partial && held.size() == 2048, "the read gives way after a chunk");
+            rt.prompt_command("PFREE " + std::to_string(owner));
+            std::vector<int32_t> next(held);
+            next.insert(next.end(), (size_t) c.more, 100);
+            check(fixture.admit(slot, fixture.hold(next)) == (c.goes_on ? (int64_t) held.size() : kept),
+                  "only a stop as far as the read's own goes on from the part");
+            check(rt.bs[(size_t) slot].active, "the prompt after a part is read and decodes");
+            fixture.finish();
+        }
+    }
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,
           "all streaming file readers close before the store directory is removed");

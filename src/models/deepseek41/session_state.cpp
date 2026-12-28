@@ -250,7 +250,7 @@ void Session::kv_trim(int64_t positions) {
     kv_valid_ = std::min(kv_valid_, keep);
     if ((int64_t) hist_.size() > keep) {
         hist_.resize((size_t) keep);
-        if (keep < whole_from_) whole_from_ = 0;
+        if (keep == 0) whole_from_ = 0;
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;

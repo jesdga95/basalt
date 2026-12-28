@@ -279,6 +279,7 @@ void Session::set_care(uint32_t rows, int64_t pos, int lo, int hi) {
 }
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
+    if (!prefillp::may_decode(r.pos, whole_from_)) return {model::Status::Error, kSkippedRows};
     lab::Alt::get().window(r.pos, reply_from_ < 0 || r.pos < reply_from_ ? r.pos : reply_from_);   // lab
     if (r.pos > 0 && pipe_wanted() && (r.n_tokens == 1 || (pipe_ && pipe_->live && pipe_->holds(r.tokens, r.n_tokens, r.pos)))) return pipe_window(r);   // lab
     settle();
