@@ -321,6 +321,10 @@ int main() {
         if (!ok) return;
         out.assign(kLayers, std::vector<float>((size_t) kNe * kDim, kSentinel));
         const std::vector<int> warm = {24};
+        const char* mode_label = mode == Mode::FetchNull ? "fetch_null vs serial_ref"
+                               : mode == Mode::FetchRows ? "fetch_rows vs serial_ref"
+                                                         : "fetch_rows_warm vs serial_ref";
+        double round_abs = 0, round_rel = 0;
         // Run 3 rounds across all 4 layers (12 dispatches) to exercise fetch_scratch reuse across layers/windows.
         for (int round = 0; round < 3 && ok; ++round) {
             tier->begin_token(kT);
@@ -351,6 +355,7 @@ int main() {
                     tier->release_fetch(g.st);
                 }
                 tier->finish_cpu();
+                std::fill(out[(size_t) l].begin(), out[(size_t) l].end(), kSentinel);
                 for (int i = 0; i < kNu; ++i) {
                     const float* src_base = lk.dev[i] ? gpu_out.data() : h_rows;
                     for (int j = start[i]; j < start[i + 1]; ++j) {
@@ -358,6 +363,8 @@ int main() {
                                     src_base + (size_t) row[j] * kDim, (size_t) kDim * sizeof(float));
                     }
                 }
+                // Check every round immediately so scratch-reuse errors in rounds 0-1 cannot be masked by round 2.
+                compare_outputs(mode_label, out[(size_t) l], ref_out[(size_t) l], round_abs, round_rel);
             }
         }
         tier->settle();
