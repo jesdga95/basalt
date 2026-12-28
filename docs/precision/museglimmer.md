@@ -138,6 +138,24 @@ Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
 
+### STQ DFlash 2 drafter
+
+Packs may also store any or all of the DFlash 2 drafter's 51 dense projections (`dflash.fc.0..4`, per-layer attention
+and MLP weights, `attn_conv.weight`/`ffn_conv.weight`, and `dflash.selector.hidden.weight`) in `STQ_PAIR1` format
+quantized directly from `meta-models/Muse-Glimmer-1.5-30B-assistant` BF16, while leaving `dflash.selector.pred` and
+`dflash.selector.succ` as BF16 lookup tables. This is trunk-format-independent (works with NVFP4, MXFP8, and STQ trunks)
+and preserves exact speculative verification:
+
+- **Target quality:** zero impact (`0.0000` KLD loss on the target model). `--spec 16` greedy output is 100% bit-identical
+  to `--spec 0` across single-card STQ and multi-GPU split NVFP4 packs.
+- **Footprint:** a mixed-bitrate allocation (2.00 bpw FFN, 2.75 bpw attention/FC/conv, 3.00 bpw `selector.hidden`) cuts
+  drafter weights from `1.74 GiB` to `0.87 GiB` (`−50%`), and packing STQ drafter weights into one 4 KiB-aligned slab plus
+  skipping cuBLAS prompt workspace reduces total card footprint by `~1.02–1.27 GiB` (bringing `STQ-3.50bpw-Attn4.00` +
+  32K INT8 KV + DFlash 2 within 16 GB at the default 1024 MiB VRAM reserve).
+- **Acceptance & latency:** because DFlash 2 decode blocks (`T = 16`) are bandwidth-bound, reading half as many weight bytes
+  reduces draft pass latency (`3.13 ms` vs `3.50 ms` per window) while keeping acceptance within ~0.3–0.5 pp of the stock NVFP4
+  drafter across `conv`, `struct`, and `prose`.
+
 ## 8-bit packs
 
 An 8-bit pack rounds the BF16 checkpoint's embedding, head and projections to MXFP8: per 32 values the smallest power of
