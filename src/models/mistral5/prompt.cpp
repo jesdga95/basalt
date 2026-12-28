@@ -14,6 +14,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
@@ -905,6 +906,10 @@ void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
     const auto plan = prompt_transfers(banks_, !tier->peers().empty(), solo_ram_rows);
     stage_ahead_ = plan.ahead;
     first_pending_ = plan.at_router;
+    if (first_pending_ && solo_rows > kSelectiveRows && m_.slots() == 1 && g.n_embd == 3072 && !m_.adapters()) {
+        const auto first = std::find_if(g.blocks.begin(), g.blocks.end(), [](const Block& b) { return b.moe >= 0; });
+        if (first != g.blocks.end() && first->kind == Kind::Sdsa) prepare_sdsa_route();
+    }
     if (!first_pending_) issue_initial(st);
 }
 

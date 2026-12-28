@@ -57,6 +57,9 @@ struct StreamRead {
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// Resolve the packed SDSA router before the first expert transfer so the transfer can overlap the dense prefix.
+void prepare_sdsa_route();
+
 /// A full-width prompt router and mixer. The first output holds high and
 /// low BF16 planes, the second holds a BF16 plane followed by MXFP8 for
 /// GDP and stays FP32 for sparse attention.
