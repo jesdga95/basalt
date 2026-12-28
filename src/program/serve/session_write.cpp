@@ -313,9 +313,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         }
         if (!basalt::program::serve::park_asks_other_route(stored, refused_before)) {
             basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
-                              "evictions=%zu (to disk, written from the session)", stored ? "parked" : "skipped",
+                              "evictions=%zu (RAM tier), %s", stored ? "parked" : "skipped",
                               live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                              conversations->size(), conversations->bytes(), conversations->evictions());
+                              conversations->size(), conversations->bytes(), conversations->evictions(),
+                              stored ? "written from the session to disk" : "no disk park kept");
             report_conversations();
             return true;
         }
