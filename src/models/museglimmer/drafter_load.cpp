@@ -70,9 +70,12 @@ const uint16_t* MuseGlimmerModel::bf16_as_stored_pinned(const std::string& name,
     void* hp = host_mapped_buf(t->bytes, dp);
     if (!hp) return nullptr;
     if (!platform::pread_all(fd_, hp, t->bytes, t->offset)) {
+        host_bufs_.pop_back();
+        cudaFreeHost(hp);
         err = "cannot read " + name;
         return nullptr;
     }
+    host_selector_bytes_ += t->bytes;
     basalt::log::info("basalt museglimmer", "%s: %.1f MiB mapped in pinned host RAM",
                       name.c_str(), (double) t->bytes / (double) (1ull << 20));
     return static_cast<const uint16_t*>(dp);
