@@ -260,6 +260,7 @@ Flow Request::restore() {
     if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
     resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
+    resumed_index = false;
     resumed_chunk = 0;    // its chunk, if it was read beside decoding slots: its first part's plan
     // A decoding slot's checkpoints are sources too: the K/V before a checkpoint never changes, so requests that
     // share a start (a system prompt, a conversation that goes on in another slot) read it once, whichever slot holds it.
@@ -879,6 +880,11 @@ Flow Request::restore() {
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr) || index_copy;
+    // An indexed boundary is a stride checkpoint's extent (block_checkpoint takes one only at a stride stop of the
+    // read plan), so the read plan treats this resume like a resume through the chain's stride checkpoint: the same
+    // stops from here on, a root at the turn token past it included. Without it an index hit and a chain hit over the
+    // same boundary cut the remaining read at different strides, and a cut at a checkpoint can round differently.
+    resumed_index = index_copy;
     read_from = resume;
     drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);

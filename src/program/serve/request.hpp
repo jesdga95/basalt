@@ -115,6 +115,9 @@ protected:
     int64_t slot_tokens{};
     bool resumed_partial{};
     bool resumed_from0{};
+    /// This request resumed through a block index boundary (--kv-block-index-mib): a stride checkpoint's extent, so
+    /// the read plan treats it as a stride resume (request_prefill.cpp).
+    bool resumed_index{};
     int64_t resumed_chunk{};
     const ConvCheckpoint* slot_ck{};
     const std::vector<ConvCheckpoint>* slot_chain{};   ///< the chain slot_ck (or the slot's root) comes from

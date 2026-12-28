@@ -70,12 +70,14 @@ Flow Request::read_prompt() {
                              runtime_.o.system_role_token);
     };
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
-    // Resumed at a stride, the chain may lack the boundaries from there on: a system prompt that changed inside is still to
-    // end, and a stride where a boundary lies now stands for it.
+    // Resumed at a stride — through the chain's stride checkpoint, or through a block index boundary (--kv-block-index-mib,
+    // which carries no chain: request_restore.cpp, resumed_index), the same stride extent: the chain may lack the
+    // boundaries from there on: a system prompt that changed inside is still to end, and a stride where a boundary lies
+    // now stands for it.
     const auto& held = runtime_.checks;
-    const bool resumed_stride = resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
+    const bool resumed_stride = resume > 0 && (resumed_index || std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) {
         return is_stride(c) && (int64_t) c.ids.size() == resume;
-    });
+    }));
     if (resumed_stride) {
         const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
