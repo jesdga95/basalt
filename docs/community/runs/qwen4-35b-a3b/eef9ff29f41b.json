@@ -1,0 +1,47 @@
+{
+  "submitter": "jemo19",
+  "date": "2026-12-27",
+  "commit": "4e57c772e4",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.1,
+      "sm_mhz": 2797,
+      "mem_mhz": 15501
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7,
+      "sm_mhz": 2775,
+      "mem_mhz": 14501
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "Intel Core Ultra 7 265, 20 cores",
+  "ram_gbps": 64.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15077.8,
+  "prefill_64k_tps": 16137.8,
+  "decode_tps": 880.1,
+  "decode_conv_tps": 536.2,
+  "decode_struct_tps": 1172.5,
+  "decode_prose_tps": 447.8,
+  "accept_conv_pct": 61.0,
+  "accept_struct_pct": 92.7,
+  "accept_prose_pct": 52.7,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8"
+}
