@@ -352,10 +352,13 @@ def engine_echo(engine):
         else:
             in_err_block = False
             echo = lvl == WARN
+        if not echo:
+            return
         current = engine() if callable(engine) else engine
         engines = current if isinstance(current, tuple) else (current,)
-        if echo and any(e is not None and getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
-                        and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
+        # known_ctx survives an unload, so an old writer can otherwise echo the next writer's startup lines.
+        if any(getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
+               and not getattr(e, "unloaded", False) and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
             out.write(text.rstrip() + "\n")
             out.flush()
