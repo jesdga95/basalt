@@ -103,6 +103,7 @@ public:
     void free_kv_prefetch();
 
 private:
+    const int32_t* stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.

@@ -529,7 +529,7 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
     // the table is a section of the model file, which the expert source maps and the loaders read
-    if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
+    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux)) return false;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {

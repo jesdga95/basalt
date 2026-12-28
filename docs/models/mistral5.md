@@ -139,9 +139,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   If the split buffers do not fit, the ordinary staging path stays available.
 - **File-backed experts** can load into RAM on demand during a decode window on a single discrete GPU.
   For each layer, the CPU pool starts on resident experts while the engine reads the missing ones in
-  parallel. Each arriving expert replaces the least recently requested CPU expert in that layer.
-  A failed read ends the request with an error. On Linux these reads bypass the OS file cache. If RAM
-  can hold the entire file at startup, the engine can use the file cache instead.
+  parallel. When choosing which expert to replace, the engine can weigh both how often and how
+  recently each expert was requested. A failed read ends the request with an error.
+  On Linux these reads bypass the OS file cache unless `--resident-budget-gib` leaves enough free RAM
+  to cache all the experts still on disk. If the entire file fits in RAM at startup, the engine can
+  use the file cache directly.
 - **Prompt staging** normally copies off-card experts two layers ahead. With peer GPUs, the first router
   queues only layer zero. Each layer launches its expert products before queuing the next transfer.
   For a single text chunk above 10,240 rows on one slot without draft refill, the first router queues
