@@ -422,6 +422,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
+    p.lent_chunk = 0;   // the encoder's loan: a read that lent nothing may have left its chunk here
     for (int64_t l = p.lb; l < p.le; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -460,7 +461,8 @@ void Engine::vis_detach() {
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
-    p.lent_chunk = 0;
+    // a prompt read's loan refused the encoder: its slots, chunk and layout stay the read's
+    if (basalt::program::prompt_loan_out(p.lent.size(), p.lent_chunk)) return;
     p.first_now = -1;   // the encoder wrote over the prompt path's buffers: its next loan lays them out again
     std::string e;
     if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());

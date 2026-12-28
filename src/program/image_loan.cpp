@@ -59,6 +59,10 @@ bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk) {
     return !encoder_attached && lent > 0 && lent_chunk == 0;
 }
 
+bool prompt_loan_out(size_t lent, int64_t lent_chunk) {
+    return lent > 0 && lent_chunk > 0;
+}
+
 bool return_image_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
                        const std::function<bool()>& refill) {
     if (lent.empty()) return true;

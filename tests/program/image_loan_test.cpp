@@ -233,6 +233,32 @@ int main() {
         CHECK(!image_loan_owed(true, 2, 0));       // an encode is using them
         CHECK(!image_loan_owed(false, 2, 1024));   // a prompt read took them over: its buffers lie there
     }
+    {   // the cleanup after an image command, as vis_detach does it: only an encode's slots go back
+        using basalt::program::image_loan_owed;
+        using basalt::program::prompt_loan_out;
+        const std::vector<std::pair<int32_t, int32_t>> out = {{1, 6}, {3, 7}};
+        std::vector<std::pair<int32_t, int32_t>> lent;
+        std::vector<int32_t> slot_of;
+        int32_t first_now = 0;
+        int asked = 0;
+        const auto cleanup = [&](int64_t chunk, bool copies) {
+            if (prompt_loan_out(lent.size(), chunk)) return true;
+            first_now = -1;
+            return !image_loan_owed(false, lent.size(), chunk) ||
+                   basalt::program::return_image_loan(lent, slot_of, [&] { ++asked; return copies; });
+        };
+        const auto lend = [&] { lent = out; slot_of = {0, -1, 2, -1}; first_now = 6; asked = 0; };
+        for (const bool copies : {true, false}) {   // a refused attach: the loan is a prompt read's, and stays it
+            lend();
+            CHECK(cleanup(1024, copies) && cleanup(1024, copies));
+            CHECK(asked == 0 && lent == out && slot_of == std::vector<int32_t>({0, -1, 2, -1}) && first_now == 6);
+        }
+        lend();   // an encoder that could not be placed: nothing is attached, and its slots go back all the same
+        CHECK(!cleanup(0, false) && lent == out && first_now == -1);
+        CHECK(cleanup(0, true) && lent.empty() && slot_of == std::vector<int32_t>({0, 6, 2, 7}));
+        CHECK(asked == 2);
+        CHECK(cleanup(0, false) && cleanup(1024, false) && asked == 2);   // nothing lent: nothing is copied
+    }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
 }

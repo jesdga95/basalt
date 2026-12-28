@@ -37,6 +37,10 @@ bool image_kv_giveback_needed(int64_t need_slots, int64_t live, int64_t ram_room
 /// and no prompt read took them over (a read's loan names its chunk in `lent_chunk`).
 bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk);
 
+/// Whether the slots still lent are a prompt read's: no image was let in beside them, so an image command's cleanup leaves
+/// them, their chunk and their layout as they are.
+bool prompt_loan_out(size_t lent, int64_t lent_chunk);
+
 /// Gives the slots of `lent` (expert, slot) their experts back: `refill` copies every one of them and waits. Only then
 /// does `slot_of` name the slots again and the list empty. A failure changes neither, so a later call can try again.
 bool return_image_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
