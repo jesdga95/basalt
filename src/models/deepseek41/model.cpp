@@ -271,7 +271,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
             tiers_.pool_affinity_given ? tiers_.pool_affinity : kernels::cpu::PoolAffinity::All;
         if (!split_pool_)   // the tier specs come in card order; the first one's pool is the shared one
             split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
-                kernels::cpu::start_pool_workers(tiers_.pool_workers, tiers_.pool_affinity_given, aff), aff);
+                kernels::cpu::start_pool_workers(tiers_.pool_workers, tiers_.pool_affinity_given, aff), aff,
+                tiers_.shared_tdp);
         s.shared_pool = split_pool_;
     }
     s.pool_affinity = tiers_.pool_affinity;
@@ -293,6 +294,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.fetch_spill_hits = gpus_.cards.size() <= 1 && (all_stq || std::all_of(s.layers.begin(), s.layers.end(), [&](const auto& layer) {
         return layer.expert_gu_type.empty() && compact_iq(layer.gu_type) && compact_iq(layer.d_type);
     }));
+    s.shared_tdp = tiers_.shared_tdp;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;

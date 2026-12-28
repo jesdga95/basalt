@@ -302,15 +302,19 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         rp.p[r] = (lk.dev[uidx[r]] || (p2p_direct && lk.peer[uidx[r]]))
                       ? ex_rows_ + (size_t) r * n
                       : lk.dropped[uidx[r]] ? tier_->zero_row() : d_rows_ + (size_t) r * n;
+    const bool host_join = !p2p_join && (cpu || reading || on_peer) && tier_->shared_tdp();
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
-    } else if (cpu || reading || on_peer) {
-        jw.word = h_join_;
-        jw.value = ++sc_->join_seq;
-        jw.armed = true;
-        kernels::wait_word(d_join_, jw.value, stream);
+        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    } else if (!host_join) {
+        if (cpu || reading || on_peer) {
+            jw.word = h_join_;
+            jw.value = ++sc_->join_seq;
+            jw.armed = true;
+            kernels::wait_word(d_join_, jw.value, stream);
+        }
+        weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     }
-    weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
     // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
     bool overlap_ok = true;
     if (overlap_fn_) {
@@ -325,13 +329,14 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    if (host_join) weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    if (cpu || reading) tier_->promote(tl, lk);
     jw.raise();
     tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
     tier_->pump(-1, 2 + T);
@@ -622,15 +627,19 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         rp.p[k] = (lk.dev[k] || (p2p_direct && lk.peer[k]))
                       ? ex_rows_ + (size_t) k * g_.n_embd
                       : lk.dropped[k] ? tier_->zero_row() : d_rows_ + (size_t) k * g_.n_embd;
+    const bool host_join = !p2p_join && (cpu || reading || on_peer) && tier_->shared_tdp();
     if (p2p_join) {
         kernels::wait_word(d_peer_join_, peer_seq, stream);
-    } else if (cpu || reading || on_peer) {
-        jw.word = h_join_;
-        jw.value = ++sc_->join_seq;
-        jw.armed = true;
-        kernels::wait_word(d_join_, jw.value, stream);
+        weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    } else if (!host_join) {
+        if (cpu || reading || on_peer) {
+            jw.word = h_join_;
+            jw.value = ++sc_->join_seq;
+            jw.armed = true;
+            kernels::wait_word(d_join_, jw.value, stream);
+        }
+        weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
     }
-    weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
     bool overlap_ok = true;
     if (overlap_fn_) {
         auto fn = overlap_fn_;
@@ -644,13 +653,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     if (reading) {
         if (!tier_->run_reading_cpu(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
     }
-    if (cpu || reading) tier_->promote(tl, lk);
     // When direct P2P signaling orders the primary weighted sum and gap event behind the peer scatter, return before
     // spinning on the peer stream so the host queues the next layer's head graph while both cards finish this layer;
     // the next layer's prepare_for_copy_pump (or end_window) drains the peer stream before reusing staging or slots.
     const bool defer_peer_finish =
         p2p_join && shared_out != nullptr && il + 1 < g_.n_layers && tier_->peer_for(tl + 1) == peer;
     if (!defer_peer_finish && peer && !peer->finish(nullptr, err)) return false;
+    if (host_join) weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    if (cpu || reading) tier_->promote(tl, lk);
     jw.raise();
     tier_->mark_gap(st);
     tier_->pump(-1, 3);

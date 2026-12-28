@@ -422,6 +422,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.draft_experts = o.draft_experts;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
     lreq.reproducible = o.reproducible;
+    lreq.shared_tdp = o.shared_tdp;
     lreq.kv_host_vmm = o.kv_host_vmm;
     lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
     lreq.mmap_experts = o.mmap_experts;

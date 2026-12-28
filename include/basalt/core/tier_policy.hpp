@@ -433,6 +433,13 @@ constexpr uint32_t kBusShareFastObs = 24;   // first N paired CPU+bus observatio
 constexpr int kBusSmallMaxTokens = 2;   // a window of at most this many tokens is the small regime
 constexpr int kBusRegimes = 2;
 
+/// Upper bound on the PCIe bus share for `regime`: under --shared-tdp, cap wide verify windows (`T > kBusSmallMaxTokens`)
+/// at the floor (`kBusShareMin`) so GPU utilization stays below shared-TDP firmware throttling thresholds while leaving
+/// short low-batch windows (`T <= kBusSmallMaxTokens`) uncapped.
+inline float bus_share_cap(int regime, bool shared_tdp) {
+    return (shared_tdp && regime > 0) ? kBusShareMin : kBusShareMax;
+}
+
 /// The regime a window of `n_tokens` decodes in: 0 the short windows, 1 the longer ones; their bus fetches and CPU
 /// experts overlap differently, so each keeps its own share.
 inline int bus_regime(int n_tokens) { return n_tokens <= kBusSmallMaxTokens ? 0 : 1; }

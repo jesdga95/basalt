@@ -132,6 +132,9 @@ struct ExpertTierSpec {
     /// While the RAM tier caches the file, stage ready pinned RAM hits through non-evicting fetch_scratch under the
     /// adaptive PCIe/CPU split.
     bool fetch_spill_hits = false;
+    /// --shared-tdp: balance CPU/GPU load on shared-TDP systems (short futex pool parking, per-regime PCIe spill caps,
+    /// and host-side expert join).
+    bool shared_tdp = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized

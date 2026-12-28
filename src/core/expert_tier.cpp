@@ -661,7 +661,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         pool_ = s_.shared_pool;
     else
         pool_ = std::make_shared<kernels::cpu::ExpertPool>(
-            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
+            kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity,
+            s_.shared_tdp);
+    if (s_.shared_tdp) {
+        for (int reg = 0; reg < core::policy::kBusRegimes; ++reg)
+            bus_share_[reg].store(std::min(core::policy::kBusShareInit, core::policy::bus_share_cap(reg, true)),
+                                  std::memory_order_relaxed);
+    }
 
     if (!load_ram(reads, err)) return false;
     // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.

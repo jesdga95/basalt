@@ -363,6 +363,33 @@ int main(int argc, char** argv) {
         if (kept != 3 && kept != 8) bad.fetch_add(1);
         std::printf("  tuning pool (%s) kept %d of 8 workers active\n", pairs ? "start/finish" : "run_split", kept);
     }
+    {   // shared_tdp futex parking (100 us spin -> epoch_.wait): verify sleep/wake, start/finish, resize, and clean shutdown
+        cpu::ExpertPool sp(4, cpu::PoolAffinity::All, /*shared_tdp=*/true);
+        Outs my = alloc_outs();
+        std::vector<cpu::ExpertJobMulti> jobs;
+        make_jobs(jobs, my);
+        const auto check = [&] {
+            for (int e = 0; e < NJ; ++e)
+                if (my[(size_t) e] != want[(size_t) e]) bad.fetch_add(1);
+            for (auto& v : my) std::fill(v.begin(), v.end(), 0.f);
+            beat.fetch_add(1);
+        };
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));   // let workers park in epoch_.wait
+        sp.run_split_multi_native(fmt, jobs.data(), NJ);
+        check();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (sp.start_split_multi_native(fmt, jobs.data(), NJ)) sp.finish_split_multi_native();
+        check();
+        if (sp.set_active_workers(2) != 2) bad.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        sp.run_split_multi_native(fmt, jobs.data(), NJ);
+        check();
+        if (sp.set_active_workers(4) != 4) bad.fetch_add(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if (sp.start_split_multi_native(fmt, jobs.data(), NJ)) sp.finish_split_multi_native();
+        check();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));   // ~ExpertPool() must wake sleeping futex workers
+    }
     finished.store(true);
     dog.join();
     std::printf("pool_shared_test: %s\n", bad.load() ? "FAILED (outputs differ)" : "ok");

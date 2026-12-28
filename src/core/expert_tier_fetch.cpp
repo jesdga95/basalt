@@ -352,7 +352,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // Single-miss PCIe fetches in short windows (m == 1, T <= 3) stream through non-evicting fetch_scratch
     // on cold first misses so they offload the CPU without evicting warm VRAM slots; repeat misses still admit.
     const bool single_miss_scratch = use_scratch && np == 1 && nf == 0 && win_tok < 4;
-    const float share = bus_share_[regime].load(std::memory_order_relaxed);
+    const float share = std::min(bus_share_[regime].load(std::memory_order_relaxed),
+                                 core::policy::bus_share_cap(regime, s_.shared_tdp));
     bool observe = true;
     int left;
     if (warm) {

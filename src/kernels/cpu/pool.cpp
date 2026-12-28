@@ -154,8 +154,12 @@ void ExpertPool::diag(std::FILE* f) const {
     std::fprintf(f, " for %lld ms\n", (long long) (now_ms() - hstate_ms_.load()));
 }
 
-ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
-    : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity, bool shared_tdp)
+    : spin_before_sleep_(shared_tdp ? std::chrono::microseconds(100)
+                                    : std::chrono::duration_cast<std::chrono::microseconds>(kSpinBeforeSleep)),
+      futex_wake_(shared_tdp),
+      affinity_(affinity),
+      topo_(detect_cpu_topology(true, affinity)) {
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);
@@ -196,9 +200,11 @@ ExpertPool::ExpertPool(int n_workers, int low_workers, PoolAffinity affinity)
     }
 }
 
-ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity) : ExpertPool(n_workers, 0, affinity) {}
+ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity, bool shared_tdp)
+    : ExpertPool(n_workers, 0, affinity, shared_tdp) {}
 
-ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity) : ExpertPool(n.workers, n.low, affinity) {}
+ExpertPool::ExpertPool(PoolCount n, PoolAffinity affinity, bool shared_tdp)
+    : ExpertPool(n.workers, n.low, affinity, shared_tdp) {}
 
 ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
@@ -224,8 +230,12 @@ void ExpertPool::publish() {
     // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
     epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (sleepers_.load(std::memory_order_seq_cst) != 0) {
-        std::lock_guard<std::mutex> lk(sleep_mu_);
-        sleep_cv_.notify_all();
+        if (futex_wake_) {
+            epoch_.notify_all();
+        } else {
+            std::lock_guard<std::mutex> lk(sleep_mu_);
+            sleep_cv_.notify_all();
+        }
     }
 }
 
@@ -251,24 +261,35 @@ void ExpertPool::worker(int id) {
         uint32_t spins = 0;
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-            basalt::platform::cpu_relax();
-            if ((++spins & 63u) != 0) continue;
-            const auto now = std::chrono::steady_clock::now();
-            if (now - parked_at < spin_before_sleep_) {
-                if (now >= yield_at) {
-                    std::this_thread::yield();
-                    yield_at = now + kYieldEvery;
+            if (spin_before_sleep_.count() > 0) {
+                basalt::platform::cpu_relax();
+                if ((++spins & 63u) != 0) continue;
+                const auto now = std::chrono::steady_clock::now();
+                if (now - parked_at < spin_before_sleep_) {
+                    if (now >= yield_at) {
+                        std::this_thread::yield();
+                        yield_at = now + kYieldEvery;
+                    }
+                    continue;
                 }
-                continue;
             }
-            std::unique_lock<std::mutex> lk(sleep_mu_);
-            wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
-            sleepers_.fetch_add(1, std::memory_order_seq_cst);
-            sleep_cv_.wait(lk, [&] {
-                return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
-            });
-            sleepers_.fetch_sub(1, std::memory_order_relaxed);
-            wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            if (futex_wake_) {
+                wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                if (epoch_.load(std::memory_order_seq_cst) == seen && !stop_.load(std::memory_order_relaxed))
+                    epoch_.wait(seen, std::memory_order_seq_cst);
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            } else {
+                std::unique_lock<std::mutex> lk(sleep_mu_);
+                wstate_[(size_t) id].store(kSleeping, std::memory_order_relaxed);
+                sleepers_.fetch_add(1, std::memory_order_seq_cst);
+                sleep_cv_.wait(lk, [&] {
+                    return epoch_.load(std::memory_order_seq_cst) != seen || stop_.load(std::memory_order_relaxed);
+                });
+                sleepers_.fetch_sub(1, std::memory_order_relaxed);
+                wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
+            }
         }
         if (stop_.load(std::memory_order_acquire)) return;
         // acquire: the batch this epoch published (`head`, and the description before it) is visible from here

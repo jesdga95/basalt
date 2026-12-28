@@ -46,6 +46,17 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                            std::to_string(choice.cards.size()) + " GPUs chosen";
             return false;
         }
+        if (o.shared_tdp) {
+            for (size_t d = 0; d < choice.cards.size(); ++d) {
+                const cudaError_t ie = cudaInitDevice(
+                    (int) d, cudaDeviceScheduleBlockingSync | cudaDeviceMapHost, cudaInitDeviceFlagsAreValid);
+                if (ie != cudaSuccess) {
+                    basalt::log::warn("basalt", "gpu %zu: --shared-tdp blocking sync init failed: %s",
+                                      d, cudaGetErrorString(ie));
+                    (void) cudaGetLastError();
+                }
+            }
+        }
         basalt::model::GpuCards& gc = o.gpus;
         gc = {};
         gc.mode = choice.mode;

@@ -104,10 +104,10 @@ public:
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
-    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All);
+    explicit ExpertPool(int n_workers, PoolAffinity affinity = PoolAffinity::All, bool shared_tdp = false);
     /// `n.workers` threads; with `n.low` between 1 and the threads, the first decode windows' CPU shares measure `n.low`
     /// active workers against all of them and keep the faster count (the tuning, below).
-    ExpertPool(PoolCount n, PoolAffinity affinity);
+    ExpertPool(PoolCount n, PoolAffinity affinity, bool shared_tdp = false);
     /// The watchdog's view of the pool: the batch, the counters, every thread's state.
     void diag(std::FILE* f) const;
     ~ExpertPool();
@@ -238,7 +238,7 @@ public:
     static int tune_pick(int low, int high, double low_time, double high_time);
 
 private:
-    ExpertPool(int n_workers, int low_workers, PoolAffinity affinity);
+    ExpertPool(int n_workers, int low_workers, PoolAffinity affinity, bool shared_tdp = false);
     void worker(int id);
     void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
@@ -322,7 +322,8 @@ private:
     alignas(64) std::atomic<uint32_t> sleepers_{0};
     std::mutex sleep_mu_;
     std::condition_variable sleep_cv_;
-    std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
+    const std::chrono::microseconds spin_before_sleep_;
+    const bool futex_wake_;
     std::vector<std::thread> threads_;
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;
