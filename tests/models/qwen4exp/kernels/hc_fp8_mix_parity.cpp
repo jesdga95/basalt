@@ -65,21 +65,24 @@ int main() {
     uint16_t *w_down = nullptr, *w_up = nullptr;
     cudaMalloc(&w_down, 256);
     cudaMalloc(&w_up, 256);
-    // Regression check (#2239): when device VRAM is too full for the reads' scratch, registration must return false
-    // cleanly without aborting, leave the matrix unregistered, and clear the CUDA error state so callers can fall back.
+    // Regression check: when device VRAM is too full for the reads' scratch, registration must return false cleanly
+    // without aborting, leave the matrix unregistered, and clear the CUDA error state so callers can fall back.
     {
         const size_t scratch_b = (size_t) K::hc_fp8_mix_scratch_bytes();
         size_t free_b = 0, total_b = 0;
         std::vector<void*> held;
         if (scratch_b > 0 && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > scratch_b) {
-            size_t step = free_b - scratch_b / 2;
-            while (step >= (16ull << 20)) {
+            size_t rem = free_b - scratch_b / 2;
+            size_t step = rem;
+            while (rem >= (16ull << 20) && step >= (16ull << 20)) {
+                const size_t ask = std::min(step, rem);
                 void* p = nullptr;
-                if (cudaMalloc(&p, step) == cudaSuccess) {
+                if (cudaMalloc(&p, ask) == cudaSuccess) {
                     held.push_back(p);
+                    rem -= ask;
                 } else {
                     (void) cudaGetLastError();
-                    step /= 2;
+                    step = ask / 2;
                 }
             }
             void* probe = nullptr;
