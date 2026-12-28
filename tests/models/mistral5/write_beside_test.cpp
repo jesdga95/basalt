@@ -4,6 +4,7 @@
 // Needs a Mistral 5 Nano pack (argument or BASALT_MISTRAL5_PACK) and two GPUs; exits 77 without either.
 #include "program/serve/session_runtime.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "models/mistral5/model.hpp"
@@ -12,7 +13,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
