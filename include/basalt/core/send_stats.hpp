@@ -82,8 +82,10 @@ inline thread_local int64_t expert_layers = 0;       // layers the plan volume w
 // window framing: one exec sample and one expert-volume sum per window.
 inline thread_local int64_t windows = 0;
 
-inline int64_t wall_seconds() {
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+// Monotonic seconds since the steady epoch, stamping the dump lines below.  steady_clock, not system_clock: the
+// engine timestamps monotonically, and clock.hpp's lightweight chrono header omits system_clock on MSVC.
+inline int64_t mono_seconds() {
+    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 inline int feed_bucket(int64_t us) {
@@ -182,8 +184,8 @@ inline void window_end() {
     if (feed_recorded > 0) {
         const double mean_us = static_cast<double>(feed_sum_ns) / static_cast<double>(feed_recorded) / 1e3;
         log::info("basalt send-feed",
-                  "wall=%lld recorded=%lld feed_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
-                  static_cast<long long>(wall_seconds()), static_cast<long long>(feed_recorded), mean_us,
+                  "mono_s=%lld recorded=%lld feed_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
+                  static_cast<long long>(mono_seconds()), static_cast<long long>(feed_recorded), mean_us,
                   feed_min_ns >= 0 ? static_cast<double>(feed_min_ns) / 1e3 : 0.0,
                   static_cast<double>(feed_max_ns) / 1e3,
                   static_cast<long long>(feed_hist[0]), static_cast<long long>(feed_hist[1]),
@@ -193,8 +195,8 @@ inline void window_end() {
     if (exec_recorded > 0) {
         const double mean_us = static_cast<double>(exec_sum_ns) / static_cast<double>(exec_recorded) / 1e3;
         log::info("basalt send-exec",
-                  "wall=%lld recorded=%lld exec_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
-                  static_cast<long long>(wall_seconds()), static_cast<long long>(exec_recorded), mean_us,
+                  "mono_s=%lld recorded=%lld exec_us mean=%.1f min=%.1f max=%.1f hist_us=[%lld,%lld,%lld,%lld,%lld,%lld]",
+                  static_cast<long long>(mono_seconds()), static_cast<long long>(exec_recorded), mean_us,
                   exec_min_ns >= 0 ? static_cast<double>(exec_min_ns) / 1e3 : 0.0,
                   static_cast<double>(exec_max_ns) / 1e3,
                   static_cast<long long>(exec_hist[0]), static_cast<long long>(exec_hist[1]),
@@ -204,8 +206,8 @@ inline void window_end() {
     if (expert_layers > 0) {
         const double win_count = static_cast<double>(windows - kWarmup);
         log::info("basalt send-expert",
-                  "wall=%lld windows=%.0f layers=%.0f entries/win=%.1f vram_groups/win=%.1f pcie_groups/win=%.1f",
-                  static_cast<long long>(wall_seconds()), win_count,
+                  "mono_s=%lld windows=%.0f layers=%.0f entries/win=%.1f vram_groups/win=%.1f pcie_groups/win=%.1f",
+                  static_cast<long long>(mono_seconds()), win_count,
                   static_cast<double>(expert_layers),
                   static_cast<double>(expert_entries_sum) / win_count,
                   static_cast<double>(expert_vram_sum) / win_count,
