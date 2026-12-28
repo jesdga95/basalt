@@ -179,17 +179,18 @@ int main() {
         check(two.put(rb, k1, 32768, 1, 0, make_state(1 << 20)) == rb, "the second's evicts the first record");
         check(two.records() == 1 && two.entries() == 1 && !two.holds_key(k0) && two.holds_key(k1),
               "the least recently used record went with its state");
-        // a hit makes the record the most recently used
+        // a hit makes the record the most recently used: the next eviction takes the other record, not the matched one
         BlockIndex hot;
         check(hot.open(2, kStride, 4, err), "a two-MiB budget once more");
-        const uint32_t h0 = hot.record_for(0, 0), h1 = hot.record_for(1, 0);
+        const uint32_t h0 = hot.record_for(0, 0), h1 = hot.record_for(1, 0), h2 = hot.record_for(2, 0);
         const uint64_t k2 = key_of(ids.data(), 49152, no_imgs, 0);
-        check(hot.put(h0, k0, 16384, 0, 0, make_state(1 << 20)) == h0, "record 0 stores");
-        check(hot.put(h1, k1, 32768, 1, 0, make_state(100)) == h1, "record 1 stores a small state beside it");
-        hot.touch(h1);
+        check(hot.put(h0, k0, 16384, 0, 0, make_state(800 << 10)) == h0, "record 0 stores");
+        check(hot.put(h1, k1, 32768, 1, 0, make_state(800 << 10)) == h1, "record 1 stores as much beside it");
+        hot.touch(h1);   // record 1 is the newer record until best() matches record 0
         check(hot.best(ids.data(), 20000, no_imgs, 0).tokens == 16384, "record 0 is matched");
-        check(hot.put(h1, k2, 49152, 1, 0, make_state(1 << 20)) == h1, "record 1 needs the room");
-        check(!hot.holds_key(k0) && hot.holds_key(k1) && hot.holds_key(k2), "the record matched last was kept");
+        check(hot.put(h2, k2, 49152, 2, 0, make_state(800 << 10)) == h2, "a third record needs the room");
+        check(hot.holds_key(k0) && !hot.holds_key(k1) && hot.holds_key(k2),
+              "the record matched last was kept; the least recently used record went");
         // the count cap: three records over one key, cap two, then drop_slot takes the slot's record
         BlockIndex big;
         check(big.open(1 << 30, kStride, 4, err), "open with room");
