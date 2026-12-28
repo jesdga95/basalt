@@ -614,13 +614,15 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(image1.follow_reply == cold.follow_reply);
 }
 
-void test_oversized_park_keeps_superseded_prefix() {
+void test_refused_park_keeps_superseded_prefix(bool oversized) {
     EngineCfg cfg;
     cfg.disk_mib = 0;
     cfg.run_bytes = 4097;
     EngineInstance e(cfg);
     e.rt->o.conversation_cache_min_tokens = 0;
-    e.rt->conversations.emplace(4096, 4);
+    // The snapshot either exceeds the cache budget or fits it but cannot meet the host floor.
+    if (!oversized) e.rt->o.conversation_cache_min_free_mib = 1LL << 30;
+    e.rt->conversations.emplace(oversized ? 4096 : 65536, 4);
     e.rt->bs.resize(1);
 
     basalt::core::SavedConversation prefix;
@@ -655,7 +657,8 @@ int main() {
 
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
-    test_oversized_park_keeps_superseded_prefix();
+    test_refused_park_keeps_superseded_prefix(true);
+    test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
         const auto dir = base_dir + "-idle";
         test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);
