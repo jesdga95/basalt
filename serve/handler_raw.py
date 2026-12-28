@@ -15,9 +15,9 @@ from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed
-from serve.protocol import InputStream, StreamingInput
+from serve.protocol import StreamingInput
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens
+from serve.handler_body import BodyInputStream, _checked_max_tokens
 
 
 def stream_request(handler):
@@ -301,9 +301,9 @@ class RawRoutes:
                 where = f"sampling.{field}" if field.isidentifier() and field in merged else "sampling"
                 raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
 
-        inp = InputStream()
-        self._start_body_feed(inp, _chunks_of(lines))
+        inp = BodyInputStream(lambda line: next(_chunks_of((line,))))
         try:
+            self._start_body_feed(inp, (line for line in lines if line and not line.isspace()))
             gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
                                       live=self.live, pin_session=self._pin_session(),
                                       check_override=check_override)
@@ -313,9 +313,9 @@ class RawRoutes:
                 self._json(200, self._session_answer(gen))
         finally:
             try:
-                inp.cancel()                              # the pump stops at its next push: the session is over
-            finally:
                 self._stop_body_feed()
+            finally:
+                inp.cancel()                              # discard and close the pending input spool
 
     def _stream_session(self, gen, cancel):
         """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
