@@ -175,8 +175,9 @@ vocabulary for all requested rows together. It applies corrections in order beca
 previous token. A later early stop skips the remaining corrections. The drafter uses the target's own head.
 
 For BF16 packs the loader rounds the head to Q8_0. It rounds the drafter's attention gate, attention output and MLP
-matrices to Q4_0 and other projections to Q8_0. The KV expansion stays BF16. The drafter then takes 0.56 GiB of GPU memory instead of 1.59 GiB in BF16, which
-made decoding about 7% faster with no measurable loss in acceptance.
+matrices to Q4_0 and other projections to Q8_0. The KV expansion stays BF16. This reduced the five-layer drafter's
+weights from 1.59 GiB to 0.56 GiB and made decoding about 7% faster with no measurable loss in acceptance.
+The GPU plan budgets 0.59 GiB for these weights after rounding each allocation.
 The target checks every draft, so the drafter's rounding affects speed only. Packs converted earlier need no rebuild.
 
 ### Packs with a Q8_0 GGUF drafter
@@ -185,6 +186,10 @@ A Hy4.1 `.basalt` pack can also carry a native IQ4_XS output head and a complete
 `dfly` section. Run it with the same options. The loader reads the format from the pack, including when
 different layers use different IQ expert types. The [BF16 conversion](#convert-from-bf16) still takes a
 safetensors drafter. The engine expects a packed model file.
+
+The five-layer GGUF drafter has 0.84 GiB of weights. The GPU plan budgets 0.90 GiB after rounding each
+allocation. Both figures exclude the shared head. With `--spec 0` the loader skips the drafter. The target
+still requires `output.weight`.
 
 For pack writers, set `meta.dfly2.format` to `gguf-q8_0`. Keep the DFly2.1 layer and token fields and index
 each tensor by its DFly name, with `dtype`, outermost-first `shape`, `bytes` and a 32-byte-aligned `offset`

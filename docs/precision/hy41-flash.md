@@ -5,10 +5,13 @@ cache row layouts are shared with [Hy4-flash](hy4-flash.md). The figures use [wi
 
 ## Native IQ4_XS head and Q8_0 drafter
 
-For [packs with a GGUF drafter](../models/hy41-flash.md#packs-with-a-q8_0-gguf-drafter), both the target and DFly2.1
-read the IQ4_XS head directly. The loader keeps the drafter's Q8_0 projections, including the separate key and value
-matrices, and its F32 vectors. It performs no second quantization. The target head affects the model's logits,
-so agreement measured on packs with a BF16 source head does not establish agreement for an IQ4_XS head.
+The [GGUF drafter](../models/hy41-flash.md#packs-with-a-q8_0-gguf-drafter) shares the target's IQ4_XS head.
+The loader keeps its Q8_0 projections (including the separate key and value matrices) and F32 vectors.
+
+On the mixed GSQ-RCO IQ2_S pack, `33324011c` and `fa08f9d10` produced identical scores for all 25,500 predictions
+with FP16 KV, one token per step and drafting off. Against the BF16 reference below, top-1 agreement was
+77.74 ± 0.45%, mean KLD 0.52821 ± 0.02180 and PPL ratio 1.07201 ± 0.01790. The ± values give one standard error from
+2,000 bootstrap resamples of 100 chunks. The scores include expert quantization and cannot isolate the head.
 
 ## Against the BF16 reference
 
