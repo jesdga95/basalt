@@ -331,9 +331,16 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(
     const uint8_t* const* __restrict__ row_cache, int64_t cs, int chunks, Part* __restrict__ parts,
     float* __restrict__ outs, int r0, KvTail tail) {
     bk::pdl_wait();
-    const uint8_t* __restrict__ cache = row_cache ? row_cache[r0 + blockIdx.y] : cache0;
+    const int rr = r0 + (int) blockIdx.y;
+    const uint8_t* __restrict__ cache = row_cache ? row_cache[rr] : cache0;
+    const KvTail row_tail =
+        row_cache ? (tail.data && tail.tags
+                         ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t* const*>(tail.data)[rr]),
+                                  reinterpret_cast<int32_t* const*>(tail.tags)[rr]}
+                         : KvTail{})
+                  : tail;
     attend_tiles_stage<F, false, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs,
-                                        nullptr, r0, row_cache ? KvTail{} : tail);
+                                        nullptr, r0, row_tail);
 }
 
 constexpr int kRowBlocksPerSm = 2;
@@ -442,7 +449,8 @@ int top_chunks(int rows, int top_k, int64_t max_keys, cudaStream_t stream) {
 template <bool Q8>
 void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads,
                         int top_k, float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out,
-                        bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv) {
+                        bk::Q81Fm* out_q8, void* stream, const uint8_t* const* row_kv,
+                        const uint8_t* const* row_tail_data, int32_t* const* row_tail_tags) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) basalt::throw_runtime("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
@@ -453,16 +461,22 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = kv_stride(c);
     const size_t rb = kv_row_bytes(c.fmt);
-    const bool use_tail =
+    const bool use_batch_tail = row_kv && row_tail_data && row_tail_tags && ((rb | (size_t) cs) & 15u) == 0u;
+    const bool use_solo_tail =
         !row_kv && c.tail_data && c.tail_tags &&
         ((rb | (size_t) cs | (uintptr_t) c.kv | (uintptr_t) c.tail_data | (uintptr_t) c.tail_tags) & 15u) == 0u;
-    const KvTail tail = use_tail ? KvTail{c.tail_data, c.tail_tags} : KvTail{};
+    const KvTail tail =
+        use_batch_tail
+            ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(row_tail_data)),
+                     const_cast<int32_t*>(reinterpret_cast<const int32_t*>(row_tail_tags))}
+            : (use_solo_tail ? KvTail{c.tail_data, c.tail_tags} : KvTail{});
+    const int fill_k = (int) std::min<int64_t>(top_k, std::max<int64_t>(max_keys, 0));
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
-        if (tail.tags && n > 0 && top_k > 0) {
-            const unsigned fgrid = (unsigned) (((size_t) n * (size_t) top_k + 7u) / 8u);
+        if (tail.tags && n > 0 && fill_k > 0) {
+            const unsigned fgrid = (unsigned) (((size_t) n * (size_t) fill_k + 7u) / 8u);
             bk::launch_pdl(kv_tail_fill_kernel, dim3(fgrid), dim3(256), 0, st, pos + r0, sel + (size_t) r0 * top_k,
-                           n, top_k, c.kv, (size_t) cs, tail.data, tail.tags, rb);
+                           n, top_k, fill_k, c.kv, row_kv, (size_t) cs, tail, r0, rb);
         }
         const dim3 agrid((unsigned) chunks, (unsigned) n);
         const bool h8 = heads <= 8;
@@ -710,16 +724,17 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv) {
+                 const uint8_t* const* row_kv, const uint8_t* const* row_tail_data, int32_t* const* row_tail_tags) {
     launch_sdsa_attend<false>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, out, nullptr, stream,
-                              row_kv);
+                              row_kv, row_tail_data, row_tail_tags);
 }
 
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv) {
+                      const uint8_t* const* row_kv, const uint8_t* const* row_tail_data,
+                      int32_t* const* row_tail_tags) {
     launch_sdsa_attend<true>(q, ld_q, pos, sel, rows, heads, top_k, scale, c, max_keys, scratch, nullptr,
-                             static_cast<bk::Q81Fm*>(out_q8), stream, row_kv);
+                             static_cast<bk::Q81Fm*>(out_q8), stream, row_kv, row_tail_data, row_tail_tags);
 }
 
 #include "sdsa_kchunk.cuh"
