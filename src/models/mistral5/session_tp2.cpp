@@ -16,12 +16,13 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 
 namespace basalt::models::mistral5 {

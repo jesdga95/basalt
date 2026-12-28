@@ -29,8 +29,6 @@ static bool draft_cost_on() {
     return on;
 }
 
-namespace {
-
 // One microbatch in flight across a 2-card split pipeline: card 0 has finished decode_batch_stage0, and the
 // background worker runs decode_batch_stage1 on card 1 concurrently with the other microbatch's card-0 work.
 struct SplitPipeJob {
@@ -48,7 +46,7 @@ struct SplitPipeJob {
     basalt::model::Result res{};
 };
 
-void rebind_win_ptrs(SlotWin& w) {
+static void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
     if (w.reading) {
         w.d.row_tokens = nullptr;
@@ -62,8 +60,6 @@ void rebind_win_ptrs(SlotWin& w) {
     }
     w.d.history = w.history.empty() ? nullptr : w.history.data();
 }
-
-}  // namespace
 
 struct Runtime::SplitPipe {
     std::mutex mu;

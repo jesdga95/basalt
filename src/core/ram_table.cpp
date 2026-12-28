@@ -5,11 +5,11 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <thread>
 #include <vector>
 

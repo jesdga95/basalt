@@ -23,13 +23,13 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "router_warp_sum.cuh"
 #include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -495,7 +495,7 @@ template <typename W>
 void router_logits_impl(const float* x, const W* gate, int n_tokens, const RouterArgs& a, float* logits, int blocks_force, void* stream) {
     if (n_tokens <= 0) return;
     if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.n_embd % 128 || a.n_embd > 4 * kMaxVec * kLogitThreads || a.k < 1 || a.k > 16 || a.k > a.n_expert)
-        throw std::invalid_argument("router: unsupported geometry");
+        basalt::throw_invalid("router: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     constexpr int kLaunchTok = kMaxTok * 65535;   // grid.y limit
     // a prompt's many tokens: cache kXregTok token vectors in registers and sweep experts from L2
@@ -505,7 +505,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
     const bool xreg3 = a.n_embd == 4 * 3 * kLogitThreads;
     const bool xreg5 = a.n_embd == 4 * 5 * kLogitThreads;
     const bool rows2_2304 = n_tokens >= 2 && a.n_embd == 2304 && a.n_expert % 2 == 0;
-    if (blocks_force > 0 && !(xreg3 || xreg5)) throw std::invalid_argument("router: the register-cached path needs n_embd 3072 or 5120");
+    if (blocks_force > 0 && !(xreg3 || xreg5)) basalt::throw_invalid("router: the register-cached path needs n_embd 3072 or 5120");
     for (int t0 = 0; t0 < n_tokens; t0 += kLaunchTok) {
         const int nt = n_tokens - t0 < kLaunchTok ? n_tokens - t0 : kLaunchTok;
         const bool xreg_ok = xreg3 || xreg5;
@@ -640,7 +640,7 @@ void router_logits_3072(const float* x, const uint16_t* gate, int rows, float* l
         case 2: launch.template operator()<2>(); break;
         case 3: launch.template operator()<3>(); break;
         case 4: launch.template operator()<4>(); break;
-        default: throw std::invalid_argument("router_logits_3072: row count");
+        default: basalt::throw_invalid("router_logits_3072: row count");
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -691,7 +691,7 @@ void router_select_latent(const float* logits, const float* bias, int nt, float 
         case 12: dispatch.template operator()<4, 3>(); break;
         case 16: dispatch.template operator()<4, 4>(); break;
         case 32: dispatch.template operator()<4, 8>(); break;
-        default: throw std::invalid_argument("router_select_latent: token count");
+        default: basalt::throw_invalid("router_select_latent: token count");
     }
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -704,7 +704,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    void* stream) {
     if (n_tokens <= 0) return;
     if (a.n_expert < 1 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
-        throw std::invalid_argument("router_select: unsupported geometry");
+        basalt::throw_invalid("router_select: unsupported geometry");
     cudaStream_t st = (cudaStream_t) stream;
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
     if (a.prior > 0.0f && a.held.n > 0)

@@ -13,10 +13,10 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/core/weights.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>

@@ -4,9 +4,10 @@
 // table's own bytes, every ticket must be collected exactly once, and closing with tickets in flight must return.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

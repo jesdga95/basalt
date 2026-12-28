@@ -1,6 +1,18 @@
 // src/program/serve/session_engine.cpp - the session server's start: its model and slots, the info lines, the memory
 // commands, and run_session.
+#include "prompt_window.hpp"
 #include "session_runtime.hpp"
+#include "basalt/platform/clock.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace basalt::program::serve {
 
@@ -132,8 +144,10 @@ int SessionRuntime::init_after_input() {
     start_guard();
     // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
     if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
+    const bool yield_media = prefill_yields_media(sessions_[0]->prefill_yieldable(), o.batch, o.prompt_cache,
+                                                  sessions_[0]->prefill_window_rows(), sessions_[0]->prefill_alone_rows());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
-                sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
+                yield_media ? " prefill_yield_media=1 media_cache=1 media_references=1" : " media_cache=1 media_references=1");
     kv_ceiling_note();
     std::printf("READY %lld stop\n", (long long) o.max_context);
     std::fflush(stdout);

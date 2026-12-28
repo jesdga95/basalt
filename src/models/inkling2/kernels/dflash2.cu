@@ -5,14 +5,13 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -39,7 +38,7 @@ static_assert(sizeof(Q81) == 36, "ggml's block_q8_1");
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 dflash2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 dflash2 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float bf16f(uint16_t u) { return __uint_as_float((uint32_t) u << 16); }
@@ -627,7 +626,7 @@ void dflash2_top16(const float* logits, const void* head_q8, bool head_planes, c
     if (rows <= 0) return;
     const int cols = col_map ? n_cols : n_vocab;   // the scored columns: the shortlist's, else the whole vocabulary
     const int chunks = (cols + kTopChunk - 1) / kTopChunk;
-    if (chunks > 64) throw std::runtime_error("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
+    if (chunks > 64) basalt::throw_runtime("inkling2 dflash2 top16: vocabulary exceeds 64 * 4096");
     auto* part = static_cast<float2*>(scratch);
     float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
     launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,

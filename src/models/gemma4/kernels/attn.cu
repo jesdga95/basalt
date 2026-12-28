@@ -9,14 +9,13 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -25,7 +24,7 @@ namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("gemma4 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -292,7 +291,7 @@ __global__ void __launch_bounds__(HD / 4) derive_keys_kernel(SegKv kv, const flo
 void check_shape(const LayerShape& sh) {
     if ((sh.hd != 256 && sh.hd != 512) || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads ||
         sh.n_head / sh.n_kv > kMaxGroup || sh.rot < 0 || sh.rot > sh.hd / 2)
-        throw std::invalid_argument("gemma4 attention: unsupported shape");
+        basalt::throw_invalid("gemma4 attention: unsupported shape");
 }
 
 }  // namespace
@@ -328,8 +327,8 @@ void derive_keys(const SegKv& kv, const float* k_norm, RopeTab rope, const Layer
                  void* k16, void* v16, void* stream, int64_t key0) {
     if (n <= 0) return;
     check_shape(sh);
-    if (!sh.one || (kv_type != KvType::F16) != (v16 != nullptr)) throw std::invalid_argument("gemma4 derive_keys: not a layer whose keys are its values, or v16 against the cache type");
-    if (key0 < 0 || n > kv.cap) throw std::invalid_argument("gemma4 derive_keys: keys the cache does not hold");
+    if (!sh.one || (kv_type != KvType::F16) != (v16 != nullptr)) basalt::throw_invalid("gemma4 derive_keys: not a layer whose keys are its values, or v16 against the cache type");
+    if (key0 < 0 || n > kv.cap) basalt::throw_invalid("gemma4 derive_keys: keys the cache does not hold");
     const dim3 grid((unsigned) n, (unsigned) sh.n_kv);
     if (sh.hd == 256)
         bk::launch_pdl(derive_keys_kernel<256>, grid, dim3(64), 0, (cudaStream_t) stream, kv, k_norm, rope, sh.n_kv, sh.rot, kv_type,

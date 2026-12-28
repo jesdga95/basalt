@@ -3,6 +3,7 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace basalt::models::mistral5 {
@@ -10,8 +11,6 @@ namespace {
 
 using core::Json;
 using namespace basalt::model::pack_json;
-
-constexpr int kTypeMxfp4 = 39;
 
 }  // namespace
 

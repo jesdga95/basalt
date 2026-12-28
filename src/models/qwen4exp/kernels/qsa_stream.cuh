@@ -84,7 +84,7 @@ enum Pass { Pilot, Stream, Replay };
 struct Data {
     const float *key,*q;
     const int *step;
-    float *scores,*small;
+    float *scores,*pilot;
     uint2 *pairs;
     State *state;
     int rows,pitch;
@@ -166,7 +166,7 @@ template<Pass P> __global__ __launch_bounds__(256,2) void score(Data d){
             int h=j/2,r=qr[h],b=pos+8*(g%4)+2*l+j%2;
             if(b<nb[h]){
                 if constexpr(P==Replay)d.scores[r*d.pitch+physical<P>(b)]=sum;
-                if constexpr(P==Pilot)d.small[r*Sample+b]=sum;
+                if constexpr(P==Pilot)d.pilot[r*Sample+b]=sum;
                 if constexpr(P==Stream){
                     unsigned x=bits(sum);
                     if(x>=gate[h]){
@@ -227,7 +227,7 @@ __global__ void gate_rows(Data d){
     unsigned x[Sample/T];
     #pragma unroll
     for(int j=0;j<Sample/T;j++){
-        int i=t+T*j;x[j]=i<n?bits(d.small[r*Sample+i]):0;
+        int i=t+T*j;x[j]=i<n?bits(d.pilot[r*Sample+i]):0;
         int b=bucket(x[j]);if(b)atomicAdd(&w.hist[b],1);
     }
     threshold<T>(w,Target);

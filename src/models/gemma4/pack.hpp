@@ -12,6 +12,8 @@
 
 namespace basalt::models::gemma4 {
 
+constexpr int kTypeMxfp8 = 46;   ///< the number of the tensor type MXFP8 in a pack
+
 /// The assistant drafter's settings (`gemma4.assistant.*`), present when the pack carries it.
 struct DrafterGeometry {
     bool present = false;
