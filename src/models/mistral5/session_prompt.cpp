@@ -6,11 +6,14 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/tp_experts.hpp"
+#include "models/mistral5/tp_worker.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -195,7 +198,24 @@ int Session::chunk_from() const {
 // buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
 // them first (pool_yield_read). 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
-    if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
+    if (m_.tp2()) {
+        if (tokens <= chunk_from() || tp_prompt_->began()) return 0;
+        TpExpertStore* const ex = m_.tp_experts();
+        if (!ex) return 0;
+        size_t fr[2] = {}, tot[2] = {};
+        bool ok[2] = {};
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
+                if (!ok[0]) cudaGetLastError();
+            },
+            [&] {
+                ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
+                if (!ok[1]) cudaGetLastError();
+            });
+        return ok[0] && ok[1] ? ex->closed_wanted(fr[0], fr[1]) : 0;
+    }
     if (tokens <= chunk_from() || prompt_->began()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
