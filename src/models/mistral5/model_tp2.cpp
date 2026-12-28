@@ -26,18 +26,13 @@
 #include <cstring>
 #include <iterator>
 
-#include "tp_weight_layout.hpp"
-
 namespace basalt::models::mistral5 {
-using namespace tp_weights;
 namespace bk = basalt::kernels;
 
 namespace {
 
-constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMiB = 1ull << 20;
 // Both GPUs' CUDA contexts are already active before gpu_mem_info, and late modules/graphs fit comfortably inside reserve_mib_.
-constexpr uint64_t kModuleRoom = 0;
+constexpr uint64_t kTpModuleRoom = 0;
 }  // namespace
 
 void Mistral5Model::tp_abort_all() {
@@ -449,8 +444,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
     const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,

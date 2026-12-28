@@ -75,6 +75,48 @@ class VideoReferences(unittest.TestCase):
         fresh, _ = self.vision.encode_media(self.jobs)
         self.assertEqual(Path(fresh).read_bytes()[8:19], b"new-epoch:1")
 
+    def test_retry_keeps_the_video_when_an_image_handle_expires(self):
+        self.vision.cache_limit = 0
+        request, info = self.vision.encode_media(self.jobs)
+        self.assertEqual(Path(request).read_bytes()[:4], struct.pack("<I", MEDIA_HANDLE))
+        self.assertTrue(request.supply("media rows needed 0"))
+        raw = Path(request).read_bytes()
+        self.assertEqual(raw[:len(SVE)], SVE)
+        self.assertEqual(MEDIA_HEAD.unpack_from(raw, len(SVE))[1:3], (3, 0))
+        self.assertEqual(raw[len(SVE) + MEDIA_HEAD.size:], SVE)
+        self.assertEqual(request.media[1].rows, info[1])
+        self.assertEqual(self.vision._encv.call_count, 1)
+        self.assertFalse(request.supply("media rows needed 0"))
+
+    def test_read_after_a_retry_names_the_video_before_reordered_images(self):
+        request, _ = self.vision.encode_media(self.jobs)
+        self.assertTrue(request.supply("media rows needed 0"))
+        request.read()
+        picture, clip = request.media
+        self.assertEqual(self.vision.seen.get(clip.key), clip)
+        with mock.patch.object(self.vision.engine, "encode_images", side_effect=AssertionError("re-encoded image")):
+            next_request, _ = self.vision.encode_media([self.jobs[1], self.jobs[0], self.jobs[0]])
+        data = Path(next_request).read_bytes()
+        self.assertEqual(MEDIA_HEAD.unpack_from(data)[1:3], (3, 6))
+        self.assertEqual(data[MEDIA_HEAD.size:], SVE * 2)
+        self.assertEqual(next_request.media, [clip, picture, picture])
+        self.assertEqual(self.vision._encv.call_count, 1)
+
+    def test_failed_gather_keeps_the_request_file_but_forgets_the_expired_handle(self):
+        request, _ = self.vision.encode_media(self.jobs)
+        key = request.media[0].key
+        path, original = Path(request), Path(request).read_bytes()
+        self.assertIn(key, self.vision._media_handles)
+        with mock.patch.object(self.vision, "_gather", side_effect=OSError("retry failed")):
+            with self.assertRaises(OSError):
+                request.supply("media rows needed 0")
+        self.assertNotIn(key, self.vision._media_handles)
+        self.assertEqual(Path(request), path)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertTrue(request.supply("media rows needed 0"))
+        self.assertEqual(Path(request).read_bytes()[:len(SVE)], SVE)
+        self.assertEqual(self.vision._encv.call_count, 1)
+
     def test_lost_video_kv_supplies_only_video_rows_without_encoding(self):
         first, _ = self.vision.encode_media(self.jobs)
         first.read()

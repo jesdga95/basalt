@@ -353,6 +353,17 @@ int main() {
         CHECK(look_score(4, 1, 10, 8) == 4);
         CHECK(look_score(4, 2, 10, 8) == 6);
         CHECK(look_score(kLookCap, 9, 10, 8) == kLookCap + 2);
+        std::vector<uint8_t> hits;
+        const auto mark = [&](const std::vector<int>& rows, uint64_t now) {
+            hits.resize(rows.size());
+            return mark_prompt_hits(rows, 2, now, hits.data());
+        };
+        CHECK(mark({2, 0, 1, 3}, 17) == 20);
+        CHECK(hits == std::vector<uint8_t>({1, 0, 1, 1}));
+        CHECK(mark({0, 1, 0, 1}, 20) == 21);
+        CHECK(hits == std::vector<uint8_t>({0, 1, 0, 1}));
+        CHECK(mark({0, 0, 0, 0}, 22) == 22);
+        CHECK(hits == std::vector<uint8_t>({0, 0, 0, 0}));
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);

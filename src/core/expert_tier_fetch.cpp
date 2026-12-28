@@ -13,7 +13,8 @@
 
 namespace basalt::core {
 
-int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span) const {
+int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes, uint64_t recent_span,
+                               const int32_t* logical, const uint8_t* prompt_hits) const {
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
@@ -25,13 +26,17 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
                                  !s_.diag_tier_frozen && s_.diag_tier_ram < 0 && s_.diag_tier_vram < 0 &&
                                  free_place(layer, need_bytes) >= 0;
     const size_t base = (size_t) layer * n_expert_;
+    // beside size-classed RAM places a home of any size gives way that RAM can take
+    const bool ram_cls = homes_too && homes_.main > 0 && tiered_ram(layer);
+    const uint64_t max_out_cap = ram_cls ? max_home_place_cap(layer) : 0;
     auto scan = [&](int64_t lo, int64_t n, bool same_size) {
         for (int64_t s = lo; s < lo + n; ++s) {
             if (busy_[(size_t) s]) continue;
             const uint64_t cap = slot_cap(layer, (int32_t) s);
             if (need_bytes > 0 && cap < need_bytes) continue;
-            const int32_t o = owner_[(size_t) s];
+            const int32_t o = logical ? logical[s] : owner_[(size_t) s];
             if (same_size && (o < 0 || blob_bytes_at(layer, o) != need_bytes)) continue;
+            if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
             if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
@@ -42,6 +47,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
                 else if (empty != best_empty) take = empty;
                 else if (empty) take = cap < best_cap;
                 else if (lk != best_looks) take = lk < best_looks;
+                else if (lk == 0 && prompt_hits && prompt_hits[o] != prompt_hits[owner_[(size_t) slot]])
+                    take = !prompt_hits[o];
                 else if (lk == 0 && cap != best_cap) take = cap < best_cap;
                 else if (lk == 0 && disposable_ties && ((s >= nb) != (slot >= nb))) take = (s >= nb);
                 else if (st != best) take = st < best;
@@ -69,7 +76,8 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             }
         }
     };
-    if (homes_.main == 0 || (homes_too && (direct_vram_ssd_ || free_place(layer, need_bytes) >= 0)))
+    if (homes_.main == 0 ||
+        (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
         scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
     if (slot < 0 && !looks_.empty()) best = tick_;
@@ -95,7 +103,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     if (home && need_stage) return -1;   // pageable RAM has no pinned swap spare; homes stay pinned
     const int32_t o = owner_[(size_t) slot];
     const uint64_t home_bytes = o >= 0 ? blob_bytes_at(layer, o) : s_.layers[(size_t) layer].blob_bytes;
-    const int32_t place = home ? take_place(layer, home_bytes) : -1;
+    const int32_t place = home ? take_home_place(layer, e, home_bytes) : -1;
     if (home && place < 0) return -1;   // nowhere for the home to go: it stays
     if (o >= 0) res_[(size_t) layer * n_expert_ + o] = -1;
     owner_[(size_t) slot] = e;
@@ -380,6 +388,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
     // time is nearly bitrate-independent while PCIe transfer scales linearly with blob size, prefer sending smaller
     // cold scratch misses over PCIe and leaving larger cold blobs for the CPU.
+    // On single-card non-spilling tiers whose main-card homes can swap to RAM, streaming fetch_scratch misses into the
+    // delayed promotion path lets hot fetched misses compete for cold main-card homes instead of thrashing warm ext_
+    // copies or being skipped by promote() once lk.fetched is set.
+    const bool defer_home_promo =
+        !spilling && use_scratch && !warm && peers_.empty() && homes_.main > 0 && cuda_pinned(layer) &&
+        (tiered_ram(layer) || !exact_places(layer) || home_swaps_);
     int order[kMaxK];
     int n_ord = 0;
     bool ord_earns[kMaxK] = {};
@@ -389,7 +403,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (lk.dev[i] || lk.peer[i] || !eligible(i) || warmed(i)) continue;   // pinned sources only
         order[n_ord++] = i;
         if (per_exp) {
-            ord_earns[i] = use_scratch && protect_lru && earns_slot(i);
+            ord_earns[i] = use_scratch && protect_lru && !defer_home_promo && earns_slot(i);
             ord_bytes[i] = blob_bytes_at(layer, lk.experts[i]);
         }
     }
@@ -420,9 +434,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch
                                ? true
-                               : (spilling ? false
-                                           : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
-                                                                  : (!protect_lru || earns_slot(i))));
+                               : ((spilling || defer_home_promo)
+                                      ? false
+                                      : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
+                                                             : (!protect_lru || earns_slot(i))));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
@@ -456,9 +471,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
                 cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
-                // Spill hits stream through scratch without evicting warm slots; count them for the same delayed
-                // promotion path (home or copy slot) as a CPU hit before clearing the host source for this window.
-                if (spilling) promote_pinned(layer, lk, i);
+                // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
+                // delayed promotion path (home or copy slot) before clearing the host source for this window.
+                if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
@@ -494,6 +509,16 @@ bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
 }
 
 void ExpertTier::release_fetch(cudaStream_t main) {
+    if (overflow_used_) {
+        if (cudaEventRecord(overflow_ev_, main) == cudaSuccess) overflow_busy_ = true;
+        else if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+        overflow_used_ = false;
+    }
+    for (int slot : mapped_reads_) {
+        if (cudaEventRecord(stage_ev_[slot], main) == cudaSuccess) stage_in_flight_[slot] = true;
+        else if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+    }
+    mapped_reads_.clear();
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;

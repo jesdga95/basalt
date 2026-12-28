@@ -107,9 +107,9 @@ public:
     /// rows it waits for before layer 1 are few; the chunks after it are `chunk()` long.
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the block input of layer
-    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from
-    /// 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
+    /// l + 1, or the mean of the streams (hc_mean), of its last min(T, rows) rows goes to taps + r * ld + k * n_embd as bf16
+    /// (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean = false) {
         df_taps_ring_.clear();
         df_tap_slot_ = 0;
         df_taps_ = taps;
@@ -119,7 +119,7 @@ public:
         df_hc_mean_ = hc_mean;
     }
     /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
-    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
+    void set_dflash2_taps_ring(std::vector<uint16_t*> ring, int64_t ld, int64_t rows, std::vector<int> layers, bool hc_mean) {
         df_taps_ring_ = std::move(ring);
         df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
         df_ld_ = ld;
@@ -128,9 +128,9 @@ public:
         df_hc_mean_ = hc_mean;
         df_tap_slot_ = 0;
     }
-    float* last_dflash2_taps() const { return df_taps_; }
+    uint16_t* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
     }
     /// The rows of a chunk of T the taps hold (its last ones).
@@ -320,8 +320,8 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int adapter_ = -1;
     int64_t head_chunk_ = 0;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
-    std::vector<float*> df_taps_ring_;
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<uint16_t*> df_taps_ring_;
     size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;

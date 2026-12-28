@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -178,6 +179,10 @@ int Engine::init_verify() {
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
         basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
     }
+    // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
+    // still use the segmented kernels, whose per-slot bound is independent of the solo width.
+    const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
+    const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     if (tp.active) {
@@ -192,7 +197,7 @@ int Engine::init_verify() {
         tp.ver.set_route_tail_skip(o.route.tail_skip);
         tp.ver.set_route_prior(o.route.prior);
         tp.ver.set_tp_rank1(&tp.dec_sync[1], tp.head_w, tp.head_logits, tp.head_r0, tp.head_r1);
-        if (!tp.ver.init(tp.wt, g, tp.ss, vh1, nullptr, basalt::models::qwen4exp::window_rows(o), err)) {
+        if (!tp.ver.init(tp.wt, g, tp.ss, vh1, nullptr, basalt::models::qwen4exp::window_rows(o), err, segment, single)) {
             basalt::log::error("basalt serve", "TP=2 rank 1 verify init: %s", err.c_str());
             return 1;
         }
@@ -205,10 +210,6 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
-    // still use the segmented kernels, whose per-slot bound is independent of the solo width.
-    const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
-    const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
     // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
     using basalt::program::GpuMode;
     if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&
@@ -248,8 +249,8 @@ int Engine::init_verify() {
             sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets,
                                 dflash2.config().hc_mean);
         } else {
-            auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
-                float* host = nullptr;
+            auto alloc_mapped_taps = [&](size_t bytes, uint16_t*& dev_out) -> bool {
+                uint16_t* host = nullptr;
                 if (cudaHostAlloc((void**) &host, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                     basalt::log::error("basalt serve", "dflash2: layer-split tap allocation failed");
                     return false;
@@ -263,14 +264,14 @@ int Engine::init_verify() {
                 df_tap_hosts.push_back(host);
                 return true;
             };
-            const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(float);
+            const size_t dec_bytes = (size_t) ver.max_t() * (size_t) dflash2.tap_ld() * sizeof(uint16_t);
             if (!alloc_mapped_taps(dec_bytes, df_tap_dev[0])) return 1;
             if (pipe_batch_on && !alloc_mapped_taps(dec_bytes, df_tap_dev[1])) return 1;
             for (int st = 0; st < n_stages; ++st) {
                 const basalt::core::OnDevice on(st == 0 ? 0 : stages[(size_t) st - 1]->dev);
                 stage_ver(st).set_dflash2_taps(df_tap_dev[0], dflash2.tap_ld(), dflash2.config().targets, dflash2.config().hc_mean);
             }
-            const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(float);
+            const size_t pf_bytes = (size_t) basalt::core::Dflash2Drafter::kTapRows * (size_t) dflash2.tap_ld() * sizeof(uint16_t);
             df_pf_tap_dev.assign((size_t) n_stages, nullptr);
             for (int st = 0; st < n_stages; ++st)
                 if (!alloc_mapped_taps(pf_bytes, df_pf_tap_dev[(size_t) st])) return 1;
@@ -286,7 +287,7 @@ int Engine::init_verify() {
     if (dm_on) {   // the DMTP drafter's taps take the same wiring (the two block drafters never load together)
         ver.set_dmtp_taps(dmtp.taps(0), dmtp.tap_ld(), dmtp.config().targets);
         sp.set_dmtp_taps(dmtp.taps(1), dmtp.tap_ld(), basalt::core::DmtpDrafter::kTapRows, dmtp.config().targets);
-        if (!basalt::core::diagnostics().exp_case.empty()) dmtp.set_case_dump(basalt::core::diagnostics().exp_case);
+        if (!basalt::core::diagnostic_names().exp_case.empty()) dmtp.set_case_dump(basalt::core::diagnostic_names().exp_case);
         basalt::log::info("basalt serve", "dmtp drafter: MTP first token + DFlash2 block, %d proposals, windows of %d rows",
                           1 + dmtp.drafts(), o.spec);
     }

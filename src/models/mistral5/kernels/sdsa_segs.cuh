@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_segs_kernel
 
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream) {
-    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_select_segs: the indexer has 4 heads");
+    if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_select_segs: the indexer has 4 heads");
     for (int i = 0; i < count;) {
         const IdxSeg& first = segs[i];
         if (first.keys <= top_k) { ++i; continue; }
@@ -45,7 +45,7 @@ void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const
         const float* w = qw + (size_t) base * heads;
         int32_t* selected = sel + (size_t) base * top_k;
         if (first.rows > score_cap / first.keys)
-            throw std::runtime_error("mistral5 idx_select_segs: a segment exceeds the score buffer");
+            basalt::throw_runtime("mistral5 idx_select_segs: a segment exceeds the score buffer");
         // Keep the ordinary score stage for a wide segment or an unpaired tail.
         if (first.rows > 8 || i + 1 == count) {
             idx_scores(q, w, pos + base, first.rows, heads, top_k, *first.cache, first.keys, scores, first.keys, stream);

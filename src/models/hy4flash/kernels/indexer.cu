@@ -2,11 +2,11 @@
 // the keys of 4 positions, the rotation of the indexer's heads, the relu score of every pooled key and the selection of
 // the best pools.
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -626,7 +626,7 @@ slow_emit:
 
 void idx_pool(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a, int ring,
               int first_pos, int n_groups, uint16_t* pooled, void* stream) {
-    if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) throw std::invalid_argument("idx_pool: geometry");
+    if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) basalt::throw_invalid("idx_pool: geometry");
     if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (cudaStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled));
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -646,7 +646,7 @@ void idx_scores(const float* q, const float* w, const uint16_t* pooled, int n_po
 }
 
 void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int tail_n, int32_t* cells, void* stream) {
-    if (k < 1 || k > n_pool) throw std::invalid_argument("idx_select: k");
+    if (k < 1 || k > n_pool) basalt::throw_invalid("idx_select: k");
     select_kernel<<<1, kSelThreads, 0, (cudaStream_t) stream>>>(scores, n_pool, k, pool, tail0, tail_n, cells, nullptr, 0, 0);
     if (!stream) cudaStreamSynchronize(nullptr);
 }

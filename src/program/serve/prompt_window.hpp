@@ -1,8 +1,9 @@
 // src/program/serve/prompt_window.hpp - scheduling batch windows between synchronized prompt chunks.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -104,6 +105,11 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
+/// A full read has no room for the reply's input. Never fold across a checkpoint or into an empty reply.
+inline bool join_read_tail(int64_t at, int64_t to, int64_t n, int width, int64_t max_new) {
+    return max_new > 0 && to == n - 1 && at >= 0 && at < to && to - at < width;
+}
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
@@ -135,6 +141,12 @@ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, boo
 
 inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
+
+/// Whether the engine can park and resume a prompt that carries media (`prefill_yield_media=1` in INFO): either
+/// cooperative mid-chunk yield (`prefill_yieldable`), or batched chunk-boundary admission yield (`BYIELD <slot>`).
+inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, int window_rows, int alone_rows) {
+    return yieldable || (batch > 1 && prompt_cache > 0 && (window_rows > 0 || alone_rows > 0));
 }
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.

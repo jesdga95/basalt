@@ -64,8 +64,12 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
-/// `held`: the positions read. Forward and the start need nothing behind them.
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
+/// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
+/// before `whole`, a forward read keeps the first read's window margin.
+inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
+    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
+}
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
 // section. Otherwise FileReads handles the unaligned ends in its own scratch.

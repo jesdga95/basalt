@@ -49,7 +49,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
             pa.mx_m = gs_h_x_; pa.mixl = gs_mixl_; pa.part_m = gs_h_part_;
         }
         if (!basalt::kernels::dec_moe_zero_words(dm_->parr, 16, dm_->ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->pq2, dm_->ptile, dm_->pexl)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, dm_->pblocks, dm_->ps, dm_->ptile, dm_->pexl)) {
             err = "verify: the peer window did not launch";
             return false;
         }
@@ -69,7 +69,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         pa.steps = (int) dm_->rings; pa.scratch = x.pscr; pa.arrive = x.parr; pa.diag_m = x.h_w + 32;
         pa.rq = x.rq; pa.rs = x.rs;
         if (!basalt::kernels::dec_moe_zero_words(x.parr, 16, x.ps) ||
-            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->pq2, dm_->ptile, dm_->pexl)) {
+            !basalt::kernels::dec_moe_peer_launch(pa, x.pblocks, x.ps, dm_->ptile, dm_->pexl)) {
             release_gpu_waits(5000);
             (void) peer_released();
             err = "verify: a further peer's window did not launch";

@@ -7,14 +7,13 @@
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::gemma4 {
 namespace {
@@ -26,7 +25,7 @@ constexpr int kEndThreads = 1024;   // ffn_end: one block per row reads its k ex
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("gemma4 %s: %s", what, cudaGetErrorString(e));
 }
 
 // The block's sum of v (every thread gets it), in a fixed order.
@@ -352,7 +351,7 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 
 void moe_inputs(const float* x, const float* w, float eps, int rows, int width, float* xr, void* xq, void* stream) {
     if (rows <= 0) return;
-    if (width % 32) throw std::invalid_argument("gemma4 moe_inputs: a width not a multiple of 32");
+    if (width % 32) basalt::throw_invalid("gemma4 moe_inputs: a width not a multiple of 32");
     const int slices = (width / 32 + kThreads / 32 - 1) / (kThreads / 32);
     bk::launch_pdl(moe_inputs_kernel, dim3((unsigned) slices, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, w, eps,
                    width, xr, (bk::Q81Fm*) xq);
@@ -381,9 +380,9 @@ void gelu_quantize(const float* g, const float* u, int rows, int n, int64_t ld, 
     if (rows <= 0) return;
     const bool fp4 = gs != nullptr;
     if (ld <= 0 || ld > 16 * kQuantThreads * kQuantRuns || ld % (fp4 ? 256 : 64))
-        throw std::invalid_argument("gemma4 gelu_quantize: a width it does not take");
+        basalt::throw_invalid("gemma4 gelu_quantize: a width it does not take");
     if ((reinterpret_cast<uintptr_t>(g) | reinterpret_cast<uintptr_t>(u) | reinterpret_cast<uintptr_t>(act)) & 15)
-        throw std::invalid_argument("gemma4 gelu_quantize: rows not 16-byte aligned");
+        basalt::throw_invalid("gemma4 gelu_quantize: rows not 16-byte aligned");
     const cudaStream_t st = (cudaStream_t) stream;
     uint8_t* codes = static_cast<uint8_t*>(act);
     if (fp4) {   // the grid covers the last token tile's padding rows, whose scales the product reads
@@ -417,7 +416,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
               int layer, float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream) {
     if (rows <= 0) return;
     if (rows > kBatchRows || rows * k > kMoePairs || layer < 0 || layer > 0xff)
-        throw std::invalid_argument("gemma4 moe_ring: rows, pairs or layer");
+        basalt::throw_invalid("gemma4 moe_ring: rows, pairs or layer");
     if (rows <= 32)
         bk::launch_pdl(moe_ring_kernel<uint32_t>, dim3(1), dim3(kRingThreads), 0, (cudaStream_t) stream, ids, rows, k, tab, xr, w, width, layer,
                        x_m, ids_m, bell, seq);
@@ -430,7 +429,7 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out, int width,
                MoeBell* bell, const uint32_t* seq, void* stream) {
     if (rows <= 0) return;
-    if (rows * k > kMoePairs) throw std::invalid_argument("gemma4 moe_merge: pairs");
+    if (rows * k > kMoePairs) basalt::throw_invalid("gemma4 moe_merge: pairs");
     bk::launch_pdl(moe_merge_kernel, dim3((unsigned) (rows * k)), dim3(kMergeThreads), 0, (cudaStream_t) stream, ids, tab, host_rows,
                    out, width, bell, seq);
     check("moe_merge");

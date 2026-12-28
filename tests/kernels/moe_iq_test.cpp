@@ -808,8 +808,8 @@ void run_bench() {
         DevBuf dm_xq2(mmq::q8_bytes(mmq_chunk, n_ff)), dm_gu((size_t) mmq_chunk * 2 * n_ff * 4);
         DevBuf dm_id((size_t) max_pairs * 4);
         mmq::iota(dm_id.as<int32_t>(), max_pairs, nullptr);
-        mmq::load(gu_t, 2 * n_ff, true);
-        mmq::load(d_t, n_embd, true);
+        mmq::load(gu_t, 2 * n_ff);
+        mmq::load(d_t, n_embd);
 
         for (int T : ts) {
             const int64_t np = (int64_t) T * k;

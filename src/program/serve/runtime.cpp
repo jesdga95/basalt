@@ -3,6 +3,7 @@
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
@@ -675,8 +676,8 @@ int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
-        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
-                                                                              : basalt::core::diagnostics().trace_dir;
+        const std::string dir = basalt::core::diagnostic_names().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostic_names().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
     } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
@@ -749,11 +750,11 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t submitted = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        basalt::log::info("basalt serve", "conversation cache: submitted %zu to the disk tier at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", submitted,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
