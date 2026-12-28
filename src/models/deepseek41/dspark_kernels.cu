@@ -4,13 +4,12 @@
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
+#include "basalt/throw.hpp"
 #include "../../kernels/cuda/philox.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -409,7 +408,7 @@ __global__ void k_argmax_batch(const float* __restrict__ col_batch, int n_vocab,
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 }  // namespace
@@ -419,7 +418,7 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
                         int live_stride) {
     const size_t smem = (size_t) (n_in / kMxfp4BlockElems) * sizeof(XBlock);
     if (n_in % kMxfp4BlockElems || n_in > 6144 || n_ff % (kGateUpRowGroups * (kRowsPerBlock / 2)))
-        throw std::invalid_argument("dspark_moe_gate_up: shape");
+        basalt::throw_invalid("dspark_moe_gate_up: shape");
     const dim3 grid(n_ff / (kGateUpRowGroups * (kRowsPerBlock / 2)), n_tokens * k);
     const int iters = (n_in / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_gate_up<3> : iters <= 5 ? k_gate_up<5> : k_gate_up<6>;
@@ -432,7 +431,7 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream, int live_stride) {
     const size_t smem = (size_t) (n_ff / kMxfp4BlockElems) * sizeof(XBlock);
-    if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock)) throw std::invalid_argument("dspark_moe_down: shape");
+    if (n_ff % kMxfp4BlockElems || n_ff > 6144 || n_out % (kRowGroups * kRowsPerBlock)) basalt::throw_invalid("dspark_moe_down: shape");
     const dim3 grid(n_out / (kRowGroups * kRowsPerBlock), n_tokens * k);
     const int iters = (n_ff / kMxfp4BlockElems + 31) / 32;
     auto kern = iters <= 3 ? k_down<3> : iters <= 5 ? k_down<5> : k_down<6>;
@@ -609,7 +608,7 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
 void dspark_markov_bias_batch(const uint16_t* w2, const float* w1p_batch, const float* logits, int n_vocab, int n_slots,
                               int slot_logit_rows, int step_i, float* col_batch, void* stream) {
     if (n_slots < 1 || n_slots > kDsparkMaxBatchSlots)
-        throw std::invalid_argument("dspark_markov_bias_batch: n_slots");
+        basalt::throw_invalid("dspark_markov_bias_batch: n_slots");
     k_markov_bias_batch<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(
         w2, w1p_batch, logits, n_vocab, n_slots, slot_logit_rows, step_i, col_batch);
     check("dspark_markov_bias_batch");
@@ -634,7 +633,7 @@ size_t dspark_argmax_batch_workspace_bytes(int max_slots) {
 
 void dspark_argmax_batch(const float* col_batch, int n_vocab, int n_slots, int32_t* dtok_batch, int tok_stride,
                          int dst_offset, void* workspace, void* stream) {
-    if (n_slots <= 0 || n_vocab <= 0) throw std::invalid_argument("dspark_argmax_batch: shape");
+    if (n_slots <= 0 || n_vocab <= 0) basalt::throw_invalid("dspark_argmax_batch: shape");
     int blocks = (n_vocab + 255) / 256;
     if (blocks > kBatchArgmaxBlocks) blocks = kBatchArgmaxBlocks;
     k_argmax_batch<<<dim3((unsigned) blocks, (unsigned) n_slots), 256, 0, (cudaStream_t) stream>>>(
@@ -916,9 +915,9 @@ size_t dspark_sample_workspace_bytes() {
 
 void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* meta, int step_i, int32_t* pick_out,
                        int32_t* q_ids_out, float* q_p_out, void* workspace, void* stream) {
-    if (n_vocab <= 0) throw std::invalid_argument("dspark_sample_row: empty vocab");
+    if (n_vocab <= 0) basalt::throw_invalid("dspark_sample_row: empty vocab");
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
-    if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_row: vocab exceeds 262144");
+    if (n_blocks > kSampleMaxBlocks) basalt::throw_invalid("dspark_sample_row: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
     k_dspark_sample_part<<<(unsigned) n_blocks, kSampleWarps * 32, 0, (cudaStream_t) stream>>>(logits, n_vocab, meta,
                                                                                                cand);
@@ -930,9 +929,9 @@ void dspark_sample_row(const float* logits, int n_vocab, const DsparkDrawMeta* m
 void dspark_sample_batch(const float* col_batch, int n_vocab, const DsparkDrawMeta* meta_batch, int step_i, int n_slots,
                          int32_t* dtok_batch, int tok_stride, int q_rows_per_slot, int32_t* q_ids_batch,
                          float* q_p_batch, void* workspace, void* stream) {
-    if (n_vocab <= 0 || n_slots <= 0) throw std::invalid_argument("dspark_sample_batch: shape");
+    if (n_vocab <= 0 || n_slots <= 0) basalt::throw_invalid("dspark_sample_batch: shape");
     const int n_blocks = (n_vocab + kSampleBlockSpan - 1) / kSampleBlockSpan;
-    if (n_blocks > kSampleMaxBlocks) throw std::invalid_argument("dspark_sample_batch: vocab exceeds 262144");
+    if (n_blocks > kSampleMaxBlocks) basalt::throw_invalid("dspark_sample_batch: vocab exceeds 262144");
     auto* cand = static_cast<int2*>(workspace);
     k_dspark_sample_part_batch<<<dim3((unsigned) n_blocks, (unsigned) n_slots), kSampleWarps * 32, 0,
                                  (cudaStream_t) stream>>>(col_batch, n_vocab, meta_batch, cand);

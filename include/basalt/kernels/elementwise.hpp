@@ -93,7 +93,9 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
 void wait_word(const uint32_t* word, uint32_t value, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
+/// `abort` (wait_abort_device_word()): the wait gives up through that word (host_wait.cuh), for a caller that reads
+/// wait_abort_code() before it uses the rows; null: no end.
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort = nullptr);
 /// Sets *flag = value (a mapped host flag) behind everything queued on the stream, written out to the system first: the
 /// other end of a wait_flag_ge on another device.
 void signal_flag(uint32_t* flag, uint32_t value, void* stream);
@@ -106,6 +108,13 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
 /// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
 void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
+/// copy_2d_to_mapped's copy of bf16 rows. `cols` and `dst_ld` must be multiples of 8.
+inline void copy_2d_bf16(uint16_t* dst, int64_t dst_ld, const uint16_t* src, int64_t cols, int64_t rows, void* stream) {
+    copy_2d_to_mapped(reinterpret_cast<float*>(dst), dst_ld / 2, reinterpret_cast<const float*>(src), cols / 2, rows, stream);
+}
+/// Converts `rows` contiguous rows of `cols` FP32 values from `src` into strided BF16 `dst` (`dst + r * dst_ld`),
+/// round-to-nearest-even. `cols` and `dst_ld` must be multiples of 4, `src` 16-byte aligned and `dst` 8-byte aligned.
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With

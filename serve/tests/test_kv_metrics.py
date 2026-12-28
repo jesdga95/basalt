@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from serve.adapted import AdaptedService
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.engine.process_lines import PreemptClock
@@ -216,6 +217,7 @@ class Server(unittest.TestCase):
     def test_queueing_counts_the_wait_and_the_peaks(self):
         """Four requests on two slots: two wait for a slot, and their wait is the queue time."""
         self.start(batch=2, delay=0.03)
+        finish = self.enterContext(mock.patch.object(self.svc, "_finish_request", wraps=self.svc._finish_request))
         results = []
         threads = [threading.Thread(target=lambda: results.append(self.post())) for _ in range(4)]
         for t in threads:
@@ -231,7 +233,13 @@ class Server(unittest.TestCase):
         self.assertEqual(sample(text, "basalt_request_queue_time_seconds_count" + M), 4)
         script_s = 0.03 * 19                                  # the reply's tokens at the mock's pace
         self.assertGreater(sample(text, "basalt_request_queue_time_seconds_sum" + M), script_s)   # two waited one reply
-        self.assertEqual(sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.1"}'), 2)
+        # Even the first two requests can take over 100 ms from HTTP arrival to admission on a busy runner.
+        waits = [c.kwargs["admitted"] - c.kwargs["arrived"] for c in finish.call_args_list]
+        self.assertEqual(len(waits), 4)
+        self.assertAlmostEqual(sample(text, "basalt_request_queue_time_seconds_sum" + M), sum(waits))
+        short = sample(text, 'basalt_request_queue_time_seconds_bucket{model_name="M",le="0.1"}')
+        self.assertEqual(short, sum(w <= 0.1 for w in waits))
+        self.assertLessEqual(short, 2)
         self.assertEqual(sample(text, "basalt_requests_running_peak" + M), 2)
         self.assertGreaterEqual(sample(text, "basalt_requests_waiting_peak" + M), 1)
         self.assertGreater(sample(text, "basalt_kv_cache_used_tokens_peak" + M), 0)
@@ -324,6 +332,8 @@ class PoolCounters(unittest.TestCase):
         engines[1].preempt(0)
         snap = router.prom_snapshot(svcs[0])
         self.assertEqual(snap["preemptions"]["count"], 3)
+        adapter = AdaptedService(svcs[0], "Style", "tone", {})
+        self.assertEqual(router.prom_snapshot(adapter)["preemptions"]["count"], 3)
         engines[0].info["elastic_kv_ceiling"] = 1000
         engines[1].info["elastic_kv_ceiling"] = 500
         m = router.metrics(svcs[0], model_queue=True)

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -128,6 +129,7 @@ class ModelEntry:
     index: int = 0                              # its place in the file's "models"
     adapters: list[adapters.AdapterEntry] = field(default_factory=list)    # the entries that name it as their base
     adapter_files: list[str] = field(default_factory=list)                 # its own "adapter"
+    draft_vocab: tuple[str, str] | None = None                             # its effective setting name and file
 
 
 @dataclass
@@ -197,6 +199,15 @@ def config_dir(path: str) -> Path:
     return Path(os.path.abspath(path)).parent
 
 
+def shell_path(path: Path) -> str:
+    """`path` as one word of a printed command, in quotes when it holds a character the system's shell may act on: sh, or
+    cmd and PowerShell, which both take double quotes. Not covered on Windows, as no one form is literal in both: cmd
+    expands %NAME% inside double quotes, and PowerShell acts on $, a backtick and curly double quotes there."""
+    if os.name != "nt":
+        return shlex.quote(str(path))
+    return f'"{path}"' if re.search(r"[\s&()^;,'{}|<>*?#~\u2018-\u201b]", str(path)) else str(path)
+
+
 def read_config(path: str, text: str | None = None) -> dict:
     """The file's object, of this format and version; ValueError for anything else. `text` stands for what the file holds:
     a change is checked before it is written."""
@@ -217,7 +228,8 @@ def read_config(path: str, text: str | None = None) -> dict:
         old = Path(os.path.abspath(path))
         new = old.with_name(f"{old.stem}.v{CONFIG_VERSION}{old.suffix}")
         raise ValueError(f"Basalt requires v{CONFIG_VERSION} config, please upgrade: "
-                         f"python3 {ROOT / 'tools/migrations/config_v1_to_v2.py'} {old} -o {new}")
+                         f"python3 {shell_path(ROOT / 'tools/migrations/config_v1_to_v2.py')} {shell_path(old)} "
+                         f"-o {shell_path(new)}")
     extra = set(raw) - {"version", "server", "engine", "models"}
     if extra:
         raise ValueError(f"unexpected key {sorted(extra)[0]!r}")
@@ -360,8 +372,11 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         vision_exe = entry.get("vision-exe") or entry.get("vision_exe")
         if vision_exe is not None and not isinstance(vision_exe, str):
             refuse(ValueError(f'{where}.vision-exe: expected a string path'))
+        draft = entry_engine.get("draft-vocab", shared_engine.get("draft-vocab", []))
+        draft_where = where if "draft-vocab" in entry_engine else "engine"
+        draft_vocab = (draft_where + ".draft-vocab", draft[1]) if len(draft) == 2 else None
         models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words, vision_exe, i,
-                                 adapter_files=adapter_files))
+                                 adapter_files=adapter_files, draft_vocab=draft_vocab))
     for a in adapted:
         base = next(m for m in models if m.index == a.base)
         base.adapters.append(a)

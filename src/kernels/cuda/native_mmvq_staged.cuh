@@ -27,9 +27,11 @@
 
 #pragma once
 
+#include "native_mmvq_kq.cuh"
 #include "native_mmvq_multi.cuh"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -37,7 +39,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -175,20 +176,20 @@ bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n
     }
 }
 
+// a template on the traits so that nothing is referenced until the Q8_0 format is instantiated (the definition is in
+// native_mmvq_q80_mma.cuh, which only native_mmvq.cu includes)
+template<typename F>
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s);
 
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    if (!g_multi_exact) {
-        constexpr int NW = NCOLS <= 4 ? 4 : 2;
-        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out);
-        return;
-    }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    if constexpr (std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q5KTraits>) {
+        if (launch_kq_rows<F, NCOLS>(weights, x_q8_1, y, n_in, n_out, device_sms(), s)) return;
     }
     const dim3 threads(WARP, WARPS);
     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns
@@ -201,14 +202,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
-        if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
+        if (n_in / F::DIV >= F::BPI && launch_q80_mma<F>(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
     }
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, ROWS>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);
     } else {
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in,
+        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 1>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in,
                    n_out);
     }
 }
@@ -225,7 +226,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-        default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 8");
+        default: basalt::throw_invalid("native MMVQ multi-column launch requires 2 <= ncols <= 8");
     }
 }
 

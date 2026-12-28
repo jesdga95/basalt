@@ -67,13 +67,17 @@ def note(info):
 
 def record_batch(keys, named, results, parsed):
     if current.get() is not None:
+        # The engine encodes each missing key once, even if the prompt repeats the picture.
+        pending = parsed.copy()
         for i, key in enumerate(keys):
             if i in named:
                 hit(named[i])
-            elif key in results and key not in parsed:
+            elif key in pending:
+                note(pending.pop(key))
+            elif key in results:
                 hit(results[key])
             else:
-                note(parsed.get(key))
+                note(None)
 
 
 def image_geometry(data: bytes, *, jpeg_only=False) -> tuple[tuple[int, int] | None, bool]:

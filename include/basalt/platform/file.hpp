@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -45,8 +46,29 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode);
 /// The descriptor's handle is one the OS opened, so a read through it needs no second handle: see `pread`.
 int open_fd_utf8(const std::string& path);
 
+/// Duplicates a read-only descriptor on the same file. The returned descriptor is owned by the caller.
+int duplicate_fd(int fd);
+
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
+
+/// An open regular file whose descriptor can be shared by readers of the same file instance.
+class OpenedFile {
+public:
+    static std::shared_ptr<const OpenedFile> open(const std::string& path);
+    ~OpenedFile();
+    OpenedFile(const OpenedFile&) = delete;
+    OpenedFile& operator=(const OpenedFile&) = delete;
+
+    int fd() const { return fd_; }
+    uint64_t size() const { return size_; }
+    bool identity(std::string& out) const;
+
+private:
+    OpenedFile() = default;
+    int fd_ = -1;
+    uint64_t size_ = 0;
+};
 
 /// The absolute form of `path`, in UTF-8, spelled out against the working directory with no symbolic link followed:
 /// a relative path keeps its own directory when a link in it leads elsewhere. False for an empty path, a working
@@ -93,6 +115,11 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off);
 
 /// The size of the regular file at `path`, in bytes. False for anything else - a missing file, a directory.
 bool file_size(const std::string& path, uint64_t& out);
+
+/// An identity token for the open file behind `fd`: device, inode, size and timestamps, so a caller can bind a
+/// shared region to one exact file and notice it being replaced or rewritten in place. False when the platform
+/// cannot supply one (the caller then refuses whatever depended on the identity).
+bool file_identity(int fd, std::string& out);
 
 /// The 64-bit seek for a stream: an expert file is larger than 4 GiB, so a 32-bit seek would wrap. Returns what the
 /// platform's seek returns: 0 on success, nonzero on failure.

@@ -2,7 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/log.hpp"
@@ -208,7 +208,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         diag.trace_gap_ms = ms;
         break;
     }
-    case Flag::trace_dir: diag.trace_dir = text; break;
+    case Flag::trace_dir: basalt::core::diagnostic_names().trace_dir = text; break;
     case Flag::stop_eos: o.stop_eos = true; break;
     case Flag::serve: o.serve = true; break;
     case Flag::reproducible: o.reproducible = true; break;
@@ -318,11 +318,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;
-    case Flag::draft_log: diag.draft_log = text; break;
+    case Flag::draft_log: basalt::core::diagnostic_names().draft_log = text; break;
     case Flag::diag_teacher: o.diag_teacher = true; break;
     case Flag::diag_rows: o.diag_rows = (int) v.number; break;
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
-    case Flag::diag_tree_verify: diag.exp["dense-tree-check"] = 1.0; break;
+    case Flag::diag_tree_verify: basalt::core::diagnostic_names().exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;

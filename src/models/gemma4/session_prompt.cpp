@@ -25,16 +25,26 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside && cudaStreamSynchronize(stream_) != cudaSuccess)
         return {model::Status::Error, "gemma4: the session stream failed"};
     int windows = 0, t0 = 0;
+    bool prompt_active = false;
+    struct PromptGuard {
+        PromptPath& p;
+        bool& active;
+        ~PromptGuard() {
+            if (active) {
+                p.end();
+                active = false;
+            }
+        }
+    } prompt_guard{sh_->prompt, prompt_active};
     for (; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if (n > kRows) {   // the prompt path
-            if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
-            struct End {
-                PromptPath& p;
-                ~End() { p.end(); }
-            } end{sh_->prompt};
+            if (!prompt_active) {
+                if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
+                prompt_active = true;
+            }
             try {
                 sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
             } catch (const std::exception& e) {
@@ -42,6 +52,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (!check(err)) return {model::Status::Error, "gemma4: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            if (r.beside) {
+                sh_->prompt.end();
+                prompt_active = false;
+            }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             win_rows_ = 0;     // no drafter state and no logits for these rows
             head_rows_ = 0;
@@ -56,6 +70,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             win_pos_ = at;
             win_rows_ = n;
         } else {
+            if (prompt_active) {
+                sh_->prompt.end();
+                prompt_active = false;
+            }
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "gemma4: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             win_pos_ = at;

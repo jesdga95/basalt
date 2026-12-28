@@ -3,6 +3,7 @@
 #include "prompt_parts.hpp"
 
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
@@ -360,6 +361,12 @@ void Runtime::shed_if_low() {
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }
 
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+}
+
 void Runtime::release_park_heap() {
     if (!conversations || conversations->take_freed() == 0) return;
     (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
@@ -457,6 +464,7 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
+    const uint64_t saved_turn = c.source == ConvCheckpoint::kTurnEnd ? c.used : 0;
     checks.push_back(std::move(c));
     for (;;) {   // the strides have a count of their own: --prompt-cache counts the others
         size_t victim = chain_stride_victim(checks);
@@ -484,7 +492,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         }
         checks.erase(checks.begin() + (std::ptrdiff_t) victim);
     }
-    trim_check_pool();
+    trim_check_pool(false, saved_turn);
 }
 
 bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
@@ -606,7 +614,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
     }
     c.anchor = sl.pend_anchor;
     sl.checks.push_back(std::move(c));
-    trim_check_pool();
+    trim_check_pool(false, sl.checks.back().used);
     return true;
 }
 
@@ -619,7 +627,7 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }
 }  // namespace
 
-void Runtime::trim_check_pool(bool strides_only) {
+void Runtime::trim_check_pool(bool strides_only, uint64_t saved_turn) {
     if (checks_read) return;
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
@@ -641,7 +649,14 @@ void Runtime::trim_check_pool(bool strides_only) {
         if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
         auto [chain, at] = pool_stride_victim(chains);
         if (chain == chains.size() && strides_only) return;
-        if (chain == chains.size()) std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps, roots);
+        if (chain == chains.size()) {
+            std::vector<bool> idle;
+            if (saved_turn) {
+                idle.resize(chains.size() - bs.size(), false);   // solo and set-aside chains
+                for (const BSlot& s : bs) idle.push_back(s.cached && !s.active && !s.partial);
+            }
+            std::tie(chain, at) = basalt::program::conv_cache::pool_victim(stamps, roots, idle, saved_turn);
+        }
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
@@ -667,8 +682,8 @@ int Runtime::execute() {
     basalt::core::trace::bind_lane(0);   // this thread's events are lane 0's, the recorder's "command" lane
     if (const double s = basalt::core::diagnostics().trace_ring_s; s > 0) {
         std::string rerr;
-        const std::string dir = basalt::core::diagnostics().trace_dir.empty() ? "basalt-traces"
-                                                                              : basalt::core::diagnostics().trace_dir;
+        const std::string dir = basalt::core::diagnostic_names().trace_dir.empty() ? "basalt-traces"
+                                                                              : basalt::core::diagnostic_names().trace_dir;
         if (!basalt::core::trace::Recorder::get().start(s, dir, rerr))
             basalt::log::warn("basalt serve", "--trace-ring ignored: %s", rerr.c_str());
     } else if (basalt::core::diagnostics().trace_gap_ms > 0) {
@@ -741,11 +756,11 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t submitted = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        basalt::log::info("basalt serve", "conversation cache: submitted %zu to the disk tier at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", submitted,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,

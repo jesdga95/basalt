@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import handler, handler_body, service_stream
+from serve import handler, handler_body, handler_raw, service_stream
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -184,6 +184,40 @@ class StreamSession(unittest.TestCase):
         self.assertEqual("".join(e.get("text", "") for e in events), "on")
         self.assertEqual(self.post(ndjson({}, {"prompt_tokens": [65, 66, 67]}))[0], 400)
 
+    def test_sampling_overrides_are_checked_before_generation(self):
+        for own in ({"temperature": -1}, {"top_k": False}, {"top_p": 2}, {"mirostat": 1},
+                    {"top_a": 0.5}, {"dynatemp_min": 1}, {"sampler_order": [0]},
+                    {"relaxed_drafting": 2}, {"script_filter": "unknown-filter"}):
+            with self.subTest(own=own):
+                body = ndjson({**REQUEST, "dynatemp_max": 0.5}, {"prompt": "A", "sampling": own})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                message = json.loads(rest)["error"]["message"]
+                self.assertIn("sampling", message)
+                self.assertNotIn("unknown-filter", message)
+                if "relaxed_drafting" in own:
+                    self.assertIn("sampling.relaxed_drafting", message)
+        self.assertEqual(self.engine.requests, [])
+
+    def test_sampling_override_lasts_one_chunk(self):
+        self.svc.more_samplers = True
+        body = ndjson({**REQUEST, "stream": False, "temperature": 0.8},
+                      {"prompt": "A", "sampling": {"top_a": 0.5, "temperature": 0}},
+                      {"prompt": "B"})
+        self.assertEqual(self.post(body)[0], 200)
+        self.assertEqual([(s["temperature"], s.get("top_a")) for _, s in self.engine.requests],
+                         [(0, 0.5), (0.8, None)])
+
+    def test_bad_sampling_override_ends_the_stream_before_its_chunk(self):
+        body = ndjson(REQUEST, {"prompt_tokens": [65]}, {"prompt_tokens": [66], "sampling": {"seed": "bad"}})
+        status, _, rest = self.post(body)
+        evs, _, done = self.events(rest)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.engine.requests), 1)
+        self.assertEqual([e["chunk"] for e in evs if "done" in e and "chunk" in e], [0])
+        self.assertEqual(sum("error" in e for e in evs), 1)
+        self.assertTrue(done)
+
     def test_a_bad_request_line_is_a_400(self):
         self.assertEqual(self.post(b"not json\n")[0], 400)
         self.assertEqual(self.post(b"")[0], 400)
@@ -193,6 +227,40 @@ class StreamSession(unittest.TestCase):
 
     def test_a_bad_chunk_line_is_a_400_before_the_stream(self):
         self.assertEqual(self.post(ndjson(REQUEST) + b"{oops}\n")[0], 400)
+
+    def test_a_sampling_cap_is_checked_before_generation(self):
+        for cap in (False, 0.5, -2, "1", []):
+            with self.subTest(cap=cap):
+                body = ndjson(REQUEST, {"prompt": "A", "sampling": {"max_new": cap}})
+                status, _, rest = self.post(body)
+                self.assertEqual(status, 400)
+                self.assertIn("max_new", json.loads(rest)["error"]["message"])
+        self.assertEqual(self.engine.requests, [])
+
+    def test_a_chunk_cap_takes_precedence_over_the_sampling_cap(self):
+        body = ndjson({"stream": False, "max_tokens": 2},
+                      {"prompt": "A", "max_tokens": None, "sampling": {"max_new": 1}},
+                      {"prompt": "B", "max_tokens": 3, "sampling": {"max_new": 1}},
+                      {"prompt": "C", "sampling": {"max_new": None}})
+        status, _, rest = self.post(body)
+        self.assertEqual(status, 200)
+        self.assertEqual([c["text"] for c in json.loads(rest)["chunks"]], ["o", "two", "tw"])
+
+    def test_a_bad_sampling_cap_ends_the_stream_after_the_previous_chunk(self):
+        body = ndjson(REQUEST, {"prompt": "A"},
+                      {"prompt": "B", "max_tokens": None, "sampling": {"max_new": "bad-cap"}},
+                      {"prompt": "C"})
+        status, _, rest = self.post(body)
+        events, _, done = self.events(rest)
+        self.assertEqual(status, 200)
+        self.assertTrue(done)
+        self.assertEqual(len(self.engine.requests), 1)
+        self.assertEqual([e["chunk"] for e in events if "done" in e], [0])
+        self.assertEqual(sum("error" in e for e in events), 1)
+        error = events[-1]["error"]
+        self.assertEqual(error["type"], "invalid_request_error")
+        self.assertIn("max_new", error["message"])
+        self.assertNotIn("bad-cap", error["message"])
 
     def test_an_ids_session_with_a_string_stop_is_a_400(self):
         body = ndjson({**REQUEST, "stop": ["ne"]}, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})
@@ -254,6 +322,110 @@ class StreamSession(unittest.TestCase):
         self.addCleanup(setattr, handler_cls, "_start_body_feed", orig_start_feed)
         self.addCleanup(setattr, handler_cls, "_watch_client", orig_watch)
         return server_errors, feed_threads, watch_threads, request_done
+
+    def _upload_socket(self, length: int, chunked: bool):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {length}"
+        head = (f"POST /v1/completions/stream HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Content-Type: application/x-ndjson\r\n{framing}\r\n\r\n")
+        try:
+            sock.sendall(head.encode())
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+    @staticmethod
+    def _upload_part(sock, data: bytes, chunked: bool):
+        if chunked:
+            data = f"{len(data):x}\r\n".encode() + data + b"\r\n"
+        sock.sendall(data)
+
+    def test_each_upload_framing_delivers_a_reply_before_upload_ends(self):
+        first = ndjson(REQUEST, {"prompt": "first"})
+        last = ndjson({"prompt": "last"})
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked), self._upload_socket(len(first) + len(last), chunked) as sock:
+                head = f"{len(first) + len(last):x}\r\n".encode() if chunked else b""
+                sock.sendall(head + first)
+                received = bytearray()
+                while b'"chunk": 0, "text":' not in received:
+                    data = sock.recv(65536)
+                    self.assertTrue(data, "The first reply must arrive while the request body is still open.")
+                    received.extend(data)
+                sock.sendall(last + (b"\r\n0\r\n\r\n" if chunked else b""))
+                while b"data: [DONE]" not in received:
+                    data = sock.recv(65536)
+                    self.assertTrue(data)
+                    received.extend(data)
+                events, _, done = self.events(bytes(received).partition(b"\r\n\r\n")[2])
+                self.assertTrue(done)
+                self.assertEqual([e["chunk"] for e in events if "chunk" in e and "done" in e], [0, 1])
+
+    def _check_disconnect_with_spooled_input(self, chunk, *, chunked):
+        errors, feeds, watches, request_done = self._track_server_lifecycle()
+        handler_cls = self.httpd.RequestHandlerClass
+        start_feed = handler_cls._start_body_feed
+        inputs, decoded = [], []
+        entered = threading.Event()
+        engine_closed = threading.Event()
+        generate = self.engine.generate
+        chunks_of = handler_raw._chunks_of
+
+        def see_input(req_handler, inp, source):
+            inputs.append(inp)
+            start_feed(req_handler, inp, source)
+
+        def see_decoded(lines):
+            for item in chunks_of(lines):
+                decoded.append(item.prompt)
+                yield item
+
+        def wait_for_disconnect(ids, max_new, sampling, cancel, **kwargs):
+            entered.set()
+            try:
+                if not cancel.wait(5):
+                    yield from generate(ids, max_new, sampling, cancel, **kwargs)
+            finally:
+                engine_closed.set()
+
+        pad = json.dumps(chunk).encode() + b" " * (4 << 10) + b"\n"
+        body = ndjson(REQUEST, chunk) + pad * 24
+        with mock.patch.object(handler_cls, "_start_body_feed", see_input), \
+             mock.patch.object(handler_raw, "_chunks_of", see_decoded), \
+             mock.patch.object(self.engine, "generate", wait_for_disconnect):
+            with self._upload_socket(len(body), chunked) as sock:
+                self._upload_part(sock, body, chunked)
+                if chunked:
+                    sock.sendall(b"0\r\n\r\n")
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(len(feeds), 1)
+                feeds[0].join(2)
+                self.assertFalse(feeds[0].is_alive(), "The reader must finish while generation is stalled.")
+                self.assertEqual(len(decoded), 1)
+                (inp,) = inputs
+                self.assertTrue(inp.closed)
+                self.assertTrue(inp._chunks)
+                self.assertTrue(inp._chunks.file._rolled)
+                sock.shutdown(socket.SHUT_RDWR)
+            self.assertTrue(engine_closed.wait(2))
+            self.assertTrue(request_done.wait(2))
+            for thread in feeds + watches:
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertTrue(inp.cancelled)
+        self.assertFalse(inp._chunks)
+        self.assertTrue(inp._chunks.file.closed)
+        self.assertEqual(self.svc.status["queued"], 0)
+        self.assertFalse(self.svc.status["busy"])
+
+    def test_spooled_content_length_text_input_is_discarded_on_disconnect(self):
+        self._check_disconnect_with_spooled_input({"prompt": "a"}, chunked=False)
+
+    def test_spooled_chunked_ids_input_is_discarded_on_disconnect(self):
+        self._check_disconnect_with_spooled_input({"prompt_tokens": [65]}, chunked=True)
 
     def test_early_session_end_stops_background_reader_without_error(self):
         self.engine.max_context = CTX_SLACK + 3

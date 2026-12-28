@@ -5,6 +5,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
@@ -14,8 +15,10 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -58,6 +61,25 @@ struct FakeSession final : basalt::model::ModelSession {
     int restore_calls = 0;
     int64_t last_restored_pos = 0;
     std::vector<int32_t> emitted;
+    int video_groups = 0;
+
+    bool reads_video() const override { return true; }
+    basalt::model::Result encode_video(const std::string&, double, int,
+                                      const std::function<bool(const std::vector<float>&, int)>& put, int& groups,
+                                      basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        grid = {1, 1};
+        for (int i = 0; i < 3; ++i) {
+            auto& p = basalt::core::progress();
+            CHECK(p.busy.load());
+            const auto before = p.beats.load();
+            CHECK(put({1.0f}, 1));
+            CHECK(p.beats.load() > before);
+            times.push_back(i);
+            ++video_groups;
+        }
+        groups = video_groups;
+        return {};
+    }
 
     uint64_t acc_ = 0x9e3779b97f4a7c15ull;
     std::map<int64_t, uint64_t> acc_at_{{0, acc_}};
@@ -452,6 +474,59 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = disk_mib;
+        cfg.mode = mode;
+        EngineInstance e(cfg);
+        e.rt->integrated_gpu = integrated;
+        e.rt->conversations.emplace(16u << 20, 4);
+        e.rt->conversations->set_spill(e.rt->disk.enabled());
+        e.run_gen(32, make_tokens(1024, 11));
+        e.rt->bs.resize(1);
+        if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
+        else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
+        CHECK(e.rt->live.empty());
+        CHECK(e.rt->conversations->slot_size() == (streamed ? 0u : 1u));
+        CHECK(e.sess->save_cells_calls == (streamed ? 0 : 1));
+        if (streamed) {
+            e.rt->disk.flush();
+            CHECK(e.rt->disk.stats().streamed == 1);
+        }
+    }
+    remove_dir(dir);
+}
+
+void test_idle_image_short_ram(const std::string& dir, bool pool, int queue_mib) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.mode = ParkMode::Image;
+        cfg.queue_mib = queue_mib;
+        EngineInstance e(cfg);
+        e.rt->conversations.emplace(1u << 20, 4);
+        e.rt->conversations->set_spill(true);
+        e.run_gen(32, make_tokens(1024, 11));
+        const auto live = e.rt->live;
+        e.rt->bs.resize(1);
+        const bool queues_image = pool && queue_mib > 0;
+        if (pool) CHECK(e.rt->pool_park(-1, true) == queues_image);
+        else (void) e.rt->park_idle_slot(-1);
+        e.rt->disk.flush();
+        CHECK(e.sess->cells_source_calls == 0);
+        CHECK(e.sess->save_cells_calls == (queues_image ? 1 : 0));
+        CHECK(e.rt->disk.stats().written == (queues_image ? 1u : 0u));
+        CHECK(e.rt->disk.stats().streamed == 0);
+        if (queues_image) CHECK(e.rt->live.empty());
+        else CHECK(e.rt->live_ok && e.rt->live == live);
+    }
+    remove_dir(dir);
+}
+
 void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     const auto prompt1024 = make_tokens(1024, 11);
     const auto extra128 = make_tokens(128, 703);
@@ -588,6 +663,39 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(image1.follow_reply == cold.follow_reply);
 }
 
+void test_refused_park_keeps_superseded_prefix(bool oversized) {
+    EngineCfg cfg;
+    cfg.disk_mib = 0;
+    cfg.run_bytes = 4097;
+    EngineInstance e(cfg);
+    e.rt->o.conversation_cache_min_tokens = 0;
+    // The snapshot either exceeds the cache budget or fits it but cannot meet the host floor.
+    if (!oversized) e.rt->o.conversation_cache_min_free_mib = 1LL << 30;
+    e.rt->conversations.emplace(oversized ? 4096 : 65536, 4);
+    e.rt->bs.resize(1);
+
+    basalt::core::SavedConversation prefix;
+    prefix.live.ids = {1, 2, 3, 4};
+    prefix.checkpoints.push_back(prefix.live);
+    e.rt->conversations->put_slot(std::move(prefix), 4);
+
+    basalt::core::SavedConversation other;
+    other.live.ids = {9, 8, 7};
+    e.rt->conversations->put_slot(std::move(other), 4);
+
+    basalt::core::ConversationCheckpoint cp;
+    cp.ids = {1, 2, 3, 4};
+    e.rt->live = {1, 2, 3, 4, 5};
+    e.rt->live_ok = true;
+    e.rt->checks = {cp};
+
+    CHECK(!e.rt->park_idle_slot(-1));
+    CHECK(e.rt->conversations->superseded() == 0);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{1, 2, 3, 4, 5}, {}, 0).tokens == 4);
+    CHECK(e.rt->conversations->best(std::vector<int32_t>{9, 8, 7, 6}, {}, 0).tokens == 3);
+    CHECK(e.rt->live.size() == 5);
+}
+
 }  // namespace
 
 int main() {
@@ -596,8 +704,33 @@ int main() {
     const auto utf8_path = path.u8string();
     const std::string base_dir(utf8_path.begin(), utf8_path.end());
 
+    // Model-owned video encoders report progress through the group writer.
+    {
+        EngineInstance e(EngineCfg{});
+        const auto output = base_dir + ".part";
+        std::ostringstream cmd;
+        cmd << "ENCV input.vid " << std::quoted(output);
+        e.rt->in_lines.push_back(cmd.str());
+        CHECK(e.rt->dispatch() == Flow::next);
+        CHECK(e.sess->video_groups == 3);
+        CHECK(!basalt::core::progress().busy.load());
+        CHECK(basalt::platform::remove_file(output));
+        e.quit();
+    }
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
+    test_refused_park_keeps_superseded_prefix(true);
+    test_refused_park_keeps_superseded_prefix(false);
+    for (bool pool : {false, true}) {
+        const auto dir = base_dir + "-idle";
+        test_idle_park(dir, pool, true, ParkMode::Auto, 128, true);
+        test_idle_park(dir, pool, false, ParkMode::Auto, 128, false);
+        test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
+        test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
+        test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+        test_idle_image_short_ram(dir, pool, 0);
+    }
+    test_idle_image_short_ram(base_dir + "-idle", true, 256);
 
     if (g_fail) {
         std::printf("session_spill_test: FAIL (%d failures)\n", g_fail);

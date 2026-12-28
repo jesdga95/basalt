@@ -3,6 +3,8 @@
 
 #include "basalt/log.hpp"
 
+#include <cstdlib>
+
 namespace basalt::models::glm5next {
 
 namespace {

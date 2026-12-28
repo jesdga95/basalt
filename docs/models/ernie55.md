@@ -38,6 +38,28 @@ python3 tools/convert/dspark_ernie55_attach.py \
 - Bundled DSpark drafter (`dspark`, `10.28 GiB`): attached in ~15 s without reconverting the main model (`--undo-dir DIR` keeps
   rollback state for `--roll-back`).
 
+### Community STQ packs
+
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 42 × 512 routed experts individually between 1.50 and 4.00 bpw directly from pure BF16 (`baidu/ERNIE-5.5-Flash-Preview-BF16`), while keeping the `gguf` dense projections (`11.08 GiB`), bundled DSpark drafter (`10.28 GiB`), and tokenizer (`0.04 GiB`) bit-for-bit identical to the MXFP4 base pack. Published on [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt) ([precision](../precision/ernie55.md#stq-trellis-pair1-v8-pack)):
+
+| Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
+|---|---:|---:|---:|---|
+| `ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt` | 2.750 | 108.51 GiB | 105.9 GiB | 128–192 GB |
+
+SHA-256: `6f4fa6a396f35b3d137a8767a243ed8d4d66f2b22af51ecbcd068aa041adf0dd` (`87.12 GiB` routed experts, `-34.9%` vs. MXFP4 `133.88 GiB` / `-46.8 GiB` (`-30.1%`) total, `0%` NVMe spill on `128–192 GB` RAM + `>= 16 GB` GPU; superseded experimental `v1` archived under Git tag `v1`).
+
+```sh
+hf download florian862-art/ERNIE-5.5-Flash-Preview-STQ-Basalt ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt --local-dir models
+```
+
+Run on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode (including compact v8 peer slots and parallel `StqPeerPrefill` with FP16 activation transfer; `--kv fp8` is the default, `--kv fp16` when VRAM allows):
+
+```sh
+bin/basalt serve models/ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt
+bin/basalt serve models/ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt --gpu 0,1 --gpu-mode split
+bin/basalt serve models/ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt --gpu 0,1 --gpu-mode peer
+```
+
 ## Architecture
 
 The `ernie55` architecture (code in `src/models/ernie55/`): 43 layers (1 dense + 42 Latent MoE), mHC 4-stream Sinkhorn-Knopp
@@ -54,9 +76,11 @@ residuals, and hybrid attention:
 
 ## Memory
 
-- **Loaded footprint:** ~`152.6 GiB` total (`~9.1 GiB` GPU 0 dense/KV/DSpark + remaining experts distributed across GPU 0, peer
-  GPUs, and page-locked system RAM). For 16–32 GB GPUs, 192 GB system RAM is recommended (`--ram-reserve-mib` reserves host RAM
-  for the OS and serving guard).
+- **Loaded footprint:**
+  - **MXFP4 (`155.27 GiB`):** ~`152.6 GiB` total (`~9.1 GiB` dense/KV/DSpark + remaining experts distributed across GPUs and
+    page-locked system RAM); 192 GB system RAM is recommended for 16–32 GB GPUs (`--ram-reserve-mib` reserves host RAM for the
+    OS and serving guard).
+  - **STQ `2.750 bpw` (`108.51 GiB`):** ~`105.9 GiB` total (`87.12 GiB` routed experts + `Q8_0/BF16` dense trunk, KV, and `10.28 GiB` DSpark across GPUs and page-locked RAM), running with `0%` NVMe spill on `128–192 GB` system RAM + `>= 16 GB` GPU.
 - **Context (`--max-context`):** `1,024` to `1,048,576` (default `8,192`, native YaRN).
 - **KV cache per position (`--kv`):**
   - `fp8` (default): ~`4.5 KB / token` (128:1 compressed HCA + FP8 MLA-DSA + MXFP4 indexer keys) — ~`1.13 GiB` at `262,144`
@@ -74,12 +98,15 @@ residuals, and hybrid attention:
 `gpu` names 1 to 6 cards ([GPUs](../configuration/gpus.md)):
 
 - **One card (`"gpu": "0"`):** dense weights, KV cache, and the hottest routed experts sit on GPU 0; the remaining experts live
-  in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels) in parallel with GPU 0.
-- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 6 cards (main + 5 peers). Each peer holds a contiguous block of MoE
-  layers' experts, computes its resident experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and
-  splits each prompt layer's MoE work with the peer that owns that layer's block: the peer computes its own experts and a share of
-  the RAM ones over its own link, priced from each card's link and SM clock (`ExpertTier::peer_take`). Best for strongly asymmetric
-  pairs (such as a large main card with a smaller/slower peer) or 3 to 6 cards.
+  in page-locked RAM and run on the CPU pool (multi-row AVX2 / AVX-VNNI `vpdpbusd` MXFP4 kernels, or AVX2 / AVX-VNNI / AVX-512 /
+  NEON STQ `PAIR1` kernels) in parallel with GPU 0.
+- **Peer (`"gpu": "0,1", "gpu-mode": "peer"`):** up to 6 cards (main + 5 peers) for both MXFP4 and STQ `v8` packs. Each peer
+  holds a contiguous block of MoE layers' experts (256-byte-aligned compact per-expert slots on STQ `v8`), computes its resident
+  experts and a multi-token-prioritized share of RAM experts over PCIe during decode, and splits each prompt layer's MoE work
+  with the peer that owns that layer's block: via `PeerShare` (MXFP4, with cross-layer `PeerShare::prepare()` read-ahead) or
+  parallel `StqPeerPrefill` (STQ `v8`, with rate-balanced RAM splitting and FP16 activation transfer for chunks `>= 64` tokens),
+  priced from each card's link and SM clock (`ExpertTier::peer_take`). Best for strongly asymmetric pairs (such as a large main
+  card with a smaller/slower peer), 3 to 6 cards, or long-context STQ prefill.
 - **Split (`"gpu": "0,1", "gpu-mode": "split"`):** two-card layer split. Card 0 runs embeddings and layers `0..cut-1`, Card 1 runs
   layers `cut..42` together with the output head, sampling, and the DSpark drafter (`cut <= 40` when drafting); each card runs its
   own expert tier and `DecodeMoe` graph over one shared CPU expert pool, and the 4-stream mHC state crosses the cut via P2P (or
@@ -157,3 +184,34 @@ The model runs one slot and takes no slot flag (`--max-running`).
 | **Decode @ `16K / 24K` ctx** | **40.9 / 42.0 t/s** | `ctx=65536` |
 | **DSpark Draft Latency** | **4.27 ms** | `conv --spec 3` |
 | **CPU MXFP4 Kernel (1-thread, 2-tok down)** | **700 µs (8.95 GB/s)** | **8.3×** vs. ggml (`5805 µs`), bitwise `memcmp == 0` |
+
+### STQ-Trellis `2.750 bpw` (`ERNIE-5.5-Flash-Preview-STQ-2.750bpw-v2.basalt`)
+
+#### Dual-16 GB desktop comparison (`--kv fp8`, lossless routing: 1-GPU, `peer`, and `split`)
+
+Measured on the 2× RTX 5070 Ti (`16 GB` each, `250 W`) + 192 GB DDR5-6200 machine (same build, `--max-context 32768 --pool-workers 20 --seed 42`, `0%` NVMe spill):
+
+| Metric | MXFP4 (`155.27 GiB`, `peer`) | STQ `2.750 bpw` (`1-GPU`) | STQ `2.750 bpw` (`peer`) | STQ `2.750 bpw` (`split`) |
+|---|---:|---:|---:|---:|
+| Routed experts | `133.88 GiB` | `87.12 GiB` | `87.12 GiB` | `87.12 GiB` |
+| Loaded (RAM + VRAM) | `152.6 GiB` | `105.9 GiB` | `105.9 GiB` | `105.9 GiB` |
+| Load time (weights / READY) | `36 s / 41 s` | `24 s / 29 s` | `24 s / 28 s` | `26 s / 30 s` |
+| VRAM experts (total) | `3,066` (`714` + `2,352`) | `1,050` | `4,536` (`1,050` + `3,486`) | `4,558` (`2,380` + `2,178`) |
+| `pp512` | — | `249 t/s` | **`292 t/s`** | — |
+| `pp2048` | — | `632 t/s` | **`729 t/s`** | — |
+| `pp8192` | `1,243.0 t/s` | — | **`1,325 t/s`** | `1,185 t/s` |
+| `pp16384` | `751 t/s`\* | — | **`1,387 t/s`** | `1,317 t/s` |
+| `tg conv` | `39.9 t/s` | `36.9 t/s` | `55.0 t/s` | **`58.4 ± 1.1 t/s`** (`-r 3`) |
+| `tg struct` | `78.2 t/s` | `62.9 t/s` | `81.1 t/s` | **`149.8 ± 0.5 t/s`** (`-r 3`) |
+| `tg prose` | `43.4 t/s` | `43.1 t/s` | `56.5 t/s` | **`67.5 ± 1.0 t/s`** (`-r 3`) |
+
+\* MXFP4 `pp16384` from the earlier `basalt-bench` baseline table above; `pp8192` and `tg` values in the MXFP4 column are the 2-run candidate means (`B1`/`B2`) from the matching 4-run ABBA verification at `250 W`. On two symmetric 16 GB cards, `--gpu-mode peer` leads on long-context STQ prefill (`+6.6%` over MXFP4 `peer` and `+11.8%` over STQ `split` at `pp8192`, `+5.3%` over `split` at `pp16384`, and `+49%` `tg conv` / `+29%` `tg struct` / `+31%` `tg prose` over 1-GPU), while `--gpu-mode split` leads on decode (`+46%` `tg conv`, `+92%` `tg struct`, `+56%` `tg prose` over MXFP4 `peer`).
+
+#### Dual-GPU workstation (`--gpu-mode split --kv fp16`, `0%` spill, `21,504 / 21,504` experts)
+
+| Test | Throughput | Accept % | Draft Len |
+|---|---:|---:|---:|
+| `pp16384` (`16,608` tok) | **3,039 t/s** | — | — |
+| `tg conv` | **108.4 t/s** | 53.95% | 3.04 |
+| `tg struct` (`6,261` tok) | **266.3 t/s** | 99.40% | 6.58 (`7.55` tok/pass) |
+| `tg prose` | **108.0 t/s** | 45.54% | 3.00 |

@@ -33,6 +33,16 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+A request waiting for a free batch slot keeps its place while sending a heartbeat every ten seconds.
+It holds neither the slot lock nor the control channel during a heartbeat. Client cancellation wakes the
+waiter without waiting for another request to finish.
+
+When `SessionRequest` reports a fatal model read, KV admission or checkpoint error directly,
+`ERR engine_exit: <message>` tells the server to retire the run before waking the caller and
+any batch slots. The server does not replay the failed request. The next request waits for
+teardown before starting a fresh child. A prompt refused for lack of room still gets an
+ordinary request error and leaves the engine available.
+
 ## Shared prompt admission
 
 An engine with several slots, at least two prompt checkpoints, and a transferable slot-copy path (either direct adapter `copies_cells()` or an enabled RAM tier via `--conversation-cache-mib`) advertises `INFO prefix_min=N`; otherwise it advertises `INFO prefix_min=0` so followers do not wait.
@@ -120,6 +130,8 @@ Qwen4's outgoing conversation capture can retain host K/V buffers physically res
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
 The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
 Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
+When a required RAM-only park would already release retained K/V, its optional stride checkpoints may
+use the room left after that release. The checkpoints cannot cause a release or displace another park.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
 
@@ -131,9 +143,16 @@ for the rows in the conversation's picture keys, so a picture the engine has rea
 alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
 pictures, however many the history holds.
 
+If the engine rejects a named media file with `bad embeddings file`, check the engine version in `/props`
+(`build_info`). Releases before 0.11.0 cannot read the `SVI1` header. Install the matching release binaries
+or rebuild the engine when updating the Python server.
+
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
+
+When the same picture appears several times in a batch, `--debug` reports the encoding time once.
+Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
 
 ### Image embedding handles
 

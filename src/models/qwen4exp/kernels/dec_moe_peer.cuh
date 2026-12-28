@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a variant (dec_moe_peer_*.cu): this kernel is by far the slowest to compile.
+// src/models/qwen4exp/kernels/dec_moe_peer.cuh - the peer window kernel, on dec_moe.cuh's device code.  One TU a build (dec_moe_peer.cu, _mix.cu, _exl3.cu, _tile.cu): it is by far the slowest kernel to compile.
 #pragma once
 
 #include <type_traits>
@@ -20,12 +20,11 @@ union DmPeerShared {
 // runs its work items with the rows written straight to mapped memory; the last block to finish raises `done`.
 // Every wait inside a ring is bounded: a down wait past kDmWaitLimitNs, a corrupt ring or the host's release aborts
 // the window (a record in diag_m, done_m past every ring) and the kernel exits.
-// Q2: Q2_0 gate/up rows two a warp as well (a build of its own, so the other formats' kernel stays as it was)
-// MIX: the GDN mixer split's item (a build of its own, so the window without the split keeps its kernel)
+// MIX: the GDN mixer split's item (a build of its own: its recurrence takes registers and shared memory of two blocks)
 // TILE: the experts run on the tensor-core tiles (dm_tile_experts) over f16 rows from CUDA0 instead of q8_1 rows (a build
 // of its own for the a-variant architecture: every layer the window serves is NVFP4, 2048 wide with 512 rows)
 // EXL: the peer's EXL3/STQ experts run the multi-stage trellis products over the ring's float rows (dec_moe_peer_exl3.cuh)
-template<bool Q2, bool MIX, bool TILE, bool EXL = false>
+template<bool MIX, bool TILE = false, bool EXL = false>
 __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || EXL) ? 2 : 4)) dm_peer_kernel(DmPeerArgs a) {
     __shared__ DmPeerShared<MIX> su;
     extern __shared__ __align__(128) uint8_t tsmem[];   // TILE: one item's stages
@@ -304,7 +303,7 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
                     unsigned long long* ss = a.stage_stamps_m != nullptr ? a.stage_stamps_m + (size_t) s * 16 : nullptr;
                     if (!dm_peer_exl3_ring(sm, Lr, xf, xscr, a.rows_m, (float*) sm.grid, w, bar, bars, &s_ok, exl_wsmem, ss)) return;
                 } else {
-                    dm_experts_any<Q2>(sm, (const block_q8_1*) xq, Lr, gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
+                    dm_experts_any<true>(sm, (const block_q8_1*) xq, Lr, gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
                 }
             } else
 #endif
@@ -312,7 +311,7 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
                 dm_tile_experts(std::bool_constant<TILE>{}, sm, (const uint16_t*) xq, a.lay[layer], (uint16_t*) gate, a.rows_m,
                                 done, blockIdx.x, nb, &w, tsmem);
             else
-                dm_experts_any<Q2>(sm, (const block_q8_1*) xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
+                dm_experts_any(sm, (const block_q8_1*) xq, a.lay[layer], gate, up, a.rows_m, done, blockIdx.x, nb, a.gu2 != 0, &w);
         }
         stamp(s, 3);
         // dm_arrive fences every block at gpu scope; the last arriving block then fences system scope before done_m
