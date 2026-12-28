@@ -3,6 +3,8 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
@@ -79,8 +81,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
                 if (pipeline) {
-                    cudaStreamSynchronize(ps);
-                    split_sync();
+                    const auto drain = [&] {
+                        const cudaError_t primary = cudaStreamSynchronize(ps);
+                        return split_sync() && primary == cudaSuccess;
+                    };
+                    if (!drain()) {
+                        (void) cudaGetLastError();
+                        if (!drain()) {
+                            basalt::log::error("basalt museglimmer", "cannot drain the split after a prompt error (%s)", e.what());
+                            core::end_engine(1);
+                        }
+                    }
                 }
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
