@@ -161,7 +161,8 @@ Session::~Session() {
         ds_.graphs.clear();
         if (second_stream_) cudaStreamDestroy(second_stream_);
     }
-    if (stream_) cudaStreamSynchronize(stream_);
+    // stream_ aliases main_stream_ or second_stream_, both synced above; no sync through it here: after the
+    // card-1 block it could name the already-destroyed second_stream_.
     graphs_.clear();
     for (int part = 0; part < (m_.split() ? 2 : 1); ++part) {
         const core::OnDevice here(m_.card_device(part));

@@ -87,12 +87,12 @@ uint64_t expert_placed_bytes(const ExpertRoom& room, int n_expert, int n_used, i
     return placed;
 }
 
-Gemma4Model::RangeBudget Gemma4Model::range_budget(int part, int cut, bool wide) const {
+Gemma4Model::RangeBudget Gemma4Model::range_budget(int part, int cut, bool wide, int device) const {
     const int lo = part == 0 ? 0 : cut, hi = part == 0 ? cut : geo().n_layers;
     const bool drafter = part == 1 && flags_.spec >= 2 && geo().drafter.present;
     RangeBudget b;
     b.floor = kv_floor_shape(pack_, kv_, drafter, ctx_, sessions(), gran_[part], lo, hi, part == 0);
-    b.floor.label = "CUDA" + std::to_string(part);
+    b.floor.label = "CUDA" + std::to_string(device);   // the physical card, not the logical part
     b.work = attach_bytes(pack_, n_ff_pad_, mlp_nvfp4_, ctx_, kv_, mxfp8_experts_, drafter, sessions(), lo, hi,
                           part == 0, gemma4::window_rows(sessions(), wide), false) + pool_spare_[part];
     if (geo().moe()) b.work += TierExperts::device_bytes(hi - lo, geo().n_expert);
@@ -124,7 +124,11 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
         const std::array<uint64_t, 2> weights{prefix[(size_t) cut] + fixed[0], prefix.back() - prefix[(size_t) cut] + fixed[1]};
         bool wide = !g.moe();
         if (g.moe() && homes >= g.n_expert && !cards.cards.empty()) {
-            const std::array<RangeBudget, 2> w{range_budget(0, cut, true), range_budget(1, cut, true)};
+            const auto device_of = [&](int c) {
+                return cards.diag_same || (size_t) c >= cards.cards.size() ? cards.cards[0].device : cards.cards[(size_t) c].device;
+            };
+            const std::array<RangeBudget, 2> w{range_budget(0, cut, true, device_of(0)),
+                                               range_budget(1, cut, true, device_of(1))};
             const uint64_t need0 = weights[0] + w[0].need() + expert_placed_bytes(ex[0], g.n_expert, g.n_used, homes, false);
             const uint64_t need1 = weights[1] + w[1].need() + expert_placed_bytes(ex[1], g.n_expert, g.n_used, homes, false);
             wide = cards.diag_same
@@ -132,7 +136,10 @@ model::SplitSpec Gemma4Model::split_spec(const model::GpuCards& cards) const {
                        : cards.cards.size() >= 2 && need0 <= cards.cards[0].free && need1 <= cards.cards[1].free;
         }
         split_wide_cuts_[(size_t) cut - 1] = wide ? 1 : 0;
-        ranges.push_back({{range_budget(0, cut, wide), range_budget(1, cut, wide)}, weights, ex});
+        const auto device_of = [&](int c) {
+            return cards.diag_same || (size_t) c >= cards.cards.size() ? cards.cards[0].device : cards.cards[(size_t) c].device;
+        };
+        ranges.push_back({{range_budget(0, cut, wide, device_of(0)), range_budget(1, cut, wide, device_of(1))}, weights, ex});
     }
 
     const auto make_spec = [&](bool ram) {

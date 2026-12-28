@@ -310,31 +310,42 @@ model::Result Session::kv_back(int64_t positions) {
     return {};
 }
 
+// Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted), read on that
+// card: a split's second part has its own tier and its own free VRAM.
 uint64_t Session::kv_room_wanted(int64_t) {
-    core::ExpertTier* t = m_.tier();
-    if (!t || t->main_card_homes() > 0) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
-    return t->closed_wanted(free_b);
+    uint64_t want = 0;
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        core::ExpertTier* t = m_.tier(c);
+        if (!t || t->main_card_homes() > 0) continue;
+        size_t free_b = 0, total_b = 0;
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+    }
+    return want;
 }
 
+// Caches gave room back (idle conversations left VRAM, a request's start trimmed its cells): each card's closed
+// slots open again, synced and reclaimed on that card.
 void Session::kv_room_take() {
-    core::ExpertTier* t = m_.tier();
-    if (!t || t->main_card_homes() > 0) return;
-    const uint64_t need = t->closed_wanted(0);
-    const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
-    if (closed == 0) return;
-    size_t free_b = 0, total_b = 0;
-    const uint64_t need_full = t->free_floor() + closed;
-    const uint64_t need_one = t->free_floor() + (256ull << 20);
-    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
-        free_b < std::min(need_full, need_one))
-        return;
-    cudaDeviceSynchronize();
-    t->settle();
-    std::string e;
-    if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt gemma4", "the expert tier stays small: %s", e.c_str());
-    t->grow();
+    for (int c = 0; c < (m_.split() ? 2 : 1); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        core::ExpertTier* t = m_.tier(c);
+        if (!t || t->main_card_homes() > 0) continue;
+        const uint64_t need = t->closed_wanted(0);
+        const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
+        if (closed == 0) continue;
+        size_t free_b = 0, total_b = 0;
+        const uint64_t need_full = t->free_floor() + closed;
+        const uint64_t need_one = t->free_floor() + (256ull << 20);
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
+            free_b < std::min(need_full, need_one))
+            continue;
+        cudaDeviceSynchronize();
+        t->settle();
+        std::string e;
+        if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt gemma4", "the expert tier stays small: %s", e.c_str());
+        t->grow();
+    }
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)

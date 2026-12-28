@@ -99,7 +99,7 @@ bool Session::split_body(int rows, int head, int64_t keys, float* logits, std::s
     set_card(0);
     Shared& first = *sh_;
     const size_t residual = (size_t) rows * g_.n_embd * sizeof(float);
-    const size_t act = (size_t) rows * g_.n_embd * sizeof(uint16_t);
+    const size_t act = packed_act_bytes(rows, g_.n_embd);
     const size_t io = 2 * (size_t) first.R * sizeof(int32_t);
     uint8_t* h = (uint8_t*) m_.cut_stage();
     bool copied = true;

@@ -543,7 +543,8 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     if (split()) {
         const bool wide = planned_split_wide(cut_);
-        const std::array<RangeBudget, 2> budget{range_budget(0, cut_, wide), range_budget(1, cut_, wide)};
+        const std::array<RangeBudget, 2> budget{range_budget(0, cut_, wide, card_device(0)),
+                                                 range_budget(1, cut_, wide, card_device(1))};
         std::vector<model::KvFloorAt> floor_cards;
         std::array<uint64_t, 2> free{};
         for (int part = 0; part < 2; ++part) {

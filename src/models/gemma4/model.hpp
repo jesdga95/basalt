@@ -184,7 +184,7 @@ private:
         uint64_t work = 0, extra = 0;
         uint64_t need() const { return work + floor.plan.conv(floor.plan.context) + extra; }
     };
-    RangeBudget range_budget(int part, int cut, bool wide) const;
+    RangeBudget range_budget(int part, int cut, bool wide, int device) const;
     bool planned_split_wide(int cut) const;
     ExpertRoom expert_room(int lo, int hi) const;
     core::ExpertTierSpec tier_spec(int part, const model::LoadRequest& req) const;
