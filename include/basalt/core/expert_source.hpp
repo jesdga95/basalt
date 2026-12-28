@@ -22,6 +22,7 @@
 #include "basalt/core/shared_ram.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
 #include <atomic>
@@ -29,7 +30,6 @@
 #include <functional>
 #include <cstddef>
 #include <condition_variable>
-#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>

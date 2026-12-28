@@ -46,7 +46,8 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
-    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
+    uint16_t* out_bf16 = nullptr;   ///< round the normed float to BF16 (with out_mx for GDP, or out_bf16_lo for router split)
+    uint16_t* out_bf16_lo = nullptr;   ///< with out_bf16 (no out_mx): also store bf16(y - f32(out_bf16))
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -231,7 +232,7 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
-    const float* conv_state = nullptr;   // the convolution histories
+    float* conv_state = nullptr;         // the convolution histories (a one-row segment's advanced in place)
     float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;   // the window's records
     const float* state = nullptr;        // the kept states
     float* state_win = nullptr;          // the window's final states
@@ -241,10 +242,14 @@ struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
 };
 /// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
-/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
+/// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's. A segment of
+/// one row also leaves its history as gdp_conv_commit of that row would (nothing to settle later). When `seg_of` is
+/// non-null it maps each window row directly to its segment index.
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
-                        void* stream);
+                        void* stream, const uint8_t* seg_of = nullptr);
+/// Copy `rows` contiguous rows of `width` floats from `src` to `dsts[r]`.
+void copy_rows_to_ptrs(const float* src, float* const* dsts, int rows, int width, void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 enum class GdpCodes { Q8_1, MXFP8 };

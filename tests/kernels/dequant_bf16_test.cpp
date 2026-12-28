@@ -8,6 +8,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "dequant_forms.hpp"
 
 #include <cuda_runtime.h>
 

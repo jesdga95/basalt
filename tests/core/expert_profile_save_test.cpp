@@ -3,9 +3,9 @@
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/profile_learning.hpp"
+#include "basalt/platform/clock.hpp"
 #include "tier_profile.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>

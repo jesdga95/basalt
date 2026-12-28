@@ -9,6 +9,9 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <iostream>
+#include <sstream>
+
 namespace basalt::program::serve {
 
 // ---- what the watchdog prints before it stops a stalled engine
@@ -609,6 +612,8 @@ int Runtime::announce() {
                     const uint64_t b = p.beats.load();
                     if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
+                    basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
+                                                             basalt::core::kStallHardDeadlineMs);
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
                                          "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());

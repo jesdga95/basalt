@@ -540,6 +540,19 @@ class TestPdlRoots(unittest.TestCase):
                     self.assertEqual(tracer.before(7, reg), {"p+0", "p+8", "p+16", "p+20"})
 
 
+class TestPdlPlainPath(unittest.TestCase):
+    def test_a_load_on_the_path_without_a_wait_is_told_apart(self):
+        ins = [
+            (0x0, "LDG.E.CONSTANT R0, desc[UR4][R2.64]"),
+            (0x10, "@P0 BRA 0x40"),
+            (0x20, "ACQBULK"),
+            (0x30, "BRA 0x50"),
+            (0x40, "LDG.E.CONSTANT R1, desc[UR4][R4.64]"),
+            (0x50, "EXIT"),
+        ]
+        self.assertEqual(pdl.pre_wait_loads(ins), [(0, True), (4, False)])
+
+
 class TestCheckIsaIsolation(unittest.TestCase):
     def test_dedicated_avx512_matches_msvc_and_ninja_paths(self):
         for ok in (

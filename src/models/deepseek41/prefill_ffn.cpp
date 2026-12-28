@@ -1,6 +1,9 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 
+#include <algorithm>
+#include <iterator>
+
 namespace basalt::models::deepseek41 {
 
 PrefillFfnImpl::~PrefillFfnImpl() {
@@ -208,7 +211,7 @@ bool PrefillFfnImpl::init(std::string& err) {
     cudaDeviceSynchronize();
     // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
     // for the expert copies queued on the card
-    std::vector<std::pair<int, int64_t>> routed, all, pointers;
+    std::vector<std::pair<int, int64_t>> routed, all;
     auto add = [](std::vector<std::pair<int, int64_t>>& v, int t, int64_t rows) {
         if (std::find(v.begin(), v.end(), std::make_pair(t, rows)) == v.end()) v.emplace_back(t, rows);
     };
@@ -220,10 +223,6 @@ bool PrefillFfnImpl::init(std::string& err) {
             add(all, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
             add(all, e.d_type, g_.n_embd);
         }
-        if (direct_weights(e, g_) && (!iq_layer(e) || tier_->peer_share())) {
-            add(pointers, e.gu_type, 2 * (int64_t) g_.n_ff_exp);
-            add(pointers, e.d_type, g_.n_embd);
-        }
     }
     const int64_t nf = (int64_t) g_.n_ff_exp * std::max(g_.n_shared, 1);
     const std::pair<const char*, int64_t> shexp[] = {{"ffn_gate_shexp.weight", nf}, {"ffn_up_shexp.weight", nf},
@@ -231,14 +230,11 @@ bool PrefillFfnImpl::init(std::string& err) {
     for (int il = 0; il < g_.n_layers; ++il)
         for (const auto& [name, rows] : shexp)
             if (const DevTensor* t = m_.tensor(il, name); t && mmq::fits(t->type, rows)) add(all, t->type, rows);
-    auto pointer_weights = [&](int t, int64_t rows) {
-        return std::find(pointers.begin(), pointers.end(), std::make_pair(t, rows)) != pointers.end();
-    };
-    for (const auto& [t, rows] : all) mmq::load(t, rows, pointer_weights(t, rows));
+    for (const auto& [t, rows] : all) mmq::load(t, rows);
     if (tier_->peer_share())   // every second card runs its block's prompt products
         for (const auto& p : tier_->peers()) {
             const core::OnDevice od(p->device());
-            for (const auto& [t, rows] : routed) mmq::load(t, rows, pointer_weights(t, rows));
+            for (const auto& [t, rows] : routed) mmq::load(t, rows);
         }
     // --gpu-mode peer: every second card computes the STQ/EXL3 experts of the layers it holds beside the main
     // card. In --gpu-mode split the tier has no peer card, so this stays empty and the single-card path is
