@@ -15,8 +15,10 @@ using namespace basalt::model::pack_json;
 bool TensorRef::valid_head(const Geometry& g) const {
     if (shape.size() != 2 || shape[0] != (uint64_t) g.n_embd || shape[1] != (uint64_t) g.n_vocab) return false;
     if (type == kTypeBF16) return shape[0] % 32 == 0 && bytes == shape[0] * shape[1] * 2;
-    if (type != GGML_TYPE_IQ4_XS || g.n_embd % ggml_blck_size(GGML_TYPE_IQ4_XS)) return false;
-    return bytes == ggml_row_size(GGML_TYPE_IQ4_XS, g.n_embd) * shape[1];
+    if (type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_IQ3_S &&
+        type != GGML_TYPE_Q3_K && type != GGML_TYPE_Q4_K) return false;
+    const auto fmt = static_cast<ggml_type>(type);
+    return g.n_embd % ggml_blck_size(fmt) == 0 && bytes == ggml_row_size(fmt, g.n_embd) * shape[1];
 }
 
 // Each MMQ batch reads one layer. Its gate/up and down steps must both be whole blocks.
@@ -267,7 +269,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         if (name == "output.weight" && !r.valid_head(g)) {
-            err = path + ": expected a BF16 or IQ4_XS output.weight with one embedding-width row per token";
+            err = path + ": expected a BF16, IQ4_XS, IQ3_S, Q3_K or Q4_K output.weight with one embedding-width row per token";
             return false;
         }
         r.offset = sec->offset + off->u64();

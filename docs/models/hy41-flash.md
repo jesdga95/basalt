@@ -182,10 +182,12 @@ The target checks every draft, so the drafter's rounding affects speed only. Pac
 
 ### Packs with a Q8_0 GGUF drafter
 
-A Hy4.1 `.basalt` pack can also carry a native IQ4_XS output head and a complete Q8_0 DFly2.1 GGUF in its
-`dfly` section. Run it with the same options. The loader reads the format from the pack, including when
-different layers use different IQ expert types. The [BF16 conversion](#convert-from-bf16) still takes a
-safetensors drafter. The engine expects a packed model file.
+Hy4.1 `.basalt` packs can store `output.weight` as IQ3_S, IQ4_XS, Q3_K or Q4_K. The target and DFly2.1
+share the head in its original format. Each vocabulary entry needs one embedding-width row of whole blocks.
+These heads work with drafting off or with DFly2.1. The earlier DFly2 screen requires a BF16 source head.
+
+The loader reads the head and the per-layer expert formats from the pack. It also accepts a complete Q8_0
+DFly2.1 GGUF in the `dfly` section. The [BF16 conversion](#convert-from-bf16) still takes a safetensors drafter.
 
 The five-layer GGUF drafter has 0.84 GiB of weights. The GPU plan budgets 0.90 GiB after rounding each
 allocation. Both figures exclude the shared head. With `--spec 0` the loader skips the drafter. The target
@@ -196,7 +198,7 @@ each tensor by its DFly name, with `dtype`, outermost-first `shape`, `bytes` and
 from the start of the GGUF, including its header. Each layer has separate `self_attn.k_b_proj.weight`
 and `self_attn.v_b_proj.weight` tensors of shape `[32, 512, 192]` and `[32, 256, 512]` in place of
 `self_attn.kv_b_proj.weight`. All 55 projections are Q8_0. The other 41 tensors, including the confidence
-head, are F32. See [precision](../precision/hy41-flash.md#native-iq4_xs-head-and-q8_0-drafter).
+head, are F32. See [precision](../precision/hy41-flash.md#native-output-heads-and-q8_0-drafter).
 
 ## Speed
 

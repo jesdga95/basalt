@@ -46,6 +46,11 @@ void test_output_head() {
     const std::string head = R"("output.weight":{"shape":[256,2],"type_id":23,)";
     check(opens(head + R"("offset":32,"bytes":272})"), "open a pack with an IQ4_XS head");
     check(opens(R"("output.weight":{"shape":[256,2],"type_id":30,"offset":0,"bytes":1024})"), "open a pack with a BF16 head");
+    check(opens(R"("output.weight":{"shape":[256,2],"type_id":21,"offset":0,"bytes":220})"), "open a pack with an IQ3_S head");
+    check(opens(R"("output.weight":{"shape":[256,2],"type_id":11,"offset":0,"bytes":220})"), "open a pack with a Q3_K head");
+    check(opens(R"("output.weight":{"shape":[256,2],"type_id":12,"offset":0,"bytes":288})"), "open a pack with a Q4_K head");
+    check(!opens(R"("output.weight":{"shape":[256,2],"type_id":12,"offset":0,"bytes":220})"), "reject a Q4_K head sized as Q3_K");
+    check(!opens(R"("output.weight":{"shape":[256,2],"type_id":10,"offset":0,"bytes":168})"), "reject unsupported head formats");
     check(!opens(""), "require an output head even without a drafter");
     check(!opens(head + R"("offset":0,"bytes":271})"), "reject a truncated head at pack open");
     check(!opens(head + R"("offset":768,"bytes":272})"), "reject a head outside its section");

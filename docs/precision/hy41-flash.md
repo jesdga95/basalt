@@ -3,10 +3,26 @@
 How Hy4.1-flash compares with its BF16 reference. Guide: [Hy4.1-flash](../models/hy41-flash.md). Rounding by stage and the
 cache row layouts are shared with [Hy4-flash](hy4-flash.md). The figures use [wikitext KLD](quality.md#wikitext-kld).
 
-## Native IQ4_XS head and Q8_0 drafter
+## Native output heads and Q8_0 drafter
 
-The [GGUF drafter](../models/hy41-flash.md#packs-with-a-q8_0-gguf-drafter) shares the target's IQ4_XS head.
-The loader keeps its Q8_0 projections (including the separate key and value matrices) and F32 vectors.
+The [GGUF drafter](../models/hy41-flash.md#packs-with-a-q8_0-gguf-drafter) shares the target's output
+head without requantizing it. The loader keeps the drafter's Q8_0 projections (including the separate key
+and value matrices) and F32 vectors.
+
+`hy4flash_dfly_parity` compares the head logits with a double-precision CPU product using the same
+hidden rows and dequantized weights. With synthetic weights, 3,072 input values and draft widths 1–7,
+all 112 corrected token picks matched. Relative error divides the largest absolute difference in a row
+by the largest absolute reference logit in that row.
+
+| GSQ-RCO pack | Head | Max absolute error | Max relative error |
+| --- | --- | ---: | ---: |
+| IQ2_XXS | IQ3_S | 7.55e-8 | 9.58e-8 |
+| IQ2_S | IQ4_XS | 7.70e-7 | 1.44e-7 |
+| Q2_K_XL | Q3_K | 6.59e-7 | 1.08e-7 |
+| Q3_K_S | Q4_K | 1.26e-6 | 1.84e-7 |
+
+These errors measure the head computation for each format. Of the four GSQ-RCO packs, only IQ2_S
+has a whole-pack comparison against BF16 here.
 
 On the mixed GSQ-RCO IQ2_S pack, `33324011c` and `fa08f9d10` produced identical scores for all 25,500 predictions
 with FP16 KV, one token per step and drafting off. Against the BF16 reference below, top-1 agreement was

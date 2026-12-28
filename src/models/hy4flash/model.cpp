@@ -264,7 +264,7 @@ TensorLoad tensor_load(const TensorRef& t) {
     int type = t.type;
     core::Conv conv = core::Conv::Copy;
     if (t.name == "output.weight" && type == kTypeBF16) {
-        // Only a BF16 head needs rounding. An IQ4_XS head is ready to use.
+        // Only a BF16 head needs rounding. Quantized heads are ready to use.
         type = GGML_TYPE_Q8_0;
         conv = core::Conv::Bf16ToQ8_0;
     } else if (type == kTypeF32 && t.name.size() > kRouterSuffix.size() && t.name.ends_with(kRouterSuffix)) {

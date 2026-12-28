@@ -172,9 +172,11 @@ void check_target(DflyDims d) {
     std::string err;
     pack.tensors["output.weight"].type = kTypeBF16;
     CHECK(dfly_check_target(pack, d, err));
-    pack.tensors["output.weight"].type = GGML_TYPE_IQ4_XS;
-    CHECK(dfly_check_target(pack, d, err) == (d.lc_rank != 0));
-    if (!d.lc_rank) CHECK(err.find("requires DFly2.1") != std::string::npos);
+    for (int type : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K}) {
+        pack.tensors["output.weight"].type = type;
+        CHECK(dfly_check_target(pack, d, err) == (d.lc_rank != 0));
+        if (!d.lc_rank) CHECK(err.find("requires DFly2.1") != std::string::npos);
+    }
     pack.tensors["output.weight"].type = kTypeBF16;
     g.swa[d.kv_layers.front()] = true;
     CHECK(!dfly_check_target(pack, d, err));

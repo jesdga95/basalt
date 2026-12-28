@@ -117,7 +117,7 @@ public:
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
     const void* head = nullptr;      ///< the shared target head, in its actual on-device format
-    int head_type = GGML_TYPE_Q8_0;  ///< DFly2.1 can also share an IQ4_XS head
+    int head_type = GGML_TYPE_Q8_0;  ///< DFly2.1 shares the target head in its native format
     void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp)
 
 private:

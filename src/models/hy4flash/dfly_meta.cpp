@@ -238,8 +238,8 @@ bool dfly_check_target(const Pack& pack, DflyDims& d, std::string& err) {
         err = "logit correction vocabulary differs from the target";
         return false;
     }
-    if (!d.lc_rank && pack.tensors.at("output.weight").type == GGML_TYPE_IQ4_XS) {
-        err = "an IQ4_XS head requires DFly2.1 for drafting";
+    if (!d.lc_rank && pack.tensors.at("output.weight").type != kTypeBF16) {
+        err = "a quantized output head requires DFly2.1 for drafting";
         return false;
     }
     if (!d.lc_rank && !kernels::q80_screen_supported(d.E)) {

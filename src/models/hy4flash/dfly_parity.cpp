@@ -4,6 +4,7 @@
 // random "target" caches and selections. Synthetic: no model, no checkpoint.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/ggml/ggml.h"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_screen.hpp"
@@ -61,7 +62,7 @@ struct Mat {
     uint64_t rows = 0, cols = 0;
     std::vector<uint8_t> q8;   // a projection the drafter keeps in Q8_0: its blocks (the reference's product is then MMVQ's)
     std::vector<uint8_t> q4;   // one it keeps in Q4_0
-    std::vector<uint8_t> iq4;  // the GGUF head, dequantized in v for the CPU product
+    std::vector<uint8_t> gguf;  // the native head, dequantized in v for the CPU product
 };
 Mat rand_mat(uint64_t rows, uint64_t cols, float sd) {
     Mat m;
@@ -416,7 +417,7 @@ struct Ref {
     const Mat& head;
 
     std::vector<double> mv(const Mat& w, const std::vector<double>& x) const {
-        if (!w.q8.empty() || !w.iq4.empty()) return mvq(w, x);
+        if (!w.q8.empty() || !w.gguf.empty()) return mvq(w, x);
         if (!w.q4.empty()) return mvq4(w, x);
         std::vector<double> y(w.rows);
         for (uint64_t r = 0; r < w.rows; ++r) {
@@ -426,7 +427,7 @@ struct Ref {
         }
         return y;
     }
-    // Q8_0 and IQ4_XS read x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16).
+    // MMVQ reads x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16).
     static std::vector<double> mvq(const Mat& w, const std::vector<double>& x) {
         const uint64_t nb = w.cols / 32;
         std::vector<int> qx(w.cols);
@@ -442,7 +443,7 @@ struct Ref {
         for (uint64_t r = 0; r < w.rows; ++r) {
             double s = 0;
             for (uint64_t b = 0; b < nb; ++b) {
-                if (!w.iq4.empty()) {
+                if (!w.gguf.empty()) {
                     for (int i = 0; i < 32; ++i)
                         s += w.v[(r * nb + b) * 32 + i] * dx[b] * qx[b * 32 + i];
                     continue;
@@ -572,7 +573,8 @@ void test_screen_miss() {
     cudaFree(did); cudaFree(dact); cudaFree(dhead);
 }
 
-void test_block(bool lc, bool gguf = false) {
+void test_block(bool lc, ggml_type head_type = GGML_TYPE_Q8_0) {
+    const bool gguf = head_type != GGML_TYPE_Q8_0;
     DflyDims d;
     d.gguf_q8 = gguf;
     if (lc) d.lc_rank = 128;
@@ -620,20 +622,25 @@ void test_block(bool lc, bool gguf = false) {
     }
     Mat head = rand_mat((uint64_t) d.vocab, (uint64_t) E, 2.0f / std::sqrt((float) E));
     if (gguf) {
-        // ggml reads IQ4_XS. Generate the codes directly and give each block a finite FP16 scale.
-        w.head_type = GGML_TYPE_IQ4_XS;
-        head.iq4.resize(ggml_row_size(GGML_TYPE_IQ4_XS, E) * d.vocab);
-        for (auto& x : head.iq4) x = (uint8_t) rng();
-        for (size_t i = 0; i < head.iq4.size(); i += ggml_type_size(GGML_TYPE_IQ4_XS)) {
-            const uint16_t scale = to_f16(std::uniform_real_distribution<float>(2e-5f, 4e-5f)(rng));
-            std::memcpy(head.iq4.data() + i, &scale, sizeof(scale));
+        w.head_type = head_type;
+        const auto* traits = ggml_get_type_traits(head_type);
+        head.gguf.resize(ggml_row_size(head_type, E) * d.vocab);
+        if (traits->from_float_ref) {
+            traits->from_float_ref(head.v.data(), head.gguf.data(), (int64_t) E * d.vocab);
+        } else {
+            // ggml only reads the IQ formats. Both start each block with an FP16 scale.
+            for (auto& x : head.gguf) x = (uint8_t) rng();
+            for (size_t i = 0; i < head.gguf.size(); i += traits->type_size) {
+                const uint16_t scale = to_f16(std::uniform_real_distribution<float>(2e-5f, 4e-5f)(rng));
+                std::memcpy(head.gguf.data() + i, &scale, sizeof(scale));
+            }
         }
-        ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(head.iq4.data(), head.v.data(), (int64_t) E * d.vocab);
+        traits->to_float(head.gguf.data(), head.v.data(), (int64_t) E * d.vocab);
     } else {
         head.q8.resize((size_t) d.vocab * E / 32 * 34);
         basalt::core::quantize_bf16_q8_0(head.bits.data(), head.bits.size(), head.q8.data());
     }
-    void* dhead = upload(gguf ? head.iq4 : head.q8);
+    void* dhead = upload(gguf ? head.gguf : head.q8);
     w.head = dhead;
     CHECK(w.pack_screen(nullptr, err));
     const Mat proxy = lc ? Mat{} : screen_head(head, w.head_screen);
@@ -911,7 +918,7 @@ void test_block(bool lc, bool gguf = false) {
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
         if (gguf) {
-            std::printf("Q8_0 K/V, IQ4_XS head n=%d: max abs %.2e, relative %.2e\n", n, head_abs, head_rel);
+            std::printf("Q8_0 K/V, %s head n=%d: max abs %.2e, relative %.2e\n", ggml_type_name(head_type), n, head_abs, head_rel);
             CHECK(head_rel < 1e-5);
         }
     }
@@ -932,7 +939,8 @@ int main() {
     test_screen_miss();
     test_block(false);
     test_block(true);
-    test_block(true, true);
+    for (auto type : {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K})
+        test_block(true, type);
     if (g_fail) return 1;
     std::printf("dfly_parity: ok\n");
     return 0;
