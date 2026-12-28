@@ -86,7 +86,7 @@ int main() {
         };
         CHECK(take(kMmqMacsPerSmCycle, 7649280) == 9);
         CHECK(take(macs_per_sm_cycle(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS), 7649280) == 3);
-        // Q2_K runs no faster than its MMQ price allows for, so its larger experts keep their split; at twice MMQ's rate they
+        // Q2_K's rate is close enough to MMQ's that its larger experts keep their split; at twice MMQ's rate they
         // would lose it behind a link that is not the limit
         CHECK(take(kMmqMacsPerSmCycle, 11612160) == 9);
         CHECK(take(macs_per_sm_cycle(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K), 11612160) == 9);
