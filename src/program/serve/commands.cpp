@@ -1,4 +1,5 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
+#include "busy_scope.hpp"
 #include "err_line.hpp"
 #include "basalt/log_text.hpp"
 #include "park_due.hpp"
@@ -22,20 +23,6 @@ struct BusyClock {
     ~BusyClock() {
         total += std::chrono::duration<double>(Clock::now() - t0).count();
         on = false;
-    }
-};
-
-// arms the stall watchdog over a request, batch window, or heavy idle GPU/disk command
-struct BusyScope {
-    bool prev;
-    explicit BusyScope(const char* where = "request") : prev(basalt::core::progress().busy.load()) {
-        basalt::core::progress_beat();
-        basalt::core::progress_at(where);
-        basalt::core::progress().busy.store(true);
-    }
-    ~BusyScope() {
-        basalt::core::progress().busy.store(prev);
-        if (!prev) basalt::core::progress_at("idle");
     }
 };
 
@@ -277,6 +264,7 @@ Flow Runtime::dispatch() {
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
+        const BusyScope busy_scope("encode");
         enc_command(line);
         return Flow::next;
     }
