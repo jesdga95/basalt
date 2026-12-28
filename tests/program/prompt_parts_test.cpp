@@ -145,6 +145,12 @@ int run_prompt_parts_test() {
               "user_turn_boundary skips a turn that does not pass floor");
         check(user_turn_boundary(ids, t_at, root, kTurn, -1) == -1,
               "user_turn_boundary requires a reply_role token");
+        std::vector<int64_t> first_user{1};
+        turn(first_user, kUser, 5);
+        const int64_t reply = (int64_t) first_user.size();
+        turn(first_user, kReply, 2);
+        check(user_turn_boundary(first_user, reply, 0, kTurn, kReply) == -1,
+              "the opening turn after BOS does not create a one-token checkpoint");
         std::vector<int64_t> one;
         turn(one, kSystem, 10);
         const int64_t r1 = (int64_t) one.size();

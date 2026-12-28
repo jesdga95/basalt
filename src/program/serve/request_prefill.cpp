@@ -109,8 +109,8 @@ Flow Request::read_prompt() {
                   : -1;
     // The first user turn belongs to the root policy, even if the system prompt is too short to cache.
     if (read_from == 0 && user_at > 0 &&
-        (user_at == 1 || user_at == root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token,
-                                                  1, runtime_.o.system_role_token)))
+        user_at == root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                 1, runtime_.o.system_role_token))
         user_at = -1;
 
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
@@ -170,6 +170,11 @@ Flow Request::read_prompt() {
     }
     // Only a model that retains complete past states can save one after passing its position.
     const bool lag_user = user_at > at && runtime_.req_imgs.empty() && n - 1 - user_at <= ses.checkpoint_lag_rows();
+    if (!lag_user && user_at > at && !ppl && runtime_.req_imgs.empty()) {
+        // A forced cut can turn the beginning of a prompt chunk into decode rows.
+        const int64_t cut = ses.text_turn_cut(user_at);
+        if (cut != user_at) user_at = cut > std::max(at, root_at) && cut != document_at ? cut : -1;
+    }
     std::vector<int64_t> stops{root_at, document_at, lag_user ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());

@@ -37,6 +37,13 @@ constexpr int prompt_grid(int64_t interval) {
     return interval % kChunk ? kCheckpointGrid : kChunk;
 }
 
+/// Ending a piece in the grid's first window runs those rows through decode. Stop at the previous
+/// grid boundary instead so a new checkpoint does not change their prompt arithmetic.
+constexpr int64_t prompt_turn_cut(int64_t pos, int64_t interval) {
+    const int64_t tail = pos % prompt_grid(interval);
+    return tail <= kRows ? pos - tail : pos;
+}
+
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.

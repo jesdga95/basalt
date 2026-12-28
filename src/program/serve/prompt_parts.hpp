@@ -131,7 +131,8 @@ inline int64_t turn_boundary(const std::vector<int64_t>& ids, int64_t end, int64
 inline int64_t user_turn_boundary(const std::vector<int64_t>& ids, int64_t turn_at, int64_t floor,
                                   int64_t turn_token, int64_t reply_role) {
     if (turn_token < 0 || reply_role < 0 || turn_at <= floor) return -1;
-    for (int64_t i = turn_at - 1; i > floor; --i)
+    // As in root_boundary, a turn marker just after BOS opens the prompt, not a reusable history.
+    for (int64_t i = turn_at - 1; i > std::max<int64_t>(floor, 1); --i)
         if (ids[(size_t) i] == turn_token) {
             if (i + 1 < (int64_t) ids.size() && ids[(size_t) i + 1] == reply_role) return -1;
             return i;
