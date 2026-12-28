@@ -159,8 +159,14 @@ bool SessionRuntime::park_idle_slot(int b) {
                     capture_admit(cell_est - std::min(cell_est, wc) + park_prefault_inflight_bytes(), floor, &ram_why);
         if (!fits) {
             shed_park_pool();
-            fits = slot_park_fits(cell_est, cks, merge_solo) &&
-                   capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor, &ram_why);
+            if (!slot_park_fits(cell_est, cks, merge_solo)) return RamPark::Refused;
+            const size_t need = cell_est + park_prefault_inflight_bytes();
+            // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
+            if (!capture_admit(need, floor, &ram_why) &&
+                ram_why.may_admit_after_reclaim(conversations->evictable_bytes()) &&
+                conversations->drop_superseded(ids, imgs, cks, adapter))
+                release_park_heap();
+            fits = capture_admit_shedding(need, floor, &ram_why);
         }
         if (!fits) return RamPark::Refused;
         try {
