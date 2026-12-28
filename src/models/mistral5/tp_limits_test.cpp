@@ -229,6 +229,18 @@ int main() {
         CHECK(tp_pick_promo_rank(false, false, 2, 200, 0, 1.0, 2, 10, 0, 1.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 1, 1.0, 2, 10, 0, 1.0) == 1);
         CHECK(tp_pick_promo_rank(false, false, 2, 10, 0, 0.0, 2, 5, 0, 0.0) == 1);
+        // Homes-mode per-card async batch limit: starts at half until measured, scales faster links up to max_stage.
+        CHECK(tp_homes_async_lim(0.0, 0.0, 8) == 4);
+        CHECK(tp_homes_async_lim(0.6, 0.0, 8) == 4);
+        CHECK(tp_homes_async_lim(0.0, 1.2, 8) == 4);
+        CHECK(tp_homes_async_lim(0.6, 1.2, 8) == 8);
+        CHECK(tp_homes_async_lim(1.2, 0.6, 8) == 4);
+        CHECK(tp_homes_async_lim(0.2, 0.2, 8) == 8);
+        CHECK(tp_homes_async_lim(1.2, 1.2, 8) == 4);
+        CHECK(tp_homes_async_lim(0.7, 0.7, 8) == 5);
+        CHECK(tp_homes_async_lim(1e-9, 1.0, 8) == 8);
+        CHECK(tp_homes_async_lim(0.5, 0.5, 1) == 1);
+        CHECK(tp_homes_async_lim(0.5, 0.5, 0) == 0);
     }
     // Deferred promotion retry: filling all staging slots holds `uses` saturated at admit_u (never resets to 0 or
     // increments past admit_u); once a slot frees, the expert is retried and enqueued exactly once.
