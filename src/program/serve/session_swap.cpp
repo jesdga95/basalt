@@ -341,9 +341,12 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             basalt::model::ImageGrid grid;
             std::vector<double> times;
             const auto put = [&](const std::vector<float>& rows, int n) {
-                if (write_record(fo, rows, n, {0, 0})) return true;
-                fail = "short write to " + opath;
-                return false;
+                if (!write_record(fo, rows, n, {0, 0})) {
+                    fail = "short write to " + opath;
+                    return false;
+                }
+                basalt::core::progress_beat();
+                return true;
             };
             if (fo) {
                 const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);

@@ -5,6 +5,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
 
@@ -14,8 +15,10 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -58,6 +61,25 @@ struct FakeSession final : basalt::model::ModelSession {
     int restore_calls = 0;
     int64_t last_restored_pos = 0;
     std::vector<int32_t> emitted;
+    int video_groups = 0;
+
+    bool reads_video() const override { return true; }
+    basalt::model::Result encode_video(const std::string&, double, int,
+                                      const std::function<bool(const std::vector<float>&, int)>& put, int& groups,
+                                      basalt::model::ImageGrid& grid, std::vector<double>& times) override {
+        grid = {1, 1};
+        for (int i = 0; i < 3; ++i) {
+            auto& p = basalt::core::progress();
+            CHECK(p.busy.load());
+            const auto before = p.beats.load();
+            CHECK(put({1.0f}, 1));
+            CHECK(p.beats.load() > before);
+            times.push_back(i);
+            ++video_groups;
+        }
+        groups = video_groups;
+        return {};
+    }
 
     uint64_t acc_ = 0x9e3779b97f4a7c15ull;
     std::map<int64_t, uint64_t> acc_at_{{0, acc_}};
@@ -655,6 +677,19 @@ int main() {
     const auto utf8_path = path.u8string();
     const std::string base_dir(utf8_path.begin(), utf8_path.end());
 
+    // Model-owned video encoders report progress through the group writer.
+    {
+        EngineInstance e(EngineCfg{});
+        const auto output = base_dir + ".part";
+        std::ostringstream cmd;
+        cmd << "ENCV input.vid " << std::quoted(output);
+        e.rt->in_lines.push_back(cmd.str());
+        CHECK(e.rt->dispatch() == Flow::next);
+        CHECK(e.sess->video_groups == 3);
+        CHECK(!basalt::core::progress().busy.load());
+        CHECK(basalt::platform::remove_file(output));
+        e.quit();
+    }
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
     test_refused_park_keeps_superseded_prefix(true);
