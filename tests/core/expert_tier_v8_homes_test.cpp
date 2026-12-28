@@ -840,6 +840,73 @@ int main() {
         }
     }
 
+    // 7. fetch_rows(layer, lk, start, warm): CSR token-multiplicity ordering takes priority over per-expert blob size
+    //    on wide decode windows, while read-ahead warm experts stay on the CPU pool.
+    {
+        core::ExpertTierSpec s9;
+        s9.area = "basalt test";
+        s9.name = "v8-fetch-rows-multiplicity";
+        s9.n_layers = kLayers;
+        s9.n_expert = kExperts;
+        s9.top_k = 4;
+        s9.n_embd = kDim;
+        s9.n_ff = kDim;
+        s9.layers = layers;
+        s9.path = path;
+        s9.fd = fd;
+        s9.range = core::FileRange(path, 0, data.size());
+        s9.diag_tier_vram = 24;
+        s9.diag_tier_ram = 24;
+        s9.keep_homes = true;
+        s9.fetch_scratch = 8;
+        auto tier9 = std::make_unique<core::ExpertTier>(s9);
+        core::LoadPlan plan9;
+        core::ExpertTier::Reserve res9;
+        std::string err;
+        bool ok9 = tier9->open(res9, h_rows, plan9, err);
+        if (ok9) {
+            core::Loader loader9;
+            ok9 = loader9.run(plan9, err) && tier9->attach(err);
+        }
+        if (!ok9) std::fprintf(stderr, "%s: %s\n", s9.name.c_str(), err.c_str());
+        CHECK(ok9);
+        if (ok9) {
+            // 24 and 32 are XL RAM experts; 25 and 26 are SM RAM experts.
+            CHECK(layers[0].expert_bytes[24] == l_xl.bytes && layers[0].expert_bytes[32] == l_xl.bytes);
+            CHECK(layers[0].expert_bytes[25] == l_sm.bytes && layers[0].expert_bytes[26] == l_sm.bytes);
+            const int32_t ids[4] = {24, 25, 26, 32};
+
+            // (a) Without warm: nt = {4, 1, 1, 3} -> the two multi-token XL experts beat the smaller 1-token SM ones.
+            tier9->begin_token(4);
+            core::ExpertTier::Lookup lk1;
+            CHECK(tier9->lookup(0, ids, 4, lk1, err));
+            const int start1[5] = {0, 4, 5, 6, 9};
+            const int nf1 = tier9->fetch_rows(0, lk1, start1);
+            CHECK(nf1 == 2);
+            CHECK(lk1.fetched[0] && !lk1.fetched[1] && !lk1.fetched[2] && lk1.fetched[3]);
+            CHECK(lk1.dev[0] != nullptr && lk1.host[1] != nullptr && lk1.host[2] != nullptr && lk1.dev[3] != nullptr);
+            CHECK(tier9->await_fetch(nullptr, err));
+            tier9->release_fetch(nullptr);
+            tier9->settle();
+
+            // (b) With warm = {24}: warmed expert 24 stays on the CPU pool; next-highest nt (25, nt=3) is fetched.
+            tier9->begin_token(4);
+            core::ExpertTier::Lookup lk2;
+            CHECK(tier9->lookup(0, ids, 4, lk2, err));
+            const int start2[5] = {0, 4, 7, 8, 9};
+            const std::vector<int> warm = {24};
+            const int nf2 = tier9->fetch_rows(0, lk2, start2, &warm);
+            CHECK(nf2 >= 1 && nf2 <= 2);
+            CHECK(!lk2.fetched[0] && lk2.host[0] != nullptr);
+            CHECK(lk2.fetched[1] && lk2.dev[1] != nullptr);
+            CHECK(tier9->await_fetch(nullptr, err));
+            tier9->release_fetch(nullptr);
+            tier9->settle();
+            std::printf("expert_tier_v8_homes_test: fetch_rows multiplicity & warm exclusion ok (nf1=%d nf2=%d)\n",
+                        nf1, nf2);
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_v8_homes_test: %s\n", g_fail ? "FAILED" : "ok");

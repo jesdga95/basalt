@@ -60,7 +60,7 @@ public:
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, int backing_fd = -1);
     /// Rows of a table held whole in memory (`--ple-io ram`) instead of per-lookup SSD reads: `rows` is the table,
     /// `n_rows` rows of `row_bytes`, which the opener keeps in memory until close() and fills before the first
     /// issue() (core::RamTable takes the memory and queues the fill in the start's one pass).
@@ -104,6 +104,10 @@ public:
     const ReaderStats& stats() const;
     ReaderStats snapshot() const;
     void reset_stats();
+    /// The stall report's line on the reads under way: how many are queued and out, how many finished, and how long ago
+    /// the last one did, so that two looks tell slow reads from stopped ones. Never waits for the reader's lock; empty
+    /// when no table is read from the SSD.
+    std::string stall_line() const;
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
 

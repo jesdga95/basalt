@@ -233,6 +233,8 @@ On a single card while spilling (`fetch_spill_hits`), staging ready pinned RAM h
 basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kld 100 --kld-t 1 --kld-base dsv41-bf16-base.kld -- --kv fp8 --vram-reserve-mib 1536 --expert-cache 1200 --resident-budget-gib 24 --gpu 0
 ```
 
+Ranking spilling RAM tier victims by decayed lookup count (`look_score`, active only when `homes_.file > 0` and `!visit_reads_`) shifts which experts stay resident in RAM versus refilling from disk without changing expert arithmetic. On the same pinned spilling `1214` STQ setup (`30` VRAM / `76` RAM / `278` file homes per layer, `6,120,000` lookups, `647,397 -> 610,664` file reads, `file 10.6% -> 10.0%`), a 100-chunk (`25,500`-row) paired check against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, base PPL `2.7314`) shows statistically zero delta: mean KLD `0.44464 -> 0.44480` (paired `+0.00016 ± 0.00059`, 2,000 whole-chunk bootstrap 95% CI `-0.00105` to `+0.00128`), median `0.10721 -> 0.10738`, p99 `4.0706 -> 4.0740`, top-1 `78.65% -> 78.63%` (`-0.03 ± 0.08` pp, 95% CI `-0.17` to `+0.12`, net `-7` of `25,500` rows), and PPL `3.5072 -> 3.5085` (ratio `1.00038`, 95% CI `0.99859` to `1.00204`).
+
 ## Lossy routing flags
 
 What the flags do: [quality](quality.md#lossy-routing-flags). Here k is 6, so `--route-tail-skip` takes R 1 to 5 (bare 5), and

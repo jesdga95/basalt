@@ -485,7 +485,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
         const int margin = retained ? s_.prompt_admit_margin : s_.admit_margin;
         if (no_slot || (s_.admit_uses > 0 && !lk.again[i]) ||
-            (old_e >= 0 && margin > 0 && !looks_.empty() && looks_[base + e] < looks_[base + old_e] + margin)) {
+            (old_e >= 0 && margin > 0 && vram_by_use() && looks_[base + e] < looks_[base + old_e] + margin)) {
             if (gpu[i]) {
                 lk.dev[i] = stage_dev_ + (size_t) ss * stage_stride_ + skip;
                 lk.host[i] = nullptr;
@@ -583,7 +583,7 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
 std::vector<uint8_t*> ExpertTier::retain_prompt(int layer, const std::vector<int>& rows, uint8_t* ring, size_t bytes, int max_group) {
     std::vector<uint8_t*> dst(rows.size(), nullptr);
     if (!cache_.shared() || s_.prompt_admit_margin < 0 || per_layer_ != cap_per_layer_ || ext_per_layer_ || !live_.empty() ||
-        s_.admit_uses || looks_.empty() || layer < 0 || layer >= n_layers_ || (int) rows.size() != n_expert_ ||
+        s_.admit_uses || !vram_by_use() || layer < 0 || layer >= n_layers_ || (int) rows.size() != n_expert_ ||
         !direct_pending_.empty() || reads_.busy() || tier_failed_ || !retained_.empty()) return dst;
     if (logical_res_.empty()) {
         if (max_group <= 0 || max_group > kMaxK || !stage_stride_) return dst;
