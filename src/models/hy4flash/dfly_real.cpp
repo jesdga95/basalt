@@ -1,7 +1,7 @@
 // src/models/hy4flash/dfly_real.cpp - the drafter's block pass on the real weights against a reference's outputs: the target's last
 // hidden state, the target's KV rows of layers 25, 29, .. and the expected block (vLLM's forward
 // in fp32). usage: hy4flash_dfly_real DIR DFLY.safetensors HEAD.safetensors [EMBED.safetensors] [stream]
-//        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors: the pack's dfly section as the loader places it, byte for byte against the file
+//        hy4flash_dfly_real --pack PACK.basalt DFLY.safetensors|DFLY.gguf: compare every loaded tensor with its source
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
@@ -75,24 +75,34 @@ float bf(uint16_t b) {
 
 }  // namespace
 
-// The drafter as the engine loads it (dfly_plan and the loader) against the safetensors file it came from.
+// The drafter as the engine loads it against the original safetensors or GGUF file.
 static int check_pack(const std::string& pack_path, const std::string& dfly_path) {
     basalt::models::hy4flash::Pack pack;
     std::string err;
     if (!basalt::models::hy4flash::open_pack(pack_path, pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    DflyPack dp;
+    if (!read_dfly_pack(pack, dp, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     cudaFree(nullptr);
     basalt::core::LoadPlan plan;
     const int fd = basalt::platform::open_fd_utf8(pack_path);
     std::unique_ptr<DflyWeights> w;
-    const basalt::model::Result r = dfly_plan(pack, plan, plan.file_fd(fd), 0, w);
+    const basalt::model::Result r = dfly_plan(dp, plan, plan.file_fd(fd), 0, w);
     if (!r.ok() || !w) { std::fprintf(stderr, "dfly_plan: %s\n", r.message.c_str()); return 1; }
     basalt::core::Loader loader(8);
     if (!loader.prepare({0}, err) || !loader.run(plan, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
     cudaDeviceSynchronize();
     St dfly;
-    open_st(dfly_path, dfly, "model.dfly_layers.");
+    if (!dp.dims.gguf_q8 && !open_st(dfly_path, dfly, "model.dfly_layers.")) return 1;
     int bad = 0;
     for (const DflySpec& s : dfly_specs(w->dims)) {
+        if (dp.dims.gguf_q8) {
+            const DflyTensor& t = dp.tensors.at(s.name);
+            const auto raw = read_at(dfly_path, t.offset - pack.file.range("dfly").offset, t.bytes);
+            std::vector<uint8_t> got(s.bytes());
+            basalt::core::device_copy(got.data(), w->slot(s.name), got.size(), cudaMemcpyDeviceToHost);
+            if (got != raw) { std::printf("MISMATCH %s\n", s.name.c_str()); ++bad; }
+            continue;
+        }
         const DflyTensor& t = dfly.t.at(s.name);
         const std::vector<uint8_t> raw = read_at(dfly_path, t.offset, t.bytes);
         size_t diff = 0, n = (size_t) s.elems();

@@ -52,14 +52,9 @@
 
 namespace basalt::models::hy4flash {
 
-struct Pack;
 class DflyWeights;
 class DflyTap;
 class DflyRunner;
-
-/// The device bytes the pack's drafter would take (its head screen and converted projections), false when the pack has one
-/// that does not parse. A split counts them for the head card before the weights are allocated.
-bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err);
 
 /// What a session holds of the drafter: its tap, its runner, and the calls the session forwards. Without a drafter in the
 /// pack every call does nothing and `draft_begin` says the model has none.

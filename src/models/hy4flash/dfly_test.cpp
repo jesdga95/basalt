@@ -149,14 +149,35 @@ void test_optional_section() {
     core::fixture::TempDir dir;
     const auto target = core::fixture::write_model(dir.path / "target.basalt", {{"meta", "{}"}});
     const auto missing = core::fixture::write_model(dir.path / "missing.basalt", {{"meta", R"({"dfly2":{}})"}});
-    core::ModelFile file;
+    Pack pack;
     std::string err;
     DflyPack p;
     p.present = true;
-    CHECK(file.open(target, err) && file.load_meta(err));
-    CHECK(read_dfly_pack(file, p, err) && !p.present);
-    CHECK(file.open(missing, err) && file.load_meta(err));
-    CHECK(!read_dfly_pack(file, p, err) && err.find("no dfly section") != std::string::npos);
+    CHECK(pack.file.open(target, err) && pack.file.load_meta(err));
+    CHECK(read_dfly_pack(pack, p, err) && !p.present);
+    CHECK(pack.file.open(missing, err) && pack.file.load_meta(err));
+    CHECK(!read_dfly_pack(pack, p, err) && err.find("no dfly section") != std::string::npos);
+}
+
+void check_target(DflyDims d) {
+    Pack pack;
+    Geometry& g = pack.geo;
+    g.n_layers = 42;
+    g.n_embd = 3072;
+    g.n_vocab = 120832;
+    g.idx_top_k = 2048;
+    g.swa.assign(g.n_layers, false);
+    g.indexed.assign(g.n_layers, true);
+    g.heads.assign(g.n_layers, 32);
+    std::string err;
+    pack.tensors["output.weight"].type = kTypeBF16;
+    CHECK(dfly_check_target(pack, d, err));
+    pack.tensors["output.weight"].type = GGML_TYPE_IQ4_XS;
+    CHECK(dfly_check_target(pack, d, err) == (d.lc_rank != 0));
+    if (!d.lc_rank) CHECK(err.find("requires DFly2.1") != std::string::npos);
+    pack.tensors["output.weight"].type = kTypeBF16;
+    g.swa[d.kv_layers.front()] = true;
+    CHECK(!dfly_check_target(pack, d, err));
 }
 
 void test_logit_correction_record() {
@@ -214,6 +235,9 @@ void test_gguf_record() {
         bytes += s.bytes();
     }
     CHECK(q8 == 55 && f32 == 41 && bytes == 905612448);
+    const auto size = dfly_weight_bytes(p.dims);
+    CHECK(size.payload == bytes && size.allocation == 961243136);
+    check_target(p.dims);
     auto bad = p.tensors;
     bad["0.self_attn.k_b_proj.weight"].shape = {32, 192, 512};
     CHECK(!dfly_check_shapes(bad, p.dims, err));
@@ -249,6 +273,7 @@ void test_pack_record() {
     CHECK(p.tensors.begin()->second.offset >= 4096 + 1000);   // offsets are the section's plus the record's
     CHECK(dfly_check_shapes(p.tensors, p.dims, err));
     CHECK(p.dims.E == 3072 && p.dims.q_lora == 1024 && p.dims.heads == 32 && p.dims.ffn == 9216 && p.dims.hc_ffn == 3072);
+    check_target(p.dims);
     // the drafter's bytes: 0.85B parameters in BF16 is the 1.69 GB the model card gives
     uint64_t bytes = 0;
     for (const DflySpec& s : dfly_specs(p.dims)) bytes += s.elems() * 2;
@@ -595,15 +620,15 @@ void test_engram_bounds() {
 
 // Optional real packs exercise the same section offsets, load conversions and tensor sizes as the device plan.
 void test_pack_file(const char* path) {
-    core::ModelFile file;
+    Pack pack;
     std::string err;
-    if (!file.open(path, err) || !file.load_meta(err)) {
+    if (!open_pack(path, pack, err)) {
         std::printf("FAIL: %s\n", err.c_str());
         ++g_fail;
         return;
     }
     DflyPack p;
-    if (!read_dfly_pack(file, p, err) || !p.present) {
+    if (!read_dfly_pack(pack, p, err) || !p.present) {
         std::printf("FAIL: %s: %s\n", path, err.empty() ? "missing drafter" : err.c_str());
         ++g_fail;
         return;

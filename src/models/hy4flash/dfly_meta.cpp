@@ -3,6 +3,7 @@
 #include "models/hy4flash/dfly_internal.hpp"
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/models/hy4flash/dfly_kernels.hpp"
@@ -49,7 +50,11 @@ using namespace basalt::model::pack_json;
 
 bool parse_dfly_meta(const Json& d, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err) {
     out = DflyPack{};
-    if (!d.is_object()) return true;
+    if (d.type == Json::Type::Null) return true;
+    if (!d.is_object()) {
+        err = "meta.dfly2 must be an object or null";
+        return false;
+    }
     auto num = [&](const char* k, double dflt) { return num_or(d.get(k), dflt); };
     DflyDims& m = out.dims;
     m.layers = (int) num("layers", 0);
@@ -227,18 +232,54 @@ bool dfly_check_shapes(const std::map<std::string, DflyTensor>& tensors, DflyDim
     return true;
 }
 
-bool read_dfly_pack(const core::ModelFile& file, DflyPack& out, std::string& err) {
-    const Json* meta = file.meta().get("dfly2");
-    if (!meta || !meta->is_object()) {
+bool dfly_check_target(const Pack& pack, DflyDims& d, std::string& err) {
+    const Geometry& g = pack.geo;
+    if (d.lc_rank && d.vocab != g.n_vocab) {
+        err = "logit correction vocabulary differs from the target";
+        return false;
+    }
+    if (!d.lc_rank && pack.tensors.at("output.weight").type == GGML_TYPE_IQ4_XS) {
+        err = "an IQ4_XS head requires DFly2.1 for drafting";
+        return false;
+    }
+    if (!d.lc_rank && !kernels::q80_screen_supported(d.E)) {
+        err = "no draft head screen for a width of " + std::to_string(d.E);
+        return false;
+    }
+    if (d.E != g.n_embd || d.mask_id >= g.n_vocab || d.topk != g.idx_top_k) {
+        err = "the drafter's width, mask token or selection width are not the target's";
+        return false;
+    }
+    for (int i = 0; i < d.layers; ++i) {
+        const int kv = d.kv_layers[(size_t) i], ix = d.idx_layers[(size_t) i];
+        if (kv < 0 || kv >= g.n_layers || ix < 0 || ix >= g.n_layers || g.swa[(size_t) kv] || !g.indexed[(size_t) ix]) {
+            err = "draft layer " + std::to_string(i) + " names a target layer that is not a sparse one";
+            return false;
+        }
+        if (g.heads[(size_t) kv] != d.heads) {
+            err = "draft layer " + std::to_string(i) + "'s head count does not match target layer " + std::to_string(kv);
+            return false;
+        }
+    }
+    d.vocab = g.n_vocab;
+    d.rms_eps = g.rms_eps;
+    d.rope_base = g.rope_base;
+    return true;
+}
+
+bool read_dfly_pack(const Pack& pack, DflyPack& out, std::string& err) {
+    const Json* meta = pack.file.meta().get("dfly2");
+    if (!meta || meta->type == Json::Type::Null) {
         out = DflyPack{};
         return true;
     }
-    const auto* sec = file.find("dfly");
+    const auto* sec = pack.file.find("dfly");
     if (!sec) {
         err = "meta.dfly2 names no dfly section";
         return false;
     }
-    return parse_dfly_meta(*meta, sec->offset, sec->bytes, out, err) && dfly_check_shapes(out.tensors, out.dims, err);
+    return parse_dfly_meta(*meta, sec->offset, sec->bytes, out, err) && dfly_check_shapes(out.tensors, out.dims, err) &&
+           dfly_check_target(pack, out.dims, err);
 }
 
 float dfly_sampled_chance(float confidence, float top_prob) {

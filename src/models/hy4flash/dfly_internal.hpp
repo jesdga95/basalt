@@ -65,8 +65,15 @@ struct DflyPack {
 /// offsets in the record are relative to it. False with `err` when the record is malformed.
 bool parse_dfly_meta(const core::Json& dfly2, uint64_t section_offset, uint64_t section_bytes, DflyPack& out, std::string& err);
 
-/// Reads and validates the optional drafter section for both placement and loading.
-bool read_dfly_pack(const core::ModelFile& file, DflyPack& out, std::string& err);
+/// Bind the drafter to the target head, sparse caches and indexers before any placement or allocation.
+bool dfly_check_target(const Pack& pack, DflyDims& d, std::string& err);
+bool read_dfly_pack(const Pack& pack, DflyPack& out, std::string& err);
+
+struct DflyBytes {
+    uint64_t payload = 0;      ///< split balancing, like the other dense weights
+    uint64_t allocation = 0;   ///< dry run, rounded for each cudaMalloc
+};
+DflyBytes dfly_weight_bytes(const DflyDims& d);
 
 /// One device tensor. The GGUF section already has the device representation.
 struct DflySpec {
@@ -119,12 +126,8 @@ private:
     int device_ = -1;
 };
 
-/// The pack's drafter queued onto `reads` (file `file`, device `device`) when `pack` has one: `out` is null otherwise.
-/// An error when it has one that does not fit the target (`geometry`).
-model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out);
-
-/// The layer split places these target layers on the drafter's card. A pack without a drafter yields empty lists.
-bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>& idx, std::string& err);
+/// Queue the validated drafter onto the load plan on the head card.
+model::Result dfly_plan(const DflyPack& dp, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out);
 
 /// The window row whose output chose the token at `pos`: row pos - 1 - pos0 of a window that began at `pos0`, when its hidden
 /// state (bit r of `hid_ok`) and every one of the `layers` selections (bits of sel_ok[r]) were kept; else -1.

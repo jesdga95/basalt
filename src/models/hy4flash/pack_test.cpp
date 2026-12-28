@@ -2,6 +2,8 @@
 // PAIR1 format, with hand-computed blob sizes, and the STQ prompt's peer split and launch order. No GPU.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/model/memory_plan.hpp"
+#include "models/hy4flash/model.hpp"
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
@@ -49,6 +51,27 @@ void test_output_head() {
     check(!opens(head + R"("offset":768,"bytes":272})"), "reject a head outside its section");
     check(!opens(head + R"("offset":32.0,"bytes":272})"), "reject a floating-point tensor offset");
     check(!opens(head + R"("offset":32,"bytes":272.5})"), "reject a fractional tensor size");
+
+    // The target is usable alone. With drafting on, the dry run must report the misaligned GGUF projection.
+    const auto path = fixture::write_model(dir.path / "unaligned.basalt", {
+        {"meta", prefix + head + R"("offset":32,"bytes":272}},"dfly2":{
+            "format":"gguf-q8_0","layers":5,"logit_correction_rank":128,"vocab_size":120832,"mask_token_id":1,
+            "target_kv_layers":[25,29,33,37,41],"target_index_layers":[25,29,33,37,41],
+            "tensors":{"0.self_attn.k_b_proj.weight":{"offset":1,"bytes":34,"dtype":"Q8_0","shape":[1,32]}}}})"},
+        {"gguf", std::string(1024, 'x')}, {"dfly", std::string(64, 'x')},
+        {"experts.layout", "0 8 8 0 16\n"}, {"experts", std::string(16, 'x')}});
+    basalt::model::MemoryAsk ask;
+    ask.req.paths = {path};
+    ask.cards.push_back({0, 0, 16ull << 30, 16ull << 30});
+    ask.req.gpus.cards.push_back({});
+    ask.kv = "fp16";
+    ask.context = 4096;
+    basalt::model::MemoryPlan plain, draft;
+    Hy4Model::plan_memory(ask, plain);
+    check(plain.reason.empty() && !plain.cards.empty(), "ignore an unused drafter when planning");
+    ask.req.draft = true;
+    Hy4Model::plan_memory(ask, draft);
+    check(draft.reason.find("alignment") != std::string::npos, "surface drafter errors in the dry run");
 }
 
 // A pack's geometry: 4 dense lead layers and 2 with experts, 4 experts, 1536 wide latent and experts.

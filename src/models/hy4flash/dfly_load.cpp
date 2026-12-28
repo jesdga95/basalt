@@ -1,6 +1,7 @@
 // src/models/hy4flash/dfly_load.cpp - DFly weight placement, device storage and load plan.
 #include "models/hy4flash/dfly_internal.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
@@ -115,28 +116,11 @@ bool DflyWeights::pack_screen(void* stream, std::string& err) {
     return true;
 }
 
-model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out) {
+model::Result dfly_plan(const DflyPack& dp, core::LoadPlan& reads, int file, int device, std::unique_ptr<DflyWeights>& out) {
     out.reset();
-    DflyPack dp;
-    std::string err;
-    if (!read_dfly_pack(pack.file, dp, err)) return {model::Status::Error, "hy4flash: " + err};
     if (!dp.present) return {};
-    const Geometry& g = pack.geo;
-    DflyDims& d = dp.dims;
-    if (d.lc_rank && d.vocab != g.n_vocab)
-        return {model::Status::Error, "hy4flash: logit correction vocabulary differs from the target"};
-    d.vocab = g.n_vocab;
-    d.rms_eps = g.rms_eps;
-    d.rope_base = g.rope_base;
-    if (d.E != g.n_embd || d.mask_id >= g.n_vocab || d.topk != g.idx_top_k)
-        return {model::Status::Error, "hy4flash: the drafter's width, mask token or selection width are not the target's"};
-    for (int i = 0; i < d.layers; ++i) {
-        const int kv = d.kv_layers[(size_t) i], ix = d.idx_layers[(size_t) i];
-        if (kv < 0 || kv >= g.n_layers || ix < 0 || ix >= g.n_layers || g.swa[(size_t) kv] || !g.indexed[(size_t) ix])
-            return {model::Status::Error, "hy4flash: draft layer " + std::to_string(i) + " names a target layer that is not a sparse one"};
-        if (g.heads[(size_t) kv] != d.heads)
-            return {model::Status::Error, "hy4flash: draft layer " + std::to_string(i) + "'s head count does not match target layer " + std::to_string(kv)};
-    }
+    const DflyDims& d = dp.dims;
+    std::string err;
     auto w = std::make_unique<DflyWeights>();
     {
         const core::OnDevice on(device);
@@ -160,38 +144,15 @@ model::Result dfly_plan(const Pack& pack, core::LoadPlan& reads, int file, int d
     return {};
 }
 
-bool dfly_target_layers(const Pack& pack, std::vector<int>& kv, std::vector<int>& idx, std::string& err) {
-    kv.clear();
-    idx.clear();
-    const core::Json* meta = pack.file.meta().get("dfly2");
-    if (!meta || !meta->is_object()) return true;   // no drafter: no layers to place
-    const core::Json* jkv = meta->get("target_kv_layers");
-    const core::Json* jix = meta->get("target_index_layers");
-    if (!jkv || !jkv->is_array() || !jix || !jix->is_array() || jkv->items.empty() || jix->items.empty()) {
-        err = "meta.dfly2 names no target_kv_layers and target_index_layers arrays";
-        return false;
-    }
-    for (const core::Json& v : jkv->items)
-        if (v.is_number()) kv.push_back((int) v.num());
-    for (const core::Json& v : jix->items)
-        if (v.is_number()) idx.push_back((int) v.num());
-    if (kv.empty() || idx.empty()) {
-        err = "meta.dfly2's target_kv_layers and target_index_layers are empty";
-        return false;
-    }
-    return true;
-}
-
-bool dfly_weight_bytes(const Pack& pack, uint64_t& bytes, std::string& err) {
-    bytes = 0;
-    DflyPack dp;
-    if (!read_dfly_pack(pack.file, dp, err)) return false;
-    if (!dp.present) return true;
-    DflyDims& d = dp.dims;
-    d.vocab = pack.geo.n_vocab;
-    bytes = d.lc_rank ? 0 : bk::q80_screen_bytes(d.E, d.vocab);
-    for (const DflySpec& s : dfly_specs(d)) bytes += s.bytes();
-    return true;
+DflyBytes dfly_weight_bytes(const DflyDims& d) {
+    DflyBytes bytes;
+    auto add = [&](uint64_t size) {
+        bytes.payload += size;
+        bytes.allocation += core::cuda_malloc_bytes(size);
+    };
+    if (!d.lc_rank) add(bk::q80_screen_bytes(d.E, d.vocab));
+    for (const DflySpec& s : dfly_specs(d)) add(s.bytes());
+    return bytes;
 }
 
 }  // namespace basalt::models::hy4flash

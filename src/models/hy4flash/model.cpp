@@ -283,7 +283,7 @@ uint64_t tensor_dev_bytes(const TensorRef& t) { return tensor_load(t).allocation
 
 model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
-    const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
+    const int64_t want = flags_.max_context > 0 ? flags_.max_context : kDefaultContext;
     const int srow = kv_row_bytes(kv_row_);   // a sparse layer's latent row
     const uint64_t pools = (uint64_t) want / ctxp::kPoolSize + 1;
     model::SplitSpec s;
@@ -303,12 +303,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     for (const auto& [name, t] : pack_.tensors)
         if (model::pack_json::tensor_layer(name) < 0 && name != "token_embd.weight" && name != "per_layer_token_embd.weight")
             head_side += tensor_load(t).bytes;
-    if (req_ && req_->draft) {   // the drafter rides with the head: count it before dfly_plan allocates it
-        uint64_t dfly_b = 0;
-        std::string derr;
-        if (dfly_weight_bytes(pack_, dfly_b, derr)) head_side += dfly_b;   // a broken meta: dfly_plan refuses it with its words
-    }
-    s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
+    s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side + split_draft_bytes_};
     if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
         const uint64_t stq_room =                               // the fused path and the staging (session's build_scratch)
             6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull + 2ull * (uint64_t) 2048 * (uint64_t) g.n_ff_exp * 4ull + (64ull << 20);
@@ -367,17 +362,11 @@ bool Hy4Model::split_place(const model::SplitCut& cut, const std::vector<int>& d
         cut_l = g.n_dense + 1;
         basalt::log::info("basalt hy4flash", "layer split: the cut moved to layer %d, so the first card holds an expert layer", cut_l);
     }
-    if (req_ && req_->draft) {   // the drafter reads its target layers' caches and selections, which stand on its own card
-        std::vector<int> kv, ix;
-        if (!dfly_target_layers(pack_, kv, ix, err)) return false;
-        int lo = g.n_layers;
-        for (int l : kv) lo = std::min(lo, l);
-        for (int l : ix) lo = std::min(lo, l);
-        if (lo < cut_l) {
-            err = "gpu-mode split: the drafter reads target layer " + std::to_string(lo) + ", which its card does not run; "
-                  "cut the model at layer " + std::to_string(lo) + " or before, with --diag-gpu-cut (or use --spec 0)";
-            return false;
-        }
+    if (split_draft_first_ < cut_l) {
+        err = "gpu-mode split: the drafter reads target layer " + std::to_string(split_draft_first_) +
+              ", which its card does not run; cut the model at layer " + std::to_string(split_draft_first_) +
+              " or before, with --diag-gpu-cut (or use --spec 0)";
+        return false;
     }
     cut_ = cut_l;
     second_ = devices[1];
@@ -527,16 +516,21 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     kv_row_ = kv_row_format(req.kv);
     diag_rows_ = req.diag_rows;
     // gpu-mode split: the layer split cut before any tensor is placed, so every allocation below knows its card
-    req_ = &req;
+    flags_ = req;
+    DflyPack dp;
+    if (req.draft && !read_dfly_pack(pack_, dp, err)) return {model::Status::Error, "hy4flash: " + err};
+    split_draft_first_ = g.n_layers;
+    split_draft_bytes_ = 0;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
-        if (req.expert_cache > 0) {
-            req_ = nullptr;
+        if (req.expert_cache > 0)
             return {model::Status::Error, "hy4flash: gpu-mode split does not run --expert-cache (both cards would cap their tiers)"};
+        if (dp.present) {
+            split_draft_bytes_ = dfly_weight_bytes(dp.dims).payload;
+            for (int l : dp.dims.kv_layers) split_draft_first_ = std::min(split_draft_first_, l);
+            for (int l : dp.dims.idx_layers) split_draft_first_ = std::min(split_draft_first_, l);
         }
     }
-    const bool split_ok = split_open(req.gpus, err);
-    req_ = nullptr;   // the request is the caller's: only the hooks above read it, through this pointer
-    if (!split_ok) return {model::Status::Error, "hy4flash: " + err};
+    if (!split_open(req.gpus, err)) return {model::Status::Error, "hy4flash: " + err};
 
     uint64_t dense = 0;
     for (const auto& [name, t] : pack_.tensors) {
@@ -587,13 +581,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     }
     // DFLY HOOK: the drafter's weights, with the dense ones so the context is sized after them (no pack drafter, or --spec 0: none)
     spec_ = req.spec;
-    if (req.draft)
-        if (model::Result r = dfly_plan(pack_, reads, file, card_device(head_card()), dfly_); !r.ok()) return r;
+    if (model::Result r = dfly_plan(dp, reads, file, card_device(head_card()), dfly_); !r.ok()) return r;
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        if (out_w->type != GGML_TYPE_Q8_0 && !dfly_->dims.lc_rank)
-            return {model::Status::Error, "hy4flash: an IQ4_XS head requires DFly2.1 for drafting"};
         dfly_->head = out_w->ptr;
         dfly_->head_type = out_w->type;
     }
@@ -649,7 +640,6 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
 
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are
     // queued in the start's plan
-    flags_ = req;
     path_ = path;
     gpus_ = req.gpus;
     planning_ = &reads;

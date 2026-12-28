@@ -8,7 +8,7 @@
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
-#include "models/hy4flash/dfly.hpp"
+#include "models/hy4flash/dfly_internal.hpp"
 #include "models/hy4flash/session_bufs.hpp"
 
 #include <algorithm>
@@ -71,8 +71,12 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(t));
     }
     if (req.draft) {
-        uint64_t dfly = 0;
-        if (dfly_weight_bytes(m.pack_, dfly, err)) c.weights += dfly;
+        DflyPack dp;
+        if (!read_dfly_pack(m.pack_, dp, err)) {
+            p.reason = "hy4flash: " + err;
+            return;
+        }
+        if (dp.present) c.weights += dfly_weight_bytes(dp.dims).allocation;
     }
     if (req.vision) p.host.pinned += m.pack_.vision.bytes;
     if (m.pack_.engram.present) {

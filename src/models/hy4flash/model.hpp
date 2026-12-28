@@ -202,7 +202,8 @@ private:
     std::vector<uint64_t> split_need_;        ///< the split's bytes on each card, as the cut counted them (re-counted when split_place moves the cut)
     mutable std::vector<uint64_t> split_room_;   ///< what each card had for the model at the cut
     mutable model::SplitSpec split_spec_;     ///< the spec split_spec built, kept so a moved cut can re-count both cards' bytes
-    const model::LoadRequest* req_ = nullptr; ///< what split_spec reads while plan runs
+    uint64_t split_draft_bytes_ = 0;         ///< the drafter rides with the head on card 1
+    int split_draft_first_ = 0;              ///< earliest target layer it reads, or n_layers without a drafter
     KvRow kv_row_ = KvRow::Fp16;
     bool stq_pack_ = false;                   ///< plan(): some layer's routed experts are EXL3 or STQ-PAIR1
     int diag_rows_ = 0;
