@@ -227,6 +227,9 @@ struct PrefillRequest : PrefillCallbacks {
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
+    /// Optional exact absolute position where the caller wants `checkpoint` called during this read without
+    /// splitting the prefill pass (-1: no specific target).
+    int64_t checkpoint_pos = -1;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -238,6 +241,8 @@ public:
     /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
     /// given up before its own stop may have left some short (PrefillRequest::rows_after).
     virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
+    /// Whether prefill_chunk can honor PrefillRequest::checkpoint_pos inline without splitting the read.
+    virtual bool prefill_inline_checkpoint() const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

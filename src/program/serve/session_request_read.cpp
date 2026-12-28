@@ -572,6 +572,12 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.others = rt_.batch_running();
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             std::optional<ConvCheckpoint> pass;
+            const int64_t lag = rt_.session().checkpoint_lag_rows();
+            const bool inline_ck_ok = rt_.session().prefill_inline_checkpoint();
+            const bool want_user_at =
+                user_at > at && user_at <= end && user_at != ck_to &&
+                runtime_.req_imgs.empty() && ppl == nullptr && runtime_.check_pool > 0;
+            const bool lag_user_at = want_user_at && !inline_ck_ok && lag > 0 && end - user_at <= lag;
             if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
                 root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
                 document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
@@ -592,6 +598,29 @@ Flow SessionRequest::read_to(int64_t to) {
                     std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
                     return basalt::core::running_copy_out(st, pass->state_a.data(), error);
                 };
+            } else if (want_user_at && inline_ck_ok) {
+                pr.checkpoint_pos = user_at;
+                pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
+                    if (pass || pos != user_at) return true;
+                    const size_t bytes = st.bytes();
+                    if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
+                    runtime_.ckd_finish();
+                    try {
+                        pass.emplace().ids.assign(ids32.begin(), ids32.begin() + pos);
+                        pass->state_a.resize(bytes);
+                    } catch (const std::bad_alloc&) {
+                        pass.reset();
+                        return true;
+                    }
+                    pass->source = checkpoint_source(pos, root_at, turn_at, user_at, document_at, media_at,
+                                                     media_prefix_at);
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
+                    if (st.peer_regions.empty() && st.further.empty() && !st.regions.empty()) {
+                        const std::vector<basalt::core::SaveSegment> seg{{pass->state_a.data() + st.head.size(), st.regions}};
+                        return runtime_.ckd.save(seg, (cudaStream_t) st.stream, pass->state_a.data(), error);
+                    }
+                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                };
             }
             bool failed = false;
             {
@@ -600,8 +629,20 @@ Flow SessionRequest::read_to(int64_t to) {
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
                 mark_first_phase(FirstTokenTiming::Read);
             }
-            if (failed) return Flow::error;
+            if (failed) {
+                if (pass && runtime_.ckd.pending() == pass->state_a.data()) runtime_.ckd_finish();
+                return Flow::error;
+            }
             if (pass && r.ok() && !runtime_.halted()) runtime_.keep_check(std::move(*pass));
+            else if (pass && runtime_.ckd.pending() == pass->state_a.data()) runtime_.ckd_finish();
+            if (lag_user_at && r.ok() && !runtime_.halted() &&
+                !rt_.checkpoint_at(user_at,
+                                   checkpoint_source(user_at, root_at, turn_at, user_at, document_at, media_at,
+                                                     media_prefix_at),
+                                   ids)) {
+                emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
+                return Flow::error;
+            }
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);

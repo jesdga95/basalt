@@ -46,6 +46,7 @@ public:
                                 prefill_mixed_images());
     }
     bool shares_prompt_prefixes() const override;
+    bool prefill_inline_checkpoint() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;

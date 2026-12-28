@@ -210,6 +210,7 @@ public:
     size_t ring_bytes() const { return (size_t) m_.ring_bytes(); }
     size_t raw_bytes() const { return (size_t) m_.raw_bytes(); }
     size_t running_bytes() const override;
+    int64_t checkpoint_lag_rows() const override { return kSwaStep; }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
     size_t cells_bytes(int64_t positions) const override;

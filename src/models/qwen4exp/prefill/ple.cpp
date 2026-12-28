@@ -173,6 +173,17 @@ bool Prefill::Run::Chunk::ple_layer(int64_t l) {
 }
 
 bool Prefill::Run::Chunk::ple_rows() {
+    auto& snap = run.snap;
+    const bool snap_here = snap.active && ss.ple_hist != nullptr && snap.pos > p0 && snap.pos <= p0 + T;
+    const int64_t snap_t = snap_here ? snap.pos - p0 : -1;
+    const auto snap_ple_hist = [&]() -> bool {
+        if (cudaMemcpyAsync(snap.dev + snap.ple_off, ss.ple.hist, snap.z.ple, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+            err = std::string("prefill inline PLE snapshot: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        snap.ple_done = true;
+        return true;
+    };
     if (ple_batch) {
         // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
         // projections as GEMMs (a token at a time they re-read the whole BF16 key per token), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
@@ -181,8 +192,9 @@ bool Prefill::Run::Chunk::ple_rows() {
         const int64_t HD = basalt::kernels::ple_hc_dim();
         const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
         const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
-        for (int64_t s0 = 0; s0 < T; s0 += SB) {
-            const int64_t nb = std::min(SB, T - s0);
+        for (int64_t s0 = 0; s0 < T;) {
+            int64_t nb = std::min(SB, T - s0);
+            if (snap_here && s0 < snap_t) nb = std::min(nb, snap_t - s0);
             uint8_t* q = m.region;
             auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
             float* key = carve_f((size_t) nb * HD);
@@ -203,6 +215,8 @@ bool Prefill::Run::Chunk::ple_rows() {
             try {
                 basalt::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gate, (int) nb, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+            if (snap_here && s0 + nb == snap_t && !snap_ple_hist()) return false;
+            s0 += nb;
         }
         owner.stats_.ms_ple += ms_since(tp);
     } else {
@@ -216,6 +230,7 @@ bool Prefill::Run::Chunk::ple_rows() {
                                            ss.ple.scratch, m.cs);
             } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
             basalt::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+            if (snap_here && t + 1 == snap_t && !snap_ple_hist()) return false;
         }
         owner.stats_.ms_ple += ms_since(tp);
     }

@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <vector>
 
+namespace basalt::core { struct RunningState; }
 namespace basalt::core { class PeerExperts; }
 namespace basalt::kernels { struct TpSync; }
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -276,6 +277,11 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+    /// Optional single-pass inline running-state checkpoint target (absolute position >= 0) and callback.
+    /// Captures GDN, PLE and QSA indexer state at `inline_ck_pos` without splitting GEMMs/MoE/QSA.
+    int64_t inline_ck_pos = -1;
+    std::function<bool(int64_t, const core::RunningState&, std::string&)> inline_ck;
+    void ensure_inline_snap(const core::SessionState& ss);
     uint64_t stage_reserve_bytes = 0;  ///< device bytes to leave free when adding temporary disk KV stages
     /// Layer split, a first stage with `set_keep_last`: checked at each chunk's end (the position reached) before the
     /// chunk is handed on; true keeps that chunk as the last one and ends the run there.
@@ -333,6 +339,8 @@ private:
     bool hand_in_bf16_ = false;         ///< ... in BF16, as they are inside a chunk (else FP32)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
+    void* inline_snap_dev_ = nullptr;   ///< reusable device slab for inline checkpoints
+    size_t inline_snap_bytes_ = 0;
 
     std::string next_err_;
     std::future<bool> next_run_;

@@ -344,9 +344,34 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // the chunk's appends in three launches instead of one per token (the same end state:
     // the queries below read it only after the whole chunk is appended).
     try {
-        basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
-                                                         EPS, ib, s, st.max_cells,
-                                                         basalt::kernels::rope_scaling(), m.cs);
+        auto& snap = run.snap;
+        const bool snap_here = snap.active && snap.pos > p0 && snap.pos <= p0 + T;
+        const int64_t snap_t = snap_here ? snap.pos - p0 : T;
+        auto snap_qsa_idx = [&]() -> bool {
+            uint8_t* dst = snap.dev + snap.qsa_off + (size_t) (qsa_index - ss.qsa_ord0) * snap.qsa_stride;
+            if (cudaMemcpyAsync(dst, st.idx_tail, snap.z.tail, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
+                cudaMemcpyAsync(dst + snap.z.tail, st.idx_dead, snap.z.dead, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess ||
+                cudaMemcpyAsync(dst + snap.z.tail + snap.z.dead, st.idx_block_pos, snap.z.block_pos, cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                err = std::string("prefill inline QSA snapshot: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ++snap.qsa_done;
+            return true;
+        };
+        if (snap_here && snap_t < T) {
+            basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw, snap_t, p0, 0, (const float*) wikn->data,
+                                                             EPS, ib, s, st.max_cells,
+                                                             basalt::kernels::rope_scaling(), m.cs);
+            if (!snap_qsa_idx()) return false;
+            basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw + snap_t * IDXD, T - snap_t, p0 + snap_t, 0,
+                                                             (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                             basalt::kernels::rope_scaling(), m.cs);
+        } else {
+            basalt::kernels::native_qsa_indexer_append_batch(m.idx_raw, T, p0, 0, (const float*) wikn->data,
+                                                             EPS, ib, s, st.max_cells,
+                                                             basalt::kernels::rope_scaling(), m.cs);
+            if (snap_here && !snap_qsa_idx()) return false;
+        }
     } catch (const std::exception& e) {
         // which state this ran on, so a call that names the wrong one says so: the layer, its QSA ordinal, the
         // session's layer range and cells, and the state's own cells.

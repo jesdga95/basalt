@@ -15,6 +15,8 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
+#include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
@@ -72,6 +74,20 @@ struct Prefill::Run {
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    struct InlineSnap {
+        bool active = false;
+        int64_t pos = -1;
+        uint8_t* dev = nullptr;
+        size_t bytes = 0;
+        basalt::core::ConversationStateSizes z{};
+        size_t ple_off = 0;
+        size_t qsa_off = 0;
+        size_t qsa_stride = 0;
+        int32_t prev[2] = {-1, -1};
+        int64_t gdn_done = 0;
+        int64_t qsa_done = 0;
+        bool ple_done = false;
+    } snap;
 };
 
 struct Prefill::Run::Chunk {

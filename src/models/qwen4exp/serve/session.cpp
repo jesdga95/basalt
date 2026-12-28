@@ -744,6 +744,11 @@ bool Session::shares_prompt_prefixes() const {
         : (e_.stages.empty() && e_.xcache.slots() >= experts && e_.xcache.resident() >= experts));
 }
 
+// Single-pass inline checkpoints run on single-card, non-TP prompt reads (and window reads below short_read).
+bool Session::prefill_inline_checkpoint() const {
+    return !e_.tp.active && e_.stages.empty() && !e_.multi_gpu && e_.mrope_host.empty();
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
