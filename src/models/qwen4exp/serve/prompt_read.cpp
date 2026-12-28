@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
@@ -77,18 +78,15 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
-    if (assign)
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-    return true;
+    return p.cache->refill_queued(*rt_.srcp, p.lent, e);
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
-    p.lent.clear();
+    // the table names the slots once the copies are there: a failure leaves the loan as it was, to be tried again
+    if (!basalt::program::return_loan(p.lent, rt_.host_res, [&] { return p.cache->sync_queued(e); })) return false;
     p.lent_chunk = 0;
     return true;
 }

@@ -205,6 +205,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 /// shared_bytes' uncounted slack. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
 /// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
+/// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
+/// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
+inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the

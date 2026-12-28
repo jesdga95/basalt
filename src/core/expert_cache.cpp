@@ -668,10 +668,12 @@ bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<i
             bytes += blobs.back().bytes;
         }
         platform::bring_in(mapped);
+        progress_beat();
         for (size_t k = from; k < to; ++k) {
             const platform::ViewRange& b = blobs[k - from];
             if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
         }
+        progress_beat();
     }
     return true;
 }

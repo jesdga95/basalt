@@ -408,7 +408,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
-            body = json.dumps(obj, ensure_ascii=False).encode()
+            # Keep lone surrogates in raw request details as JSON escapes on the UTF-8 wire.
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()

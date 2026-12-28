@@ -14,6 +14,7 @@
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
+#include "gate_norm_parity.hpp"
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
 #include "residual_parity.hpp"
@@ -942,6 +943,7 @@ int main(int argc, char** argv) {
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
+        expect(test_gate_norm_projection(), "gate norm and output projection as programmatic dependents");
         expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
