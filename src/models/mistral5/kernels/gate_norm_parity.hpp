@@ -62,7 +62,7 @@ inline bool test_gate_norm_projection() {
         Replay one, chain;
         capture(one, rows, 1);
         capture(chain, rows, kChain);   // timed back to back, so a launch and a wait of the host's are not the pair's
-        int bad = 0;
+        int direct_bad = 0, replay_bad = 0;
         for (int i = 0; i < 2 * kRuns; ++i) {
             cudaMemsetAsync(codes, 0x55, code_bytes, st);
             if (i < kRuns) {
@@ -71,12 +71,14 @@ inline bool test_gate_norm_projection() {
             } else {
                 cudaGraphLaunch(one.exec, st);
             }
-            bad += std::memcmp(take(rows).data(), plain.data() + (size_t) (R - rows) * E, (size_t) rows * E * sizeof(float)) != 0;
+            const std::vector<float> got = take(rows);
+            (i < kRuns ? direct_bad : replay_bad) +=
+                std::memcmp(got.data(), plain.data() + (size_t) (R - rows) * E, got.size() * sizeof(float)) != 0;
         }
         const double us = time_us([&] { cudaGraphLaunch(chain.exec, st); cudaStreamSynchronize(st); }, 100) / kChain;
-        std::printf("bench gate norm + projection T%d %.3f us %.1f GB/s; %d of %d runs differ from the plain launches\n", rows, us,
-                    (double) mx.size() / (us * 1000.), bad, 2 * kRuns);
-        ok &= bad == 0;
+        std::printf("bench gate norm + projection T%d %.3f us %.1f GB/s; %d of %d direct and %d of %d replayed runs differ from "
+                    "the plain launches\n", rows, us, (double) mx.size() / (us * 1000.), direct_bad, kRuns, replay_bad, kRuns);
+        ok &= direct_bad + replay_bad == 0;
     }
     cudaStreamDestroy(st);
     cudaFree(x), cudaFree(gate), cudaFree(norm), cudaFree(y), cudaFree(w), cudaFree(codes);
