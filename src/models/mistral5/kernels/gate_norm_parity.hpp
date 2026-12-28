@@ -28,6 +28,8 @@ inline bool test_gate_norm_projection() {
     uint8_t* w = dev(mx);
     const size_t code_bytes = (size_t) R * (W / 32) * 36;
     uint8_t* codes = zeros<uint8_t>(code_bytes);
+    // Finish the default stream's uploads and zero fills before the nonblocking stream writes the reference codes.
+    if (cudaStreamSynchronize(nullptr) != cudaSuccess) throw std::runtime_error("gate norm input setup");
     cudaStream_t st;
     cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
     const auto pair = [&](int rows) {
