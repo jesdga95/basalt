@@ -2,6 +2,7 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -9,7 +10,6 @@
 #include <array>
 #include <atomic>
 #include <bit>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>

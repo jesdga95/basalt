@@ -5,18 +5,19 @@
 //     host_wait_test --bench    (timing only: the waits and the plan's copy when the plan is already there)
 //
 // Given up: the plan the GPU reads is all zeros (no groups), and the verifier refuses the window and every later one.
+#include "../../../src/models/qwen4exp/decode/verify/diagnostics.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -51,7 +52,7 @@ struct VerifierDiskTestAccess {   // the verifier's test friend
         v.h_flagA_ = flag;
     }
     static void unbind(Verifier& v) { v.h_flagA_ = nullptr; v.cs_ = nullptr; }
-    static bool release(Verifier& v) { return v.release_gpu_waits(5000); }
+    static bool release(Verifier& v) { return v.release_gpu_waits(5000) == cudaSuccess; }
     static void forget_release(Verifier& v) { v.released_.store(false); }
     static bool begin(Verifier& v, std::string& err) { const int32_t tok = 1; return v.run_begin(1, &tok, 0, err); }
     static bool end(Verifier& v, int32_t* out, std::string& err) { return v.run_end(out, err); }
@@ -226,6 +227,12 @@ int main(int argc, char** argv) {
         bench(r);
         return 0;
     }
+    using basalt::core::verify_detail::released_note;
+    check(released_note(cudaSuccess).find("GPU finished") != std::string::npos, "completed stream");
+    check(released_note(cudaErrorNotReady).find("did not finish") != std::string::npos, "stream timeout");
+    const auto failed = released_note(cudaErrorLaunchFailure);
+    check(failed.find(cudaGetErrorString(cudaErrorLaunchFailure)) != std::string::npos &&
+          failed.find("GPU finished") == std::string::npos, "stream query error is not completion");
     check(Access::release_selector(), "verifier can reclaim selector pins once and both tables survive on device");
     for (const bool device_plan : {false, true}) {
         const std::string name = device_plan ? "device-planned" : "host-planned";

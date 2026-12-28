@@ -5,10 +5,10 @@
 #include "basalt/core/region_copy.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdint>
 #include <numeric>
 #include <string>
@@ -589,6 +589,7 @@ bool ExpertTier::lend_ext_only(uint64_t beside) {
 bool ExpertTier::eligible_for_async_grow() const {
     return homes_.main > 0 && !reads_.is_open() && !direct_vram_ssd_ && !keeping_for_prompt() && peers_.empty() &&
            !tier_failed_ && !base_zero_pending_ && !ext_loan_zero_pending_ && !ext_grow_async_ &&
+           !ext_partial_lend() && !s_.refill_beside_windows &&
            ext_per_layer_ == 0 && ext_n_ >= 1 && per_layer_ < n_expert_ && cache_.valid();
 }
 
@@ -596,13 +597,14 @@ bool ExpertTier::can_grow_async() const {
     return eligible_for_async_grow() && pending_.empty() && queue_.empty() && peer_moves_.empty();
 }
 
-void ExpertTier::grow_async() {
-    if (!can_grow_async()) { grow(); return; }
-    grow_start();
+bool ExpertTier::grow_async(bool live_fit) {
+    if (!can_grow_async()) return grow(live_fit);
+    grow_start(live_fit);
     if (!bulk_pending_.empty() || !d2d_pending_.empty() || ext_zero_pending_ || ext_loan_zero_pending_) {
         ext_grow_async_ = true;
         (void) cudaStreamQuery(copy_stream_);   // nudge the driver to begin DMA right away
     }
+    return !tier_failed_ && !bulk_submit_failed_;
 }
 
 bool ExpertTier::poll_bulk() {

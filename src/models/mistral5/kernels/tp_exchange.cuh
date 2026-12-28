@@ -9,6 +9,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/tp_sync.cuh"
+#include "basalt/throw.hpp"
 #include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
@@ -17,8 +18,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace basalt::models::mistral5 {
@@ -35,7 +34,7 @@ constexpr int kOneThreads = 512; // the single-block exchanges
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 bool aligned16(const void* p) { return ((uintptr_t) p & 15u) == 0; }

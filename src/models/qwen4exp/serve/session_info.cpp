@@ -2,7 +2,12 @@
 #include "session.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace basalt::models::qwen4exp::serve {
 using basalt::model::Result;
@@ -13,14 +18,18 @@ std::vector<basalt::model::ModelSession::CardKv> Engine::slot_kv_by_card(int b) 
     // granules already counted on lower-numbered slots so summing across slots reports true physical VRAM per card.
     std::vector<basalt::model::ModelSession::CardKv> out;
     for (size_t k = 0; k <= stages.size(); ++k) {
+        basalt::core::SessionState& u = stage_state(k, b);
+        const int dev = k == 0 ? home_dev() : stages[k - 1]->dev;
+        if (basalt::core::session_kv_shared_bytes(u) == 0) {
+            out.push_back({dev, basalt::core::session_kv_mapped_bytes(u) + basalt::core::session_kv_bytes_for(u, 0)});
+            continue;
+        }
         std::unordered_set<unsigned long long> seen;
         if (!bslot_ss.empty() && k < bslot_ss.size()) {
             for (int p = 0; p < b && (size_t) p < bslot_ss[k].size(); ++p)
                 (void) basalt::core::session_kv_unique_mapped_bytes(*bslot_ss[k][(size_t) p], seen);
         }
-        basalt::core::SessionState& u = stage_state(k, b);
-        out.push_back({k == 0 ? home_dev() : stages[k - 1]->dev,
-                       basalt::core::session_kv_unique_mapped_bytes(u, seen) + basalt::core::session_kv_bytes_for(u, 0)});
+        out.push_back({dev, basalt::core::session_kv_unique_mapped_bytes(u, seen) + basalt::core::session_kv_bytes_for(u, 0)});
     }
     return out;
 }

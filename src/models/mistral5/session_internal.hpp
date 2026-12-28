@@ -135,6 +135,10 @@ struct BatchScratch {
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
+    uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
+    uint8_t* seg_of_h = nullptr;          // pinned [kStage][kBatchCap]
+    float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
+    float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
@@ -355,6 +359,10 @@ private:
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
+    bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
+    float* active_logits() const {
+        return (batch_logits_ != nullptr && batch_logits_gen_ == m_.batch_round_gen()) ? batch_logits_ : logits_;
+    }
     bool check(std::string& err);
     /// An adapter of these rows changes `at` in the layer the body is in.
     bool touched(const Work& w, At at) const;
@@ -389,7 +397,7 @@ private:
                       const model::PrefillCallbacks& callbacks, int base,
                       const model::PrefillImageSpan* images = nullptr, int n_images = 0,
                       const model::PrefillTextSpan* text = nullptr);
-    bool prompt_end(std::string& err);
+    bool prompt_end(std::string& err, bool defer_peer = false);
     bool can_resize() const;
     bool sync_experts(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
@@ -524,12 +532,15 @@ private:
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [w_.R][V]
+    float* batch_logits_ = nullptr;          // points into batch().logits while batch_logits_gen_ matches the current round
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
+    bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row

@@ -26,6 +26,8 @@
 
 namespace basalt::models::mistral5 {
 
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
 // The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
@@ -182,6 +184,8 @@ public:
     /// --gpu-mode tensor: the pair's prompt path (prompt() is not made).
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
     BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
+    uint64_t batch_round_gen() const { return batch_round_gen_; }
+    void bump_batch_round_gen() { ++batch_round_gen_; }
     bool shared_init(std::string& err);
     /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md). In
     /// --gpu-mode tensor each card of the pair has its own, of the same cells.
@@ -333,6 +337,7 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
+    uint64_t batch_round_gen_ = 0;
     mutable core::SharedKvPool kv_pool_[2];
     mutable std::mutex sessions_mu_;
     std::vector<Session*> sessions_;

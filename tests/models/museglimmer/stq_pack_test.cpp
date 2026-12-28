@@ -6,9 +6,9 @@
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

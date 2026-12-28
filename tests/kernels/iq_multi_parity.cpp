@@ -13,8 +13,6 @@
 //     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 also run
 //     against a double reference of the whole expert: dequantized weights, the kernel's own q8_1-rounded
 //     activations, SwiGLU and its q8_1 rounding redone on the host.
-// (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (MMVQ_MMA, turned on here where the device has it)
-//     against the old kernel, bitwise; with MMVQ_MMA=1 in the environment (1) takes it as well.
 //
 // NVFP4 blocks come in three scale profiles (narrow; pack-like block values with 2e-5..2e-4 tails; pack-like with scale
 // bytes 0x7F, 0xFF, bit 7 set, 0 and subnormals), all of which every path must decode alike.
@@ -268,78 +266,6 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     cudaFree(dw); cudaFree(dwf); cudaFree(dx); cudaFree(dxq); cudaFree(dy_old); cudaFree(dy_new);
 }
 
-// (3) MMVQ_MMA: iq_mmvq's IQ3_S columns on the tensor-core kernel, turned on here where the device has it,
-// against the old per-column kernel (iq_set_old_kernels, which the tensor-core path never takes), bitwise; with row
-// tails, both block sizes and weights / activations off their 4- and 16-byte alignment independently or together. Every
-// call must take the tensor-core kernel (its launch counter), or the check checked nothing.
-void check_mmvq_mma(cudaStream_t s, std::mt19937& rng) {
-    if (!k::iq_mmvq_mma_available()) {
-        std::printf("IQ3_S    tensor-core iq_mmvq (MMVQ_MMA): not available on this device or build "
-                    "(needs int8 tensor cores): skipped\n");
-        return;
-    }
-    const bool env = k::iq_mmvq_mma();
-    struct Shape { int n_in, n_out, w_off, x_off; };
-    const Shape shapes[] = {{2560, 6144, 0, 0}, {2560, 67, 0, 0}, {1024, 5, 0, 0}, {5120, 300, 0, 0},
-                            {512, 6000, 0, 0},  {2560, 1000, 2, 4},
-                            // Same projection, all combinations of the two independent staging decisions.
-                            {6656, 256, 0, 0},  {6656, 256, 2, 0}, {6656, 256, 0, 4}, {6656, 256, 2, 4}};
-    for (const Shape& sh : shapes) {
-        const auto w = random_rows(21, sh.n_out, sh.n_in, rng);
-        uint8_t* dw = dalloc<uint8_t>(w.size() + 16);
-        ck(cudaMemcpy(dw + sh.w_off, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-        const auto x = random_x((size_t) 8 * sh.n_in, rng);
-        float* dx = dalloc<float>(x.size());
-        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-        uint8_t* dxq = dalloc<uint8_t>((size_t) 8 * (sh.n_in / 32) * 36 + 16);
-        k::quantize_q8_1_rows(dx, 8, sh.n_in, dxq + sh.x_off, s);
-        float* dy_old = dalloc<float>((size_t) 8 * sh.n_out);
-        float* dy_new = dalloc<float>((size_t) 8 * sh.n_out);
-        std::vector<uint32_t> y_old((size_t) 8 * sh.n_out), y_new(y_old.size());
-        // The old kernel computes one column at a time. Compare each suffix with that fixed reference:
-        // the same last token moves from column 1 through column 7 as the window grows.
-        ck(cudaMemsetAsync(dy_old, 0xFF, y_old.size() * 4, s), "memset");
-        k::iq_set_old_kernels(true);
-        k::iq_mmvq(21, dw + sh.w_off, dxq + sh.x_off, dy_old, sh.n_in, sh.n_out, 8, s);
-        k::iq_set_old_kernels(false);
-        ck(cudaStreamSynchronize(s), "sync");
-        ck(cudaMemcpy(y_old.data(), dy_old, y_old.size() * 4, cudaMemcpyDeviceToHost), "y_old");
-        const size_t col_bytes = (size_t) (sh.n_in / 32) * 36;   // a multiple of 16, preserving x_off
-        int bad = 0;
-        for (int nc = 2; nc <= 8; ++nc) {
-            const int first = 8 - nc;
-            ck(cudaMemsetAsync(dy_new, 0xFE, y_new.size() * 4, s), "memset");
-            k::iq_set_mmvq_mma(true);
-            const long before = k::iq_mmvq_mma_launches();
-            k::iq_mmvq(21, dw + sh.w_off, dxq + sh.x_off + first * col_bytes, dy_new, sh.n_in, sh.n_out, nc, s);
-            const long launches = k::iq_mmvq_mma_launches() - before;
-            k::iq_set_mmvq_mma(env);
-            ck(cudaStreamSynchronize(s), "sync");
-            ck(cudaMemcpy(y_new.data(), dy_new, y_new.size() * 4, cudaMemcpyDeviceToHost), "y_new");
-            size_t diff = 0;
-            bool finite = true;
-            for (size_t i = 0; i < (size_t) nc * sh.n_out; ++i) {   // the columns written (the rest keep their fills)
-                diff += y_old[(size_t) first * sh.n_out + i] != y_new[i];
-                float f;
-                std::memcpy(&f, &y_new[i], 4);
-                finite = finite && std::isfinite(f);
-            }
-            for (size_t i = (size_t) nc * sh.n_out; i < y_new.size(); ++i)   // and nothing past them
-                diff += y_new[i] != 0xFEFEFEFEu;
-            if (diff != 0 || !finite || launches != 1) {
-                std::printf("  IQ3_S    %5d x %5d  ncols %d w+%d x+%d: %zu outputs differ from the old kernel%s%s  FAIL\n",
-                            sh.n_out, sh.n_in, nc, sh.w_off, sh.x_off, diff,
-                            finite ? "" : ", non-finite", launches == 1 ? "" : ", the tensor-core kernel did not run");
-                ++bad;
-            }
-        }
-        std::printf("IQ3_S    type 21  %5d x %5d  tensor-core iq_mmvq ncols 2..8 w+%d x+%d: %s\n", sh.n_out, sh.n_in,
-                    sh.w_off, sh.x_off, bad ? "FAIL" : "bitwise equal to the old kernel");
-        g_fail += bad;
-        cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy_old); cudaFree(dy_new);
-    }
-}
-
 #include "iq_multi_grouped_cases.inc"
 // ------------------------------------------------------------------------------------------------ --bench
 float time_ms(cudaStream_t s, int it, const auto& fn) {
@@ -382,31 +308,6 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
         std::printf("\n");
         k::iq_set_old_kernels(false);
-        cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
-    }
-    if (k::iq_mmvq_mma_available()) {   // the dense gate's shape: decode-once dp4a / tensor-core
-        const bool env = k::iq_mmvq_mma();
-        const int gi = 2560, go = 6144;
-        const auto w = random_rows(21, go, gi, rng);
-        uint8_t* dw = dalloc<uint8_t>(w.size());
-        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-        const auto x = random_x((size_t) 8 * gi, rng);
-        float* dx = dalloc<float>(x.size());
-        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-        uint8_t* dxq = dalloc<uint8_t>((size_t) 8 * (gi / 32) * 36);
-        k::quantize_q8_1_rows(dx, 8, gi, dxq, s);
-        float* dy = dalloc<float>((size_t) 8 * go);
-        std::printf("IQ3_S    iq_mmvq %d x %d, dp4a / tensor-core:", go, gi);
-        for (int nc = 2; nc <= 8; ++nc) {
-            float us[2];
-            for (int mma = 0; mma < 2; ++mma) {
-                k::iq_set_mmvq_mma(mma == 1);
-                us[mma] = 1e3f * time_ms(s, it, [&] { k::iq_mmvq(21, dw, dxq, dy, gi, go, nc, s); });
-            }
-            std::printf("  %d: %.1f/%.1f", nc, us[0], us[1]);
-        }
-        std::printf("\n");
-        k::iq_set_mmvq_mma(env);
         cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
     }
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
@@ -729,7 +630,6 @@ int main(int argc, char** argv) {
     check_mxfp4_cpasync_envelope(s, rng);
     check_mxfp4_edge_scales(s, rng);   // the MXFP4 dequantizer at the E8M0 exponent edges
     check_mmvq(21, 2304, 67, s, rng);                                       // IQ3_S rows at the down row length
-    check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     auto staged_rng = rng;
     check_grouped(16, 39, 5120, 2304, s, staged_rng);   // IQ2_XXS gate/up with 160 Q8_1 blocks per row

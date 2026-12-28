@@ -12,6 +12,7 @@
 // base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "kv_fp4.cuh"
 
 #include <cuda.h>
@@ -21,8 +22,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -606,12 +605,12 @@ EncodeFn encode_fn() {
 MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint64_t* dim, const cuuint64_t* stride,
               const cuuint32_t* box, CUtensorMapSwizzle swz) {
     const EncodeFn f = encode_fn();
-    if (f == nullptr) throw std::runtime_error("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
+    if (f == nullptr) basalt::throw_runtime("museglimmer attn_prompt: cuTensorMapEncodeTiled is unavailable");
     const cuuint32_t es[3] = {1, 1, 1};
     CUtensorMap m;
     if (f(&m, type, (cuuint32_t) rank, const_cast<void*>(base), dim, stride, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE, swz,
           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-        throw std::runtime_error("museglimmer attn_prompt: a cache's tensor map failed");
+        basalt::throw_runtime("museglimmer attn_prompt: a cache's tensor map failed");
     MapArg d;
     std::memcpy(&d, &m, sizeof d);
     return d;
@@ -648,7 +647,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     if (kv.cs == 0) kv.cs = cb;
     if (kv.vcs == 0) kv.vcs = cb;
     if (a.sh.window > 0 && kv.cap % kKeys != 0)
-        throw std::runtime_error("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
+        basalt::throw_runtime("museglimmer attn_prompt: a ring of part tiles (ring_cells)");
     // the cells a key may sit in: to the chunk's end (cells after it are not written yet)
     const cuuint64_t cells = (cuuint64_t) std::min<int64_t>(kv.cap, a.pos0 + rows), nkv = (cuuint64_t) a.sh.n_kv;
     if constexpr (C::kDirect) {
@@ -762,7 +761,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     // an int8 cell's scales of every head in the 16 bytes a row stages
     if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G || (16 * kSelfWarps) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
-        throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
+        basalt::throw_invalid("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{};
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
@@ -799,7 +798,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer attn_prompt: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::museglimmer

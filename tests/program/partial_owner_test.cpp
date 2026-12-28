@@ -6,11 +6,16 @@
 // that read has not reached, then the read's own; it is refused only when the pool cannot hold it alone.
 #include "session_runtime.hpp"
 
+#include "basalt/platform/clock.hpp"
+#include "basalt/platform/file.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt::program::serve;
@@ -24,6 +29,7 @@ int g_fail = 0;
     } while (0)
 
 struct FakeSession final : basalt::model::ModelSession {
+    basalt::model::Result set_logit_bias(const float*) override { return {}; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
 };
@@ -137,6 +143,7 @@ struct PoolSession final : basalt::model::ModelSession {
     FakePool& pool;
     int slot;
     PoolSession(FakePool& p, int b) : pool(p), slot(b) {}
+    basalt::model::Result set_logit_bias(const float*) override { return {}; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
     basalt::model::Result kv_back(int64_t positions) override {
@@ -239,6 +246,179 @@ void test_a_prompt_over_the_pool_is_refused() {
     CHECK(h.pool.backed[0] == 0);
 }
 
+struct MediaYieldSession final : basalt::model::ModelSession {
+    bool as_text = false;
+    bool mixed = false;
+    int grid = 128;
+    int mixed_rows = 128;
+    int img_calls = 0;
+    std::vector<std::pair<int64_t, int>> chunks;
+    std::function<void(int64_t, int)> on_chunk;
+
+    int prefill_window_rows() const override { return grid; }
+    int prefill_alone_rows() const override { return grid; }
+    bool prefill_pictures_as_text() const override { return as_text; }
+    bool prefill_mixed_images() const override { return mixed; }
+    int prefill_mixed_chunk_rows() const override { return mixed_rows; }
+    basalt::model::Result prefill_embeddings(const float*, int, int64_t, basalt::model::ImageGrid,
+                                             const basalt::model::PrefillCallbacks&) override {
+        ++img_calls;
+        return {};
+    }
+    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& pr) override {
+        chunks.emplace_back(pr.pos, pr.n_tokens);
+        if (on_chunk) on_chunk(pr.pos, pr.n_tokens);
+        return {};
+    }
+    basalt::model::Result set_logit_bias(const float*) override { return {}; }
+    basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
+};
+
+struct MediaYieldHarness {
+    basalt::program::CommonOptions opts;
+    basalt::core::ModelFile model_file;
+    std::string err;
+    basalt::model::Started started;
+    MediaYieldSession* s0 = nullptr;
+    std::unique_ptr<SessionRuntime> rt;
+    std::string manifest_path;
+    uint64_t owner = 0;
+
+    MediaYieldHarness(bool as_text, bool mixed, int64_t img_at, int img_rows, int64_t total_tokens, const char* tag) {
+        opts.batch = 2;
+        opts.prompt_cache = 1;
+        opts.max_context = 4096;
+        opts.image_pad_id = 999;
+        opts.vision = true;
+        auto m = std::make_unique<FakeModel>();
+        m->d.n_embd = 4;
+        m->d.n_vocab = 1024;
+        started.model = std::move(m);
+        for (int i = 0; i < 2; ++i) {
+            auto s = std::make_unique<MediaYieldSession>();
+            s->as_text = as_text;
+            s->mixed = mixed;
+            if (i == 0) s0 = s.get();
+            started.sessions.push_back(std::move(s));
+        }
+        rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
+        CHECK(rt->init_before_input() == 0);
+        Block b;
+        b.n_rows = img_rows;
+        b.rows = std::make_shared<std::vector<float>>((size_t) img_rows * 4, 1.0f);
+        b.hash = 0x12345678ull;
+        const std::string handle = rt->media_cache.put(std::move(b));
+        manifest_path = (std::filesystem::temp_directory_path() / (std::string("basalt_media_yield_") + tag + ".svm")).string();
+        if (std::FILE* fo = basalt::platform::open_file_utf8(manifest_path, "wb")) {
+            const std::string body = "SVM1\n" + handle + "\n";
+            std::fwrite(body.data(), 1, body.size(), fo);
+            std::fclose(fo);
+        }
+        std::vector<int32_t> ids((size_t) total_tokens, 10);
+        for (int i = 0; i < img_rows; ++i) ids[(size_t) (img_at + i)] = 999;
+        owner = rt->hold_prompt({ids, true});
+    }
+
+    ~MediaYieldHarness() {
+        std::error_code ec;
+        std::filesystem::remove(manifest_path, ec);
+    }
+
+    Flow run_bgeni(int slot = 0) {
+        rt->admit_slot = slot;
+        rt->admit_max_new = 4;
+        rt->line = "GENI 1 " + manifest_path + " #" + std::to_string(owner);
+        SessionRequest req(*rt);
+        return req.execute();
+    }
+};
+
+void test_media_yield_text_after_image() {
+    MediaYieldHarness h(/*as_text=*/false, /*mixed=*/false, /*img_at=*/2, /*img_rows=*/2, /*total=*/512, "text");
+    bool sent = false;
+    h.s0->on_chunk = [&](int64_t pos, int) {
+        if (!sent && pos >= 4) {
+            sent = true;
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        }
+    };
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.s0->img_calls == 1);
+    CHECK(h.rt->bs[0].partial && h.rt->bs[0].cached);
+    CHECK(h.rt->bs[0].ids.size() == 128);
+    CHECK(h.rt->bs[0].imgs.size() == 1 && h.rt->bs[0].imgs[0].start == 2);
+
+    // Resume without BYIELD: must skip the already-read image and continue from 128.
+    h.s0->chunks.clear();
+    h.s0->on_chunk = {};
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.s0->img_calls == 1);
+    CHECK(!h.s0->chunks.empty() && h.s0->chunks.front().first == 128);
+    CHECK(!h.rt->bs[0].partial);
+}
+
+void test_media_yield_after_image_checkpoint() {
+    MediaYieldHarness h(/*as_text=*/false, /*mixed=*/true, /*img_at=*/2, /*img_rows=*/2, /*total=*/512, "after_img");
+    bool sent = false;
+    h.s0->on_chunk = [&](int64_t pos, int) {
+        if (!sent && pos == 0) {
+            sent = true;
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        }
+    };
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 4);
+    CHECK(h.rt->bs[0].imgs.size() == 1 && h.rt->bs[0].imgs[0].start == 2);
+}
+
+void test_media_yield_mixed_images() {
+    // Two images ([2, 4) and [400, 402)) put media_at at 402 so coalesce_mixed must cap its span at mixed_rows (128).
+    MediaYieldHarness h(/*as_text=*/false, /*mixed=*/true, /*img_at=*/2, /*img_rows=*/2, /*total=*/512, "mixed");
+    Block b2;
+    b2.n_rows = 2;
+    b2.rows = std::make_shared<std::vector<float>>(8, 2.0f);
+    b2.hash = 0x87654321ull;
+    const std::string h2 = h.rt->media_cache.put(std::move(b2));
+    if (std::FILE* fo = basalt::platform::open_file_utf8(h.manifest_path, "ab")) {
+        const std::string extra = h2 + "\n";
+        std::fwrite(extra.data(), 1, extra.size(), fo);
+        std::fclose(fo);
+    }
+    std::vector<int32_t> ids(512, 10);
+    ids[2] = ids[3] = ids[400] = ids[401] = 999;
+    h.owner = h.rt->hold_prompt({ids, true});
+    bool sent = false;
+    h.s0->on_chunk = [&](int64_t pos, int) {
+        if (!sent && pos == 0) {
+            sent = true;
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        }
+    };
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.s0->chunks.size() == 1 && h.s0->chunks[0].first == 0 && h.s0->chunks[0].second == 128);
+    CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 128);
+    CHECK(h.rt->bs[0].imgs.size() == 1 && h.rt->bs[0].imgs[0].start == 2);
+}
+
+void test_media_yield_skips_mid_image_boundary() {
+    // Picture covers [120, 136), straddling the 128-token grid boundary under prefill_pictures_as_text().
+    MediaYieldHarness h(/*as_text=*/true, /*mixed=*/false, /*img_at=*/120, /*img_rows=*/16, /*total=*/512, "straddle");
+    bool sent = false;
+    h.s0->on_chunk = [&](int64_t pos, int) {
+        if (!sent && pos == 0) {
+            sent = true;
+            std::lock_guard<std::mutex> lk(h.rt->in_mu);
+            h.rt->in_lines.push_back("BYIELD 0");
+        }
+    };
+    CHECK(h.run_bgeni(0) == Flow::next);
+    CHECK(h.rt->bs[0].partial && h.rt->bs[0].ids.size() == 256);
+    CHECK(h.rt->bs[0].imgs.size() == 1 && h.rt->bs[0].imgs[0].start == 120);
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +431,10 @@ int main() {
     test_released_when_its_request_leaves();
     test_kept_while_its_request_holds_the_prompt();
     test_released_when_its_prompt_was_pushed_out();
+    test_media_yield_text_after_image();
+    test_media_yield_after_image_checkpoint();
+    test_media_yield_mixed_images();
+    test_media_yield_skips_mid_image_boundary();
     if (g_fail) return 1;
     std::printf("partial_owner_test: ok\n");
     return 0;

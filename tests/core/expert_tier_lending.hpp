@@ -14,11 +14,9 @@ static void check_lending(const auto& make_spec, const auto& open_with_ext, floa
         const uint64_t base_room = (uint64_t) kBaseTarget * one_each + one_each / 2;
         CHECK(free_b > base_room);
         if (free_b <= base_room) return;
-        const uint64_t base_cap = (uint64_t) 8 * one_each;
         core::ExpertTier::Reserve res;
         res.homes = free_b - base_room;
-        res.beside_homes = free_b > base_cap ? free_b - base_cap : 0;
-        res.lendable_prompt_room = res.beside_homes;
+        res.beside_homes = 0;
         res.modules = 0;
         core::LoadPlan plan;
         bool ok = tier.open(res, h_rows, plan, err);
@@ -83,7 +81,7 @@ static void check_lending(const auto& make_spec, const auto& open_with_ext, floa
             CHECK(verify_all_resident(tier, 0, data, blob, n_after_lend) && n_after_lend == home_slots);
             // Async refill path: queues ext_ on copy_stream_, stays safe across poll_bulk()/settle().
             CHECK(tier.can_grow_async() && !tier.ext_grow_in_flight());
-            tier.grow_async();
+            CHECK(tier.grow_async());
             while (tier.ext_grow_in_flight()) {
                 CHECK(!tier.all_on_main());
                 (void) tier.poll_bulk();
@@ -94,7 +92,7 @@ static void check_lending(const auto& make_spec, const auto& open_with_ext, floa
             // Async refill followed immediately by shrink() must drain copy_stream_ cleanly.
             tier.shrink();
             CHECK(tier.can_grow_async());
-            tier.grow_async();
+            CHECK(tier.grow_async());
             tier.shrink();
             CHECK(!tier.ext_grow_in_flight() && tier.ext_bytes() == 0 && tier.slots() == home_slots);
         }

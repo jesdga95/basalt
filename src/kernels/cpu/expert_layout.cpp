@@ -11,6 +11,9 @@
 #include <vector>
 #include "basalt/platform/compiler.hpp"
 #include <sstream>
+#if defined(BASALT_ARCH_X86)
+#include <emmintrin.h>
+#endif
 
 namespace basalt::kernels::cpu {
 namespace {
