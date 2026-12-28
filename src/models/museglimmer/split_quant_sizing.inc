@@ -284,5 +284,37 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "multi-slot sessions keep 256 MiB of uncounted runtime slack");
         check(slack(1, true) == 256 * kMiB && slack(2, true) == 256 * kMiB,
               "multi-card splits keep 256 MiB of uncounted runtime slack");
+
+        // DFlash selector tables stay on device when VRAM fits (or when token_embd alone suffices), and move to mapped
+        // pinned host RAM only when VRAM is still tight after token_embd and host_pinnable covers both.
+        Pack ps = p8;
+        ps.geo.draft.layers = 1;
+        ps.geo.draft.rank = 16;
+        const uint64_t sel_bytes = 256 * 16 * 2;
+        ps.tensors["dflash.selector.pred"] = TensorRef{"dflash.selector.pred", kTypeBF16, {16, 256}, 0, sel_bytes};
+        ps.tensors["dflash.selector.succ"] = TensorRef{"dflash.selector.succ", kTypeBF16, {16, 256}, 0, sel_bytes};
+        const uint64_t sel_vram = 2 * basalt::core::cuda_malloc_bytes(sel_bytes);
+        const uint64_t w_ps = packed_card_weight_bytes(ps, ask.req, ctx);
+        const uint64_t need_ps = one_conv;
+        const auto sel_fit = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps, true, te_bytes + 2 * sel_bytes, true);
+        check(!sel_fit.map_embd_host && !sel_fit.map_draft_selectors_host && sel_fit.host_draft_selectors == 0 &&
+                  sel_fit.gpu_weights == w_ps,
+              "DFlash selectors stay on the card when VRAM fits");
+        const auto sel_embd_only = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps - 1, true, te_bytes + 2 * sel_bytes, true);
+        check(sel_embd_only.map_embd_host && !sel_embd_only.map_draft_selectors_host && sel_embd_only.gpu_weights == w_ps - embd_vram,
+              "DFlash selectors stay on the card when offloading token_embd already fits");
+        const auto sel_tight = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes, true);
+        check(sel_tight.map_embd_host && sel_tight.map_draft_selectors_host &&
+                  sel_tight.host_draft_selectors == 2 * sel_bytes &&
+                  sel_tight.gpu_weights == w_ps - embd_vram - sel_vram,
+              "DFlash selectors move to mapped pinned host RAM when still tight after token_embd");
+        const auto sel_pin_short = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes - 1, true);
+        check(sel_pin_short.map_embd_host && !sel_pin_short.map_draft_selectors_host &&
+                  sel_pin_short.host_draft_selectors == 0 &&
+                  sel_pin_short.gpu_weights == w_ps - embd_vram,
+              "DFlash selectors stay on the card when remaining pin budget is 1 byte short");
+        const auto sel_no_draft = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes, false);
+        check(!sel_no_draft.map_draft_selectors_host && sel_no_draft.host_draft_selectors == 0,
+              "DFlash selectors are not offloaded when draft is disabled");
     }
 }

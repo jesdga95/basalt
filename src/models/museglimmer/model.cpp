@@ -127,6 +127,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         if (s) cudaStreamDestroy(s);
     release_dev_from(0);
     for (void* p : host_bufs_) cudaFreeHost(p);
+    for (void* p : host_pinned_) cudaFreeHost(p);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -146,6 +147,18 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
     return p;
+}
+
+void* MuseGlimmerModel::host_mapped_buf(uint64_t bytes, void*& dev_ptr) {
+    const core::OnDevice on(load_dev_);
+    void* hp = nullptr;
+    if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess) return nullptr;
+    if (cudaHostGetDevicePointer(&dev_ptr, hp, 0) != cudaSuccess) {
+        cudaFreeHost(hp);
+        return nullptr;
+    }
+    host_pinned_.push_back(hp);
+    return hp;
 }
 
 // A norm's BF16 weights as the fp32 factors the kernels read: 1 + w for a layer's centered norms, w for the final one.
@@ -430,7 +443,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
-    if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err)) return fail(err);
+    if (req.draft && g.draft.layers > 0 && !load_drafter(head_reads, head_file, err, placement.map_draft_selectors_host)) return fail(err);
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
@@ -890,7 +903,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
-    p.host.pinned = pl.host_embedding;
+    p.host.pinned = pl.host_embedding + pl.host_draft_selectors;
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
