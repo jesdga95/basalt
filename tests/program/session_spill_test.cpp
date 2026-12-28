@@ -1,7 +1,8 @@
-// tests/program/session_spill_test.cpp - SessionRuntime::spill_to_disk and restart restore across undersized disk
-// write queues (CPU only): exercises pre-capture streaming, post-capture vector-capacity fallback, forced park modes,
-// reopened ConversationStore verification, and continuation parity against the ample-queue restore control.
+// tests/program/session_spill_test.cpp - SessionRuntime::spill_to_disk, park_current and restart restore across
+// undersized disk write queues (CPU only): exercises pre-capture streaming, post-capture vector-capacity fallback,
+// forced park modes, reopened ConversationStore verification, and continuation parity against the ample-queue control.
 #include "session_runtime.hpp"
+#include "park_checkpoints.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_store.hpp"
@@ -407,6 +408,42 @@ std::vector<int32_t> make_tokens(size_t count, int32_t seed) {
     return out;
 }
 
+bool configure_park_current_overflow(EngineInstance& e) {
+    e.rt->conversations.emplace(64u << 20, 4);
+    e.rt->conversations->set_spill(true);
+    e.rt->bs.resize(1);
+    const size_t positions = e.rt->live.size();
+    const auto chain = park_checkpoint_bytes(e.rt->checks, false);
+    const size_t estimate = e.sess->running_bytes() + e.sess->cells_bytes((int64_t) positions) +
+                            positions * sizeof(int32_t) + e.rt->live_imgs.size() * sizeof(ImgKey) + chain.image;
+    constexpr uint64_t cap = 1ull << 20;
+    CHECK(estimate <= cap);
+    if (estimate > cap) return false;
+    const auto reading = basalt::core::conversation_memory_reading(basalt::core::ConversationFloor{});
+    CHECK(reading.has_value());
+    if (!reading || reading->available <= estimate) return false;
+    const auto guard = e.rt->guard_park_floor();
+    const uint64_t guard_floor = std::max(guard.host, guard.cgroup);
+    const uint64_t headroom = reading->available - estimate;
+    CHECK(headroom > guard_floor);
+    if (headroom <= guard_floor) return false;
+    const uint64_t margin = std::min<uint64_t>(1ull << 20, (headroom - guard_floor) / 4);
+    CHECK(margin != 0);
+    if (margin == 0) return false;
+    // The initial estimate admits with margin to spare. The later capture need is two margins larger: it refuses
+    // only at the disk floor and still admits at the guard floor, selecting the later disk route without streaming yet.
+    const uint64_t floor = reading->available - estimate - margin;
+    e.rt->disk_floor = basalt::core::ConversationFloor::exact(floor);
+    e.rt->park_prefault_inflight_.store(2 * margin);
+    const auto ram_floor = basalt::core::ConversationFloor::combine(
+        basalt::core::ConversationFloor::exact((uint64_t) e.rt->o.conversation_cache_min_free_mib << 20), e.rt->disk_floor);
+    const bool initial = e.rt->capture_admit(estimate, ram_floor);
+    const bool later_refused = !e.rt->capture_admit(estimate + 2 * margin, ram_floor);
+    const bool guard_admits = e.rt->capture_admit(estimate + 2 * margin, guard);
+    CHECK(initial && later_refused && guard_admits);
+    return initial && later_refused && guard_admits;
+}
+
 struct RunOutcome {
     std::vector<int32_t> first_reply;
     std::vector<int32_t> follow_reply;
@@ -425,7 +462,7 @@ struct RunOutcome {
 // 128 new IDs and generates 32 continuation tokens.
 RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
                             const std::vector<int32_t>& prompt1024, const std::vector<int32_t>& extra128,
-                            bool spill_between_requests = false) {
+                            bool spill_between_requests = false, bool park_current_overflow = false) {
     remove_dir(dir);
     EngineCfg cfg = base;
     cfg.cache_dir = dir;
@@ -433,7 +470,10 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     {
         EngineInstance first(cfg);
         r.first_reply = first.run_gen(32, prompt1024);
-        if (spill_between_requests) {
+        if (park_current_overflow) {
+            if (configure_park_current_overflow(first)) CHECK(first.rt->park_current(0, 0));
+            first.rt->disk.flush();
+        } else if (spill_between_requests) {
             CHECK(first.rt->spill_to_disk(/*at_exit=*/false, 1) == 1);
             first.rt->disk.flush();
         } else {
@@ -560,14 +600,24 @@ void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
         cfg.mode = ParkMode::Auto;
         cfg.queue_mib = 0;
         cfg.can_stream = can_stream;
-        EngineInstance e(cfg);   // no RAM tier: conversations is not emplaced
+        EngineInstance e(cfg);
         e.run_gen(32, make_tokens(1024, 11));
         e.rt->bs.resize(1);
+        if (can_stream) {
+            // RAM can hold the estimate, so queue_refuses must be what selects streaming.
+            e.rt->conversations.emplace(64u << 20, 4);
+            e.rt->conversations->set_spill(true);
+        }
         CHECK(e.rt->park_current(0, 0));
         e.rt->disk.flush();
         const auto st = e.rt->disk.stats();
-        if (can_stream) CHECK(st.written == 1u && st.streamed == 1u);
-        else CHECK(st.written == 0u && st.streamed == 0u);   // a copy-cells model's lever stays the queue cap
+        if (can_stream) {
+            CHECK(st.written == 1u && st.streamed == 1u);
+            CHECK(e.sess->save_cells_calls == 0 && e.sess->cells_source_calls == 1);
+        } else {
+            CHECK(st.written == 0u && st.streamed == 0u);   // a copy-cells model's lever stays the queue cap
+            CHECK(e.sess->save_cells_calls == 0 && e.sess->cells_source_calls == 0);
+        }
     }
     remove_dir(dir);
 }
@@ -730,6 +780,23 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(image1.written == 1 && image1.streamed == 0 && image1.bcs == ctrl.bcs);
     CHECK(image1.reopened_tokens == 1023 && image1.restore_calls == 1);
     CHECK(image1.follow_reply == ctrl.follow_reply);
+
+    // The same post-capture overflow through park_current: RAM admits the estimate, the later disk route is forced by
+    // admission, and auto must release the over-cap image and stream once. Forced image mode must not stream.
+    const RunOutcome park_auto1 = run_restart_case(base_dir + "-cap-park-auto1", auto1_cfg, prompt1024, extra128,
+                                                   false, true);
+    CHECK(park_auto1.save_cells == 1 && park_auto1.cells_source == 1);
+    CHECK(park_auto1.written == 1 && park_auto1.streamed == 1);
+    CHECK(park_auto1.bcs == ctrl.bcs);
+    CHECK(park_auto1.reopened_tokens == 1023 && park_auto1.restore_calls == 1 && park_auto1.restored_pos == 1023);
+    CHECK(park_auto1.follow_reply == ctrl.follow_reply);
+
+    const RunOutcome park_image1 = run_restart_case(base_dir + "-cap-park-image1", image1_cfg, prompt1024, extra128,
+                                                    false, true);
+    CHECK(park_image1.save_cells == 1 && park_image1.cells_source == 0);
+    CHECK(park_image1.written == 1 && park_image1.streamed == 0 && park_image1.bcs == ctrl.bcs);
+    CHECK(park_image1.reopened_tokens == 1023 && park_image1.restore_calls == 1);
+    CHECK(park_image1.follow_reply == ctrl.follow_reply);
 }
 
 void test_refused_park_keeps_superseded_prefix(bool oversized) {

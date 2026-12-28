@@ -414,27 +414,39 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // the writer's queue would drop a whole image larger than --conversation-cache-disk-queue-mib: a streamable
     // model streams instead of capturing an image the writer refuses (a write from the session never pays the cap)
     const bool queue_refuses = estimate > disk_queue_cap();
-    // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
-    // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses || queue_refuses,
-                                        capture_admit(allocation - std::min(allocation, reuse_credit()), floor)) ==
-                      basalt::program::serve::ParkRoute::Stream) {
-        const auto t0 = Clock::now();
-        std::string se;
+    enum class StreamParkResult { Stored, RefusedBefore, Failed, RequestFailed };
+    auto stream_park = [&](std::string& se) {
         bool failed = false, refused_before = false;
         const bool stored = write_streamed(live, live_imgs, checks, adapter_cached, guard, "parking", se, true, &failed,
                                            &refused_before);
         if (failed) {   // as a failed window beside a prompt read: the request ends
             err = se;
-            return false;
+            return StreamParkResult::RequestFailed;
         }
-        if (!basalt::program::serve::park_asks_other_route(stored, refused_before)) {
-            basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
-                              "evictions=%zu (RAM tier), %s", stored ? "parked" : "skipped",
-                              live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
-                              conversations->size(), conversations->bytes(), conversations->evictions(),
-                              stored ? "written from the session to disk" : "no disk park kept");
-            report_conversations();
+        if (stored) return StreamParkResult::Stored;
+        return refused_before ? StreamParkResult::RefusedBefore : StreamParkResult::Failed;
+    };
+    auto report_stream_park = [&](StreamParkResult result, Clock::time_point from) {
+        basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu "
+                          "evictions=%zu (RAM tier), %s", result == StreamParkResult::Stored ? "parked" : "skipped",
+                          live.size(), std::chrono::duration<double, std::milli>(Clock::now() - from).count(),
+                          conversations->size(), conversations->bytes(), conversations->evictions(),
+                          result == StreamParkResult::Stored ? "written from the session to disk" : "no disk park kept");
+        report_conversations();
+    };
+    bool stream_tried = false;
+    // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
+    // RAM tier makes room for an image that will not come
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses || queue_refuses,
+                                        capture_admit(allocation - std::min(allocation, reuse_credit()), floor)) ==
+                      basalt::program::serve::ParkRoute::Stream) {
+        stream_tried = true;
+        const auto t0 = Clock::now();
+        std::string se;
+        const auto result = stream_park(se);
+        if (result == StreamParkResult::RequestFailed) return false;
+        if (result != StreamParkResult::RefusedBefore) {
+            report_stream_park(result, t0);
             return true;
         }
         // Refused before it began - a write from a session already going on, the disk tier's own byte check, or RAM
@@ -505,6 +517,22 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
         return true;
     }
     if (to_disk) {
+        // SavedConversation::bytes() charges vector capacities; recheck the actual image before queuing it.
+        if (basalt::program::serve::spill_streams_after_capture(
+                park_mode_route(), session().streams_cells(), stream_tried, image.bytes(), disk_queue_cap())) {
+            const auto t0 = Clock::now();
+            std::string se;
+            const auto result = stream_park(se);
+            if (result == StreamParkResult::RequestFailed) return false;
+            if (result == StreamParkResult::Stored) image = {};
+            if (result != StreamParkResult::RefusedBefore) {
+                report_stream_park(result, t0);
+                return true;
+            }
+            basalt::log::info("basalt serve", "conversation cache: the post-capture stream of %zu tokens was refused "
+                              "before it began (%s); the captured image is offered to the writer's queue instead",
+                              live.size(), se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
+        }
         (void) disk.put(std::move(image), disk_queue_cap());
     } else {
         const size_t bytes = image.bytes();

@@ -3,8 +3,10 @@
 // where save_cells reads them back - with the bytes deliberately altered so a misplaced write shows - positions that
 // were never run and a read that fails mid-delivery are refused with the range left unserveable, and the two KV
 // formats give the disk tier different identities. Needs a Mistral 5 Nano pack (argument or BASALT_MISTRAL5_PACK)
-// and a GPU; exits 77 without either.
+// and two GPUs for the peer runs; exits 77 without them. BASALT_MISTRAL5_HOST_VMM_TEST additionally runs the supported
+// single-card host-VMM layout when host NUMA VMM is available.
 #include "basalt/core/conversation_stream.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -40,46 +42,58 @@ void need(const bm::Result& r, const char* what) {
     }
 }
 
-// The whole-image capture: the one layer's bytes as the store would hold them.
-std::vector<uint8_t> image_bytes(const std::vector<bc::ConversationKv>& img) {
-    std::vector<uint8_t> out;
-    const_cast<bc::ConversationBuffer&>(img[0].k).visit(0, img[0].k.size(),
-                                                        [&](uint8_t* p, size_t n, size_t) {
-                                                            out.insert(out.end(), p, p + n);
-                                                            return true;
-                                                        });
+using ImageBytes = std::vector<std::vector<uint8_t>>;
+
+// The whole-image capture: each cell layer's bytes as the store would hold them. Mistral's cell format has one
+// payload part per layer; the other four parts stay empty.
+ImageBytes image_bytes(const std::vector<bc::ConversationKv>& img) {
+    ImageBytes out;
+    for (const auto& layer : img) {
+        std::vector<uint8_t> one;
+        const_cast<bc::ConversationBuffer&>(layer.k).visit(0, layer.k.size(),
+                                                           [&](uint8_t* p, size_t n, size_t) {
+                                                               one.insert(one.end(), p, p + n);
+                                                               return true;
+                                                           });
+        out.push_back(std::move(one));
+    }
     return out;
 }
 
-// A disk read left the K/V in its files: shapes-only, bytes() carries the sizes, read() hands them over in pieces.
+// A disk read left the K/V in its files: shapes-only, bytes() carries the sizes, read() hands each layer over in pieces.
 class Chunked final : public bc::ConversationKvRead {
 public:
-    std::vector<uint8_t> data;
+    ImageBytes data;
     uint64_t chunk = 100003;
     long long fail_after = -1;
-    size_t layers() const override { return 1; }
-    uint64_t bytes(size_t, int part) const override { return part == 0 ? data.size() : 0; }
+    size_t layers() const override { return data.size(); }
+    uint64_t bytes(size_t layer, int part) const override { return part == 0 ? data[layer].size() : 0; }
     bool read(const bc::ConversationKvSink& sink, std::string& error) override {
         long long pieces = 0;
-        for (uint64_t at = 0; at < data.size(); at += chunk) {
-            if (fail_after >= 0 && pieces++ >= fail_after) { error = "injected mid-delivery failure"; return false; }
-            const uint64_t n = std::min<uint64_t>(chunk, data.size() - at);
-            if (!sink(0, 0, at, data.data() + at, n)) return false;
+        for (size_t layer = 0; layer < data.size(); ++layer) {
+            const auto& bytes = data[layer];
+            for (uint64_t at = 0; at < bytes.size(); at += chunk) {
+                if (fail_after >= 0 && pieces++ >= fail_after) { error = "injected mid-delivery failure"; return false; }
+                const uint64_t n = std::min<uint64_t>(chunk, bytes.size() - at);
+                if (!sink(layer, 0, at, bytes.data() + at, n)) return false;
+            }
         }
         return true;
     }
 };
 
 std::vector<bc::ConversationKv> shape_of(const std::vector<bc::ConversationKv>& img, int64_t cells) {
-    std::vector<bc::ConversationKv> sh(1);
-    sh[0].format = img[0].format;
-    sh[0].cells = cells;
-    sh[0].head_dim = img[0].head_dim;
-    sh[0].page_size = img[0].page_size;
+    std::vector<bc::ConversationKv> sh(img.size());
+    for (size_t layer = 0; layer < img.size(); ++layer) {
+        sh[layer].format = img[layer].format;
+        sh[layer].cells = cells;
+        sh[layer].head_dim = img[layer].head_dim;
+        sh[layer].page_size = img[layer].page_size;
+    }
     return sh;  // buffers empty: where a disk read left them
 }
 
-void run(const std::string& pack, const char* kv, std::string& identity) {
+void run(const std::string& pack, const char* kv, std::string& identity, bool host_vmm = false) {
     constexpr int kContext = 8192, kPrompt = 2048;
     const std::unique_ptr<bm::ModelAdapter> a = m5::make_adapter();
     bm::LoadRequest req;
@@ -87,10 +101,12 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     req.max_context = kContext;
     req.sessions = 1;
     req.kv = kv;
-    // The production shape: a peer card holds experts, 30 GiB of RAM tier behind them. A bare single-card start
-    // tries to place the expert homes on one 16 GiB card and runs out of device memory mid-load.
-    req.gpus.mode = basalt::program::GpuMode::Peer;
-    for (int c = 0; c < 2; ++c) {
+    req.kv_host_vmm = host_vmm;
+    // Peer mode puts experts on a second card with a 30 GiB RAM tier behind them. Host VMM uses Mistral5's supported
+    // single-card mode; the same resident tier keeps the expert homes off the card.
+    req.gpus.mode = host_vmm ? basalt::program::GpuMode::One : basalt::program::GpuMode::Peer;
+    const int cards = host_vmm ? 1 : 2;
+    for (int c = 0; c < cards; ++c) {
         bm::GpuCards::Card card;
         card.device = c;
         card.index = c;
@@ -114,7 +130,7 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
     const int64_t n = kPrompt - 1;
-    const std::string at_kv = std::string(" (--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (--kv ") + kv + (host_vmm ? " --kv-resident host)" : ")");
 
     std::string id;
     check(s.disk_identity_extra(id) && !id.empty(), "the disk identity carries words" + at_kv);
@@ -123,42 +139,54 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     // the whole image, then the same thing a streamed write would hand the store
     std::vector<bc::ConversationKv> img;
     need(s.save_cells(img, n), "save_cells");
-    const std::vector<uint8_t> a_bytes = image_bytes(img);
-    check(!a_bytes.empty(), "the whole image is not empty");
+    const ImageBytes a_bytes = image_bytes(img);
+    check(!a_bytes.empty() && std::any_of(a_bytes.begin(), a_bytes.end(), [](const auto& bytes) { return !bytes.empty(); }),
+          "the whole image is not empty");
+    if (img.empty()) return;
     std::vector<bc::ConversationKvSource> src;
     need(s.cells_source(src, n), "cells_source");
-    check(src.size() == 1, "one cell layer");
-    const bc::ConversationKvSource& k0 = src[0];
-    check(k0.format == img[0].format && k0.cells == img[0].cells && k0.head_dim == img[0].head_dim &&
-              k0.page_size == img[0].page_size && k0.heads == img[0].heads && k0.pooled_rows == img[0].pooled_rows &&
-              k0.idx_dim == img[0].idx_dim && k0.held_from == img[0].held_from,
-          "the source stamps the whole image's fields" + at_kv);
-    check(!k0.shared, "the session's range is not shared");
-    check(k0.parts[0].size == a_bytes.size() && k0.parts[1].size == 0 && k0.parts[2].size == 0 &&
-              k0.parts[3].size == 0 && k0.parts[4].size == 0,
-          "one part, the whole range, nothing else");
-    std::vector<uint8_t> s_bytes;
-    bool read_ok = true;
-    for (uint64_t off = 0; off < k0.parts[0].size && read_ok; off += 1u << 20) {
-        const uint64_t len = std::min<uint64_t>(1u << 20, k0.parts[0].size - off);
-        const size_t base = s_bytes.size();
-        s_bytes.resize(base + (size_t) len);
-        read_ok = k0.parts[0].read(off, s_bytes.data() + base, len);
+    check(src.size() == img.size(), "one source per cell layer" + at_kv);
+    if (host_vmm) check(src.size() > 1, "host VMM exposes per-layer and indexer sources" + at_kv);
+    if (src.size() == img.size()) {
+        for (size_t layer = 0; layer < src.size(); ++layer) {
+            const bc::ConversationKvSource& source = src[layer];
+            const bc::ConversationKv& image = img[layer];
+            check(source.format == image.format && source.cells == image.cells && source.head_dim == image.head_dim &&
+                      source.page_size == image.page_size && source.heads == image.heads &&
+                      source.pooled_rows == image.pooled_rows && source.idx_dim == image.idx_dim &&
+                      source.held_from == image.held_from,
+                  "the source stamps the whole image's fields" + at_kv);
+            check(!source.shared, "the session's range is not shared");
+            check(source.parts[0].size == a_bytes[layer].size() && source.parts[1].size == 0 &&
+                      source.parts[2].size == 0 && source.parts[3].size == 0 && source.parts[4].size == 0,
+                  "one part per layer, the whole range, nothing else" + at_kv);
+            std::vector<uint8_t> s_bytes;
+            bool read_ok = true;
+            for (uint64_t off = 0; off < source.parts[0].size && read_ok; off += 1u << 20) {
+                const uint64_t len = std::min<uint64_t>(1u << 20, source.parts[0].size - off);
+                const size_t base = s_bytes.size();
+                s_bytes.resize(base + (size_t) len);
+                read_ok = source.parts[0].read(off, s_bytes.data() + base, len);
+            }
+            check(read_ok && s_bytes == a_bytes[layer],
+                  "source layer " + std::to_string(layer) + " matches the whole image" + at_kv);
+        }
     }
-    check(read_ok && s_bytes == a_bytes, "the source's bytes match the whole image exactly" + at_kv);
     // A second card makes a wrong-device leak observable after an intentionally invalid source read.
     int devices = 0;
-    if (cudaGetDeviceCount(&devices) == cudaSuccess && devices > 1) {
+    if (!src.empty() && cudaGetDeviceCount(&devices) == cudaSuccess && devices > 1) {
         int original = 0;
         if (cudaGetDevice(&original) == cudaSuccess) {
             for (int previous = 0; previous < devices; ++previous) {
                 if (cudaSetDevice(previous) != cudaSuccess) continue;
-                const bool read_ok = k0.parts[0].read(0, nullptr, 1);
-                int after = -1;
-                check(!read_ok, "an invalid source read reports failure" + at_kv);
-                check(cudaGetDevice(&after) == cudaSuccess && after == previous,
-                      "a failed source read restores the caller device" + at_kv);
-                (void) cudaGetLastError();
+                for (const auto& source : src) {
+                    const bool invalid_ok = source.parts[0].read(0, nullptr, 1);
+                    int after = -1;
+                    check(!invalid_ok, "an invalid source read reports failure" + at_kv);
+                    check(cudaGetDevice(&after) == cudaSuccess && after == previous,
+                          "a failed source read restores the caller device" + at_kv);
+                    (void) cudaGetLastError();
+                }
             }
             (void) cudaSetDevice(original);
         }
@@ -166,8 +194,9 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     check(!s.cells_source(src, n + 1).ok(), "positions past the run are refused");
 
     // restore altered bytes so a misplaced write cannot agree with what was there
-    std::vector<uint8_t> m(a_bytes.size());
-    for (size_t i = 0; i < m.size(); ++i) m[i] = (uint8_t) (a_bytes[i] ^ 0x5A);
+    ImageBytes m = a_bytes;
+    for (auto& layer : m)
+        for (size_t i = 0; i < layer.size(); ++i) layer[i] = (uint8_t) (layer[i] ^ 0x5A);
     {
         Chunked fake;
         fake.data = m;
@@ -190,7 +219,7 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     need(s.cells_source(src, n), "cells_source after a good restore");
     {
         auto extra = img;
-        extra[0].k.resize(extra[0].k.size() + 1);
+        extra.back().k.resize(extra.back().k.size() + 1);
         check(!s.restore_cells(extra, n).ok(), "whole-image restore rejects an oversized cell buffer" + at_kv);
     }
 
@@ -199,30 +228,35 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
     {
         Chunked fake;
         fake.data = m;
-        const auto bad = [&](const char* what, void (*mut)(bc::ConversationKv&)) {
+        const auto bad = [&](size_t layer, const char* what, void (*mut)(bc::ConversationKv&)) {
             auto sh = shape_of(img, n);
-            mut(sh[0]);
+            mut(sh[layer]);
             check(!s.restore_cells_read(sh, fake, n).ok(), std::string("a shape with ") + what + " is refused" + at_kv);
             check(s.cells_source(src, n).ok(), "the last good range still serves after a refused shape" + at_kv);
         };
-        bad("page_size 2", [](bc::ConversationKv& k) { k.page_size = 2; });
-        bad("heads 1", [](bc::ConversationKv& k) { k.heads = 1; });
-        bad("pooled_rows 1", [](bc::ConversationKv& k) { k.pooled_rows = 1; });
-        bad("idx_dim 1", [](bc::ConversationKv& k) { k.idx_dim = 1; });
-        bad("held_from 0", [](bc::ConversationKv& k) { k.held_from = 0; });
-        bad("another format", [](bc::ConversationKv& k) { k.format += 1; });
-        bad("another cell count", [](bc::ConversationKv& k) { k.cells -= 1; });
-        bad("nonempty k buffer", [](bc::ConversationKv& k) { k.k.resize(1); });
-        bad("nonempty v buffer", [](bc::ConversationKv& k) { k.v.resize(1); });
-        bad("nonempty k-scale buffer", [](bc::ConversationKv& k) { k.k_scale.resize(1); });
-        bad("nonempty v-scale buffer", [](bc::ConversationKv& k) { k.v_scale.resize(1); });
-        bad("nonempty pooled buffer", [](bc::ConversationKv& k) { k.pooled.resize(1); });
+        bad(0, "page_size 2", [](bc::ConversationKv& k) { k.page_size = 2; });
+        bad(0, "heads 1", [](bc::ConversationKv& k) { k.heads = 1; });
+        bad(0, "pooled_rows 1", [](bc::ConversationKv& k) { k.pooled_rows = 1; });
+        bad(0, "idx_dim 1", [](bc::ConversationKv& k) { k.idx_dim = 1; });
+        bad(0, "held_from 0", [](bc::ConversationKv& k) { k.held_from = 0; });
+        bad(0, "another format", [](bc::ConversationKv& k) { k.format += 1; });
+        bad(0, "another cell count", [](bc::ConversationKv& k) { k.cells -= 1; });
+        bad(0, "nonempty k buffer", [](bc::ConversationKv& k) { k.k.resize(1); });
+        bad(0, "nonempty v buffer", [](bc::ConversationKv& k) { k.v.resize(1); });
+        bad(0, "nonempty k-scale buffer", [](bc::ConversationKv& k) { k.k_scale.resize(1); });
+        bad(0, "nonempty v-scale buffer", [](bc::ConversationKv& k) { k.v_scale.resize(1); });
+        bad(0, "nonempty pooled buffer", [](bc::ConversationKv& k) { k.pooled.resize(1); });
+        if (img.size() > 1)
+            bad(img.size() - 1, "last layer cell count", [](bc::ConversationKv& k) { k.cells -= 1; });
     }
 
     // a cut-at-prefix conversation: shorter cells, shorter bytes
     const int64_t cut = n / 3;
-    std::vector<uint8_t> m1((size_t) cut * img[0].head_dim);
-    for (size_t i = 0; i < m1.size(); ++i) m1[i] = (uint8_t) (a_bytes[i] ^ 0x3C);
+    ImageBytes m1;
+    for (size_t layer = 0; layer < a_bytes.size(); ++layer) {
+        m1.emplace_back((size_t) cut * (size_t) img[layer].head_dim);
+        for (size_t i = 0; i < m1[layer].size(); ++i) m1[layer][i] = (uint8_t) (a_bytes[layer][i] ^ 0x3C);
+    }
     {
         Chunked fake;
         fake.data = m1;
@@ -237,16 +271,34 @@ void run(const std::string& pack, const char* kv, std::string& identity) {
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MISTRAL5_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    const bool host_test = std::getenv("BASALT_MISTRAL5_HOST_VMM_TEST") != nullptr;
     int devices = 0;
-    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
-        std::printf("skip: no Mistral 5 Nano pack (argument or BASALT_MISTRAL5_PACK) or no GPU\n");
+    if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0 || (devices < 2 && !host_test)) {
+        std::printf("skip: no Mistral 5 Nano pack (argument or BASALT_MISTRAL5_PACK), no GPU, or fewer than two GPUs\n");
         return 77;
     }
+    bool ran = false;
     std::string id_fp8, id_int8;
-    run(pack, "fp8", id_fp8);
-    run(pack, "int8", id_int8);
-    check(id_fp8 != id_int8, "the two KV formats are different disk identities: \"" + id_fp8 + "\" vs \"" + id_int8 +
-                                 "\"");
+    if (devices >= 2) {
+        run(pack, "fp8", id_fp8);
+        run(pack, "int8", id_int8);
+        check(id_fp8 != id_int8, "the two KV formats are different disk identities: \"" + id_fp8 + "\" vs \"" + id_int8 +
+                                     "\"");
+        ran = true;
+    }
+    if (host_test) {
+        if (basalt::core::vmm::host_granularity() == 0) {
+            std::printf("skip: host NUMA VMM is unavailable\n");
+        } else {
+            std::string id_host;
+            run(pack, "fp8", id_host, true);
+            ran = true;
+        }
+    }
+    if (!ran) {
+        std::printf("skip: no peer pair or usable host-VMM configuration\n");
+        return 77;
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

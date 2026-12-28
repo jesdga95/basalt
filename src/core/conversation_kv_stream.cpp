@@ -193,30 +193,26 @@ bool conversation_kv_stream_restore(ConversationKvRead& kv, const std::vector<Co
             }
         return ok;
     };
-    if (!kv.read(sink, error)) {
-        {
-            std::lock_guard<std::mutex> lk(fail_mu);
-            if (error.empty())
-                error = sink_error.empty() ? std::string(kWhat) + ": the read failed" : std::move(sink_error);
-        }
-        // Drain the destination devices before reporting failure: copies are synchronous per piece, but a
-        // caller that retries or reuses a destination must not race a copy still landing on its card.
-        (void) drain_devices();
-        if (!restore_caller() && error.empty())
-            error = std::string(kWhat) + ": could not restore the calling thread's device";
-        return false;
+    const bool read_ok = kv.read(sink, error);
+    if (!read_ok) {
+        std::lock_guard<std::mutex> lk(fail_mu);
+        if (error.empty())
+            error = sink_error.empty() ? std::string(kWhat) + ": the read failed" : std::move(sink_error);
     }
-    // The caller publishes validity after this returns true: every destination device has completed its copies -
-    // a whole-device sync, which waits for unrelated work on those cards too.
+    // Every read outcome drains the destination devices and restores the caller's device before returning. Cleanup
+    // failures are appended without hiding the first read error; a false read stays false even if cleanup also fails.
     const bool drained = drain_devices();
     const bool restored = restore_caller();
-    if (!drained)
-        error = std::string(kWhat) + ": a destination device did not finish";
-    else if (!restored)
-        error = std::string(kWhat) + ": could not restore the calling thread's device";
+    if (!drained) {
+        if (!error.empty()) error += "; ";
+        error += std::string(kWhat) + ": a destination device did not finish";
+    }
+    if (!restored) {
+        if (!error.empty()) error += "; ";
+        error += std::string(kWhat) + ": could not restore the calling thread's device";
+    }
     (void) cudaGetLastError();  // drain the CUDA error latch after the device checks
-    if (!drained || !restored) return false;
-    return true;
+    return read_ok && drained && restored;
 }
 
 }  // namespace basalt::core
