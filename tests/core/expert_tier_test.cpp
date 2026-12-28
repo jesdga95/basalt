@@ -130,7 +130,7 @@ int main() {
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
     if (fd < 0) return 1;
-    if (check_spill(path, fd, data, blob)) return 1;
+    if (check_spill(path, fd, data, blob) || check_ram_places(path + ".places")) return 1;
     for (int k : {1, 2, 3}) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";

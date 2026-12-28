@@ -117,7 +117,8 @@ int main() {
     for (const auto& ly : layers)
         for (int e = 24; e < kExperts; ++e) exact_ram += ly.expert_bytes[(size_t) e];
     const uint64_t swap_ram = exact_ram + (uint64_t) kLayers * (l_xl.bytes + l_md.bytes + l_sm.bytes);   // a free place of each size a layer
-    // with experts in the file: the places in size classes of ranks 24 to 24 + n - 1 in every layer, and a free one
+    // with experts in the file: the places in size classes of ranks 24 to 24 + n - 1 in every layer, and a free one, each
+    // with its slack
     const auto class_ram = [&](int n) {
         uint64_t sum = 0;
         for (const auto& ly : layers) {
@@ -129,7 +130,7 @@ int main() {
             const std::vector<uint64_t> off(all.begin() + 24, all.end()), held(all.begin() + 24, all.begin() + 24 + n);
             const core::policy::RamClassPlan plan = core::policy::plan_ram_class_slots(caps, all, off, held, true);
             CHECK(plan.total_bytes == core::policy::tiered_class_span_bytes(caps, all, off, held, true));
-            sum += plan.total_bytes;
+            sum += plan.total_bytes + (uint64_t) plan.slot_caps.size() * core::policy::kPlaceSlack;
         }
         return sum;
     };

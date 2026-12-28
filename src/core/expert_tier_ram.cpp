@@ -202,7 +202,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                                                        held_sizes, ram_moves());
                 std::vector<uint64_t>& off = place_off_[(size_t) l];
                 off.push_back(0);
-                for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap);
+                for (const uint64_t cap : plan_l.slot_caps) off.push_back(off.back() + cap + core::policy::place_slack(homes_));
                 for (size_t i = 0; i < held_experts.size(); ++i)
                     if (held_sizes[i] > place_cap(l, (int) i)) {
                         err = s_.name + ": no RAM place fits expert " + std::to_string(held_experts[i]) + " in layer " +

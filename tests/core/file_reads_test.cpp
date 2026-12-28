@@ -1,6 +1,7 @@
 // tests/core/file_reads_test.cpp - FileReads lands every blob byte for byte, whatever its alignment (no GPU).
 #include "basalt/core/file_reads.hpp"
 
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -111,6 +112,41 @@ static void check_large_blobs(const std::string& path) {
     std::remove(path.c_str());
 }
 
+// RAM places with slack that take one expert after another, each at another page offset. The whole arena must match: a read
+// writes the expert's bytes alone, not the slack around them nor the neighbouring places.
+static void check_places(const std::string& path, int fd, const std::vector<uint8_t>& data) {
+    using basalt::core::policy::kPlaceSlack;
+    constexpr uint64_t lead = 784, bytes = (1u << 20) + 1536, place = bytes + kPlaceSlack, places = 3;
+    constexpr uint64_t total = (places * place + kPlaceSlack - 1) / kPlaceSlack * kPlaceSlack;
+    constexpr uint8_t fill = 0x5a;
+    const uint64_t experts = (data.size() - lead) / bytes;
+    CHECK(experts > places);
+    uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned(total, kPlaceSlack);
+    CHECK(arena != nullptr);
+    if (arena == nullptr) return;
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
+        FileReads reads;
+        std::string err;
+        CHECK(reads.open(path, fd, err, cache));
+        std::memset(arena, fill, total);
+        std::vector<uint8_t> want(total, fill);
+        for (uint64_t first = 0; first + places <= experts; ++first) {
+            std::vector<FileReads::Blob> blobs;
+            for (uint64_t p = 0; p < places; ++p) {
+                const uint64_t off = lead + (first + p) * bytes;
+                const uint64_t to = p * place + basalt::core::policy::place_shift(off, p * place);
+                CHECK((off - reinterpret_cast<uintptr_t>(arena + to)) % kPlaceSlack == 0 && to + bytes <= (p + 1) * place);
+                blobs.push_back({off, bytes, arena + to});
+                std::memcpy(want.data() + to, data.data() + off, bytes);
+            }
+            reads.start(blobs);
+            CHECK(reads.wait(err));
+            CHECK(std::memcmp(arena, want.data(), total) == 0);
+        }
+    }
+    basalt::platform::free_aligned(arena);
+}
+
 int main() {
     check_large_blobs(std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_large.bin");
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test.bin";
@@ -125,6 +161,7 @@ int main() {
     }
     const int fd = basalt::platform::open_fd_utf8(path);
     CHECK(fd >= 0);
+    check_places(path, fd, data);
     FileReads reads;
     std::string err;
     CHECK(reads.open(path, fd, err));

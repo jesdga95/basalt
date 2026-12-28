@@ -2,6 +2,7 @@
 // memory_json builds from a planner's answer, and the multi-card steps every planner shares (plan_split's cut and each
 // card's part, plan_peers' deal) over made-up lists of up to 8 cards (a planner of a made-up model here; CPU only).
 #include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
@@ -561,14 +562,15 @@ int main() {
         // An explicit budget limits whole RAM slots. Copies need every expert the peers leave.
         TierAsk limited = t;
         limited.free = 4096 * kMiB;
-        const uint64_t unit = f.one_each_ram;
-        limited.resident_budget = unit - 1;
+        // A tier that leaves experts in the file also pays for its places' slack.
+        const uint64_t unit = f.one_each_ram, spilled = unit + t.blob.size() * basalt::core::policy::kPlaceSlack;
+        limited.resident_budget = spilled - 1;
         f = plan_tier(limited);
         CHECK(f.main == 38 && f.ram == 0 && f.file == 26);
-        limited.resident_budget = 3 * unit - 1;
+        limited.resident_budget = 3 * spilled - 1;
         f = plan_tier(limited);
         CHECK(f.main == 38 && f.ram == 2 && f.file == 24);
-        limited.resident_budget = 3 * unit;
+        limited.resident_budget = 3 * spilled;
         f = plan_tier(limited);
         CHECK(f.main == 38 && f.ram == 3 && f.file == 23);
         limited.peer_slots = 4;
@@ -608,11 +610,12 @@ int main() {
         f = plan_tier(limited);
         CHECK(f.main == 38 && f.peer == 4 && f.ram == 8 && f.file == 14);
         // The cache can use physical RAM beyond the commit limit, but not beyond the cgroup. With 800 MiB
-        // free above its reserves, keep only the shortfall on 23 places (about 142 MiB), not the full floor.
+        // free above its reserves, keep only the shortfall on 23 places (about 142 MiB), not the full floor. The rest is 16
+        // bare places, and just short of 16 with their slack.
         limited.host_available = t.host_available;
         limited.cgroup_available = 4 * kGiB + 800 * kMiB;
         f = plan_tier(limited);
-        CHECK(f.main == 38 && f.peer == 4 && f.ram == 15 && f.file == 7);
+        CHECK(f.main == 38 && f.peer == 4 && f.ram == 14 && f.file == 8);
         limited.cgroup_available = 4 * kGiB + 400 * kMiB;
         f = plan_tier(limited);
         CHECK(f.main == 38 && f.peer == 4 && f.ram == 0 && f.file == 22);
