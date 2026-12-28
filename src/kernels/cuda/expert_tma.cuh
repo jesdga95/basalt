@@ -1,16 +1,16 @@
 #pragma once
-// src/kernels/cuda/expert_tma.cuh - expert_tile.cuh's NVFP4 products on a producer/consumer pipeline: the same work items
-// (ROWS weight rows x one tile of up to TT entries of one expert over the whole K) and the same arithmetic, so an entry's
-// bits are expert_tile.cuh's at any tile shape, pair count or company. Device code only; targets the a-variant of the
-// architecture (see expert_tile.cuh).
+// src/kernels/cuda/expert_tma.cuh - expert_tile.cuh's NVFP4 and MXFP8 products on a producer/consumer pipeline: the same
+// work items (ROWS weight rows x one tile of up to TT entries of one expert over the whole K) and the same arithmetic, so
+// an entry's bits are expert_tile.cuh's at any tile shape, pair count or company. Device code only; targets the a-variant
+// of the architecture (see expert_tile.cuh).
 //
 // The schedule follows NInfer's TMA expert kernel (src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/tma.cuh,
-// Apache-2.0): persistent blocks walk the call's work items; one producer warp fills NS shared-memory stages of K 256
-// (each weight row's four 36-byte blocks of the stage, 144 bytes, and each entry's 256 activations) with 16-byte
-// cp.async pieces that land on a full barrier, and runs ahead into the next item while CW consumer warps decode,
-// multiply and store the last one; each consumer warp frees a stage on its empty barrier. Every row starts on a 16-byte
-// boundary: the blobs are 16-byte aligned and a row is a multiple of 144 bytes. (One bulk copy a 144-byte row piece
-// streams at a third of the rate: the copy engine's per-request cost.)
+// Apache-2.0): persistent blocks walk the call's work items; producer warps fill NS shared-memory stages of KS values
+// (each weight row's RS bytes and each entry's KS activations) with 16-byte cp.async pieces or full-K bulk copies that
+// land on a full barrier, and run ahead into the next item while CW consumer warps decode, multiply and store the last
+// one; each consumer warp frees a stage on its empty barrier. Every row and stage slice starts on a 16-byte boundary: the
+// blobs are 16-byte aligned and both RS and ROWB are multiples of 16 bytes (NVFP4: 36 B per 64 values; MXFP8: 132 B per
+// 128 values, so KS and K multiples of 512 give 528 B multiples).
 
 #include "kernels/cuda/expert_tile.cuh"
 
@@ -21,16 +21,20 @@ constexpr int kTmaGroupF32 = 80;                    ///< bytes of a staged FP32 
 
 /// The shape of a call: CW consumer warps of 16 weight rows each, PW producer warps (the copies of a stage split over
 /// them), tiles of up to TT entries, NS stages. F32: gate/up stages
-/// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 as it reads them, the bits
-/// expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the order a row's products
-/// are summed in). DirectA: consumers read the f16 activation rows directly from global memory instead of staging them in
-/// shared memory, freeing shared memory for wider full-K weight tiles.
-template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1, bool DirectA_ = false>
+/// the FP32 rows themselves (16-value groups at kTmaGroupF32 bytes) and rounds them to f16 (NVFP4) or bf16 (MXFP8) as it
+/// reads them, the bits expert_rows gives. KS: the values of k a stage carries (the stage size shapes the copies, not the
+/// order a row's products are summed in). DirectA: consumers read the f16 activation rows directly from global memory
+/// instead of staging them in shared memory, freeing shared memory for wider full-K weight tiles. TY_: weight format
+/// (kNvfp4 or kMxfp8).
+template<int K, int CW_, int TT_, int NS_, bool F32_ = false, int KS_ = 256, int PW_ = 1, bool DirectA_ = false,
+         int TY_ = kNvfp4>
 struct TmaCfg {
+    static constexpr int TY = TY_;
     static constexpr int CW = CW_, TT = TT_, NS = NS_, ROWS = 16 * CW_, PW = PW_, NT = 32 * (CW_ + PW_);
     static constexpr bool F32 = F32_, DirectA = DirectA_;
-    static constexpr int KS = KS_, RS = KS_ / 64 * 36;      ///< bytes of a weight row's stage
-    static constexpr int ROWB = K / 64 * 36;                ///< bytes of a weight row
+    static constexpr int KS = KS_;
+    static constexpr int RS = TY_ == kNvfp4 ? KS_ / 64 * 36 : KS_ / 128 * 132;     ///< bytes of a weight row's stage
+    static constexpr int ROWB = TY_ == kNvfp4 ? K / 64 * 36 : K / 128 * 132;       ///< bytes of a weight row
     static constexpr int KC = K / KS_;
     /// a staged activation row's stride (a row and 16 or 64 bytes more: no bank conflicts)
     static constexpr int AST = F32 ? KS_ / 16 * kTmaGroupF32 + 64 : 2 * KS_ + 16;
@@ -38,8 +42,12 @@ struct TmaCfg {
     static constexpr int HDR = DirectA ? 16 + TT * 4 : 16;  ///< {group, first entry, entries} + direct-activation row map
     static constexpr int SLOT = W_SLOT + A_SLOT + HDR;
     static constexpr int SMEM = NS * SLOT + 2 * NS * 8;
-    static_assert(K % KS_ == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0, "tile shape");
-    static_assert(!DirectA || (KC == 1 && PW == 1 && !F32), "direct activations require full-K single-producer f16");
+    static_assert(TY_ == kNvfp4 || TY_ == kMxfp8, "weight type");
+    static_assert(K % KS_ == 0 && (TY_ == kNvfp4 ? KS_ % 64 == 0 : KS_ % 128 == 0) &&
+                  (RS & 15) == 0 && (ROWB & 15) == 0 && TT % 8 == 0 && TT <= 32 && ROWS <= 256 && SLOT % 16 == 0,
+                  "tile shape");
+    static_assert(!DirectA || (KC == 1 && PW == 1 && !F32 && TY_ == kNvfp4),
+                  "direct activations require full-K single-producer NVFP4 f16");
     static_assert(SMEM <= 99 * 1024, "stages fit an SM's shared memory");
 };
 
@@ -69,6 +77,7 @@ __device__ __forceinline__ uint4 ld_global_u4(const void* p) {
 template<bool GU, class C, int NB>
 __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t* empty, int& s, uint32_t& ph,
                                         const uint16_t* X, int e0, int n, float (&acc)[NB][4][4]) {
+    constexpr bool BF = C::TY == kMxfp8;
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, g = lane >> 2, c = lane & 3;
     const int ra = GU ? 8 * w + g : 16 * w + 2 * g;
     const int rb = GU ? C::ROWS / 2 + 8 * w + g : 16 * w + 2 * g + 1;
@@ -94,8 +103,13 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 #pragma unroll
         for (int h = 0; h < C::KS / 64; ++h) {
             uint32_t pa[8], pb[8];
-            decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
-            decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
+            if constexpr (C::TY == kMxfp8) {
+                decode_row<kMxfp8>(W + ra * C::RS + (h >> 1) * 132, 0, h & 1, c, pa);
+                decode_row<kMxfp8>(W + rb * C::RS + (h >> 1) * 132, 0, h & 1, c, pb);
+            } else {
+                decode_row<kNvfp4>(W + ra * C::RS, 0, h, c, pa);
+                decode_row<kNvfp4>(W + rb * C::RS, 0, h, c, pb);
+            }
             uint4 b[NB][2];
 #pragma unroll
             for (int nb = 0; nb < NB; ++nb) {
@@ -108,8 +122,13 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
                     const float4 v0 = *reinterpret_cast<const float4*>(ar), v1 = *reinterpret_cast<const float4*>(ar + 16);
                     const float4 v2 = *reinterpret_cast<const float4*>(ar + 32), v3 = *reinterpret_cast<const float4*>(ar + 48);
                     const auto pk = [](float lo, float hi) {
-                        const __half2 x = __floats2half2_rn(lo, hi);
-                        return *reinterpret_cast<const uint32_t*>(&x);
+                        if constexpr (BF) {
+                            const __nv_bfloat162 x = __floats2bfloat162_rn(lo, hi);
+                            return *reinterpret_cast<const uint32_t*>(&x);
+                        } else {
+                            const __half2 x = __floats2half2_rn(lo, hi);
+                            return *reinterpret_cast<const uint32_t*>(&x);
+                        }
                     };
                     b[nb][0] = make_uint4(pk(v0.x, v2.x), pk(v0.y, v2.y), pk(v0.z, v2.z), pk(v0.w, v2.w));
                     b[nb][1] = make_uint4(pk(v1.x, v3.x), pk(v1.y, v3.y), pk(v1.z, v3.z), pk(v1.w, v3.w));
@@ -125,8 +144,8 @@ __device__ __forceinline__ void consume(uint8_t* smem, uint64_t* full, uint64_t*
 #pragma unroll
                 for (int nb = 0; nb < NB; ++nb) {
                     const uint4& bb = b[nb][m >> 1];
-                    if (m & 1) mma16816<false>(acc[nb][m], a, bb.z, bb.w);
-                    else mma16816<false>(acc[nb][m], a, bb.x, bb.y);
+                    if (m & 1) mma16816<BF>(acc[nb][m], a, bb.z, bb.w);
+                    else mma16816<BF>(acc[nb][m], a, bb.x, bb.y);
                 }
             }
         }
@@ -203,7 +222,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
                 hd[0] = gi; hd[1] = e0; hd[2] = n;
                 bar_arrive(full + s);
             }
-            // the weights: 9 16-byte pieces a row, piece id = lane + 32 k over (row, piece), evict-first so streaming experts do not thrash L2
+            // the weights: RS / 16 16-byte pieces a row, piece id = lane + 32 k over (row, piece), evict-first so streaming experts do not thrash L2
             const uint64_t pol = evict_first_policy();
             constexpr int WP = C::RS / 16, WN = C::ROWS * WP;
 #pragma unroll 4
@@ -273,7 +292,7 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
     const int gi = hd[0], e0 = hd[1], n = hd[2];
     if (gi < 0) return -1;   // the end mark
     const uint8_t* blob = reinterpret_cast<const uint8_t*>(P.ptr[gi]);
-    const float s0 = expert_scale<kNvfp4>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<kNvfp4>(blob, L, 1) : 0.0f;
+    const float s0 = expert_scale<C::TY>(blob, L, GU ? 0 : 2), s1 = GU ? expert_scale<C::TY>(blob, L, 1) : 0.0f;
     const int pos = GU ? xh_pos(rblk * C::ROWS / 2 + 8 * w + g) : rblk * C::ROWS + 16 * w + 2 * g;
     const auto run = [&](auto nbc) {
         constexpr int NB = decltype(nbc)::value;
@@ -287,7 +306,10 @@ __device__ __forceinline__ int consume_item(uint8_t* smem, uint64_t* full, uint6
                 if (t >= n) continue;
                 if constexpr (GU) {
                     const float hv = swiglu(L, __fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s1));
-                    H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
+                    if constexpr (C::TY == kMxfp8)
+                        H[(size_t) (e0 + t) * L.n_ff + pos] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
+                    else
+                        H[(size_t) (e0 + t) * L.n_ff + pos] = __half_as_ushort(__float2half_rn(hv));
                 } else {
                     const float2 v = make_float2(__fmul_rn(chains(acc[nb], p), s0), __fmul_rn(chains(acc[nb], 2 + p), s0));
                     *reinterpret_cast<float2*>(out + (size_t) P.dst[e0 + t] * L.n_embd + pos) = v;
@@ -317,8 +339,8 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 
 }  // namespace tma
 
-/// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. X: the token rows,
-/// f16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
+/// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16 for NVFP4, bf16 for MXFP8, at xh_pos) as
+/// gate_up_kernel. X: the token rows, f16/bf16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
 /// call's work items (tiles x 2 n_ff / ROWS); each block walks the items blockIdx.x + i gridDim.x.
 template<int K, class C>
 __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
