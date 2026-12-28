@@ -36,7 +36,8 @@ public:
     FileReads(const FileReads&) = delete;
     FileReads& operator=(const FileReads&) = delete;
 
-    /// `path` is the file, `fd` a descriptor of it that reads through the file cache. `mapped_elsewhere` (the default):
+    /// `fd` identifies the open pack and supplies reads through the file cache. `path` names it in diagnostics.
+    /// `mapped_elsewhere` (the default):
     /// the process also maps the pack, so Windows reads it through the file cache, concurrently
     /// (platform::DirectFile::open); false reads it around the cache there too, which NTFS runs one read at a time, for a
     /// tier whose RAM is sized to what the machine has left.

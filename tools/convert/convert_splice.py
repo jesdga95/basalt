@@ -605,6 +605,27 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def dspark_source(path: Path) -> tuple[dict, bytes]:
+    """Bind the source record and the digest used at write time to the drafter we inspected."""
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    if not path.is_file():
+        raise S.ConvertError(f"missing input: {path}")
+    try:
+        with path.open("rb") as f:
+            before = stamp(os.fstat(f.fileno()))
+            check_dspark(path, stream=f)
+            record = source_record(path, stream=f)
+            f.seek(0)
+            digest = hashlib.file_digest(f, "sha256").digest()
+            if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
+                raise S.ConvertError(f"{path}: DSpark input changed during preflight")
+    except OSError as e:
+        raise S.ConvertError(f"{path}: {e}") from e
+    return record, digest
+
+
 def dspark_record(size: int) -> dict:
     return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
@@ -630,22 +651,11 @@ def add_dspark(a) -> None:
         meta = json.loads(raw)
         if not isinstance(meta, dict):
             raise ValueError("invalid pack metadata")
-        if "dspark/gguf" in m.sections:
-            raise ValueError("pack already has a dspark/gguf section")
         if meta.get("arch") != "deepseek41":
             raise ValueError("expected a deepseek41 pack")
-        if not dspark.is_file():
-            raise ValueError(f"missing input: {dspark}")
-        with dspark.open("rb") as f:
-            before = os.fstat(f.fileno())
-            check_dspark(dspark, stream=f)
-            draft = source_record(dspark, stream=f)
-            f.seek(0)
-            digest = hashlib.file_digest(f, "sha256").digest()
-            after = dspark.stat()
-            if (not os.path.samestat(before, after) or before.st_size != after.st_size
-                    or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
-                raise ValueError("DSpark input changed during preflight")
+        if "dspark/gguf" in m.sections:
+            raise ValueError("pack already has a dspark/gguf section")
+        draft, digest = dspark_source(dspark)
         sources = meta.setdefault("sources", [])
         if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
             raise ValueError("invalid meta.sources")
@@ -655,7 +665,7 @@ def add_dspark(a) -> None:
         new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         append_section(str(pack), "dspark/gguf", str(dspark), new_meta, a.undo_dir,
                        expected_source=(draft["size"], digest), expected_header=m.header)
-    except (ValueError, KeyError, OSError, struct.error) as e:
+    except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
     if not m.verify("dspark/gguf") or not m.verify("meta"):

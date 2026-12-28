@@ -319,7 +319,7 @@ class DeepSeek41Test(unittest.TestCase):
         return type("A", (), d)()
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
-        d = self.drafter()
+        d = self._attachment_draft()
         convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
@@ -347,6 +347,21 @@ class DeepSeek41Test(unittest.TestCase):
         convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), before)
 
+    def _attachment_draft(self):
+        return self.drafter(fc="BF16")
+
+    def test_adding_refuses_what_does_not_fit(self):
+        d = self.drafter()
+        convert.convert(self.args(dspark=str(d)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
+                convert.add_dspark(self.into_args(dspark=str(d)))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), original)
+        self.assertFalse((self.t / "undo").exists())
+
     def test_adding_refuses_corrupt_target_metadata_before_draft_preflight(self):
         convert.convert(self.args())
         pack = self.t / "out.basalt"
@@ -354,14 +369,14 @@ class DeepSeek41Test(unittest.TestCase):
         with pack.open("r+b") as f:
             f.seek(offset)
             f.write(b"[")
-        with patch.object(convert_splice, "check_dspark") as preflight:
+        with patch.object(convert_splice, "dspark_source") as preflight:
             with self.assertRaisesRegex(SystemExit, "section meta does not match its SHA-256"):
                 convert.add_dspark(self.into_args(dspark=str(self.t / "draft.gguf")))
             preflight.assert_not_called()
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_rejects_drafter_changed_during_preflight(self):
-        draft = self.drafter()
+        draft = self._attachment_draft()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         initial = pack.read_bytes()
@@ -380,7 +395,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_detects_changed_drafter_before_committing(self):
-        draft = self.drafter()
+        draft = self._attachment_draft()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         initial = pack.read_bytes()
@@ -408,12 +423,14 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(ModelFile(str(pack)).read("dspark/gguf"), original)
 
     def test_append_refuses_changed_section_table_with_unchanged_meta(self):
-        draft = self.drafter()
+        draft = self._attachment_draft()
         pack, other = self.t / "out.basalt", self.t / "other.basalt"
+        convert.convert(self.args())
+        meta = ModelFile(str(pack)).read("meta")
         for path, data in ((pack, b"one"), (other, b"two")):
             writer = model_file.ModelWriter(str(path))
             writer.add_bytes("other", data)
-            writer.add_bytes("meta", b'{"arch":"deepseek41","sources":[]}')
+            writer.add_bytes("meta", meta)
             writer.close()
         expected = other.read_bytes()
 
@@ -429,7 +446,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_checks_and_hashes_one_open_drafter(self):
-        draft = self.drafter(fc="BF16")
+        draft = self._attachment_draft()
         convert.convert(self.args())
         original_open = Path.open
         opens = []
@@ -445,7 +462,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertTrue(ModelFile(str(self.t / "out.basalt")).verify("dspark/gguf"))
 
     def test_append_refuses_a_different_base_after_preflight(self):
-        draft = self.drafter()
+        draft = self._attachment_draft()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         other = self.t / "other.basalt"
@@ -464,12 +481,15 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_handles_missing_and_duplicate_source_records(self):
-        draft = self.drafter()
+        draft = self._attachment_draft()
         record = convert_splice.source_record(draft)
+        convert.convert(self.args())
+        target = json.loads(ModelFile(str(self.t / "out.basalt")).read("meta"))
+        target.pop("sources", None)
         for key, sources in (("absent", None), ("duplicate", [record]), ("malformed", [True])):
             with self.subTest(key=key):
                 path = self.t / f"{key}.basalt"
-                meta = {"arch": "deepseek41", "gguf_kv": {"tokenizer.ggml.tokens": TOKENS}}
+                meta = target.copy()
                 if sources is not None:
                     meta["sources"] = sources
                 writer = model_file.ModelWriter(str(path))
@@ -483,18 +503,6 @@ class DeepSeek41Test(unittest.TestCase):
                     continue
                 convert_splice.add_dspark(options)
                 self.assertEqual(json.loads(ModelFile(str(path)).read("meta"))["sources"], [record])
-
-    def test_adding_refuses_what_does_not_fit(self):
-        d = self.drafter()
-        convert.convert(self.args(dspark=str(d)))
-        pack = self.t / "out.basalt"
-        original = pack.read_bytes()
-        with patch.object(convert_splice, "check_dspark") as preflight:
-            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
-                convert.add_dspark(self.into_args(dspark=str(d)))
-            preflight.assert_not_called()
-        self.assertEqual(pack.read_bytes(), original)
-        self.assertFalse((self.t / "undo").exists())
 
     def test_foreign_mmproj_is_refused(self):
         with self.assertRaises(SystemExit):
@@ -513,10 +521,6 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FromBaseTest(DeepSeek41Test):
@@ -644,3 +648,7 @@ class DenseTypeValidationTest(unittest.TestCase):
                 self.arch.check_tensors({name: self._t(tid, tname)})
             self.assertIn(name, str(cm.exception))
             self.assertIn(want, str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()
