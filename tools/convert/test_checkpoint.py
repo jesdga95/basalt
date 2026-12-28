@@ -805,6 +805,31 @@ class Mxfp8DenseTest(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "out_proj\\.weight is F32"):
             self.dense()
 
+    def test_fp8_per_channel_bf16_tensor_rounds_to_nearest_even(self):
+        rng = np.random.default_rng(7)
+        codes = rng.integers(1, 0x7E, size=(48, 256), dtype=np.uint8)
+        scales = np.full((48, 1), 0.1234567, dtype=np.float32)       # non-power-of-two scale -> non-BF16 float32
+        self.tens[self.L + "linear_attn.in_proj_a.weight"] = ("F8_E4M3", codes.shape, codes.tobytes())
+        self.tens[self.L + "linear_attn.in_proj_a.weight_scale"] = ("F32", scales.shape, scales.tobytes())
+        small_checkpoint(self.d, self.tens)
+        dn = self.dense()
+        table = np.array([e4m3(c) for c in range(256)], dtype=np.float32)
+        want = (table[codes] * scales)[S.gdn_block_source()]
+        self.assertEqual(dn.bytes("blk.0.ssm_alpha.weight").tobytes(), C._round_bf16(want).tobytes())
+
+    def test_model_q_model_shards_are_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "config.json").write_text("{}")
+            write_safetensors(d / "model-q-model-00001-of-00002.safetensors",
+                              {"a": ("BF16", (2, 2), bytes(8))})
+            write_safetensors(d / "model-q-model-00002-of-00002.safetensors",
+                              {"b": ("BF16", (2, 2), bytes(8))})
+            ck = C.Checkpoint(d)
+            self.assertEqual([p.name for p in ck.shards],
+                             ["model-q-model-00001-of-00002.safetensors", "model-q-model-00002-of-00002.safetensors"])
+            self.assertEqual(ck.order, ["a", "b"])
+
 
 class PleNvfp4Test(unittest.TestCase):
     """The NVFP4 n-gram table as Q8_0 rows, its two shards in two files."""
