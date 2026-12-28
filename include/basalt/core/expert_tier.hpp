@@ -97,7 +97,7 @@ public:
     /// Main card bytes each arrangement leaves free.
     struct Reserve {
         uint64_t copies = 0;       ///< beside slots that are all copies, which a long prompt borrows
-        uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
+        uint64_t homes = 0;        ///< beside homes before any temporary prompt loan
         /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
         /// the homes and the staging's room come from one reading of the free memory
         uint64_t per_off = 0;
@@ -145,11 +145,13 @@ public:
     /// Release all copy slots for a long prompt. Homes stay. reclaim reopens the same count, optionally
     /// restoring the displaced copies in recency order before returning.
     void lend_all();
-    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    /// Homes are always reclaimed, even when disposable copies are skipped. On failure no_room distinguishes
+    /// a lend that can safely stay out from a query, allocation or restore error.
     bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr, bool defer_peer = false);
     bool has_deferred_restore() const { return !deferred_queue_.empty(); }
-    /// Whether lend() can give up part of the base or extension arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
+    /// Whether lend() can give up part of the base or extension arena.
     bool partial_lend() const { return !live_.empty() || ext_partial_lend(); }
+    bool homes_whole() const { return homes_out_.empty() && cache_.mapped_bytes() >= cache_.full_mapped_bytes(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
@@ -158,7 +160,8 @@ public:
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
     /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
-    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    /// Only temporary buffers released before reclaim() may borrow homes. Scratch never aliases a home.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0, bool allow_homes = false);
     /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
@@ -175,7 +178,7 @@ public:
     /// Queue up to n displaced copies for free slots after launch. They land at the next settle().
     void refill(int n);
     int64_t mapped_ext() const { const int64_t m = ext_.mapped_bytes(); return m > (int64_t) ext_lent_bytes_ ? m - (int64_t) ext_lent_bytes_ : 0; }
-    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    bool lend_bytes(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0, bool allow_homes = false);
     bool reclaim_to(int64_t boundary, std::string& err);
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
@@ -613,6 +616,11 @@ private:
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
     void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
+    void move_base_slot(int layer, int32_t src, int32_t dst);
+    int32_t fit_base_slot(int layer, int64_t kept, uint64_t bytes, const uint8_t* hot);
+    std::vector<std::vector<int32_t>> homes_out_;   ///< per layer, displaced base homes with no RAM copy
+    bool reclaim_slots(std::string& err, bool restore_lent, bool* no_room, bool defer_peer);
+    bool take_back_homes(std::string& err);
     core::ExpertCache ext_;                 ///< extra slots; a direct prompt may keep a mapped prefix
     int64_t ext_per_layer_ = 0;             ///< logical slots per layer in `ext_` (their mean, with weighted ext_)
     // During a prompt: pair -> retained physical slot. During decode: logical extension slot -> physical slot.
@@ -649,6 +657,7 @@ private:
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     struct BulkPending { int layer = 0, expert = 0; int32_t slot = -1; };
+    bool refill_homes(const std::vector<BulkPending>& homes, std::string& err);
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
     struct D2dPending { int layer = 0, expert = 0; int32_t src_slot = -1, dst_slot = -1; };
     std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
@@ -742,6 +751,7 @@ private:
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
+    core::FileReads home_reads_;                  ///< lazy pack reader for prompt loans, independent of decode spill
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup or visit
     FileReads::ReadState read_states_[kMaxK] = {};
     int read_index_[kMaxK] = {};                 ///< its entry -> blob in the current batch (duplicate picks share a blob)

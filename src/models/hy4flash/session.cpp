@@ -21,6 +21,11 @@ Session::~Session() {
         jcv_.notify_one();
         joiner_.join();
     }
+    // A cancelled prompt can leave its buffers open. The model's tier survives this session.
+    if (tier_ && tier_->main_card_homes() > 0 && !tier_->homes_whole()) {
+        if (vis_lent_) images_done();
+        if (lent_ && big_.rows) release_prompt();
+    }
     close_stq_peers();   // the peer's worker thread and buffers end before the card's streams and events go
     for (int c = 0; c < (split_ ? 2 : 1); ++c) {   // the card-bound products, each on its own card: the chunk buffers
         set_card(c);                              // and ring, the slot state and graphs, the streams and events
