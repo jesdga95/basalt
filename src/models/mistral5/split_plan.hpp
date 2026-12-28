@@ -164,9 +164,21 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
                         uint64_t adapter_dense = 0);
 
 /// Optional split storage, kept separate from the required SplitPlan. A zero byte bundle means that group is shed.
+/// Rows per slice for the sliced asynchronous non-P2P prompt staging (16 rows).
+/// split_run's kAsyncMapped hops hold one such slice in pinned host memory.
+constexpr int kSplitAsyncSliceRows = 16;
+
+/// Optional split storage, kept separate from the required SplitPlan. A zero byte bundle means that group is shed.
+/// `window_transport`/`prompt_transport` are source-keyed enable/budgets: nonzero iff the outgoing hop is enabled,
+/// independent of the device/host charges below. A kAsyncMapped prompt hop's budget is its two pinned host slices
+/// (see prompt_host_staging), a kPeer prompt hop's is the full planned chunk; the runtime cap and slice check use
+/// the same values. `*_host_staging` is pinned host memory on the source card and `*_device_bytes` is device
+/// staging on the destination card (the outgoing hop's `(c + 1) % n`); only the device fields are VRAM.
 struct SplitOptionalCardPlan {
     uint64_t vhead_proxy = 0, vhead_scratch = 0;
     uint64_t window_transport = 0, prompt_transport = 0;
+    uint64_t window_host_staging = 0, prompt_host_staging = 0;
+    uint64_t window_device_bytes = 0, prompt_device_bytes = 0;
     uint64_t batch_scratch = 0, prefill_pass_bytes = 0;
 };
 

@@ -28,8 +28,24 @@ bool same_required_plan(const SplitPlan& a, const SplitPlan& b) {
 }
 
 
+// Device VRAM only: transport enable/budgets and pinned host staging are not
+// priced against a card's room.
 uint64_t optional_card_bytes(const SplitOptionalCardPlan& c) {
-    return c.vhead_proxy + c.vhead_scratch + c.window_transport + c.prompt_transport + c.batch_scratch + c.prefill_pass_bytes;
+    return c.vhead_proxy + c.vhead_scratch + c.window_device_bytes + c.prompt_device_bytes + c.batch_scratch +
+           c.prefill_pass_bytes;
+}
+
+uint64_t optional_host_staging_bytes(const SplitOptionalCardPlan& c) {
+    return c.window_host_staging + c.prompt_host_staging;
+}
+
+void clear_optional_transport(SplitOptionalCardPlan& c) {
+    c.window_transport = 0;
+    c.prompt_transport = 0;
+    c.window_host_staging = 0;
+    c.prompt_host_staging = 0;
+    c.window_device_bytes = 0;
+    c.prompt_device_bytes = 0;
 }
 
 uint64_t optional_max_bytes(const SplitOptionalPlan& p) {
@@ -45,6 +61,8 @@ bool same_optional_bytes(const SplitOptionalPlan& a, const SplitOptionalPlan& b)
         const SplitOptionalCardPlan& y = b.cards[c];
         if (x.vhead_proxy != y.vhead_proxy || x.vhead_scratch != y.vhead_scratch ||
             x.window_transport != y.window_transport || x.prompt_transport != y.prompt_transport ||
+            x.window_host_staging != y.window_host_staging || x.prompt_host_staging != y.prompt_host_staging ||
+            x.window_device_bytes != y.window_device_bytes || x.prompt_device_bytes != y.prompt_device_bytes ||
             x.batch_scratch != y.batch_scratch || x.prefill_pass_bytes != y.prefill_pass_bytes)
             return false;
     }
@@ -130,35 +148,47 @@ void test_optional_hop_transport() {
     SplitOptionalPlanInput in = optional_input(2);
     const uint64_t window_b = (uint64_t) in.window_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
     const uint64_t prompt_b = (uint64_t) in.prompt_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
+    const uint64_t slice_b =
+        split_handoff_streams_bytes(std::min(in.prompt_rows, kSplitAsyncSliceRows), f.g.n_embd);
 
     in.p2p = false;   // the per-hop vector, not an all-pairs P2P flag, drives transport planning
     in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kAsyncMapped};
     const SplitOptionalPlan mixed = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
     check(!mixed.prefill_pipeline && !mixed.batch_pipeline && mixed.cards[0].prompt_transport == 4 * prompt_b &&
-              mixed.cards[1].prompt_transport == 4 * prompt_b,
-          "peer and async-mapped hops retain prompt transport without the unlanded pipelines");
-    check(mixed.cards[0].window_transport == 4 * window_b && mixed.cards[1].window_transport == 4 * window_b,
-          "each eligible hop gets its own transport allocation");
+              mixed.cards[1].prompt_transport == 2 * slice_b && mixed.cards[1].prompt_host_staging == 2 * slice_b &&
+              mixed.cards[0].prompt_device_bytes == 0 && mixed.cards[1].prompt_device_bytes == 2 * prompt_b,
+          "peer keeps its prompt budget and charges device buffers to the destination; async keeps a two-slice host budget");
+    check(mixed.cards[0].window_transport == 4 * window_b && mixed.cards[1].window_transport == 4 * window_b &&
+              mixed.cards[0].window_device_bytes == 0 && mixed.cards[1].window_device_bytes == 2 * window_b &&
+              mixed.cards[1].window_host_staging == 2 * window_b,
+          "each eligible hop gets its own transport allocation, peer device bytes on the destination");
 
     in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped};
     const SplitOptionalPlan partial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
     check(!partial.prefill_pipeline && !partial.batch_pipeline,
           "a legacy hop keeps the serial path without disabling other hops' transport plan");
     check(partial.cards[0].window_transport == 4 * window_b && partial.cards[1].window_transport == 0 &&
-              partial.cards[0].prompt_transport == 4 * prompt_b && partial.cards[1].prompt_transport == 0,
+              partial.cards[0].prompt_transport == 4 * prompt_b && partial.cards[1].prompt_transport == 0 &&
+              partial.cards[1].prompt_device_bytes == 2 * prompt_b && partial.cards[0].prompt_device_bytes == 0 &&
+              partial.cards[1].window_host_staging == 0 && partial.cards[1].prompt_host_staging == 0,
           "partial mesh accounting follows each hop rather than an all-pairs gate");
 
     in.hop_transport = {SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
     const SplitOptionalPlan mapped = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
-    check(!mapped.prefill_pipeline && !mapped.batch_pipeline && mapped.cards[0].prompt_transport == 4 * prompt_b &&
-              mapped.cards[1].prompt_transport == 4 * prompt_b,
-          "async-mapped-only hops retain prompt transport without the unlanded pipelines");
+    check(!mapped.prefill_pipeline && !mapped.batch_pipeline && mapped.cards[0].prompt_transport == 2 * slice_b &&
+              mapped.cards[1].prompt_transport == 2 * slice_b &&
+              mapped.cards[0].prompt_host_staging == 2 * slice_b && mapped.cards[1].prompt_host_staging == 2 * slice_b &&
+              mapped.cards[0].prompt_device_bytes == 0 && mapped.cards[1].prompt_device_bytes == 0 &&
+              mapped.cards[0].window_device_bytes == 0 && mapped.cards[1].window_device_bytes == 0,
+          "async-mapped hops keep their enable budget as host staging and charge no device VRAM");
 
     in.hop_transport = {SplitHopTransport::kLegacyMapped, SplitHopTransport::kLegacyMapped};
     const SplitOptionalPlan serial = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, in);
     check(!serial.prefill_pipeline && !serial.batch_pipeline && serial.cards[0].window_transport == 0 &&
               serial.cards[1].window_transport == 0 && serial.cards[0].prompt_transport == 0 &&
-              serial.cards[1].prompt_transport == 0,
+              serial.cards[1].prompt_transport == 0 && serial.cards[0].prompt_device_bytes == 0 &&
+              serial.cards[1].prompt_device_bytes == 0 && serial.cards[0].prompt_host_staging == 0 &&
+              serial.cards[1].prompt_host_staging == 0,
           "legacy-only hops retain the serial path and admit no optional transport buffers");
 }
 
@@ -233,12 +263,18 @@ void test_optional_plan_preserves_required_state() {
     const uint64_t window_b = (uint64_t) input.window_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
     const uint64_t prompt_b = (uint64_t) input.prompt_rows * (uint64_t) kStreams * (uint64_t) f.g.n_embd * sizeof(float);
     check(window_b == split_handoff_streams_bytes(input.window_rows, f.g.n_embd) &&
-              on.cards[0].window_transport == 4 * window_b && on.cards[0].prompt_transport == 4 * prompt_b,
-          "optional transport uses the actual window rows and non-home prompt rows");
+              on.cards[0].window_transport == 4 * window_b && on.cards[0].prompt_transport == 4 * prompt_b &&
+              on.cards[0].window_device_bytes == 2 * window_b && on.cards[1].window_device_bytes == 2 * window_b &&
+              on.cards[0].prompt_device_bytes == 2 * prompt_b && on.cards[1].prompt_device_bytes == 2 * prompt_b &&
+              on.cards[0].window_host_staging == 0 && on.cards[1].window_host_staging == 0 &&
+              on.cards[0].prompt_host_staging == 0 && on.cards[1].prompt_host_staging == 0,
+          "peer transport uses actual rows and charges two destination device slots per hop, no host staging");
     for (int c = 0; c < 2; ++c) {
         check(on.cards[(size_t) c].batch_scratch == 0 && on.cards[(size_t) c].prefill_pass_bytes == 0 &&
-                  on.cards[(size_t) c].prompt_transport == 4 * prompt_b,
-              "unlanded batch/prefill budgets stay zero while landed prompt transport is planned per hop");
+                  on.cards[(size_t) c].prompt_transport == 4 * prompt_b &&
+                  on.cards[(size_t) c].prompt_device_bytes == 2 * prompt_b &&
+                  optional_host_staging_bytes(on.cards[(size_t) c]) == 0,
+              "unlanded batch/prefill budgets stay zero while landed peer prompt transport is planned per hop");
     }
 }
 
@@ -265,10 +301,7 @@ void test_optional_plan_sheds_in_priority_order() {
     SplitOptionalPlan after_batch = all;  // batch pipeline is gated off: shedding it changes nothing
     SplitOptionalPlan after_prefill = after_batch;  // prefill pipeline likewise
     SplitOptionalPlan after_window = after_prefill;
-    for (SplitOptionalCardPlan& c : after_window.cards) {
-        c.window_transport = 0;
-        c.prompt_transport = 0;
-    }
+    for (SplitOptionalCardPlan& c : after_window.cards) clear_optional_transport(c);
     SplitOptionalPlan after_vhead = after_window;
     for (SplitOptionalCardPlan& c : after_vhead.cards) {
         c.vhead_proxy = 0;
@@ -547,12 +580,19 @@ void test_split_hop_policy_partial_mesh() {
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
         const uint64_t win_b = split_hop_bytes(16, g.n_embd, SplitHopTransport::kPeer);
         const uint64_t prompt_b = split_hop_bytes(352, g.n_embd, SplitHopTransport::kPeer);
+        const uint64_t slice_b = split_handoff_streams_bytes(kSplitAsyncSliceRows, g.n_embd);
+        const uint64_t win_stream = split_handoff_streams_bytes(16, g.n_embd);
+        const uint64_t prompt_stream = split_handoff_streams_bytes(352, g.n_embd);
         check(!opt.prefill_pipeline && opt.cards.size() == 3 && prompt_b != win_b &&
                   opt.cards[0].window_transport == win_b && opt.cards[1].window_transport == win_b &&
                   opt.cards[2].window_transport == win_b &&
-                  opt.cards[0].prompt_transport == prompt_b && opt.cards[1].prompt_transport == prompt_b &&
-                  opt.cards[2].prompt_transport == prompt_b,
-              "prompt hops account actual prompt_rows bytes rather than window_rows bytes");
+                  opt.cards[0].prompt_transport == prompt_b && opt.cards[1].prompt_transport == 2 * slice_b &&
+                  opt.cards[2].prompt_transport == 2 * slice_b &&
+                  opt.cards[0].prompt_device_bytes == 0 && opt.cards[1].prompt_device_bytes == 2 * prompt_stream &&
+                  opt.cards[2].prompt_device_bytes == 0 && opt.cards[1].prompt_host_staging == 2 * slice_b &&
+                  opt.cards[0].window_device_bytes == 0 && opt.cards[1].window_device_bytes == 2 * win_stream &&
+                  opt.cards[2].window_device_bytes == 0,
+              "peer hop accounts actual prompt_rows device bytes on the destination; async hops keep two-slice host budgets");
     }
 }
 
@@ -609,12 +649,17 @@ void test_split_prompt_hop_budget_cap() {
         in.vram_resident.assign(3, true);
         const SplitOptionalPlan opt = split_optional_plan_of(
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &in);
+        const uint64_t slice_b = split_handoff_streams_bytes(kSplitAsyncSliceRows, g.n_embd);
+        const uint64_t planned_stream = split_handoff_streams_bytes(planned_rows, g.n_embd);
         check(!opt.prefill_pipeline && opt.prompt_rows == planned_rows && opt.cards.size() == 3 &&
-                  opt.cards[0].prompt_transport == budget && opt.cards[1].prompt_transport == budget &&
-                  opt.cards[2].prompt_transport == budget &&
-                  split_prompt_hop_cap_rows(8192, opt.cards[1].prompt_transport, g.n_embd) == planned_rows &&
-                  split_prompt_hop_cap_rows(planned_rows, opt.cards[2].prompt_transport, g.n_embd) == planned_rows,
-              "planned prompt_transport budgets cap runtime prompt hops at planned prompt_rows");
+                  opt.cards[0].prompt_transport == budget && opt.cards[1].prompt_transport == 2 * slice_b &&
+                  opt.cards[2].prompt_transport == 2 * slice_b &&
+                  opt.cards[1].prompt_host_staging == 2 * slice_b && opt.cards[2].prompt_host_staging == 2 * slice_b &&
+                  opt.cards[0].prompt_device_bytes == 0 && opt.cards[1].prompt_device_bytes == 2 * planned_stream &&
+                  opt.cards[2].prompt_device_bytes == 0 &&
+                  split_prompt_hop_cap_rows(8192, opt.cards[0].prompt_transport, g.n_embd) == planned_rows &&
+                  slice_b <= opt.cards[1].prompt_transport && slice_b <= opt.cards[2].prompt_transport,
+              "peer prompt budget caps runtime hops at planned rows; async budgets are two host slices");
         // A legacy hop sheds only its own prompt transport; other hops keep their planned budgets.
         SplitOptionalPlanInput shed_in = in;
         shed_in.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kLegacyMapped, SplitHopTransport::kAsyncMapped};
@@ -622,7 +667,7 @@ void test_split_prompt_hop_budget_cap() {
             req_plan, pack, g, req3, KvFmt::Fp8, 1024, 1, 0, false, free3, cards3, false, 256, 0, &shed_in);
         check(!shed.prefill_pipeline && shed.cards.size() == 3 &&
                   shed.cards[0].prompt_transport == budget && shed.cards[1].prompt_transport == 0 &&
-                  shed.cards[2].prompt_transport == budget && shed.cards[0].window_transport > 0 &&
+                  shed.cards[2].prompt_transport == 2 * slice_b && shed.cards[0].window_transport > 0 &&
                   shed.cards[1].window_transport == 0 &&
                   split_prompt_hop_cap_rows(planned_rows, shed.cards[1].prompt_transport, g.n_embd) == 0,
               "a legacy hop sheds only its own planned prompt transport, so its prompt hop falls back");
@@ -645,10 +690,7 @@ void test_split_prompt_hop_budget_cap() {
               "prompt-hop shed fixture starts with the unlanded pipelines gated off");
         if (all.cards.size() == 2) {
             SplitOptionalPlan after_window = all;
-            for (SplitOptionalCardPlan& c : after_window.cards) {
-                c.window_transport = 0;
-                c.prompt_transport = 0;
-            }
+            for (SplitOptionalCardPlan& c : after_window.cards) clear_optional_transport(c);
             const uint64_t keep0 = free_bytes - required.room[0];
             std::vector<uint64_t> at_free = free;
             at_free[0] = required.cut.need[0] + keep0 + optional_card_bytes(all.cards[0]) - 1;
@@ -671,6 +713,77 @@ void test_split_prompt_hop_budget_cap() {
     }
 }
 
+
+void test_async_prompt_host_staging_geometry() {
+    // The reviewed geometry: 8192 rows, kStreams streams, 3072 floats, one
+    // 16-row async slice. The old 4 * prompt_b charge was 1152 MiB/card of
+    // device VRAM; the async hop is two pinned host slices (1.125 MiB).
+    OptionalTestCase f = make_optional_test_case(true);
+    f.pack.experts[0].blob_bytes = 4096;
+    f.g.n_embd = 3072;
+    f.pack.geo = f.g;
+    const int64_t ctx = 1024;
+    const int slots = 2, batch_rows = 64;
+    const uint64_t free_bytes = 64 * kGiB;
+    const std::vector<uint64_t> free = equal_free(2, free_bytes);
+    const SplitPlan required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false, free,
+                                                      f.cards, false, 256);
+    check(required.ok(), "async-staging fixture has a valid required split");
+    if (!required.ok()) return;
+    SplitOptionalPlanInput input = optional_input(2);
+    input.p2p = false;
+    input.window_rows = 64;
+    input.prompt_rows = 8192;
+    input.hop_transport = {SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
+    const uint64_t slice_b = split_handoff_streams_bytes(kSplitAsyncSliceRows, f.g.n_embd);
+    const uint64_t window_b = split_handoff_streams_bytes(input.window_rows, f.g.n_embd);
+    const uint64_t prompt_b = split_handoff_streams_bytes(input.prompt_rows, f.g.n_embd);
+    check(kSplitAsyncSliceRows == 16 && slice_b == 589824 && 2 * slice_b == 1179648 && 4 * prompt_b == 1152 * kMiB,
+          "reviewed geometry: one slice is 589824 bytes, two slices 1.125 MiB, old prompt charge 1152 MiB");
+    const SplitOptionalPlan async = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, input);
+    check(async.cards.size() == 2 && async.cards[0].prompt_transport == 2 * slice_b &&
+              async.cards[1].prompt_transport == 2 * slice_b &&
+              async.cards[0].prompt_host_staging == 2 * slice_b && async.cards[1].prompt_host_staging == 2 * slice_b &&
+              async.cards[0].prompt_device_bytes == 0 && async.cards[1].prompt_device_bytes == 0 &&
+              async.cards[0].window_host_staging == 2 * window_b && async.cards[1].window_host_staging == 2 * window_b &&
+              async.cards[0].window_device_bytes == 0 && async.cards[1].window_device_bytes == 0,
+          "async prompt hops charge only the two pinned slices as host staging, no device VRAM");
+    // A peer hop into the same geometry still charges its destination buffers
+    // to the destination card only.
+    input.hop_transport = {SplitHopTransport::kPeer, SplitHopTransport::kAsyncMapped};
+    const SplitOptionalPlan peer = optional_plan_for(f, required, free, ctx, slots, batch_rows, false, input);
+    check(peer.cards.size() == 2 && peer.cards[0].prompt_transport == 4 * prompt_b &&
+              peer.cards[0].prompt_device_bytes == 0 && peer.cards[1].prompt_device_bytes == 2 * prompt_b &&
+              peer.cards[0].prompt_host_staging == 0 && peer.cards[1].prompt_host_staging == 2 * slice_b &&
+              peer.cards[1].window_device_bytes == 2 * window_b,
+          "peer prompt device buffers stay on the destination card in the reviewed geometry");
+    // Tight on both cards down to exactly the vhead bundle: the async hops
+    // survive, because their device charge is zero. Under the old charge
+    // this spare would have shed the whole transport group.
+    const uint64_t proxy = basalt::kernels::mx_vproxy_bytes((int) f.g.n_embd, f.g.n_vocab);
+    const uint64_t scratch = basalt::kernels::mx_vhead_scratch_bytes();
+    const uint64_t spare = proxy + scratch;
+    input.hop_transport = {SplitHopTransport::kAsyncMapped, SplitHopTransport::kAsyncMapped};
+    std::vector<uint64_t> at_free;
+    for (int c = 0; c < 2; ++c)
+        at_free.push_back(required.cut.need[(size_t) c] + (free_bytes - required.room[(size_t) c]) + spare);
+    const SplitPlan tight_required = split_spec_required_of(f.pack, f.g, f.req, KvFmt::Fp8, ctx, slots, batch_rows, false,
+                                                            at_free, f.cards, false, 256);
+    check(tight_required.ok() && same_required_state(required, tight_required) &&
+              tight_required.room[0] == tight_required.cut.need[0] + spare &&
+              tight_required.room[1] == tight_required.cut.need[1] + spare,
+          "tight async fixture preserves the required state at exactly the vhead spare");
+    if (!tight_required.ok()) return;
+    const SplitOptionalPlan tight = optional_plan_for(f, tight_required, at_free, ctx, slots, batch_rows, false, input);
+    check(tight.cards.size() == 2 && tight.cards[0].vhead_proxy == proxy && tight.cards[0].vhead_scratch == scratch &&
+              tight.cards[0].prompt_transport == 2 * slice_b && tight.cards[1].prompt_transport == 2 * slice_b &&
+              tight.cards[0].prompt_host_staging == 2 * slice_b && tight.cards[1].prompt_host_staging == 2 * slice_b &&
+              tight.cards[0].window_transport == 4 * window_b && tight.cards[1].window_transport == 4 * window_b &&
+              tight.cards[0].prompt_device_bytes == 0 && tight.cards[1].prompt_device_bytes == 0 &&
+              optional_card_bytes(tight.cards[0]) == spare && optional_card_bytes(tight.cards[1]) == 0 &&
+              optional_host_staging_bytes(tight.cards[1]) == 2 * window_b + 2 * slice_b,
+          "a tight non-P2P card keeps the async prompt-hop enable without shedding the ring for the old 1152 MiB charge");
+}
 }  // namespace
 
 int main() {
@@ -681,5 +794,6 @@ int main() {
     test_split_vhead_budget_and_exact_logits();
     test_split_hop_policy_partial_mesh();
     test_split_prompt_hop_budget_cap();
+    test_async_prompt_host_staging_geometry();
     return fail ? 1 : 0;
 }

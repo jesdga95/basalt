@@ -529,6 +529,9 @@ bool SplitShared::ensure_prompt_hops(int rows, std::string& err) {
         const SplitHopTransport tr = policy[(size_t) c];
         const uint64_t bytes = desired[(size_t) c];
         if (tr == SplitHopTransport::kLegacyMapped || bytes == 0) continue;
+        // hop_dst_device_bytes charges kPeer destination buffers to dst_dev
+        // and returns 0 for kAsyncMapped: its one-slice desired is pinned host
+        // staging, not destination device bytes (as the planner charges it).
         const uint64_t dst_extra = hop_dst_device_bytes(tr, bytes);
         const uint64_t src_free = core::card_free_bytes(src_dev);
         const uint64_t dst_free = core::card_free_bytes(dst_dev);

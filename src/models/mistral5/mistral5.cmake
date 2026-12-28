@@ -153,6 +153,16 @@ if(BUILD_TESTING)
   add_executable(mistral5_split_test_optional src/models/mistral5/split_test_optional.cpp)
   target_link_libraries(mistral5_split_test_optional PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_split_test_optional COMMAND mistral5_split_test_optional)
+  if(NOT WIN32)  # GNU ld --wrap fault injection, as conversation_transfer_test
+    add_executable(mistral5_session_cell_copy_test src/models/mistral5/session_cell_copy_test.cpp)
+    target_include_directories(mistral5_session_cell_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_options(mistral5_session_cell_copy_test PRIVATE
+      -Wl,--wrap=cudaMemcpy2DAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaGetDeviceCount
+      -Wl,--wrap=cudaGetLastError)
+    target_link_libraries(mistral5_session_cell_copy_test PRIVATE core_host ${_gpu_runtime_target})
+    basalt_cpu_test(NAME mistral5_session_cell_copy_test COMMAND mistral5_session_cell_copy_test)
+    set_tests_properties(mistral5_session_cell_copy_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  endif()
   add_executable(mistral5_split_gpu_test tests/models/mistral5/split_gpu_test.cpp)
   target_include_directories(mistral5_split_gpu_test PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_split_gpu_test PRIVATE model_mistral5 ${_gpu_runtime_target})

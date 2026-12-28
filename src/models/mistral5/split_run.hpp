@@ -42,8 +42,7 @@ std::vector<SplitHopTransport>& split_hop_transport_override_for_test();
 /// `split_hop_bytes(capped, n_embd, transport)` fits the budget, and 0 when the budget is shed (0) or `n_embd` is
 /// invalid. Runtime rows above the cap keep the safe legacy-mapped fallback instead of allocating past the plan.
 int split_prompt_hop_cap_rows(int rows, uint64_t prompt_transport_bytes, int n_embd);
-/// Rows per slice for the sliced asynchronous non-P2P prompt staging (16 rows).
-constexpr int kSplitAsyncSliceRows = 16;
+/// kSplitAsyncSliceRows (split_plan.hpp) sizes the sliced asynchronous non-P2P prompt staging.
 /// Number of `slice`-row slices needed for `rows` rows (ceil); 0 for invalid inputs.
 int split_async_slice_count(int rows, int slice);
 /// Rows taken by the slice starting at `offset` (the last slice may be shorter); 0 for invalid inputs.
@@ -105,7 +104,7 @@ struct SplitShared {
     int reserve_mib_ = 0;                     ///< card 0's VRAM reserve, captured from the model for hop keep checks
     std::vector<const float*> prompt_legacy_src_;
     std::vector<bool> prompt_optional_fits_;  ///< [card]: planned prompt_transport > 0
-    std::vector<uint64_t> prompt_transport_budget_; ///< [card]: planned prompt_transport bytes (0: shed)
+    std::vector<uint64_t> prompt_transport_budget_; ///< [card]: planned prompt_transport bytes (0: shed); kPeer cap budget, kAsyncMapped two-slice host budget
     std::vector<uint64_t> prompt_attempted_bytes_; ///< [card]: desired hop bytes last attempted; a different size may retry
     ~SplitShared();
     bool init(const Mistral5Model& m, cudaStream_t main_stream, std::string& err);

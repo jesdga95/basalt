@@ -9,6 +9,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/session_cell_copy.hpp"
 #include "models/mistral5/session_state_rules.hpp"
 #include "models/mistral5/split_plan.hpp"
 #include "models/mistral5/split_run.hpp"
@@ -41,70 +42,6 @@ std::vector<CardCells> cell_layouts(const Mistral5Model& m) {
     return cards_cells_layout(m.geo(), m.kv_fmt(), m.mtp() != nullptr, begin, end);
 }
 
-// One card's byte span of `rows` positions between its cell rows (pitch cs_card) and the shared image (pitch cs_image).
-template <bool ToHost>
-bool copy_cells_span(const core::ConversationBuffer& buf, uint8_t* dev, int64_t rows, int64_t cs_card, int64_t cs_image,
-                     const CardCellSpan& sp, cudaStream_t st) {
-    if (sp.bytes == 0 || rows <= 0) return true;
-    if (cs_image <= 0 || cs_card <= 0) return false;
-    const size_t span_lo = (size_t) sp.image_offset;
-    const size_t span_hi = span_lo + (size_t) sp.bytes;
-    const size_t card_col = (size_t) sp.card_offset;
-    const size_t pitch_img = (size_t) cs_image, pitch_card = (size_t) cs_card;
-    bool ok = true;
-    const size_t total = (size_t) rows * pitch_img;
-    const auto issue = [&](const uint8_t* host, uint8_t* dev_at, size_t width, size_t height) -> bool {
-        if (width == 0 || height == 0) return true;
-        if constexpr (ToHost)
-            return cudaMemcpy2DAsync(const_cast<uint8_t*>(host), pitch_img, dev_at, pitch_card, width, height, cudaMemcpyDeviceToHost,
-                                     st) == cudaSuccess;
-        else
-            return cudaMemcpy2DAsync(dev_at, pitch_card, const_cast<uint8_t*>(host), pitch_img, width, height, cudaMemcpyHostToDevice,
-                                     st) == cudaSuccess;
-    };
-    buf.visit(0, total, [&](const uint8_t* p, size_t n, size_t at) -> bool {
-        if (!ok) return false;
-        size_t off = at, left = n;
-        size_t row = off / pitch_img, col = off % pitch_img;
-        if (col != 0) {   // the rest of the chunk's first row
-            const size_t take = std::min(left, pitch_img - col);
-            const size_t lo = std::max(col, span_lo), hi = std::min(col + take, span_hi);
-            if (hi > lo) {
-                const uint8_t* host = p + (off - at) + (lo - col);
-                uint8_t* dev_at = dev + row * pitch_card + card_col + (lo - span_lo);
-                if (!issue(host, dev_at, hi - lo, 1)) ok = false;
-            }
-            off += take, left -= take;
-            if (!ok) return false;
-        }
-        const size_t full_rows = left / pitch_img;
-        if (full_rows > 0) {
-            row = off / pitch_img;
-            const uint8_t* host = p + (off - at) + span_lo;
-            uint8_t* dev_at = dev + row * pitch_card + card_col;
-            if (!issue(host, dev_at, (size_t) sp.bytes, full_rows)) ok = false;
-            off += full_rows * pitch_img, left -= full_rows * pitch_img;
-            if (!ok) return false;
-        }
-        if (left > 0) {   // the chunk's last partial row, at column 0
-            row = off / pitch_img;
-            const size_t lo = span_lo, hi = std::min(left, span_hi);
-            if (hi > lo) {
-                const uint8_t* host = p + (off - at) + lo;
-                uint8_t* dev_at = dev + row * pitch_card + card_col + (lo - span_lo);
-                if (!issue(host, dev_at, hi - lo, 1)) ok = false;
-            }
-        }
-        return ok;
-    });
-    return ok;
-}
-
-bool finish_copies(bool to_host, cudaStream_t st) {
-    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
-    if (!to_host && core::any_integrated_device() && cudaStreamSynchronize(nullptr) != cudaSuccess) return false;
-    return true;
-}
 }  // namespace
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -817,7 +754,9 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
                 break;
             }
         }
-        if (ok && !finish_copies(true, stream_of(c))) ok = false;
+        // Drain this started card even when a span failed above: the copies
+        // already enqueued must land (or be reported) before the stream is left.
+        drain_started_card(true, stream_of(c), ok);
     }
     if (!ok) return {model::Status::Error, "mistral5: reading the cells back failed"};
     kv.push_back(std::move(k));
@@ -890,7 +829,9 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                     break;
                 }
             }
-            if (ok && !finish_copies(false, stream_of(c))) ok = false;
+            // Drain this started card even when a span failed above: the copies
+            // already enqueued must land (or be reported) before the stream is left.
+            drain_started_card(false, stream_of(c), ok);
         }
         if (!ok) return {model::Status::Error, "mistral5: writing the cells back failed"};
     }

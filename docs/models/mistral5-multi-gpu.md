@@ -11,8 +11,9 @@ blocks of layers between two and six cards: card 0 keeps the embedding, head, MT
 its layers' weights, KV and DeltaProduct state and its own expert tier, and decode and batch windows cross between cards
 through mapped page-locked memory, while a prompt chunk copies each card's stream rows to the next card at every layer through
 a verified device copy when peer access is available, or through mapped page-locked host memory otherwise, and a split prompt
-pass reads one chunk per pass, with no tail rider. A start that asks for a seventh card is refused. A split's precision is
-unchanged. Split is opt-in and favors short-prompt prefill: on six cards at 176 W a 16K-token prompt read about 24% faster
+pass reads one chunk per pass, with no tail rider. A start that asks for a seventh card is refused. Split uses the same
+weight formats, per-card kernels and FP32 residual hand-offs as one card, though end-to-end rounding can differ where
+placement, prompt chunk sizes or the window cutoff differ (see [precision](../precision/mistral5.md)). Split is opt-in and favors short-prompt prefill: on six cards at 176 W a 16K-token prompt read about 24% faster
 than peer while decoding 17-27% slower, and 65K/524K reads were about 15%/9% slower; two-card split read about 17% faster at
 16K and decoded 3-9% slower. Per-card decode graph capture and long-prompt staging are follow-ups. A peer trades activations
 with the main card over PCIe on every token, so its link sets what it adds: the [Speed](mistral5.md#speed) tables have both cards on PCIe 5.0 x8,

@@ -596,20 +596,40 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
     const uint64_t vhead_proxy = vhead ? basalt::kernels::mx_vproxy_bytes((int) g.n_embd, g.n_vocab) : 0;
     const uint64_t vhead_scratch = vhead ? basalt::kernels::mx_vhead_scratch_bytes() : 0;
 
+    const auto streams_bytes = [&](int rows) {
+        return rows > 0 ? (uint64_t) rows * (uint64_t) kStreams * (uint64_t) g.n_embd * sizeof(float) : 0;
+    };
     for (int c = 0; c < n; ++c) {
         SplitOptionalCardPlan& card = out.cards[(size_t) c];
-        if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
+        if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped) {
+            const SplitHopTransport tr = hops[(size_t) c];
+            const int dst = (c + 1) % n;
+            // Source-keyed enable/budget, kept nonzero independently of the
+            // device/host charges below: kAsyncMapped's prompt budget is its
+            // two pinned slices, not the full planned chunk.
             card.window_transport = 4 * window_b;
-        if (split && c < (int) hops.size() && hops[(size_t) c] != SplitHopTransport::kLegacyMapped)
-            card.prompt_transport = 4 * prompt_b;
+            if (tr == SplitHopTransport::kAsyncMapped) {
+                card.window_host_staging = 2 * window_b;
+                const uint64_t slice_b = streams_bytes(std::min(out.prompt_rows, kSplitAsyncSliceRows));
+                card.prompt_transport = 2 * slice_b;
+                card.prompt_host_staging = 2 * slice_b;
+            } else if (tr == SplitHopTransport::kPeer) {
+                card.prompt_transport = 4 * prompt_b;
+                // Peer destination buffers live on the destination card.
+                out.cards[(size_t) dst].window_device_bytes += 2 * window_b;
+                out.cards[(size_t) dst].prompt_device_bytes += 2 * prompt_b;
+            }
+        }
         if (c == 0 && vhead) {
             card.vhead_proxy = vhead_proxy;
             card.vhead_scratch = vhead_scratch;
         }
     }
 
+    // Device VRAM only: pinned host staging is host memory, never priced
+    // against a card's room, and the transport enable/budgets are not bytes.
     const auto card_bytes = [](const SplitOptionalCardPlan& c) {
-        return c.vhead_proxy + c.vhead_scratch + c.window_transport + c.prompt_transport + c.batch_scratch +
+        return c.vhead_proxy + c.vhead_scratch + c.window_device_bytes + c.prompt_device_bytes + c.batch_scratch +
                c.prefill_pass_bytes;
     };
     const auto fits = [&] {
@@ -641,6 +661,10 @@ SplitOptionalPlan split_optional_plan_of(const SplitPlan& required, const Pack& 
         for (SplitOptionalCardPlan& c : out.cards) {
             c.window_transport = 0;
             c.prompt_transport = 0;
+            c.window_host_staging = 0;
+            c.prompt_host_staging = 0;
+            c.window_device_bytes = 0;
+            c.prompt_device_bytes = 0;
         }
     };
     const auto shed_vhead = [&] {

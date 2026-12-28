@@ -93,8 +93,9 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 scales) is the format the model was trained in.
 
 `--kv int8`, a second card in `--gpu-mode peer` and a layer split (`--gpu-mode split`, up to six cards) are not scored here
-or in the table above; the peer's and split cards' experts are the same bits and compute in the same way as one card's, so
-the split's numerics are unchanged.
+or in the table above; the peer's and split cards' experts use the same weight bits and per-card kernels, and split passes
+FP32 residuals between cards, though end-to-end rounding can still differ when expert placement, prompt chunk sizes or the
+prompt-vs-window cutoff differ.
 
 The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
 unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:
