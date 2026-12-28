@@ -634,17 +634,17 @@ static void test_deep_batch_without_descriptors() {
 static void test_explicit_buffered_open() {
     const uint32_t page = DirectFile::alignment();
     constexpr unsigned pages = 4, tail = 29;
-    const std::string path = "basalt-explicit-buffered-test-" + std::to_string((unsigned long) getpid()) + ".bin";
+    const std::string path = temp_path();
     {
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
-        if (!out) return;
+        check((bool) out, "explicit buffered test cannot write its temp file");
         for (unsigned i = 0; i < pages; ++i) {
             const std::string chunk(page, (char) ('A' + i));
             out.write(chunk.data(), (std::streamsize) chunk.size());
         }
         const std::string last(tail, 'Z');
         out.write(last.data(), (std::streamsize) last.size());
-        if (!out) { std::remove(path.c_str()); return; }
+        check((bool) out, "explicit buffered test failed writing its temp file");
     }
     struct Cleanup {
         std::string p;

@@ -13,6 +13,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -714,19 +715,23 @@ int window_prefetch_check(const std::string& dir) {
 
 }  // namespace
 
-// A valid but oversized --ple-row-cache must be refused by the RAM guard before the eager index is allocated,
-// in both direct and buffered modes (this check is shared by qwen4exp, hy4flash and deepseek41).
+// A valid --ple-row-cache that does not fit the RAM budget must be refused before the eager index is
+// allocated, in both direct and buffered modes (this check is shared by qwen4exp, hy4flash and deepseek41).
+// Pin the reserve so the test is deterministic on roomy hosts as well as constrained ones.
 int guard_check(const std::string& dir) {
     const std::string path = dir + "/ple_reader_guard.bin";
     if (!make_table(path, 16, ng::ROW_BYTES)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
+    const uint64_t old_reserve = basalt::platform::ram_reserve();
+    basalt::platform::set_ram_reserve(UINT64_MAX);   // budget 0 -> guard floor 1 MiB
     for (bool buffered : {false, true}) {
         ng::PleReader rd;
         std::string err;
-        CHECK(!rd.open(path, HEADER, 16, 8, 1000000000ull, err, ng::ROW_BYTES, buffered)
+        CHECK(!rd.open(path, HEADER, 16, 8, 1ull << 20, err, ng::ROW_BYTES, buffered)
               && err.find("not enough RAM") != std::string::npos,
-              "oversized row cache must be refused (buffered=%d): %s", (int) buffered, err.c_str());
+              "row cache over budget must be refused (buffered=%d): %s", (int) buffered, err.c_str());
         CHECK(!rd.is_open(), "refused open left PleReader open");
     }
+    basalt::platform::set_ram_reserve(old_reserve);
     std::remove(path.c_str());
     return g_fail;
 }
