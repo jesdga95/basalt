@@ -1,8 +1,8 @@
 // src/models/gemma4/checkpoint_test.cpp - a checkpoint saved behind the end of a prompt read (checkpoint_lag_rows) has
 // the bytes of one saved at a cut there: a few rows behind, as the server's turn checkpoint lies, and as far behind as
-// the session allows. A read cut inside a chunk, as a conversation resumed at its turn checkpoint reads the reply
-// header, leaves the bytes of the read in one call. Needs a Gemma 4 pack (argument or BASALT_GEMMA4_PACK) and a GPU;
-// exits 77 without either.
+// the session allows. A read cut past a chunk's first 16 rows, as a conversation resumed at its turn checkpoint reads
+// the reply header, leaves the bytes of the read in one call. Needs a Gemma 4 pack (argument or BASALT_GEMMA4_PACK) and
+// a GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace basalt;
@@ -90,15 +91,16 @@ int main(int argc, char** argv) {
         core::RunningState st;
         check(!s.running_state(pos, true, st).ok(), "one row further is refused");
     }
-    // the rows after a cut inside a chunk take the prompt path, as they do in one call: a row, a decode window of them
-    for (const int64_t tail : {(int64_t) 1, (int64_t) 7, (int64_t) 16}) {
-        const int64_t end = 5000 + tail;
+    // the rows after a cut inside a chunk take the prompt path, as they do in one call: a row, a decode window of them,
+    // and the earliest such cut in a chunk (2,048 rows), after its first 17
+    const int64_t early = 2 * 2048 + 17;
+    for (const auto& [cut, end] : {std::pair<int64_t, int64_t>{5000, 5001}, {5000, 5007}, {5000, 5016}, {early, early + 1}}) {
         read(s, text, end);
         const std::vector<uint8_t> whole = saved(s, end);
-        read(s, text, 5000);
-        read(s, text, end, 5000);
+        read(s, text, cut);
+        read(s, text, end, cut);
         check(!whole.empty() && saved(s, end) == whole,
-              "a read cut " + std::to_string(tail) + " rows before its end has the bytes of one call");
+              "a read cut at " + std::to_string(cut) + " and read on to " + std::to_string(end) + " has the bytes of one call");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
