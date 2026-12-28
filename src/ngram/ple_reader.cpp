@@ -1,6 +1,7 @@
 // src/ngram/ple_reader.cpp - see include/basalt/ngram/ple_reader.hpp.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/core/progress.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -191,6 +193,18 @@ struct TicketState {
     std::vector<std::pair<uint32_t, uint8_t*>> split;  // rows read in two parts: cached from `dst` on collect
 };
 
+// The reader opened last, which the stall report asks. The lock keeps it open while its line is made.
+std::mutex g_diag_mu;
+const PleReader* g_diag_reader = nullptr;
+void diag_open_reader(std::FILE* f) {
+    std::string line;
+    {
+        const std::lock_guard<std::mutex> lk(g_diag_mu);
+        if (g_diag_reader != nullptr) line = g_diag_reader->stall_line();
+    }
+    std::fputs(line.c_str(), f);
+}
+
 }  // namespace
 
 // THREADING. One worker thread owns every DirectFile call: it submits queued jobs
@@ -216,6 +230,8 @@ struct PleReader::Impl {
     uint32_t next_ticket = 1;
     RowCache cache;
     ReaderStats stats;
+    uint64_t reads_done = 0;              // row reads finished since `open`
+    double last_done_us = 0;              // when the last of them did (steady clock)
     size_t ring_pos = 0;
     double delay_us = 0;
     std::string error;
@@ -387,7 +403,10 @@ struct PleReader::Impl {
             free_slots.push_back(s);
             return false;
         }
-        record_latency(now_us() - j.issued_us);
+        core::progress_beat();   // rows are still landing; a keep-alive read is no request's progress
+        ++reads_done;
+        last_done_us = now_us();
+        record_latency(last_done_us - j.issued_us);
         stats.bytes += c.bytes;
         const uint8_t* buf = slot_buf(s);
         for (size_t ui = 0; ui < j.uses.size(); ++ui) {
@@ -555,6 +574,8 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
     impl_->error.clear();
     impl_->keep_us = 0;
     impl_->last_issue_us = impl_->last_read_us = 0;
+    impl_->reads_done = 0;
+    impl_->last_done_us = 0;
     impl_->rng = 0x9E3779B97F4A7C15ull ^ (uint64_t) now_us();
     if (impl_->rng == 0) impl_->rng = 1;
     reset_stats();
@@ -572,6 +593,11 @@ bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_
             return false;
         }
     }
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        g_diag_reader = this;
+    }
+    core::diag_reads_fn().store(&diag_open_reader);
     return true;
 }
 
@@ -591,6 +617,10 @@ bool PleReader::open_ram(const uint8_t* rows, uint64_t n_rows, std::string& err,
 }
 
 void PleReader::close() {
+    {
+        std::lock_guard<std::mutex> lk(g_diag_mu);
+        if (g_diag_reader == this) g_diag_reader = nullptr;
+    }
     Impl& m = *impl_;
     if (m.worker.joinable()) {
         {
@@ -885,6 +915,20 @@ void PleReader::reset_stats() {
     std::lock_guard<std::mutex> lk(m.mu);          // the worker may be counting a keep-alive read
     m.stats = ReaderStats{};
     m.ring_pos = 0;
+}
+std::string PleReader::stall_line() const {
+    Impl& m = *impl_;
+    const std::unique_lock<std::mutex> lk(m.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return "  n-gram row reads: the reader's lock is held\n";
+    if (m.max_inflight == 0) return {};
+    char buf[240];
+    const int n = std::snprintf(buf, sizeof buf,
+                                "  n-gram row reads: %zu queued, %zu out (%zu being submitted), %llu finished",
+                                m.queue.size(), m.max_inflight - m.free_slots.size(), m.sending.size(),
+                                (unsigned long long) m.reads_done);
+    if (m.reads_done > 0 && n > 0 && n < (int) sizeof buf)
+        std::snprintf(buf + n, sizeof buf - (size_t) n, ", the last %.1f s ago", (now_us() - m.last_done_us) / 1e6);
+    return std::string(buf) + "\n";
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const {

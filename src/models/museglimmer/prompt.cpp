@@ -49,10 +49,15 @@ struct PromptPath::Carve {
         at += n * sizeof(T);
         return p;
     }
+    /// Where the drafter's matrix, cuBLAS workspace and activation would end.
+    size_t drafter_end(size_t E, size_t C) {
+        take<uint16_t>(E * E), take<uint8_t>(kBlasWorkspace), take<uint16_t>(C * E);
+        return at;
+    }
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                        size_t min_stage_bytes) {
+                        size_t min_stage_bytes, bool split) {
     const size_t C = (size_t) chunk_rows(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -101,7 +106,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
+            const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;
+            stq_.u_gu = strips <= plane ? mlp_ : c.take<float>(strips);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -111,18 +118,23 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
+        // card has the next chunk's attention there then, and a later card keeps taps in wb_.
+        Carve dead{c.base, qp_at};
+        Carve& d = !split && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
+        wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
+        dact_ = d.take<uint16_t>(C * E);
         zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                           size_t min_stage_bytes) {
+                           size_t min_stage_bytes, bool split) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes, split);
     return c.at;
 }
 
@@ -266,7 +278,8 @@ bool PromptPath::unpark(std::string& err) {
         (m_->kv_host_vmm() && !m_->multi_card() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    const bool split = m_->cut().split();
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     const cudaError_t rc = cudaMalloc(&base_, c.at);
     if (rc != cudaSuccess) {
         cudaGetLastError();
@@ -285,7 +298,7 @@ bool PromptPath::unpark(std::string& err) {
         }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     base_bytes_ = c.at;
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;

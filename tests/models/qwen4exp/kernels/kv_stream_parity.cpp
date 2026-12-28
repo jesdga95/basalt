@@ -134,7 +134,7 @@ bool run(int fmt) {
     const char* name = fmt == k::kKvQ4 ? "nvfp4" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
+    const int64_t cap = k::qsa_selection_capacity(s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     std::mt19937 rng(7 + 4 * fmt);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -351,7 +351,7 @@ bool run_prefill_staging(bool bench) {
                     }
         }
         // 2. kv_stage_selected: PRNG pages, shuffled resident slots, cap=2051 exclusive tail cols, rem 0..3, D2D canary.
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        const int64_t cap = k::qsa_selection_capacity(s);
         constexpr int64_t kRows = 16;
         int32_t *ids_d = dalloc<int32_t>((size_t) (kRows * cap)), *steps_d = dalloc<int32_t>((size_t) (kRows * k::kStepCount));
         uint32_t* mask_d = dalloc<uint32_t>((size_t) ((kPages + 31) / 32));
@@ -636,7 +636,7 @@ bool run_prefill_staging(bool bench) {
             ck(cudaEventRecord(e1, nullptr), "e1"); ck(cudaEventSynchronize(e1), "sync");
             float ms = 0; ck(cudaEventElapsedTime(&ms, e0, e1), "el"); return ms / 10.0f;
         };
-        const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+        const int64_t cap = k::qsa_selection_capacity(s);
         for (const int fmt : {k::kKvInt8, k::kKvQ4}) {
             const char* fn = fmt == k::kKvQ4 ? "nvfp4" : "int8";
             const double bb = (double) k::kv_block_bytes(s, fmt);

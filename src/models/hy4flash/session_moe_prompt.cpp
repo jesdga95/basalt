@@ -669,7 +669,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     }
     core::ExpertTier::Lookup& lk = pd.lk;
     if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-    const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk, nullptr, warm ? &warm_ids_ : nullptr);
+    const int n_fetched = tier_->fetch_rows(tl, lk, start, warm ? &warm_ids_ : nullptr);
     // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
     if (peer) {
         int32_t kind[kLookupK] = {};
