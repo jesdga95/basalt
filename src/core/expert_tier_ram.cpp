@@ -893,6 +893,7 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
         for (int64_t r = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
+            if (peer_ram_backed_ && peer_blob(l, e) != nullptr) continue;
             const uint64_t stamp = lead_on_ ? core::policy::seed_stamp(top, placed) : 0;
             if (!place_with_reloc(l, e, homes_.main == 0, stamp)) { if (sized) continue; break; }
             ++placed;
