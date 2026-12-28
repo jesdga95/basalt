@@ -113,6 +113,7 @@ protected:
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
     void return_incoming();
+    void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.

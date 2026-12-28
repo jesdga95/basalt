@@ -551,7 +551,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
-    if (!alloc_gdp_tc_buf(err)) return false;
+    if (!reserve_kv_stage(err) || !alloc_gdp_tc_buf(err)) return false;
     int reused = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);

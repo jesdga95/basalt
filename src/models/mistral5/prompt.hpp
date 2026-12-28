@@ -231,6 +231,7 @@ private:
     int stage_active(int l, int rows, cudaStream_t st);
     void run_group(int l, int rows, float* out, int32_t* plan, int blocks, cudaStream_t st);
     cudaError_t alloc_all();
+    bool reserve_kv_stage(std::string& err);
     void free_kv_stage();
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -279,6 +280,7 @@ private:
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
     size_t kv_stage_cap_ = 0;
+    bool kv_stage_loan_ = false;   // the tier owns this slice until end() gives back the loan
     int64_t kv_pass_end_ = 0, kv_chunk_end_ = 0, kv_pass_staged_ = 0;
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;

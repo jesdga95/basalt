@@ -617,8 +617,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
-            if (!refill_one(p, e)) return false;
+            const bool refilled = refill_one(p, e);
             for (const auto& t : again) p.lent.emplace_back(t);
+            if (!refilled) return false;
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {

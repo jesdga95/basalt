@@ -9,6 +9,7 @@
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/prompt_pass.hpp"
 
@@ -666,11 +667,34 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     return {};
 }
 
-void PromptPath::free_kv_stage() {
-    if (kv_stage_) {
-        cudaFree(kv_stage_);
-        kv_stage_ = nullptr;
+// Only the unused tail of a mapped prompt loan is available here. Keep the
+// full layer separate from the pass buffers for as long as the path is open.
+bool PromptPath::reserve_kv_stage(std::string& err) {
+    if (!m_.kv_host_vmm() || boundary_ >= 0 || !bufs_.base || !bufs_.left || m_.context() <= 0) return true;
+    size_t free_b = 0, total_b = 0;
+    const cudaError_t mem = core::gpu_mem_info(&free_b, &total_b);
+    if (mem != cudaSuccess && mem != cudaErrorMemoryAllocation) {
+        free_all();
+        err = std::string("cannot query free memory for host KV staging: ") + cudaGetErrorString(mem);
+        return false;
     }
+    if (mem != cudaSuccess) (void) cudaGetLastError();
+    const uint64_t keep = m_.tier()->free_floor() + kKvStageMargin;
+    const uint64_t spare = mem == cudaSuccess && free_b > keep ? free_b - keep : 0;
+    const uint64_t bytes = kv_stage_loan_bytes((uint64_t) m_.context(), kv_row_bytes(m_.kv_fmt()), bufs_.left, spare);
+    if (bytes) {
+        bufs_.left -= bytes;
+        kv_stage_ = bufs_.base + bufs_.left;
+        kv_stage_cap_ = bytes;
+        kv_stage_loan_ = true;
+    }
+    return true;
+}
+
+void PromptPath::free_kv_stage() {
+    if (kv_stage_ && !kv_stage_loan_) cudaFree(kv_stage_);
+    kv_stage_ = nullptr;
+    kv_stage_loan_ = false;
     kv_stage_cap_ = 0;
     kv_pass_end_ = 0;
     kv_chunk_end_ = 0;
@@ -685,6 +709,7 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
     if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
     const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
     if (need_bytes > kv_stage_cap_) {
+        if (kv_stage_loan_) return nullptr;   // a borrowed slice cannot be freed or resized here
         if (kv_stage_) {
             if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
             cudaFree(kv_stage_);
@@ -695,7 +720,7 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
         }
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
-        const uint64_t keep = m_.tier()->free_floor() + (64ull << 20);
+        const uint64_t keep = m_.tier()->free_floor() + kKvStageMargin;
         if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
         if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
             (void) cudaGetLastError();

@@ -5,7 +5,8 @@
 // when the filesystem rejects O_DIRECT; Windows uses overlapped I/O with FILE_FLAG_NO_BUFFERING completed through an
 // I/O completion port for async reads or a thread-local event for synchronous positional reads/writes.
 //
-// Contract of every request: offset, length and buffer address are multiples of `alignment()` (4096 here).
+// Contract of every request: offset, length and buffer address are multiples of `alignment()` (4096 here). Only the
+// async reads of a file whose `needs_alignment()` is false are exempt.
 // Async reads past end of file return the bytes that exist; `Completion::bytes` says how many. Synchronous
 // `read_all` / `write_all` require exact full-length transfers and fail on EOF or short I/O.
 #pragma once
@@ -49,8 +50,8 @@ public:
     /// `workers` is 0 for the platform default, or 1..256 issuing threads. On Linux, if the file system rejects
     /// `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts), `open` falls back to
     /// buffered reads and `bypasses_cache()` returns false.
-    /// The alignment contract is the same for every `cache`. With a `backing_fd`, open the file it already refers to
-    /// and use `path` for diagnostics.
+    /// `needs_alignment()` says whether the alignment contract still holds for the async reads. With a `backing_fd`,
+    /// open the file it already refers to and use `path` for diagnostics.
     bool open(const std::string& path, std::string& err, int workers = 0, FileCache cache = FileCache::Bypass,
               int backing_fd = -1);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
@@ -67,6 +68,10 @@ public:
     /// Whether the open file is read around the file cache: what `cache` asked for, unless Linux fell back to buffered
     /// reads after `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
+    /// Whether `submit` and `submit_batch` hold requests to the alignment contract. False only on Windows, for a file
+    /// read through the file cache with synchronous reads: such a read may start, end and land anywhere. `read_all` and
+    /// `write_all` keep the contract either way.
+    bool needs_alignment() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }
 

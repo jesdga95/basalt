@@ -153,7 +153,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+    if (h16_) cudaMemsetAsync(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2, moe_);   // the pad columns stay zero
     return true;
 }
 
@@ -178,7 +178,8 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         return hi;
     };
     int most = most_off();
-    if (m.stage_experts() > 0 && most > 0 && tier->mapped_ext() > 0) {
+    const bool allow_base_prelend = tier->main_card_homes() == 0 && !tier->frozen() && tier->partial_lend();
+    if (m.stage_experts() > 0 && most > 0 && (tier->mapped_ext() > 0 || allow_base_prelend)) {
         bool shrunk_full = false;
         const uint64_t floor = std::max<uint64_t>(m.pool_spare(), tier->free_floor());
         for (int round = 0; round < 6; ++round) {
@@ -186,22 +187,26 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
             size_t free_b = 0, total_b = 0;
             const bool measured = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
             if (measured && free_b >= need + floor) break;
-            // Preserve the base cache for decode. Only an actual staging allocation failure below can borrow it.
+            // In copies-only mode (main_card_homes == 0), pre-lend base segments before cudaMalloc so the
+            // allocation stays in dedicated VRAM instead of spilling into shared host memory.
             const uint64_t miss = measured ? need + floor - free_b : 0;
-            if (measured && !tier->frozen() && tier->partial_lend() && miss <= (uint64_t) tier->mapped_ext() &&
+            if (measured && !tier->frozen() && tier->partial_lend() &&
+                (allow_base_prelend || miss <= (uint64_t) tier->mapped_ext()) &&
                 tier->lend_bytes(miss)) {
                 lent_ = true;
                 tier->settle();
                 most = most_off();
                 continue;
             }
-            tier->shrink();
-            tier->settle();
-            most = most_off();
-            shrunk_full = true;
+            if (tier->mapped_ext() > 0) {
+                tier->shrink();
+                tier->settle();
+                most = most_off();
+                shrunk_full = true;
+            }
             break;
         }
-        if (!shrunk_full && most > m.stage_experts()) {
+        if (!shrunk_full && tier->mapped_ext() > 0 && most > m.stage_experts()) {
             tier->shrink();
             tier->settle();
             most = most_off();
@@ -221,7 +226,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemsetAsync(staging_, 0, bytes, copy_) == cudaSuccess) break;
         cudaGetLastError();
         if (staging_) { cudaFree(staging_); staging_ = nullptr; }
         stage_n_ = 0;

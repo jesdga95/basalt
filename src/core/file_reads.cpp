@@ -39,10 +39,12 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, platform
     fd_ = fd;
     std::string why;
     if (direct_.open(path, why, kReaders, cache, fd)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
-        if (stage_ == nullptr) {
-            err = "cannot allocate the file read buffers";
-            return false;
+        if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
+            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+            if (stage_ == nullptr) {
+                err = "cannot allocate the file read buffers";
+                return false;
+            }
         }
     } else {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
@@ -148,15 +150,18 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     return ok;
 }
 
-// Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
+// Each blob in pieces split at page boundaries. If the file needs no alignment, a piece's exact bytes land in their place.
+// Otherwise a piece rounds out to whole pages: one that cannot land in place goes to a staging buffer, its wanted bytes
+// are copied to their place and the buffer takes the next piece.
 // A blob is ready only if all its pieces land.
-// A piece the unbuffered read fails goes through the file cache.
+// A piece the direct read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     struct Progress {
         size_t pending = 0;
         bool ok = true;
     };
     std::vector<Progress> progress(blobs.size());
+    const bool aligned = direct_.needs_alignment();
     pieces_.clear();
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
@@ -164,11 +169,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
-            const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
+            const uint64_t from = aligned ? at : lo;
+            const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
             uint8_t* dst = b.dst + (lo - b.off);
-            // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
+            // the read is exactly the wanted bytes and dst may take it: land the piece in its slot, no staging copy
+            const bool direct = from == lo && stop == hi &&
+                                (!aligned || (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0);
+            pieces_.push_back({from, (uint32_t) (stop - from), (uint32_t) (lo - from), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
         }
     }
