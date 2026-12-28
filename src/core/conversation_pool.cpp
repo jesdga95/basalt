@@ -154,32 +154,34 @@ bool CheckpointPool::reserve(size_t bytes, size_t count, const HostPin* pin) {
             ::operator delete(x.first, std::align_val_t(kAlign));
         }
     };
-    for (size_t i = 0; i < count; ++i) {
-        void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
-        if (b == nullptr) {
-            discard();
-            return false;
-        }
-        const bool locked = pin != nullptr && pin->pin(b, bytes);
-        std::memset(b, 0, bytes);
-        got.emplace_back(b, locked);
-    }
-    Pool& p = pool();
-    std::unique_lock<std::mutex> lk(p.mu);
+    if (count > got.max_size()) return false;
     try {
+        Pool& p = pool();
+        got.reserve(count);
+        // Prepare the map nodes off the pool. No block becomes available until the entire reservation fits.
+        decltype(p.reserved) reserved;
+        decltype(p.locked) locked;
+        for (size_t i = 0; i < count; ++i) {
+            void* b = ::operator new(bytes, std::align_val_t(kAlign), std::nothrow);
+            if (b == nullptr) {
+                discard();
+                return false;
+            }
+            auto& block = got.emplace_back(b, false);
+            block.second = pin != nullptr && pin->pin(b, bytes);
+            std::memset(b, 0, bytes);
+            reserved.emplace(b, bytes);
+            if (block.second) locked.emplace(b, std::make_pair(pin, bytes));
+        }
+        std::lock_guard<std::mutex> lk(p.mu);
         reserve_block_slots(p, got.size());
+        p.reserved.merge(reserved);
+        p.locked_total += locked.size() * bytes;
+        p.locked.merge(locked);
+        for (const auto& x : got) p.blocks.push_back({x.first, bytes});
     } catch (const std::bad_alloc&) {
-        lk.unlock();
         discard();
         return false;
-    }
-    for (auto& x : got) {
-        p.blocks.push_back({x.first, bytes});
-        p.reserved.emplace(x.first, bytes);
-        if (x.second) {
-            p.locked.emplace(x.first, std::make_pair(pin, bytes));
-            p.locked_total += bytes;
-        }
     }
     return true;
 }
