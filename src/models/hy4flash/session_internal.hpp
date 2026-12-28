@@ -37,6 +37,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/cpu_split.hpp"
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
@@ -53,14 +54,15 @@
 #include "models/hy4flash/engram.hpp"
 #include "models/hy4flash/model.hpp"
 #include "models/hy4flash/session_bufs.hpp"
+#include "models/hy4flash/stq_gemm_lt.hpp"
+#include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
 #include "models/hy4flash/vision_encoder.hpp"   // [vision]
 
 #include <cuda_runtime.h>
-#include <cublas_v2.h>
+#include <cublasLt.h>
 
 #include <algorithm>
-#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -91,6 +93,7 @@ public:
     bool build_scratch(Scratch& sc, std::string& err);
     void adopt(Scratch& sc);
     bool make_bufs(Bufs& b, int R, std::string& err, uint64_t* count = nullptr);
+    static bool vram_fits(uint64_t need, bool last_resort = false);
     void use(const Bufs& b);
     // session_prompt.cpp
     bool open_prompt(int total, std::string& err, int forced_rows = 0, int max_rows = 0);
@@ -369,16 +372,21 @@ private:
 
     // Experts only the pack holds (a pack larger than RAM): read through core::FileReads into two pinned buffers of kStageExperts
     // blobs and copied to the card on `s`. One buffer fills while the other's copies run; a buffer is refilled once its copies
-    // landed. Ring threads and the main thread take the buffers one at a time.
+    // landed. Ring threads and the main thread take the buffers one at a time: file_mu_ is held while a batch is out (an STQ
+    // layer's whole pack share, moe_prompt_stq). A file that refuses direct reads is read through its cache by FileReads
+    // itself, so file_open fails only without the RAM or the thread, and the prompt with it.
     core::FileReads file_reads_;
     uint8_t* file_host_[2] = {};
     cudaEvent_t file_copied_[2][2] = {};   // [card][buffer]: an event may only be recorded on a stream of its own card
     int file_next_ = 0;
     std::mutex file_mu_;
     std::atomic<int64_t> n_stage_file_{0};
-    std::atomic<double> t_file_ms_{0};
+    std::atomic<double> t_file_ms_{0};   // the time the launches stood waiting for the reads, not the reads' own
     bool file_open(std::string& err);
     void file_close();
+    int file_card() const;
+    int file_buffer(int card, std::string& err);
+    bool file_fence(int card, int h, cudaStream_t s, std::string& err);
     bool copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err);
     void ring_start(int tl, int R);
     bool ring_ready(int tl, int R);
@@ -622,16 +630,16 @@ private:
     float* ex_rows_ = nullptr;
     // the STQ / EXL3 prompt path (the card's scratch's, adopt): the FP16 dequant ring, the fused path, the gate/up
     // intermediate, and the stream and events that overlap them
-    uint16_t *stq_dq_gu_[2] = {nullptr, nullptr}, *stq_dq_dn_[2] = {nullptr, nullptr};
+    uint16_t *stq_dq_gu_[kStqDqSlots] = {}, *stq_dq_dn_[kStqDqSlots] = {};
     void *stq_gu_ = nullptr, *stq_fused_scr_ = nullptr;
-    uint8_t* stq_stage_host_[2] = {nullptr, nullptr};   // the card's scratch's pinned pack-read twins
     StqFusedPlan *stq_fused_plan_ = nullptr, *h_stq_fused_plan_ = nullptr;
     cudaStream_t stq_dq_stream_ = nullptr;
-    cudaEvent_t stq_dq_done_[2] = {nullptr, nullptr}, stq_dq_free_[2] = {nullptr, nullptr};
+    cudaEvent_t stq_dq_done_[kStqDqSlots] = {}, stq_dq_free_[kStqDqSlots] = {};
     uint16_t* stq_x_f16_ = nullptr;   // the chunk's latent rows in FP16 (the prompt's buffers, adopt)
+    uint8_t* stq_batch_blobs_[2] = {nullptr, nullptr};
     int32_t* stq_tok_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the launches' token rows (adopt)
     uint32_t* stq_v8_h_[2] = {nullptr, nullptr};   // the prompt's pinned staging of the v8 plans (adopt)
-    int64_t stq_v8_max_rows_ = 0;   // the largest Phase-1 batch rows whose scratch fits gu (adopt)
+    int64_t stq_v8_max_rows_ = 0;   // the largest grouped batch whose scratch fits gu
     float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
     float *d_e_ = nullptr, *d_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr, *d_eraw_ = nullptr;
@@ -647,7 +655,7 @@ private:
     // the L2 read-ahead during a MoE layer's wait (read_ahead): its stream, the event it starts behind, the mark it stops at
     // (device: the last word the weighted sum's wait saw) and each layer's ranges
     cudaStream_t ra_st_ = nullptr;
-    cublasHandle_t blas_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
+    cublasLtHandle_t stq_lt_ = nullptr;   // the STQ prompt path's FP16 GEMMs (this card's, init_card)
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;   // the prompt STQ path's staging and dequant ring slots' sequence
     cudaEvent_t ra_ev_ = nullptr;
     uint32_t* ra_mark_ = nullptr;
@@ -705,7 +713,7 @@ private:
     struct CardState {
         cudaStream_t stream = nullptr, copy = nullptr, ids_st = nullptr, ra_st = nullptr;
         cudaEvent_t ev = nullptr, eng_ev = nullptr, ra_ev = nullptr, ids_ev = nullptr, ids_done = nullptr, h_done[2] = {nullptr, nullptr};
-        cublasHandle_t blas = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
+        cublasLtHandle_t stq_lt = nullptr;   // the STQ prompt's FP16 GEMMs (made on this card)
         uint64_t stq_stage_seq = 0, stq_dq_seq = 0;   // the staging and dequant ring slots' sequence counters
         std::shared_ptr<Scratch> sc;
         std::shared_ptr<core::ExpertTier> tier;

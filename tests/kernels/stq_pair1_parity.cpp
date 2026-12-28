@@ -8,10 +8,10 @@
 #include "exl3_reference.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "../platform/guard_pages.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
 #include <climits>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -919,7 +919,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench-w18") return bench_stq_w16_w18();
     int failures = fixture_checks() + fixture_w18_checks() + type_window_checks() + dequant_checks() +
                    sub24_dequant_checks() + dequant_w18_checks() + fmt_checks() + clamp_checks() +
-                   vnni_bit_exact_check() + simd_direct_check() + guard_check() + codebook_bound_check() +
+                   softcap_checks() + vnni_bit_exact_check() + simd_direct_check() + guard_check() + codebook_bound_check() +
                    codebook_bound_w18_check() + mixed_parity();
     for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) failures += parity(n);
     for (int n = cpu::kStqPairW18MinN; n <= cpu::kStqPairW18MaxN; n += 2) failures += parity(n, cpu::kStqPairW18Window);

@@ -8,6 +8,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -51,6 +52,18 @@ struct FakeSession final : basalt::model::ModelSession {
     int pass_callbacks = 0;
     int image_begins = 0, image_dones = 0, image_encodes = 0;
     bool throw_image = false, throw_image_begin = false;
+    bool image_groups = false;
+    bool adjacent_only = false;
+    std::atomic<bool>* halt_group = nullptr;
+    basalt::model::Status group_status = basalt::model::Status::Ok;
+    int group_calls = 0;
+    std::vector<RecordedEmbed> grouped_images;
+    std::vector<std::vector<RecordedEmbed>> group_offers;
+    bool decline_triple = false;
+    std::vector<int32_t> grouped_text;
+    std::vector<std::string> read_order;
+    int64_t grouped_text_pos = -1;
+    bool grouped_stop_before = false;
 
     int grid = 0;
     int64_t media_cut = -1;
@@ -87,12 +100,47 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
                                              basalt::model::ImageGrid, const basalt::model::PrefillCallbacks&) override {
         ++prefill_calls;
+        read_order.push_back("image");
         embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f});
         return {};
     }
 
+    bool prefill_image_groups() const override { return image_groups; }
+    basalt::model::Result prefill_image_group(const basalt::model::PrefillImageSpan* images, int n_images,
+                                              const basalt::model::PrefillCallbacks& callbacks) override {
+        return record_group(images, n_images, callbacks, nullptr);
+    }
+    basalt::model::Result prefill_image_text_pair(const basalt::model::PrefillImageSpan* images,
+                                                  const basalt::model::PrefillTextSpan& text,
+                                                  const basalt::model::PrefillCallbacks& callbacks) override {
+        if (adjacent_only) return ModelSession::prefill_image_text_pair(images, text, callbacks);
+        return record_group(images, 2, callbacks, &text);
+    }
+    basalt::model::Result record_group(const basalt::model::PrefillImageSpan* images, int n_images,
+                                       const basalt::model::PrefillCallbacks& callbacks,
+                                       const basalt::model::PrefillTextSpan* text) {
+        ++group_calls;
+        read_order.push_back("group");
+        grouped_images.clear();
+        for (int i = 0; i < n_images; ++i)
+            grouped_images.push_back({images[i].pos, images[i].n_rows,
+                                      images[i].rows && images[i].n_rows ? images[i].rows[0] : 0.0f});
+        group_offers.push_back(grouped_images);
+        grouped_text.clear();
+        grouped_text_pos = text ? text->pos : -1;
+        grouped_stop_before = text && text->stop_before_next_image;
+        if (text) grouped_text.assign(text->tokens, text->tokens + text->n_tokens);
+        if (halt_group) {
+            *halt_group = true;
+            CHECK(callbacks.stop && callbacks.stop());
+        }
+        if (decline_triple && n_images == 3) return {basalt::model::Status::NotImplemented, "declined triple"};
+        return {group_status, group_status == basalt::model::Status::Ok ? "" : "test result"};
+    }
+
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& req) override {
         ++prefill_calls;
+        read_order.push_back("text");
         text_parts.push_back(req.n_tokens);
         if (req.checkpoint) {
             CHECK(req.pos == 0 && req.n_tokens == 40960);
@@ -227,6 +275,8 @@ std::string put_block(SessionRuntime& rt, int n_rows, float val, uint64_t hash) 
     b.rows = std::make_shared<std::vector<float>>((size_t) n_rows * (size_t) kEmbd, val);
     return rt.media_cache.put(std::move(b));
 }
+
+#include "prepare_image_groups.inc"
 
 }  // namespace
 
@@ -391,6 +441,25 @@ int main() {
             CHECK(h.sess->saved == (admitted ? std::vector<int64_t>{8192, 9214} : std::vector<int64_t>{9214}));
         }
     }
+
+    // Pictures inside the text's chunks: their checkpoints cut the read, unless the model may save behind its end.
+    for (int64_t lag : {(int64_t) 1, (int64_t) 64}) {
+        const auto sve = dir / "late.sve";
+        write_sve(sve, {{4, 1.0f}, {6, 2.0f}});
+        Harness h(false, -1, 4);
+        h.opts.turn_token = 3;
+        h.opts.reply_role_token = 4;
+        h.rt->bs.resize(1);
+        h.rt->check_pool = 7;
+        h.sess->as_text = true;
+        h.sess->lag = lag;
+        const std::vector<int64_t> ids = {1, 3, 10, 10, 10, 10, 5, 10, 10, 10, 10, 10, 10, 6, 7, 3, 4};
+        CHECK(h.run_geni(sve, ids) == Flow::next);
+        CHECK(h.sess->text_parts == (lag == 64 ? std::vector<int>{16} : std::vector<int>({7, 6, 3})));
+        CHECK(h.sess->saved == std::vector<int64_t>({7, 13, 15}));
+    }
+
+    test_grouped_images(dir);
 
     // 1. Legacy .sve: two adjacent images with no separator token between them.
     {
@@ -624,7 +693,8 @@ int main() {
     // 12. The reply after a picture comes back in the tokenizer's pieces: the conversation still holds the picture, so its
     // name is enough, and only the new picture is read, where the held ids put it. The same from a parked conversation's
     // checkpoint, whose live end the prompt leaves.
-    for (const bool parked : {false, true}) {
+    enum class HeldIn { Live, Ram, Disk };
+    for (const HeldIn where : {HeldIn::Live, HeldIn::Ram, HeldIn::Disk}) {
         const auto file = dir / "respelled.sve";
         Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
         std::string terr;
@@ -638,7 +708,7 @@ int main() {
             CHECK(first.run_geni(file, {7, kImagePad, kImagePad, kImagePad, 6}) == Flow::next);
             h.rt->live_imgs = first.rt->req_imgs;
         }
-        if (parked) {
+        if (where != HeldIn::Live) {
             basalt::core::SavedConversation s;
             s.live.ids = h.rt->live;
             s.live.imgs = h.rt->live_imgs;
@@ -648,8 +718,18 @@ int main() {
             root.ids = {7};
             root.imgs.clear();
             s.checkpoints = {root, s.live};
-            s.live.ids.insert(s.live.ids.end(), {8, 8, 8});
-            h.rt->conversations->put(std::move(s));
+            if (where == HeldIn::Disk) {
+                const auto utf8 = (dir / "respell-cache").u8string();
+                constexpr uint64_t budget = 8u << 20;
+                CHECK(h.rt->disk.open(std::string(utf8.begin(), utf8.end()), 1, budget, h.err));
+                s.live.ids.insert(s.live.ids.end(), 4097, 8);  // Keep a live end past the checkpoint.
+                CHECK(h.rt->disk.put(std::move(s), budget));
+                h.rt->disk.flush();
+                CHECK(h.rt->disk.stats().written == 1);
+            } else {
+                s.live.ids.insert(s.live.ids.end(), {8, 8, 8});
+                h.rt->conversations->put(std::move(s));
+            }
             h.rt->live.clear();
             h.rt->live_imgs.clear();
             h.rt->live_ok = false;
@@ -660,6 +740,7 @@ int main() {
         if (h.sess->embeds.size() == 1)
             CHECK(h.sess->embeds[0].pos == 7 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 2.0f);
         CHECK(h.rt->req_imgs.size() == 2 && h.rt->req_imgs[0].start == 1 && h.rt->req_imgs[1].start == 7);
+        if (where == HeldIn::Disk) CHECK(h.rt->disk.stats().restored == 1);
     }
 
     // The live conversation and a parked checkpoint both meet the prompt, and only the checkpoint read the picture: its

@@ -3,8 +3,9 @@
 // same final prompt whole, then one chunk a call, which passes nothing by. All three then decode greedily with their own
 // drafter and must give the same token ids and the same drafts: the first block after the stop reads only rows above the
 // last chunk the stopped read took. That read ends after chunk 0, or after chunk 1 on a split whose main card had started
-// that chunk already (split_ahead). The resumed read's stop is put at the ring boundary of its last chunk and one row
-// either side: a chunk passes the drafter by when its end plus the rings' cells is at most the read's stop
+// that chunk already (split_ahead: chunk 0 leaves no taps to hold). The resumed read's stop is put at the ring boundary
+// of its last chunk and one row either side: a chunk passes the drafter by when its end plus the rings' cells is at
+// most the read's stop
 // (draft_reaches), so at the boundary B = that end + cells the whole read skips it too, one row before B the whole read
 // drafts it while the resumed one cannot, and one row after B both skip it.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU (two for the split); a
@@ -208,7 +209,7 @@ int main(int argc, char** argv) {
         int reached = 0;
         need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
         const auto& m = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), m.has_drafter()) ? 2 : 1) * kChunk;
+        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), false) ? 2 : 1) * kChunk;
         check(ended, "the first read stopped after the chunks it had started (" + std::to_string(reached) + ")");
         if (!ended) continue;
         const int64_t B = reached + cells;   // the ring boundary of the last chunk read for the read's stop

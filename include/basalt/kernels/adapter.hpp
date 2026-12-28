@@ -56,12 +56,12 @@ struct Scratch {
 /// The floats of a Scratch for `n` dests and launches of up to `rows` rows.
 size_t scratch_floats(int n, int64_t rows, int max_rank);
 
-/// The rows of a decode window: every row by its own adapter. x may be the y of a single Dest (a residual stream, or a
+/// The rows of a decode window, FP32 or BF16 to FP32: every row by its own adapter. x may be the y of a single Dest (a residual stream, or a
 /// step on a projection's output). Captures into a graph; no host work.
 void window(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, int n, Num y_num, int rows, const RowMap& map,
             const Scratch& scratch, void* stream);
 
-/// The rows of a prompt chunk, all of the adapter whose table row `slots` points into.
+/// The rows of a prompt chunk (any number format to FP32 or BF16), all of the adapter whose table row `slots` points into.
 void chunk(const void* x, Num x_num, int64_t x_ld, int in, const Dest* dests, int n, Num y_num, int64_t rows, const Scratch& scratch,
            void* stream);
 

@@ -2,6 +2,7 @@
 #include "basalt/platform/system.hpp"
 
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/process.hpp"
 
 #include <cctype>
@@ -21,6 +22,8 @@
 #include <psapi.h>   // K32GetProcessMemoryInfo
 #else
 #include <fcntl.h>
+#include <link.h>   // dl_iterate_phdr
+#include <pthread.h>
 #include <spawn.h>
 #include <linux/ioprio.h>
 #include <sys/syscall.h>
@@ -186,6 +189,8 @@ std::string python_interpreter(const std::string& root) {
 
 void prefer_oom_victim() {}
 
+void ensure_thread_stack_covers_tls() {}   // Windows does not put TLS inside the thread stack
+
 bool keep_full_speed() {
     PROCESS_POWER_THROTTLING_STATE s{};
     s.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -283,6 +288,7 @@ void set_stdio_binary() {
 }
 
 std::string meminfo_path() { return std::string(); }
+std::string arcstats_path() { return std::string(); }
 std::string self_cgroup_path() { return std::string(); }
 std::string cgroup_root() { return std::string(); }
 
@@ -337,6 +343,45 @@ void prefer_oom_victim() {
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+namespace {
+// glibc keeps a thread's static TLS block inside the thread's stack mapping, below the thread pointer, so the stack a
+// new thread can actually use is its stack size minus the program's static TLS. The CPU expert kernels keep their
+// scratch in `thread_local` arrays, and with an unlimited stack limit glibc's default stack size is 2 MiB, which the
+// TLS block can nearly fill: a thread then faults on the first frame of any depth. The program's own TLS segment is
+// what the layout subtracts, so its size is read from the program headers.
+size_t static_tls_bytes() {
+    struct Ctx { size_t bytes = 0; } ctx;
+    dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            if (info->dlpi_phdr[i].p_type == PT_TLS) {
+                static_cast<Ctx*>(data)->bytes = info->dlpi_phdr[i].p_memsz;   // the first entry is the program itself
+                return 1;
+            }
+        }
+        return 0;
+    }, &ctx);
+    return ctx.bytes;
+}
+}   // namespace
+#endif
+
+void ensure_thread_stack_covers_tls() {
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+    pthread_attr_t a;
+    if (pthread_getattr_default_np(&a) != 0) return;
+    size_t stack = 0;
+    (void) pthread_attr_getstacksize(&a, &stack);
+    // the TLS block, the TCB and glibc's surplus, then the 2 MiB a thread is meant to have
+    const size_t wanted = static_tls_bytes() + (64u << 10) + (2u << 20);
+    if (stack < wanted) {
+        (void) pthread_attr_setstacksize(&a, wanted);
+        (void) pthread_setattr_default_np(&a);
+    }
+    pthread_attr_destroy(&a);
+#endif
+}
+
 void show_in_battery_usage() {}   // nothing to show on this OS
 
 // WSL2 reaches the GPU through the Windows driver, which pages
@@ -353,6 +398,7 @@ bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 void set_stdio_binary() {}
 
 std::string meminfo_path() { return "/proc/meminfo"; }
+std::string arcstats_path() { return "/proc/spl/kstat/zfs/arcstats"; }
 std::string self_cgroup_path() { return "/proc/self/cgroup"; }
 std::string cgroup_root() { return "/sys/fs/cgroup"; }
 
@@ -381,7 +427,7 @@ ProcessMemory process_memory() {
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
     m.footprint_mib = m.rss_mib;
     m.swap_mib = kb("/proc/self/status", "VmSwap:") >> 10;
-    m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
+    m.avail_mib = (kb("/proc/meminfo", "MemAvailable:") >> 10) + (arc_evictable_memory() >> 20);
     return m;
 }
 

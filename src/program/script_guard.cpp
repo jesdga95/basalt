@@ -141,7 +141,70 @@ void mark_token(const std::string& b, uint8_t& mark, uint8_t& uflag) {
     }
 }
 
+// Recognise one complete instruction. A language mentioned as the source, in a quote, or in
+// ordinary prose is not evidence that its script should be allowed throughout the answer.
+uint16_t target_script(std::string_view line) {
+    auto next = [&] {
+        const size_t end = line.find(' ');
+        const auto word = line.substr(0, end);
+        line.remove_prefix(end == std::string_view::npos ? line.size() : end + 1);
+        return word;
+    };
+    auto word = next();
+    if (word == "please") word = next();
+    if (word != "translate") return 0;
+    word = next();
+    if (word == "the" || word == "this") word = next();
+    if (word == "following") word = next();
+    if (word == "english") word = next();
+    if (word == "text" || word == "sentence" || word == "phrase" || word == "word") word = next();
+    if (word != "into" && word != "to") return 0;
+    word = next();
+    if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (!line.empty()) return 0;
+    if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
+    if (word == "chinese") return kScriptCJK;
+    if (word == "korean") return kScriptHangul;
+    if (word == "russian") return kScriptCyrillic;
+    if (word == "thai") return kScriptThai;
+    if (word == "arabic") return kScriptArabic;
+    if (word == "hebrew") return kScriptHebrew;
+    if (word == "hindi") return kScriptDevanagari;
+    return 0;
+}
+
 }  // namespace
+
+uint16_t translation_script(const int64_t* turn, size_t n, bool has_role,
+                            const std::function<std::string_view(int32_t)>& token_bytes) {
+    // Tokens need not line up with words. Never cross a control token or infer a target from a cut-off prefix.
+    char line[128];
+    size_t len = 0, seen = 0;
+    char boundary = 0;
+    if (has_role && (n == 0 || token_bytes((int32_t) turn[0]) != "user")) return 0;
+    for (size_t i = has_role ? 1 : 0; i < n; ++i) {
+        const auto part = token_bytes((int32_t) turn[i]);
+        if (part.empty()) break;
+        for (char c : part) {
+            if (++seen > sizeof(line)) return 0;
+            if (c == '\t' || c == '\r') c = ' ';
+            if (boundary == '.') return c == ' ' || c == '\n' ? target_script({line, len}) : 0;
+            if (boundary == '(') return (unsigned char) c >= 0x80 ? target_script({line, len}) : 0;
+            if (c == '\n' && !len) continue;
+            if (c == ':' || c == '!' || c == '\n') return target_script({line, len});
+            if (c == '.' || (c == '(' && len && line[len - 1] == ' ')) {
+                boundary = c;
+                continue;
+            }
+            if (c == ' ' && (!len || line[len - 1] == ' ')) continue;
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+            if (!len && c != 'p' && c != 't') return 0;
+            if (c != ' ' && (c < 'a' || c > 'z')) return 0;
+            line[len++] = c;
+        }
+    }
+    return boundary == '(' ? 0 : target_script({line, len});
+}
 
 uint16_t classify_utf8_scripts(std::string_view text) {
     uint16_t mask = 0;
@@ -403,6 +466,105 @@ void ScriptGuard::begin(CommonOptions::ScriptFilter mode, const ScriptVocab* sv,
     if ((pmask & kScriptKana) != 0) allowed |= kScriptCJK;  // Japanese uses Kanji alongside Kana
     banned_mask = (uint16_t) (kAllGuardedScripts & ~allowed);
     on = banned_mask != 0;
+}
+
+std::string_view ScriptVocab::token_bytes(int32_t id) const {
+    if (id < 0 || (size_t) id + 1 >= byte_offsets_.size()) return {};
+    const uint32_t lo = byte_offsets_[(size_t) id];
+    const uint32_t hi = byte_offsets_[(size_t) id + 1];
+    return std::string_view(byte_pool_.data() + lo, hi - lo);
+}
+
+bool ScriptGuard::accept_token(const ScriptVocab* sv, int32_t tok) {
+    if (!on || banned_mask == 0 || sv == nullptr || sv->empty()) return true;
+    bool in_code = false;
+    if (latin_mode) {
+        const uint8_t mk = sv->token_marks(tok);
+        if ((mk & ScriptVocab::kMarkFence) != 0) {
+            fence_open = !fence_open;
+            in_code = true;   // the info string after ``` is code too
+        } else if ((mk & ScriptVocab::kMarkTick) != 0) {
+            inline_open = !inline_open;
+            in_code = true;
+        } else {
+            in_code = fence_open || inline_open;
+        }
+    }
+    uint16_t orig_bits = 0;
+    bool broken_pending = false;
+    if (!in_code) {
+        if (utf8_len == 0) {
+            orig_bits = (uint16_t) (sv->token_script(tok) & banned_mask);
+        } else {
+            uint16_t comb_script = 0;
+            sv->eval_pending_token(utf8_buf, utf8_len, tok, comb_script, broken_pending);
+            orig_bits = (uint16_t) (comb_script & banned_mask);
+        }
+    }
+    if (orig_bits != 0 || (hard_ban && utf8_len > 0 && broken_pending)) {
+        const int hit_pos = emitted_pos;
+        if (!hard_ban && orig_bits != 0) {
+            bool unlocked_here = false;
+            for (int b = 0; b < kNumGuardedScripts; ++b) {
+                const uint16_t bit = (uint16_t) (1u << b);
+                if ((orig_bits & bit) == 0) continue;
+                if (last_hit_pos[(size_t) b] >= 0 && (hit_pos - last_hit_pos[(size_t) b]) <= kUnlockWindowTokens) {
+                    banned_mask &= (uint16_t) ~bit;
+                    last_hit_pos[(size_t) b] = -1;
+                    unlocked_here = true;
+                } else {
+                    last_hit_pos[(size_t) b] = hit_pos;
+                }
+            }
+            if (banned_mask == 0) on = false;
+            if (unlocked_here && (orig_bits & banned_mask) == 0) {
+                if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
+                    sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
+                ++emitted_pos;
+                return true;
+            }
+        }
+        return false;
+    }
+    if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
+        sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
+    ++emitted_pos;
+    return true;
+}
+
+void ScriptGuard::advance_token(const ScriptVocab* sv, int32_t tok) {
+    if (!on || sv == nullptr || sv->empty()) return;
+    if (latin_mode) {
+        const uint8_t mk = sv->token_marks(tok);
+        if ((mk & ScriptVocab::kMarkFence) != 0) fence_open = !fence_open;
+        else if ((mk & ScriptVocab::kMarkTick) != 0) inline_open = !inline_open;
+    }
+    if (utf8_len > 0 || (sv->utf8_flags(tok) & ScriptVocab::kUtf8EndsIncomplete) != 0)
+        sv->advance_pending_utf8(utf8_buf, utf8_len, tok);
+    ++emitted_pos;
+}
+
+bool ScriptGuard::redraw_bias(const ScriptVocab* sv, const std::vector<float>& req_bias,
+                              std::shared_ptr<const std::vector<float>>& shared_out, std::vector<float>& scratch_out,
+                              const std::vector<float>*& bias_out) const {
+    if (!on || banned_mask == 0 || sv == nullptr || sv->empty() ||
+        (latin_mode && (fence_open || inline_open))) {
+        bias_out = &req_bias;
+        return false;
+    }
+    if (utf8_len > 0) {
+        sv->pending_utf8_bias(utf8_buf, utf8_len, req_bias, banned_mask, hard_ban, scratch_out);
+        bias_out = &scratch_out;
+        return true;
+    }
+    if (req_bias.empty()) {
+        shared_out = sv->bias(banned_mask, hard_ban);
+        bias_out = shared_out.get();
+        return true;
+    }
+    sv->combined_bias(req_bias, banned_mask, hard_ban, scratch_out);
+    bias_out = &scratch_out;
+    return true;
 }
 
 }  // namespace basalt::program

@@ -122,9 +122,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Experts in the file:** on one card with its own memory, the window that needs such an expert reads it into RAM, in
   place of the expert of that layer the CPU was asked for longest ago. A layer's reads run side by side while the CPU pool
   computes its experts already in RAM; each late one is computed as it lands. If a read fails, the request ends with an
-  error. On Linux the reads go around the OS file cache, so RAM serves better as the expert tier's
-  (`--resident-budget-gib`) than as file cache. A start with the free RAM to keep the whole file cached computes these
-  experts from there instead.
+  error. On Linux these reads go around the OS file cache, unless `--resident-budget-gib` leaves enough free RAM to cache
+  every expert left in the file. A start with the free RAM to keep the whole file
+  cached computes these experts from there instead.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. When direct peer copies are active, staging uses `cudaMalloc` memory outside
@@ -229,6 +229,12 @@ page-locked RAM; a picture borrows up to 0.85 GiB of the card from the expert co
 when the answer starts. `--vision cpu` and a GPU number (the sidecar) are refused; without `--vision` a request with an image
 gets a 400. A picture is read at its own aspect ratio, up to 1,540 pixels a side, one row of the model's width for each 28 x 28
 pixel cell, so a 448 x 336 picture is 192 rows plus 12 line breaks, and a 1,316 x 1,080 one about 1,900.
+
+With one configured slot and experts on a peer, two pictures of the same shape can share an expert pass with the text
+between them. Each picture and the text must be longer than the active decode-window cutoff and use the same rounded
+chunk width. If a cache checkpoint falls at the start of the second picture, only the first picture and text share
+the pass. The next read owns the second picture. Short text, different widths and insufficient workspace keep their
+separate reads.
 
 Checked on a short set of pictures (shapes and colours, printed text, a chart, a CPU graph, a diagram, a 56-pixel square): every
 answer names what the picture shows; two pictures in one turn keep their order; a picture in an earlier turn is answered from two

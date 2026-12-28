@@ -131,6 +131,16 @@ void batch_case(ImageEncoder& enc, const Geometry& g) {
     for (const Rgb& p : pics) stills.push_back({&p, nullptr});
     check(same(stills, 1), "five pictures of different sizes in one pass give the rows each has alone " + err);
     check(same({{&pairs[0], &pairs[2]}, {&pairs[1], &pairs[3]}}, g.video_pool), "two frame pairs in one pass likewise " + err);
+
+    // A second encoder reuses the staged host image, including the adapter between globals and layers.
+    ImageEncoder shared;
+    int device = 0;
+    std::vector<float> expected, actual;
+    const bool ready = cudaGetDevice(&device) == cudaSuccess &&
+                       shared.stage_shared(enc, device, err) == ImageEncoder::ResourceResult::Ready;
+    const bool match = ready && enc.run(pics[1], nullptr, 1, expected, err) &&
+                       shared.run(pics[1], nullptr, 1, actual, err) && !expected.empty() && actual == expected;
+    check(match, "shared staging preserves adapter and layer offsets " + err);
 }
 
 void scratch_case(ImageEncoder& enc, const Geometry& g) {
