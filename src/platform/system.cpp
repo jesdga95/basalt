@@ -344,11 +344,12 @@ bool keep_full_speed() { return true; }   // the scheduler does not slow a proce
 bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
 #if defined(__GLIBC__) && !defined(__ANDROID__)
+namespace {
 // glibc keeps a thread's static TLS block inside the thread's stack mapping, below the thread pointer, so the stack a
 // new thread can actually use is its stack size minus the program's static TLS. The CPU expert kernels keep their
-// scratch as `thread_local` arrays of about 2 MiB in total, and with RLIMIT_STACK unlimited (Docker's default) glibc's
-// default stack size is 2 MiB: a thread then starts with a few KiB of stack and the first frame of any depth faults on
-// its entry (#5195). The size of the program's own TLS segment is what the layout subtracts.
+// scratch in `thread_local` arrays, and with an unlimited stack limit glibc's default stack size is 2 MiB, which the
+// TLS block can nearly fill: a thread then faults on the first frame of any depth. The program's own TLS segment is
+// what the layout subtracts, so its size is read from the program headers.
 size_t static_tls_bytes() {
     struct Ctx { size_t bytes = 0; } ctx;
     dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
@@ -362,6 +363,7 @@ size_t static_tls_bytes() {
     }, &ctx);
     return ctx.bytes;
 }
+}   // namespace
 #endif
 
 void ensure_thread_stack_covers_tls() {
