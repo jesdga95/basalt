@@ -268,7 +268,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     }
     size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
     if (cell_peak == SIZE_MAX) {
-        conversations->limit_reuse(0);
+        conversations->limit_reuse(0, &session());
         cell_peak = session().cells_bytes(positions);
     }
     const size_t base = session().running_bytes() + cell_peak +

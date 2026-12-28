@@ -75,6 +75,23 @@ int run_conv_cache_test() {
               "the room check is read-only and the capture preserves the other park");
         check(!park_strides_fit(cache, cache.prefault_room() + 1, 1, 0, true),
               "without retained cells the other park is never credited");
+        // two retained sets: optional strides may only use the older set that `image` alone drops, not displace the newer
+        ConversationCache multi(4096, 4);
+        SavedConversation p2;
+        p2.live.ids = {1, 2, 3};
+        p2.live.state_a.assign(512, 1);
+        check(multi.put(std::move(p2), 0), "park before two retained sets");
+        int s0 = 0, s1 = 0;
+        auto mk = [] { std::vector<ConversationKv> c(1); c.front().k.resize(1024, 1); return c; };
+        multi.retain(mk(), 10, {}, &s0);
+        const size_t one_ret = multi.retained_bytes();
+        multi.retain(mk(), 20, {}, &s1);
+        const size_t r2 = multi.prefault_room();
+        check(multi.retained_bytes() == 2 * one_ret && r2 > held, "both retained sets fit with remaining room");
+        const size_t need2 = r2 - held + 1;   // forces dropping s0 (oldest) only, not s1
+        check(park_strides_fit(multi, need2, one_ret - 1, held, true) &&
+              !park_strides_fit(multi, need2, one_ret, held, true),
+              "optional strides cannot displace a second retained set that required image alone would keep");
     }
     {
         using namespace basalt::core;

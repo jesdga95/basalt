@@ -56,7 +56,9 @@ struct FakeSession final : basalt::model::ModelSession {
     bool can_stream = true;
     size_t run_bytes = 4096;
     size_t head_dim = 32;
+    bool reuse_restored = false;
     int save_cells_calls = 0;
+    int save_reusing_calls = 0;
     int cells_source_calls = 0;
     int restore_calls = 0;
     int64_t last_restored_pos = 0;
@@ -175,6 +177,17 @@ struct FakeSession final : basalt::model::ModelSession {
         acc_at_[pos] = seed;
         last_restored_pos = pos;
         return {};
+    }
+
+    bool reuses_restored_cells() const override { return reuse_restored; }
+
+    basalt::model::Result save_reusing_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions,
+                                             basalt::core::ConversationKvReuse& reuse,
+                                             size_t* reused_bytes = nullptr) override {
+        ++save_reusing_calls;
+        if (reused_bytes) *reused_bytes = reuse.bytes();
+        reuse = {};
+        return save_cells(kv, positions);
     }
 
     basalt::model::Result save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
@@ -696,6 +709,30 @@ void test_refused_park_keeps_superseded_prefix(bool oversized) {
     CHECK(e.rt->live.size() == 5);
 }
 
+void test_idle_park_reuses_retained_kv(bool pool) {
+    EngineInstance e(EngineCfg{});
+    e.sess->reuse_restored = true;
+    e.rt->conversations.emplace(32u << 20, 4);
+    const auto prompt = make_tokens(512, 41);
+    e.run_gen(16, prompt);
+    e.rt->bs.resize(1);
+    std::vector<basalt::core::ConversationKv> kept0, kept1;
+    CHECK(e.sess->save_cells(kept0, (int64_t) e.rt->live.size()).ok());
+    CHECK(e.sess->save_cells(kept1, (int64_t) e.rt->live.size()).ok());
+    e.sess->save_cells_calls = 0;
+    const void* peer_owner = (const void*) (uintptr_t) 0x1234;
+    e.rt->conversations->retain(std::move(kept0), (int64_t) e.rt->live.size(), {}, &e.rt->session());
+    e.rt->conversations->retain(std::move(kept1), (int64_t) e.rt->live.size(), {}, peer_owner);
+    CHECK(e.rt->conversations->peek_reuse(&e.rt->session()) != nullptr);
+    CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
+    else (void) e.rt->park_idle_slot(-1);
+    CHECK(e.sess->save_reusing_calls == 1);
+    CHECK(e.rt->conversations->peek_reuse(&e.rt->session()) == nullptr);
+    CHECK(e.rt->conversations->peek_reuse(peer_owner) != nullptr);
+    CHECK(e.rt->conversations->slot_size() == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -729,6 +766,7 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
         test_idle_image_short_ram(dir, pool, 0);
+        test_idle_park_reuses_retained_kv(pool);
     }
     test_idle_image_short_ram(base_dir + "-idle", true, 256);
 

@@ -156,7 +156,9 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         with.retain(kv(152), 16, {}, &marker);
         const size_t retained = with.retained_bytes();
         check(retained > 0 && with.take_freed() == 0, "retaining counts no free");
-        with.drop_reuse_unless(&other);   // another owner arrives: the retained buffers die
+        with.limit_reuse(0, &other);      // another owner does not disturb marker's retained buffers
+        check(with.take_freed() == 0 && with.retained_bytes() == retained, "another owner keeps marker's retained set");
+        with.limit_reuse(0, &marker);     // marker's own reset drops its retained buffers
         check(with.take_freed() == retained, "a shed retained set counts its bytes");
         off.put_slot(image({1, 2, 3}), 1);
         check(off.drop_untiered_park() && off.take_freed() == one, "untiered eviction counts its destroyed image");

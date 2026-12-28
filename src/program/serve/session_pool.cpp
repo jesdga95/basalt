@@ -194,20 +194,37 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     if (stream_first && !stored) stream();
     const bool try_ram = keep && !stored && (!stream_first ||
         basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
-    const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    size_t warm_credit = park_warm_credit(tokens, active_slot());
+    size_t ram_est = est;
+    const size_t overhead = session().running_bytes() + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
+    if (try_ram && conversations && conversations->peek_reuse(&session())) {
+        // Restored buffers save D2H copies. Do not credit warm segments they will not consume.
+        shed_park_pool();
+        warm_credit = 0;
+        const size_t cell_peak = session().cells_capture_bytes(tokens, conversations->peek_reuse(&session()));
+        if (cell_peak == SIZE_MAX || cell_peak > SIZE_MAX - overhead) conversations->limit_reuse(0, &session());
+        else ram_est = overhead + cell_peak;
+    }
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
-    bool to_ram = try_ram && slot_park_fits(est, cks, merge_solo, warm_credit) &&
-        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
+    bool to_ram = try_ram && slot_park_fits(ram_est, cks, merge_solo, warm_credit) &&
+        capture_admit(ram_est - std::min(ram_est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
     if (try_ram && !to_ram) {
         shed_park_pool();
-        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
+        to_ram = slot_park_fits(ram_est, cks, merge_solo) && capture_admit_shedding(ram_est + park_prefault_inflight_bytes(), floor, &ram_why);
+        if (!to_ram && conversations && conversations->peek_reuse(&session()) && ram_est > est) {
+            conversations->limit_reuse(0, &session());
+            release_park_heap();
+            ram_est = est;
+            to_ram = slot_park_fits(ram_est, cks, merge_solo) && capture_admit_shedding(ram_est + park_prefault_inflight_bytes(), floor, &ram_why);
+        }
     }
     size_t bytes = 0;
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, adapter, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
+        const bool use_retained = conversations && conversations->peek_reuse(&session()) != nullptr;
+        if (capture(image, ids, imgs, {}, adapter, e, nullptr, use_retained) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
                 merge_prefix_checkpoints(
@@ -268,6 +285,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         noted = since;
         return false;
     }
+    if (conversations) conversations->limit_reuse(0, &session());
     session().kv_trim(0);
     set_active(active);
     if (b >= 0) bs[(size_t) b].cached = false;
@@ -309,6 +327,7 @@ bool SessionRuntime::pool_trim_partials(int b) {
         if (i == b || !sl.partial || sl.active) continue;
         basalt::model::ModelSession& s = *sessions_[(size_t) i];
         const std::string held = s.kv_pool_line();
+        if (conversations) conversations->limit_reuse((int64_t) sl.ids.size(), &s);
         s.kv_trim((int64_t) sl.ids.size());
         const std::string now = s.kv_pool_line();
         if (now == held) continue;

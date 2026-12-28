@@ -512,7 +512,7 @@ Flow Request::restore() {
             room_admitted_ = false;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
-            runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
+            runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));   // its cells now hold the slot's conversation, not the retained buffers'
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
@@ -563,6 +563,8 @@ Flow Request::restore() {
         admit_reused_ = resume;
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
+                if (runtime_.conversations)
+                    runtime_.conversations->limit_reuse(0, &runtime_.slot_session(std::max(slot_b, 0)));
                 runtime_.slot_session(slot_b).kv_trim(0);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
@@ -663,8 +665,7 @@ Flow Request::restore() {
     // came, reasoning and all) leaves the anchor where the run began; any other starts a run at its own turn end
     turn_anchor = !from_live || resume == 0 || (slot_source >= 0 && slot_ck != nullptr);
     read_from = resume;
-    drop_stale_reuse();   // another session may have overwritten the cells since
-    runtime_.conversations->limit_reuse(read_from);
+    runtime_.conversations->limit_reuse(read_from, &runtime_.slot_session(std::max(slot_b, 0)));
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;

@@ -45,6 +45,7 @@ bool SessionRuntime::swap_out(int b) {
         sl.swap_state.clear();
         return false;
     }
+    if (conversations) conversations->limit_reuse(0, &s);
     s.kv_trim(0);
     sl.swapped = true;
     ++preempted_total_;
@@ -316,6 +317,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             session.images_done();
         }
     } images_done{session()};
+    if (conversations)
+        for (size_t b = 0; b < holds.size(); ++b)
+            if ((b >= bs.size() || !bs[b].swapped) && !holds[b].active)
+                conversations->limit_reuse(holds[b].positions, sessions_[b].get());
     session().images_begin(holds);
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, basalt::model::ImageGrid grid) {

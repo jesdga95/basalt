@@ -154,26 +154,44 @@ bool SessionRuntime::park_idle_slot(int b) {
     enum class RamPark { Refused, Stored, Abort };
     auto park_to_ram = [&]() -> RamPark {
         if (!keep || !conversations->enabled()) return RamPark::Refused;
-        const size_t wc = park_warm_credit(positions, active_slot());
-        bool fits = slot_park_fits(cell_est, cks, merge_solo, wc) &&
-                    capture_admit(cell_est - std::min(cell_est, wc) + park_prefault_inflight_bytes(), floor, &ram_why);
+        size_t wc = park_warm_credit(positions, active_slot());
+        size_t ram_est = cell_est;
+        const size_t overhead = session().running_bytes() + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
+        if (conversations->peek_reuse(&session())) {
+            shed_park_pool();
+            wc = 0;
+            const size_t cell_peak = session().cells_capture_bytes(positions, conversations->peek_reuse(&session()));
+            if (cell_peak == SIZE_MAX || cell_peak > SIZE_MAX - overhead) conversations->limit_reuse(0, &session());
+            else ram_est = overhead + cell_peak;
+        }
+        bool fits = slot_park_fits(ram_est, cks, merge_solo, wc) &&
+                    capture_admit(ram_est - std::min(ram_est, wc) + park_prefault_inflight_bytes(), floor, &ram_why);
         if (!fits) {
             shed_park_pool();
-            if (!slot_park_fits(cell_est, cks, merge_solo)) return RamPark::Refused;
-            const size_t need = cell_est + park_prefault_inflight_bytes();
-            // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
-            if (!capture_admit(need, floor, &ram_why) &&
-                ram_why.may_admit_after_reclaim(conversations->evictable_bytes()) &&
-                conversations->drop_superseded(ids, imgs, cks, adapter))
+            auto try_shed = [&](size_t est_bytes) {
+                if (!slot_park_fits(est_bytes, cks, merge_solo)) return false;
+                const size_t need = est_bytes + park_prefault_inflight_bytes();
+                // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
+                if (!capture_admit(need, floor, &ram_why) &&
+                    ram_why.may_admit_after_reclaim(conversations->evictable_bytes()) &&
+                    conversations->drop_superseded(ids, imgs, cks, adapter))
+                    release_park_heap();
+                return capture_admit_shedding(need, floor, &ram_why);
+            };
+            fits = try_shed(ram_est);
+            if (!fits && conversations->peek_reuse(&session()) && ram_est > cell_est) {
+                conversations->limit_reuse(0, &session());
                 release_park_heap();
-            fits = capture_admit_shedding(need, floor, &ram_why);
+                fits = try_shed(cell_est);
+            }
         }
         if (!fits) return RamPark::Refused;
         try {
             basalt::core::SavedConversation image;
             const std::vector<ConvCheckpoint> none;
             std::string se;
-            if (!capture(image, ids, imgs, none, adapter, se)) {
+            const bool use_retained = conversations->peek_reuse(&session()) != nullptr;
+            if (!capture(image, ids, imgs, none, adapter, se, nullptr, use_retained)) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return RamPark::Abort;
             }
@@ -267,6 +285,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     cks.clear();
     if (b == 0 && slot0_solo()) clear_solo_book();
 
+    if (conversations) conversations->limit_reuse(0, &session());
     const int64_t freed = session().trim_kv(0);
     char where[96];
     if (!has_conv) std::snprintf(where, sizeof where, "uncached");
