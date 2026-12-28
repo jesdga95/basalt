@@ -2,6 +2,7 @@
 tokenizers and the parallel engine probes."""
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import json
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -420,6 +422,78 @@ class BackgroundChecks(unittest.TestCase):
 
     def test_no_model_plan_without_an_engine_to_ask(self):
         self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
+
+
+class EngineLogTail(unittest.TestCase):
+    """Model entries that share one model file share its engine.log: one tail thread follows it, and a warning or
+    error echoes once when any of the log's engines is ready."""
+
+    def setUp(self):
+        server._TAILED_LOGS.clear()
+        server._LOG_ENGINES.clear()
+        self.addCleanup(server._TAILED_LOGS.clear)
+        self.addCleanup(server._LOG_ENGINES.clear)
+
+    def cfg(self, log: Path) -> dict:
+        return {"engine_bin": "engine", "args": ["--model", "/m/x.basalt"], "log": str(log), "model_name": "M",
+                "arch": "qwen35moe", "tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED},
+                "items": [], "start_lines": [], "name_width": 2}
+
+    def args(self, d: str):
+        return mock.Mock(**{
+            "gpu": None, "gpu_mode": None, "gpu_share": None, "mock_engine": False, "model": "/m/x.basalt",
+            "engine_bin": "engine", "config": "c.json", "vision": "off", "alias": "X", "skipped": [], "grammar": False,
+            "debug": False, "chat_template_file": None, "lazy": False, "more_samplers": "off",
+            "gbnf_grammar": "off", "sampling_launch": {}, "media_cache": False, "vision_cache_mib": 0,
+            "fit_max_tokens": False, "video_max_tokens": None, "idle_unload": 0, "idle_sleep": 0,
+            "min_free_vram_mib": 0, "reasoning_budget_tokens": 0, "reasoning_wrap_up": "",
+            "answer_room": False, "reasoning_effort": None, "terse": False, "thinking_loop_tokens": 0,
+            "thinking_cycle_tokens": 0, "thinking_max_codeblocks": 0, "force_call_on_reopen": False,
+            "max_running": 0, "script": ["hi"], "tokenizer": d})
+
+    def test_shared_log_is_followed_once_and_any_ready_engine_echoes(self):
+        threads = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), kwargs=None, daemon=None):
+                self.args, self.kwargs = args, kwargs or {}
+
+            def start(self):
+                threads.append(self)
+
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_bytes(b"")
+            a = self.args(d)
+            logs = server.LogBuffer()
+            tokmod = types.SimpleNamespace(Tokenizer=lambda *x, **k: ByteTokenizer())
+            key = server._log_key(str(log))
+            with mock.patch.object(server.threading, "Thread", FakeThread), \
+                    mock.patch.dict(sys.modules, {"tokenizer": tokmod}):
+                one = server.build_model(a, self.cfg(log), logs, False, set())
+                two = server.build_model(a, self.cfg(log), logs, False, set())
+                self.assertEqual(len(threads), 1)             # entries sharing one model log follow it once
+                self.assertEqual(server._LOG_ENGINES[key], (one.engine, two.engine))
+                echo = threads[0].kwargs["on_line"]
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: while unloaded", 100)
+                self.assertEqual(out.getvalue(), "")          # neither engine loaded yet
+                two.engine.known_ctx = 4096                   # not the one that started the tail, but sharing its log
+                two.engine.loading = False
+                two.engine.unloaded = False
+                two.engine.log_ready_pos = 0
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: from the second entry", 100)
+                self.assertEqual(out.getvalue(), "basalt serve: warning: from the second entry\n")
+                # Unload keeps known_ctx. The old writer must not echo the next writer's startup warnings.
+                two.engine.unload()
+                one.engine.loading = True
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: loading the first entry", 180)
+                self.assertEqual(out.getvalue(), "")
 
 
 class Lazily(unittest.TestCase):

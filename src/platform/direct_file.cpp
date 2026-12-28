@@ -21,6 +21,7 @@
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
+#include <io.h>
 #include <winioctl.h>
 #endif
 
@@ -105,7 +106,6 @@ thread_local DirectThreadEvent tls_sync_event;
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
-    std::wstring path;
     bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
     bool writable = false;
     bool sync_reads = false;            // buffered reads: the pool issues plain synchronous reads on its own handles,
@@ -262,7 +262,7 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere, int backing_fd) {
     close();
     if (!valid_workers(workers, err)) return false;
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
@@ -270,11 +270,16 @@ bool DirectFile::open(const std::string& path, std::string& err, int workers, bo
     // at a time, and its cached reads still run side by side.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
     const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
+    const DWORD flags = buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
     impl_->no_buffering = buffering != 0;
     impl_->writable = false;
-    impl_->path = to_wide_path(path);
-    impl_->file = CreateFileW(impl_->path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (backing_fd >= 0) {
+        const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(backing_fd));
+        impl_->file = ReOpenFile(original, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, flags);
+    } else {
+        impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                  flags, nullptr);
+    }
     if (impl_->file == INVALID_HANDLE_VALUE) {
         impl_->no_buffering = false;
         err = "DirectFile: cannot open " + path + " (" + os_error_text((uint32_t) GetLastError()) + ")";
@@ -300,15 +305,15 @@ bool DirectFile::create_rw_body(const std::string& path, std::string& err, int w
     const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const DWORD base_flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS | (exclusive ? FILE_FLAG_DELETE_ON_CLOSE : 0);
     impl_->no_buffering = true;
-    impl_->path = to_wide_path(path);
-    impl_->file = CreateFileW(impl_->path.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
+    const auto wide_path = to_wide_path(path);
+    impl_->file = CreateFileW(wide_path.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
                               exclusive ? CREATE_NEW : CREATE_ALWAYS,
                               FILE_FLAG_NO_BUFFERING | base_flags, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
         const DWORD e = GetLastError();
         if (e == ERROR_INVALID_PARAMETER || e == ERROR_NOT_SUPPORTED) {
             impl_->no_buffering = false;
-            impl_->file = CreateFileW(impl_->path.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
+            impl_->file = CreateFileW(wide_path.c_str(), GENERIC_READ | GENERIC_WRITE, share, nullptr,
                                       exclusive ? CREATE_NEW : CREATE_ALWAYS, base_flags, nullptr);
         }
     }
@@ -369,8 +374,8 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
         if (!impl_->no_buffering) {
             impl_->sync_handles.reserve((size_t) n);
             for (int i = 0; i < n; ++i) {
-                HANDLE h = CreateFileW(impl_->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                HANDLE h = ReOpenFile(impl_->file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      FILE_FLAG_RANDOM_ACCESS);
                 if (h == INVALID_HANDLE_VALUE) break;
                 impl_->sync_handles.push_back(h);
             }
@@ -398,7 +403,6 @@ void DirectFile::close() {
     if (impl_->file != INVALID_HANDLE_VALUE) CloseHandle(impl_->file);
     impl_->port = nullptr;
     impl_->file = INVALID_HANDLE_VALUE;
-    impl_->path.clear();
     impl_->no_buffering = false;
     impl_->writable = false;
     impl_->size.store(0, std::memory_order_release);
