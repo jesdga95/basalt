@@ -17,7 +17,6 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
-from arch import deepseek41  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile, Stream, append_section, undo_append  # noqa: E402
 from convert_job import Job, die, source_record  # noqa: E402
 
@@ -592,6 +591,8 @@ def splice_one_copy(a) -> None:
 
 def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[dict, bytes | None]:
     """Bind the source record and the digest used at write time to the drafter we inspected."""
+    from arch.deepseek41 import check_dspark
+
     def stamp(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -600,7 +601,7 @@ def dspark_source(path: Path, target_kv: dict, *, dry: bool = False) -> tuple[di
     try:
         with path.open("rb") as f:
             before = stamp(os.fstat(f.fileno()))
-            deepseek41.check_dspark(path, target_kv, stream=f)
+            check_dspark(path, target_kv, stream=f)
             record = source_record(path, stream=f)
             digest = None
             if not dry:
@@ -629,6 +630,7 @@ def add_dspark(a) -> None:
             die(str(e))
         print(f"done: {pack} is back to {pack.stat().st_size} bytes")
         return
+    from arch.deepseek41 import dspark_target
     dspark = Path(a.dspark)
     try:
         m = ModelFile(str(pack), one_file=True)
@@ -637,7 +639,7 @@ def add_dspark(a) -> None:
             raise ValueError("expected a deepseek41 pack")
         if "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
-        draft, _ = dspark_source(dspark, deepseek41.dspark_target(meta), dry=True)
+        draft, _ = dspark_source(dspark, dspark_target(meta), dry=True)
         meta["dspark"] = dspark_record(draft["size"])
         meta["sources"].append(draft)
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
