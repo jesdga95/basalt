@@ -208,6 +208,24 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mode peer --kv fp8 -t conv,struct,prose --seed 1
 ```
 
+### 1214 prompt planner
+
+The planner's cost estimates and offer order can move RAM experts between `moe_iq` on the main card and MMQ on the second. Two
+builds ran UD-IQ1_M in peer mode (`--kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the released FP4/FP8 weights of
+`DeepSeek-V4.1-Flash-1214`, run with DeepSeek's own inference code. The text is 20 WikiText-2 validation windows without
+overlap. Each has 8,192 prefilled tokens and 511 rows scored over the full vocabulary, 10,220 rows in all:
+
+| Build | KLD mean | Top-1 | PPL |
+|---|---:|---:|---:|
+| `ae0b9cf59`, before | 0.204454 | 84.335% | 3.99404 |
+| `ca666ae44`, after | 0.205101 | 84.481% | 4.00166 |
+| Change (95% CI) | +0.000647 (-0.001533 to +0.002905) | +0.147 points (-0.137 to +0.440) | ratio 1.00191 (0.99794 to 1.00567) |
+
+The intervals are paired bootstraps over windows. The upper end of the KLD change is 0.000095 below the limit set beforehand,
++0.003. The comparison measures the planner's relative effect on these prompts. It does not show parity with BF16 and does not
+replace a full [quality suite](quality-suite.md) run. In peer mode, `c45872baa` and `ca666ae44` agreed to every printed digit on
+three windows each at 2,048 and 8,192 prefilled tokens. [Raw rows and scripts](https://github.com/woodsonl/basalt/releases/tag/evidence-5012).
+
 ### 1214 STQ packs
 
 Community [1214 STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) are quantized directly from `deepseek-ai/DeepSeek-V4.1-Flash-1214` while keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and `Q6_K` Engram (`--ple-io direct`). Scored zero-spill on `basalt-bench --kld 100 --kv fp16` (`25,500` WikiText-2 rows) against a native `DeepSeek-V4.1-Flash-1214` reference (`base PPL 2.800`, separate from the `1017 BF16` reference above whose base PPL is `2.731`):
