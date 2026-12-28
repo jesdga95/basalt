@@ -1,0 +1,38 @@
+{
+  "submitter": "jemo19",
+  "date": "2026-12-27",
+  "commit": "6fdf75f3e1",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.0,
+      "sm_mhz": 2812,
+      "mem_mhz": 15501
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "Intel Core Ultra 7 265, 20 cores",
+  "ram_gbps": 64.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8060.8,
+  "prefill_64k_tps": 10336.4,
+  "decode_tps": 407.1,
+  "decode_conv_tps": 170.0,
+  "decode_struct_tps": 697.5,
+  "decode_prose_tps": 182.1,
+  "accept_conv_pct": 56.9,
+  "accept_struct_pct": 97.8,
+  "accept_prose_pct": 53.9,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 16.6,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}
