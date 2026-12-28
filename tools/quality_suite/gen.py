@@ -1,14 +1,15 @@
 """Corpus generation: prompts from public datasets, assistant turns written by the BF16 model (vLLM, greedy).
   gen.py --model BF16_CHECKPOINT_DIR --data DATA_DIR --out OUT_DIR [--smoke] [--offload-gb N] [--max-model-len N]
-         [--max-seqs N] [--moe-backend NAME]
+         [--max-seqs N] [--moe-backend NAME] [--attention-backend NAME]
 DATA_DIR holds the six public datasets (see docs/precision/quality-suite.md). Output: OUT_DIR/corpus.jsonl (corpus_smoke.jsonl
 with --smoke), one conversation per line: {id, source, ids}. Token ids are exact (prompt ids from the chat template +
 generated ids), never re-tokenized. The chat markup follows the checkpoint's family (common.chat_family): Gemma 4's
-chat template, or Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off."""
+chat template, Qwen4's own encoder (encoding_qwen4.py in the checkpoint) with reasoning effort off, or Flint's chat
+template, where the model decides whether it thinks."""
 import argparse, glob, gzip, importlib, json, os, random, re, sys, time
 import pandas as pd
 from transformers import AutoTokenizer
-from common import chat_family, qwen4_special_ids, special_ids
+from common import FLINT_ENDS, chat_family, flint_special_ids, qwen4_special_ids, special_ids
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True, help="BF16 checkpoint directory (tokenizer, chat template and weights)")
@@ -19,6 +20,7 @@ ap.add_argument("--offload-gb", type=int, default=0, help="vLLM cpu_offload_gb")
 ap.add_argument("--max-model-len", type=int, default=34000)
 ap.add_argument("--max-seqs", type=int, default=320, help="vLLM max_num_seqs")
 ap.add_argument("--moe-backend", default=None, help="vLLM moe_backend for a mixture-of-experts model (for example triton)")
+ap.add_argument("--attention-backend", default=None, help="vLLM attention_backend, where its own pick does not run the model")
 args = ap.parse_args()
 for what, path in (("--model", args.model), ("--data", args.data)):
     if not os.path.isdir(path): ap.error(f"{what} {path}: not a directory")
@@ -26,9 +28,9 @@ os.makedirs(args.out, exist_ok=True)
 MODEL_DIR, D = args.model, args.data
 rng = random.Random(1234)
 FAMILY = chat_family(MODEL_DIR)
-QWEN4 = FAMILY == "qwen4"
+QWEN4, FLINT = FAMILY == "qwen4", FAMILY == "flint"
 tok = AutoTokenizer.from_pretrained(MODEL_DIR, trust_remote_code=QWEN4)  # Qwen4's tokenizer is the checkpoint's own code
-S = qwen4_special_ids(tok) if QWEN4 else special_ids(tok)
+S = qwen4_special_ids(tok) if QWEN4 else flint_special_ids(tok) if FLINT else special_ids(tok)
 N = {"chat": 150, "code": 80, "reason": 60, "multi": 70, "tools": 50, "long": 7}
 SMOKE = args.smoke
 if SMOKE:
@@ -39,6 +41,10 @@ def enc(text):
 
 def prompt_ids(messages, tools=None):
     return enc(tok.apply_chat_template(messages, tools=tools, tokenize=False, add_generation_prompt=True))
+
+if FLINT:   # the template writes no <|begin_of_text|>
+    def prompt_ids(messages, tools=None):
+        return [S["<|begin_of_text|>"]] + enc(tok.apply_chat_template(messages, tools=tools, tokenize=False, add_generation_prompt=True))
 
 if QWEN4:
     # Qwen4 tokenizes segment by segment (control tokens only in the markup), so prompts come from its encoder as token ids
@@ -128,11 +134,12 @@ if N["long"]:
 
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
+if args.attention_backend: _kw["attention_backend"] = args.attention_backend
 if QWEN4: _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=args.max_seqs, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, seed=0, disable_log_stats=False, **_kw)
-END = S["<|im_end|>"] if QWEN4 else S["<turn|>"]  # end of the assistant turn
-stops = [END] if QWEN4 else [S["<turn|>"], S["<|tool_response>"]]
+END = S["<|im_end|>"] if QWEN4 else S["<|end_of_text|>"] if FLINT else S["<turn|>"]  # end of the assistant turn
+stops = [END] if QWEN4 else [S[k] for k in FLINT_ENDS] if FLINT else [S["<turn|>"], S["<|tool_response>"]]
 
 def qwen4_next(c, g):
     """After a Qwen4 assistant turn (ended by <|im_end|>): a tool call gets the dataset's canned result as a tool turn (once;
@@ -146,6 +153,19 @@ def qwen4_next(c, g):
         c["ids"] += next_turn("user", u)
     else:
         c["done"] = True
+def flint_next(c, g):
+    """After a Flint assistant turn: a tool call gets the dataset's canned result (once; a second call ends the conversation),
+    a pending user turn follows, or the conversation is done. The turn's last token may already be the next role's."""
+    if S["<tool_call>"] in g:
+        if c.get("tool_resp") is None: c["done"] = True; return
+        role, body = "<|observation|>", f"<tool_response>{c['tool_resp']}</tool_response>"
+        c["tool_resp"] = None; c["max_tokens"] = 400
+    elif c["nuser"] < len(c["users"]):
+        role, body = "<|user|>", c["users"][c["nuser"]]; c["nuser"] += 1
+    else:
+        c["done"] = True; return
+    c["ids"] += ([] if g[-1] == S[role] else [S[role]]) + enc(body) + [S["<|assistant|>"]]
+
 t0 = time.time()
 for c in convs:
     msgs = [{"role": "user", "content": c["users"][0]}]
@@ -162,6 +182,7 @@ while True:
         c["ids"] += g; c["ngen"] += len(g)
         if fin != "stop": c["done"] = True; continue
         if QWEN4: qwen4_next(c, g); continue
+        if FLINT: flint_next(c, g); continue
         if g[-1] == S["<|tool_response>"]:
             name = re.search(r"call:([\w.-]+)", tok.decode(g[:-0 or None], skip_special_tokens=False))
             try: v = json.loads(c["tool_resp"])

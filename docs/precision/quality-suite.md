@@ -93,13 +93,15 @@ python3 tools/quality_suite/slim_ref.py WORK/ref.safetensors WORK/ref_assistant.
 
 `--offload-gb` is vLLM's `cpu_offload_gb`, `--max-seqs` its `max_num_seqs`. A mixture-of-experts model needs a vLLM MoE backend that
 avoids the fused-MoE JIT (it can start many compiler processes and fill RAM): `--moe-backend triton`. A dense model needs none.
+`--attention-backend` names the vLLM attention backend where its own pick does not run the model.
 Generation is limited by the KV cache and, with offload, by PCIe; extraction is prefill only and runs faster per token.
 `extract.py --model-name` and `--model-sha` set the name and checkpoint hash recorded in the metadata.
 
 The corpus builder and the role masks read the chat markup of the checkpoint's family, picked from its `config.json` `model_type`:
 Gemma 4 (turn, thought-channel and tool-response tokens, and its tool-call format, from the chat template) and Qwen4 (the
 checkpoint's own encoder, `encoding_qwen4.py`, with reasoning effort off: the empty `<think></think>` is part of the prompt, a tool
-call ends its turn with `<|im_end|>` and the canned response is a `tool` turn). Another model family needs its own markup in
+call ends its turn with `<|im_end|>` and the canned response is a `tool` turn) and Flint (the chat template; the model decides
+whether it thinks, so its reasoning is generated text, and a turn ends at the next role token). Another model family needs its own markup in
 `common.py` and `gen.py` before it can have a reference. A Qwen4 checkpoint needs a vLLM with Qwen4 support (vLLM PR #71659 or later),
 run with `VLLM_ENABLE_V1_MULTIPROCESSING=0` (CUDA is already initialized when its engine process would be forked).
 

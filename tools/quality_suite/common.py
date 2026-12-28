@@ -1,4 +1,5 @@
-"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4),
+"""Shared helpers for quality suite v2: the chat family of a checkpoint, token roles from its chat markup (Gemma 4, Qwen4,
+Flint),
 reference-file IO."""
 import json, os
 import numpy as np
@@ -58,11 +59,11 @@ def token_roles(ids, S, model_id):
 
 
 def chat_family(model_dir):
-    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4" or "qwen4"."""
+    """The chat markup a checkpoint uses, from its config.json model_type: "gemma4", "qwen4" or "flint"."""
     mt = json.load(open(os.path.join(model_dir, "config.json"))).get("model_type", "")
-    for fam in ("gemma4", "qwen4"):
+    for fam in ("gemma4", "qwen4", "flint"):
         if mt.startswith(fam): return fam
-    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4 and Qwen4 do)")
+    raise SystemExit(f"{model_dir}: model_type {mt!r} has no chat markup in tools/quality_suite (Gemma 4, Qwen4 and Flint do)")
 
 
 def qwen4_special_ids(tok):
@@ -95,8 +96,33 @@ def qwen4_roles(ids, S, assistant_id):
     return roles
 
 
+FLINT_ENDS = ("<|end_of_text|>", "<|user|>", "<|observation|>", "<|developer|>")  # what ends a Flint assistant turn
+
+
+def flint_special_ids(tok):
+    return {k: tok.convert_tokens_to_ids(k) for k in FLINT_ENDS + ("<|begin_of_text|>", "<|assistant|>", "<tool_call>")}
+
+
+def flint_roles(ids, S):
+    """Role per token for Flint's template. Assistant span: after "<|assistant|>" up to and including the token that ends the
+    turn, which is "<|end_of_text|>" or the role token of the next turn. The model decides whether it thinks, so a think
+    block is generated text."""
+    roles = np.full(len(ids), ROLE_OTHER, dtype=np.uint8)
+    ends = {S[k] for k in FLINT_ENDS}
+    generated = False
+    for i, t in enumerate(ids):
+        if t == S["<|begin_of_text|>"]: roles[i] = 0
+        if generated: roles[i] = ROLE_ASSISTANT
+        if t == S["<|assistant|>"]: generated = True
+        elif t in ends: generated = False
+    return roles
+
+
 def chat_roles(family, tok):
-    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4)."""
+    """roles(ids) for a checkpoint's chat family (token_roles for Gemma 4, qwen4_roles for Qwen4, flint_roles for Flint)."""
+    if family == "flint":
+        S = flint_special_ids(tok)
+        return lambda ids: flint_roles(ids, S)
     if family == "qwen4":
         S, aid = qwen4_special_ids(tok), tok.tokenize_segment("assistant")[0]
         return lambda ids: qwen4_roles(ids, S, aid)

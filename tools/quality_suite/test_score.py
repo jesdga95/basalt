@@ -1,5 +1,5 @@
 """Tests for tools/quality_suite: the scorer's KLD, top-1 and PPL on a toy reference with known values, the Basalt rows
-reader, the role masks (Gemma 4, Qwen4) and the smoke slice. CPU only; vLLM is not needed."""
+reader, the role masks (Gemma 4, Qwen4, Flint) and the smoke slice. CPU only; vLLM is not needed."""
 import json
 import subprocess
 import sys
@@ -332,6 +332,14 @@ class RolesTest(unittest.TestCase):
         self.assertTrue(all(r == 2 for r in roles[22:35]))     # newline, the tool turn, the next header and think block
         self.assertEqual(roles[35:37], [1, 1])                 # text and the end of turn
         self.assertEqual(roles[37], 2)                         # the newline after <|im_end|>
+
+    def test_flint_turns_end_at_the_next_role_token(self):
+        F = {"<|end_of_text|>": 1, "<|user|>": 2, "<|observation|>": 3, "<|developer|>": 4, "<|begin_of_text|>": 5, "<|assistant|>": 6,
+             "<tool_call>": 7}
+        # bos, user turn, a tool call that ends at the observation token, its result, a reply that ends at the user token, the
+        # user's text, a reply that ends the text
+        ids = [5, 2, 40, 41, 6, 60, 7, 61, 3, 70, 71, 6, 62, 63, 2, 42, 6, 64, 1]
+        self.assertEqual(common.flint_roles(ids, F).tolist(), [0, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 2, 2, 1, 1])
 
     def test_smoke_slice(self):
         off = np.cumsum([0] + [100] * 41 + [6000])             # 42 conversations, the last one long

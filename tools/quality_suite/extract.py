@@ -1,5 +1,5 @@
 """Reference extraction: vLLM prompt_logprobs over corpus.jsonl -> reference safetensors (top-K log-probs).
-  extract.py CORPUS.jsonl OUT.safetensors --model BF16_CHECKPOINT_DIR [--offload-gb N] [--max-model-len N] [--moe-backend NAME]
+  extract.py CORPUS.jsonl OUT.safetensors --model BF16_CHECKPOINT_DIR [--offload-gb N] [--max-model-len N] [--moe-backend NAME] [--attention-backend NAME]
              [--model-name NAME] [--model-sha HEX] [--limit N]"""
 import argparse, json, sys, time, hashlib, os
 import numpy as np
@@ -13,6 +13,7 @@ ap.add_argument("--model", required=True, help="BF16 checkpoint directory")
 ap.add_argument("--offload-gb", type=int, default=0, help="vLLM cpu_offload_gb")
 ap.add_argument("--max-model-len", type=int, default=34000)
 ap.add_argument("--moe-backend", default=None, help="vLLM moe_backend for a mixture-of-experts model (for example triton)")
+ap.add_argument("--attention-backend", default=None, help="vLLM attention_backend, where its own pick does not run the model")
 ap.add_argument("--model-name", default=None, help="name recorded in the metadata (default: the directory name, BF16)")
 ap.add_argument("--model-sha", default=None, help="checkpoint index hash to record (default: sha256 of the *.safetensors.index.json)")
 ap.add_argument("--limit", type=int, default=None, help="only the first N conversations")
@@ -32,6 +33,7 @@ for r in recs:
 import vllm
 from vllm import LLM, SamplingParams
 _kw = dict(moe_backend=args.moe_backend) if args.moe_backend else {}
+if args.attention_backend: _kw["attention_backend"] = args.attention_backend
 if FAMILY == "qwen4": _kw["trust_remote_code"] = True
 llm = LLM(MODEL_DIR, dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, max_num_seqs=64, gpu_memory_utilization=0.92,
           max_num_batched_tokens=4096, enable_prefix_caching=False, max_logprobs=CAP, seed=0, **_kw)
@@ -87,7 +89,7 @@ for fn in sorted(os.listdir(MODEL_DIR)):
 meta = dict(format="basalt-quality-v2-reference", vllm_version=vllm.__version__, model=args.model_name or os.path.basename(os.path.normpath(MODEL_DIR)) + " (BF16)",
             model_dir=MODEL_DIR, model_index_sha256=args.model_sha or sha.hexdigest(),
             settings=json.dumps(dict(dtype="bfloat16", cpu_offload_gb=args.offload_gb, max_model_len=args.max_model_len, prompt_logprobs=CAP, cum_stop=CUM_STOP, cap=CAP,
-                                     max_num_batched_tokens=4096, thinking="off", generation="greedy temperature 0",
+                                     max_num_batched_tokens=4096, thinking="the model decides" if FAMILY == "flint" else "off", generation="greedy temperature 0",
                                      logprobs_mode="raw_logprobs (default)")),
             row_semantics="row i = distribution over token i+1 given tokens 0..i; stored iff roles[i+1]>0",
             roles="0 none(BOS) 1 assistant 2 user/system/template/tool-response", n_convs=str(len(recs)),
