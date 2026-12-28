@@ -32,7 +32,7 @@ including `--spec 16`, `--max-running` continuous batching, and `--vision dynami
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
 
 Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
-vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, falling back to pageable RAM if pinning fails, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
 at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
 
 ```sh
@@ -166,7 +166,7 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM (or 4 KiB-aligned pageable RAM if CUDA refuses pinning) and
 stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
 gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
