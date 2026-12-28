@@ -99,16 +99,19 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     def live_timings():
         """The `timings` shape with the answer's progress so far, from the request's live state; None before the
         first token, so the reading chunks keep carrying only their `prompt_progress`.  `prompt_n` and `cache_n`
-        carry the split the engine's finish figures report: the tokens it read for this request and the ones it
-        reused, from the same prompt progress the `return_progress` chunks carry, so `prompt_n` keeps one meaning
-        across the stream."""
+        carry the request's first split: the first engine pass's reused prefix once the run has it, zero included
+        (a later pass re-reads the reply so far, so its progress must not change the split), else the prompt
+        progress the `return_progress` chunks carry, bounded by the original prompt."""
         if live is None or live.t_decode is None:
             return None
         ms = (time.monotonic() - live.t_decode) * 1000
         decoded = live.decoded
         total = len(ids) if ids is not None else 0
-        p = svc.prompt_progress(total) if ids is not None else None
-        cache_n = int((p or {}).get("cache") or 0)
+        if live.reused0 is not None:
+            cache_n = min(live.reused0, total)
+        else:
+            p = svc.prompt_progress(total) if ids is not None else None
+            cache_n = min(int((p or {}).get("cache") or 0), total)
         return {"prompt_n": max(0, total - cache_n), "cache_n": cache_n, "predicted_n": decoded,
                 "predicted_ms": round(ms, 1),
                 "predicted_per_second": round(decoded / (ms / 1000), 1) if decoded and ms > 0 else None}
