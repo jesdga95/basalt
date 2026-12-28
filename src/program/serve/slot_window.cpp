@@ -189,6 +189,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         return false;
     }
     gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
+    apply_lone_draft_policy(b, w);
     if (w.want > 0) {
         const Clock::time_point draft0 = Clock::now();
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
@@ -355,7 +356,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.a = a;
     w.line = line;
     w.fin = fin;
-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window(), w.cost_planned) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
     // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
     // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
@@ -377,6 +378,11 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     w.drafting = false;
     return true;
+}
+
+void Runtime::apply_lone_draft_policy(int b, SlotWin& w) {
+    if (!lone_round || w.reading || w.fin != nullptr || slot_session(b).max_window() <= 1) return;
+    if (!bpolicy->draft_next()) w.want = 0;
 }
 
 // The tokens go out: the write itself is timed for the gap warning's emit.
@@ -511,11 +517,13 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // skipped is a lookup window too and must reach the rate, or the rate freezes at the value that started the skipping
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
+        const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
+        if (lone_round && sl.windows > 1 && !w.from_grammar)
+            bpolicy->observe_round(!w.from_sfx && w.n_neural > 0, w.drafting, T, w.kept, ms);
         if (const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
             !(sp.greedy || sp.temperature <= 0.0f) || (sl.guard && sl.guard->on()))
             sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
         if (w.solo || !w.drafting) {
-            const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (!w.from_grammar) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms, sampled_copies(b));
                 else bpolicy->observe_window(w.chance, T, a, ms);

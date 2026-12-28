@@ -3,8 +3,9 @@
 
 namespace basalt::program::serve {
 
-int drafts_ahead(int T, int most) {
+int drafts_ahead(int T, int most, bool cost_planned) {
     if (most <= 1) return 0;
+    if (cost_planned) return std::clamp(T, 1, most - 1);
     return std::clamp(std::max(T, 2), 1, most - 1);
 }
 

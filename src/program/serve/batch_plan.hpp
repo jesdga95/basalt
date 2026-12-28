@@ -18,9 +18,10 @@
 namespace basalt::program::serve {
 
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
-/// drafter's long window grows a row at a time where its drafts pay.  A block drafter makes its whole block in one pass and
-/// offers every draft of it; the drafts read back are as many as the session made.
-int drafts_ahead(int T, int most);
+/// drafter's long window grows a row at a time where its drafts pay. Cost-planned windows instead grow by one row from
+/// their planned width. A block drafter makes its whole block in one pass and offers every draft of it; the drafts read
+/// back are as many as the session made.
+int drafts_ahead(int T, int most, bool cost_planned = false);
 
 /// The most rows each active slot's window may take in a batch of `cap` rows. joint[i][k] is the chance slot i's drafts
 /// 0..k are all kept. With no more slots than rows, one pass serves them all: each slot takes one row, then each further
@@ -86,6 +87,27 @@ std::vector<int> full_draft_window_shares(const std::vector<int>& rows, int cap)
 /// larger than `cap` runs alone in its own group rather than being dropped.
 std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& rows, int cap,
                                               size_t max_segs = basalt::kernels::kWindowSegsMax);
+
+/// Split groups at residency transitions without changing their order or exceeding the original group caps.
+inline std::vector<std::vector<size_t>> split_groups_by_paged(const std::vector<std::vector<size_t>>& groups,
+                                                               const std::vector<bool>& paged) {
+    std::vector<std::vector<size_t>> out;
+    for (const auto& group : groups) {
+        std::vector<size_t> current;
+        bool current_paged = false;
+        for (const size_t i : group) {
+            const bool next_paged = paged[i];
+            if (!current.empty() && next_paged != current_paged) {
+                out.push_back(std::move(current));
+                current.clear();
+            }
+            current_paged = next_paged;
+            current.push_back(i);
+        }
+        if (!current.empty()) out.push_back(std::move(current));
+    }
+    return out;
+}
 
 /// How a round's windows are cut into groups, by what the rounds measured: a model's cost a row is not smooth in the group's
 /// rows (a device-planned tail that holds a few rows, an attention tile, a kernel that runs a wide window in tiles), and the

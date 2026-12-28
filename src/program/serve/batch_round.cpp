@@ -235,7 +235,7 @@ bool Runtime::batch_round() {
         return false;
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
-        if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
+        if (slots < 2 || o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
         const int b = s.batch_rows();
         if (slots > (int) basalt::kernels::kWindowSegsMax || (b > 0 && s.round_rows(slots) > b)) return false;
         if (s.full_draft_windows(slots)) return draft_cost_on();
@@ -673,6 +673,10 @@ bool Runtime::batch_round() {
                 rows[i] = wins[i].T;
             }
     }
+    std::vector<bool> paged(act.size(), false);
+    for (size_t i = 0; i < act.size(); ++i)
+        paged[i] = slot_session(act[i]).kv_tail_paged(wins[i].d.pos + wins[i].T - 1);
+    groups = split_groups_by_paged(groups, paged);
     last_round_rows = 0;
     for (const int r : rows) last_round_rows += r;
     if (bandits && n_act > 1 && ++gp_rounds_ % 256 == 0)
@@ -753,12 +757,16 @@ bool Runtime::batch_round() {
             if (!wins[i].reading) round_tokens += wins[i].kept;
             if (wins[i].fin != nullptr) ++round_fin;
         }
+        const Clock::time_point kept0 = Clock::now();
+        if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
+        gap_work_ms += ms_since(kept0);
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
         const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
                                        slot_session(act[0]).max_window()) - 1;
         for (const size_t i : group) {
+            apply_lone_draft_policy(act[i], wins[i]);
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
@@ -777,9 +785,6 @@ bool Runtime::batch_round() {
                 dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
-        const Clock::time_point kept0 = Clock::now();
-        if (const basalt::model::Result r = ss[0]->decode_kept(ss.data(), kept.data(), (int) ss.size()); !r.ok()) return failed(r.message);
-        gap_work_ms += ms_since(kept0);
         // the drafts and their reads are many short launches: a prompt chunk reading beside holds its next layers meanwhile
         basalt::model::beside_yield().store(true, std::memory_order_release);
         struct Resume {

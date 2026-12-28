@@ -28,6 +28,11 @@ namespace {
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 }
 
+bool Session::kv_tail_paged(int64_t last) const {
+    if (!m_.tp2() || !m_.kv_host_vmm()) return false;
+    return keys_of(last) > (int64_t) kKvTailSlots;
+}
+
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;

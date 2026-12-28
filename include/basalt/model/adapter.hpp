@@ -576,6 +576,8 @@ public:
     virtual Result kv_back(int64_t positions);
     /// Gives the pool back the cells past `positions` (0: the conversation left the card).
     virtual void kv_trim(int64_t positions) { (void) positions; }
+    /// Whether the KV tail needed through `last` is paged out of VRAM. False when fully resident or unsupported.
+    virtual bool kv_tail_paged(int64_t last) const { (void) last; return false; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const;
     /// Whether this session could back `positions` positions from its shared KV pool once `freed` (another session of the

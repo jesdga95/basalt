@@ -282,6 +282,7 @@ public:
     uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
                                    const ModelSession* const* idle = nullptr, int n_idle = 0) override;
     void kv_trim(int64_t positions) override;
+    bool kv_tail_paged(int64_t last) const override;
     bool idle_kept() const { return idle_kept_; }
     void clear_idle_kept() { idle_kept_ = false; }
     uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }

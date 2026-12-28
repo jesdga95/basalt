@@ -405,6 +405,17 @@ int run_batch_plan_test() {
           "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
           "drafts_ahead clamps to [max(T, 2), most - 1]");
+    check(drafts_ahead(1, 8, true) == 1 && drafts_ahead(3, 8, true) == 3 && drafts_ahead(10, 8, true) == 7,
+          "cost-planned drafts_ahead grows by one row without forcing 2 drafts");
+    {
+        using Groups = std::vector<std::vector<size_t>>;
+        const Groups split = basalt::program::serve::split_groups_by_paged(
+            Groups{{0, 1, 2, 3, 4}, {5}}, {false, false, true, true, false, true});
+        check(split == Groups{{0, 1}, {2, 3}, {4}, {5}},
+              "residency splits preserve order and isolate paged segments");
+        check(basalt::program::serve::split_groups_by_paged(Groups{{0, 1}}, {false, false}) == Groups{{0, 1}},
+              "fully resident groups stay fused");
+    }
 
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},

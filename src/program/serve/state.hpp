@@ -634,6 +634,7 @@ public:
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    void apply_lone_draft_policy(int b, SlotWin& w);
     /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
     /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
     void slot_window_emit(int b, SlotWin& w);
