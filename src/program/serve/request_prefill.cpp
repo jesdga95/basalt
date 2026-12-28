@@ -158,7 +158,7 @@ Flow Request::read_prompt() {
     // keep `user_at` out of `stops` so the read is not split into two prefill passes (or forced into a short tail).
     const bool inline_user_at =
         user_at > at && user_at < n - 1 && ppl == nullptr && runtime_.req_imgs.empty() &&
-        (ses.prefill_inline_checkpoint() || (lag > 0 && n - 1 - user_at <= lag));
+        (ses.inline_checkpoint_grid() > 0 || (lag > 0 && n - 1 - user_at <= lag));
     std::vector<int64_t> stops{root_at, document_at, inline_user_at ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());

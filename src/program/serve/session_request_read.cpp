@@ -573,11 +573,11 @@ Flow SessionRequest::read_to(int64_t to) {
             // No extra stop or KV copy. Hold the running state locally until the read succeeds.
             std::optional<ConvCheckpoint> pass;
             const int64_t lag = rt_.session().checkpoint_lag_rows();
-            const bool inline_ck_ok = rt_.session().prefill_inline_checkpoint();
+            const int spacing = rt_.session().inline_checkpoint_grid();
             const bool want_user_at =
                 user_at > at && user_at <= end && user_at != ck_to &&
                 runtime_.req_imgs.empty() && ppl == nullptr && runtime_.check_pool > 0;
-            const bool lag_user_at = want_user_at && !inline_ck_ok && lag > 0 && end - user_at <= lag;
+            const bool lag_user_at = want_user_at && spacing == 0 && lag > 0 && end - user_at <= lag;
             if (runtime_.o.late_edit_checkpoint && at == 0 && end == document_at && end >= 32768 + 8192 &&
                 root_at < 0 && stride_at.empty() && !gridded && !beside && !pr.yield && !pr.others &&
                 document_pass_room(runtime_.check_pool, runtime_.o.prompt_cache,
@@ -598,10 +598,10 @@ Flow SessionRequest::read_to(int64_t to) {
                     std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
                     return basalt::core::running_copy_out(st, pass->state_a.data(), error);
                 };
-            } else if (want_user_at && inline_ck_ok) {
-                pr.checkpoint_pos = user_at;
+            } else if (const auto cut = inline_user_checkpoint(at, user_at, spacing); want_user_at && cut > at) {
+                pr.checkpoint_pos = cut;
                 pr.checkpoint = [&](int64_t pos, const basalt::core::RunningState& st, std::string& error) {
-                    if (pass || pos != user_at) return true;
+                    if (pass || pos != pr.checkpoint_pos) return true;
                     const size_t bytes = st.bytes();
                     if (!runtime_.capture_admit(bytes + pos * sizeof(int32_t), runtime_.untiered_park_floor())) return true;
                     runtime_.ckd_finish();
@@ -612,7 +612,7 @@ Flow SessionRequest::read_to(int64_t to) {
                         pass.reset();
                         return true;
                     }
-                    pass->source = checkpoint_source(pos, root_at, turn_at, user_at, document_at, media_at,
+                    pass->source = checkpoint_source(pos, root_at, turn_at, pr.checkpoint_pos, document_at, media_at,
                                                      media_prefix_at);
                     std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
                     if (st.peer_regions.empty() && st.further.empty() && !st.regions.empty()) {

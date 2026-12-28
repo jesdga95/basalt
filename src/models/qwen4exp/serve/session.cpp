@@ -745,8 +745,9 @@ bool Session::shares_prompt_prefixes() const {
 }
 
 // Single-pass inline checkpoints run on single-card, non-TP prompt reads (and window reads below short_read).
-bool Session::prefill_inline_checkpoint() const {
-    return !e_.tp.active && e_.stages.empty() && !e_.multi_gpu && e_.mrope_host.empty();
+int Session::inline_checkpoint_grid() const {
+    // The prompt GDN recurrence groups 16 rows. A cut within a group changes the live state.
+    return !e_.tp.active && e_.stages.empty() && !e_.multi_gpu && e_.mrope_host.empty() ? 16 : 0;
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
