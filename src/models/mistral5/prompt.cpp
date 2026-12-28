@@ -74,6 +74,7 @@ PromptPath::PromptPath(Mistral5Model& m) : m_(m), w_(std::make_unique<Work>()) {
 
 PromptPath::~PromptPath() {
     free_all();
+    close_files();
     routed_close();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
@@ -278,6 +279,8 @@ void PromptPath::free_all() {
     // No transfer may outlive the scratch it uses, including the initial clear on an error path.
     if (copy_) cudaStreamSynchronize(copy_);
     if (kv_copy_) cudaStreamSynchronize(kv_copy_);
+    file_ring_.begin_pass();   // drops what an unfinished pass had read ahead
+    file_on_ = false;
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
     bufs_.base = nullptr;
@@ -632,7 +635,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t untouched = 0;
     if (!alloc_scan_fork(protect, protect ? loan : bufs_.left, kMargin, untouched, err)) return false;
     if (!alloc_gdp_tc_buf(protect, untouched, kMargin, untouched, err)) return false;
-    int reused = 0, ready = 0;
+    int reused = 0, ready = 0, files = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -653,6 +656,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             if (!dev) {
                 Staged x{0, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
+                if (x.host && !src.peer && !tier->ram_blob(l, e)) {
+                    x.file = true, x.at = m_.pack().experts_range.offset + m_.pack().experts[(size_t) l].offset + (uint64_t) e * x.bytes;
+                    ++files;
+                }
                 if (!x.host) {   // a second card's home
                     if (!src.peer || nb >= bounce_.n) {
                         free_all();
@@ -699,6 +706,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (reused)
         basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
                           (unsigned long long) (untouched >> 20));
+    if (files) open_files();
+    file_on_ = files > 0 && file_ring_.is_open();
     up_h_ = std::move(up), dn_h_ = std::move(dn);
     if (!write_tables(st) || (routed_ && cudaStreamSynchronize(copy_) != cudaSuccess)) {   // (a routed read fills on `st` what `copy_` clears)
         free_all();
@@ -775,7 +784,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
-bool PromptPath::issue(int l, int rows, std::string& err) {
+bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
     if (l == 0 && !peer_ping_.empty()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - last_peer_ping_ >= std::chrono::milliseconds(1500)) {
@@ -812,13 +821,14 @@ bool PromptPath::issue(int l, int rows, std::string& err) {
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     };
+    if (file_on_) read_files(l);   // they land while the RAM tier's go over the link
     for (Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         if (x.ready) {
             x.ready = false;
         } else if (x.batch) {
             queue(b, x);
-        } else {
+        } else if (!x.file || !file_on_) {
             uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
             cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
         }
@@ -856,6 +866,7 @@ bool PromptPath::issue(int l, int rows, std::string& err) {
             flush_copies(cudaMemcpyHostToDevice, copy_);
         }
     }
+    if (file_on_ && !copy_files(l, st, err)) return false;
     cudaEventRecord(copied_[b], copy_);
     return true;
 }
