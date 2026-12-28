@@ -374,7 +374,9 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
     auto flush_buf = [&]() {
         if (writer && buf_n > 0) {
             const int base = atomicAdd(&my_meta->cand_cnt, buf_n);
-            const int take = (base < kQsaDecQ8CandCap) ? min(buf_n, kQsaDecQ8CandCap - base) : 0;
+            const int take = (base < kQsaDecQ8CandCap)
+                                 ? ((base + buf_n <= kQsaDecQ8CandCap) ? buf_n : (kQsaDecQ8CandCap - base))
+                                 : 0;
             for (int j = 0; j < take; ++j) {
                 my_cblk[base + j] = s_cblk[buf_off + j];
                 my_cL[base + j] = s_cL[buf_off + j];
