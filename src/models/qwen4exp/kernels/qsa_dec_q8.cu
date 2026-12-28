@@ -163,7 +163,7 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
         if (local_bx == 0) {
             for (int qi = 0; qi < rlen; ++qi) {
                 QueryMeta* m = query_meta(scratch, rq0 + qi);
-                for (int h = 0; h < 4; ++h) m->qn[h] = s_qn[qi][h];
+                m->qn[0] = s_qn[qi][0]; m->qn[1] = s_qn[qi][1]; m->qn[2] = s_qn[qi][2]; m->qn[3] = s_qn[qi][3];
                 m->q8_safe = s_q8_safe[qi]; m->mode = s_mode[qi];
                 m->sample_n = s_mode[qi] == 1 ? m_n : 0; m->sample_ctas = local_gx;
             }
@@ -207,12 +207,15 @@ __device__ __forceinline__ void sample_eval_group_run(const uint8_t* q8, int64_t
             __syncwarp();
             issue_s(sl, i + kSampDepth * wstride);
 
+            const bool norm_ok = (rn_eff <= FLT_MAX) && (rn_eff >= 0.0f);
             const float dot = q8_warp_dot<NQ>(k4, qr, lane), eps_h = __fmaf_ru(rn_eff, my_qnh, kAbsSlack);
-            const bool h_ok = (rn_eff <= FLT_MAX) && (rn_eff >= 0.0f) && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
+            const bool h_ok = norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
             const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : __int_as_float(0x7f800000);
-            const float lsum = shfl_sum4<STEP, -1>(lh);
+            const float l1 = __shfl_down_sync(0xffffffffu, lh, STEP);
+            const float l2 = __shfl_down_sync(0xffffffffu, lh, 2 * STEP);
+            const float l3 = __shfl_down_sync(0xffffffffu, lh, 3 * STEP);
             if (writer && my_mode == 1) {
-                const float Lb = __fmul_rd(lsum, kSumDown);
+                const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
                 const bool ok = (Lb <= FLT_MAX);
                 my_samp[i] = ok ? order_key(Lb) : 0u;
                 if (!ok) atomicOr(s_bad_mask, 1u << mine);
@@ -413,21 +416,26 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                 __syncwarp();
                 issue_q8(sl, b + (int64_t) kScanDepth * wstride);
 
+                const bool norm_ok = (rn_eff <= FLT_MAX) && (rn_eff >= 0.0f);
                 const float dot = q8_warp_dot<NQ>(k4, qr, lane), eps_h = __fmaf_ru(rn_eff, my_qnh, kAbsSlack);
-                const bool h_ok = (rn_eff <= FLT_MAX) && (rn_eff >= 0.0f) && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
+                const bool h_ok = norm_ok && (fabsf(dot) <= FLT_MAX) && (eps_h <= FLT_MAX);
                 const float uh = h_ok ? fmaxf(0.0f, __fadd_ru(dot, eps_h)) : __int_as_float(0x7f800000);
-                const float usum = shfl_sum4<STEP, +1>(uh);
+                const float u1 = __shfl_down_sync(0xffffffffu, uh, STEP);
+                const float u2 = __shfl_down_sync(0xffffffffu, uh, 2 * STEP);
+                const float u3 = __shfl_down_sync(0xffffffffu, uh, 3 * STEP);
                 float Ub = 0.0f;
                 bool need_l = false;
                 if (writer && my_mode == 1) {
-                    Ub = __fmul_ru(usum, kSumUp);
+                    Ub = __fmul_ru(__fadd_ru(__fadd_ru(__fadd_ru(uh, u1), u2), u3), kSumUp);
                     need_l = !(Ub < my_F);
                 }
                 if (__any_sync(0xffffffffu, need_l)) {
                     const float lh = h_ok ? fmaxf(0.0f, __fsub_rd(dot, eps_h)) : 0.0f;
-                    const float lsum = shfl_sum4<STEP, -1>(lh);
+                    const float l1 = __shfl_down_sync(0xffffffffu, lh, STEP);
+                    const float l2 = __shfl_down_sync(0xffffffffu, lh, 2 * STEP);
+                    const float l3 = __shfl_down_sync(0xffffffffu, lh, 3 * STEP);
                     if (need_l) {
-                        const float Lb = __fmul_rd(lsum, kSumDown);
+                        const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
                         if (!(Ub <= FLT_MAX) || !(Lb <= FLT_MAX)) atomicExch(&my_meta->bad, 1);
                         else { if (Lb >= my_F) local_ge_F += R; push_cand((int32_t) b, Lb, Ub); }
                     }
@@ -452,7 +460,7 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                 }
             }
             XorTreeQ8<V, 16>::run(x, lane);
-            float sc = shfl_sum4<STEP, 0>(x[0] > 0.0f ? x[0] : 0.0f);
+            float sc = shfl_sum4<STEP>(x[0] > 0.0f ? x[0] : 0.0f);
             if (writer && my_mode == 1 && b <= my_nbid) {
                 const int w = (b < my_nbid) ? R : my_w_tail;
                 if (w > 0) {
@@ -493,7 +501,7 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                 }
             }
             XorTreeQ8<V, 16>::run(x, lane);
-            float sc = shfl_sum4<STEP, 0>(x[0] > 0.0f ? x[0] : 0.0f);
+            float sc = shfl_sum4<STEP>(x[0] > 0.0f ? x[0] : 0.0f);
             if (writer && b <= my_nbid) {
                 if (b == my_nbid && my_w_tail != 0) sc += 1e9f;
                 if (my_mode == 0) scores[(size_t) (rq0 + mine) * max_blocks + b] = sc;
@@ -648,6 +656,7 @@ void qsa_select_dec_q8_solo(const float* pooled, int64_t pooled_stride, const ui
                    q8, q8_stride, synced_dev, q_idx, steps, (int) nq, max_blocks, dc.min_active_blocks, q8_scratch);
     };
     if (nq == 1) go_samp(q8_sample_eval_solo_kernel<1, 8>, dim3((unsigned) s_ctas, 1u), 8);
+    else if (nq <= 2) go_samp(q8_sample_eval_solo_kernel<2, 8>, dim3((unsigned) s_ctas, 1u), 8);
     else if (nq <= 4) go_samp(q8_sample_eval_solo_kernel<4, 4>, dim3((unsigned) s_ctas, 1u), 4);
     else {
         const unsigned rows = (unsigned) ((nq + 3) / 4);

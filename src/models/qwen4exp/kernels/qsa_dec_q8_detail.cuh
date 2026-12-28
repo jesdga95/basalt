@@ -137,15 +137,13 @@ __device__ __forceinline__ float q8_warp_dot(const float4 k4, const float4 (&qr)
     return x[0];
 }
 
-// 4-head lane sum with exact IEEE rounding mode (-1: RD, 0: RN, +1: RU).
-template <int STEP, int ROUND>
+// 4-head lane sum in exact IEEE RN (matching block_scores_rg / block_scores_seg).
+template <int STEP>
 __device__ __forceinline__ float shfl_sum4(float v) {
     const float v1 = __shfl_down_sync(0xffffffffu, v, STEP);
     const float v2 = __shfl_down_sync(0xffffffffu, v, 2 * STEP);
     const float v3 = __shfl_down_sync(0xffffffffu, v, 3 * STEP);
-    if constexpr (ROUND < 0) return __fadd_rd(__fadd_rd(__fadd_rd(v, v1), v2), v3);
-    else if constexpr (ROUND > 0) return __fadd_ru(__fadd_ru(__fadd_ru(v, v1), v2), v3);
-    else return ((v + v1) + v2) + v3;
+    return ((v + v1) + v2) + v3;
 }
 
 template <int NQ>
@@ -369,21 +367,40 @@ __device__ __forceinline__ uint32_t cta_radix_select_fn(FeedFn&& feed, int targe
     return prefix;
 }
 
+// Register-cached PASSES-pass (2 for bf16 floor/ceil, 4 for exact 32-bit) radix select across WARPS * 32 threads.
 template <int WARPS, int PER, bool UNIT, int PASSES>
 __device__ __forceinline__ uint32_t cta_radix_select_reg(const uint32_t (&keys)[PER], uint32_t vmask, int active,
                                                          int tail_j, int w_tail, int target_w,
                                                          int (&hist)[WARPS][256], int& s_digit, int& s_above) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    return cta_radix_select_fn<WARPS, PASSES>(
-        [&](int shift, uint32_t prefix, uint32_t hi_mask) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    uint32_t prefix = 0;
+    int above = 0;
+    constexpr int kMinShift = 32 - PASSES * 8;
+    for (int shift = 24; shift >= kMinShift; shift -= 8) {
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
+        const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
 #pragma unroll
-            for (int j = 0; j < PER; ++j) {
-                if (j >= active) break;
-                const bool hit = (((vmask >> j) & 1u) != 0u) && ((keys[j] & hi_mask) == (prefix & hi_mask));
-                warp_hist_add<UNIT>(hist[warp], keys[j], hit, j == tail_j, w_tail, shift, lane);
-            }
-        },
-        target_w, hist, s_digit, s_above);
+        for (int j = 0; j < PER; ++j) {
+            if (j >= active) break;
+            const bool hit = (((vmask >> j) & 1u) != 0u) && ((keys[j] & hi_mask) == (prefix & hi_mask));
+            warp_hist_add<UNIT>(hist[warp], keys[j], hit, j == tail_j, w_tail, shift, lane);
+        }
+        __syncthreads();
+        if (t < 256) {
+            int sum = 0;
+#pragma unroll
+            for (int w2 = 0; w2 < WARPS; ++w2) sum += hist[w2][t];
+            hist[0][t] = sum;
+        }
+        __syncthreads();
+        if (warp == 0) choose_topk_digit_warp(hist[0], target_w, above, s_digit, s_above);
+        __syncthreads();
+        prefix |= (uint32_t) s_digit << shift;
+        above = s_above;
+        __syncthreads();
+    }
+    return prefix;
 }
 
 __device__ __forceinline__ int next_pow2_cap(int n) {
@@ -424,41 +441,16 @@ __device__ __forceinline__ uint32_t cta_bitonic_sort_512(uint32_t* buf0, uint32_
     return v;
 }
 
-// Cold-path warp-accelerated bitonic sort for 512 < n_pow2 <= 1024 ascending uint32_t in SMEM on 512 threads.
-__device__ void cta_bitonic_sort_1024(uint32_t* arr, int n_pow2) {
-    if (n_pow2 <= 1) return;
-    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
-    const int n_chunks = (n_pow2 + 31) >> 5;
-    auto warp_step = [&](uint32_t& v, bool asc, int start_s) {
-        for (int s = start_s; s > 0; s >>= 1) {
-            const uint32_t p = __shfl_xor_sync(0xffffffffu, v, s);
-            v = (asc == ((lane & s) == 0)) ? (v < p ? v : p) : (v > p ? v : p);
-        }
-    };
-    for (int c = warp; c < n_chunks; c += 16) {
-        const int idx = c * 32 + lane;
-        uint32_t v = arr[idx];
-        for (int size = 2; size <= 32 && size <= n_pow2; size <<= 1) warp_step(v, (idx & size) == 0, size >> 1);
-        arr[idx] = v;
-    }
-    __syncthreads();
-    for (int size = 64; size <= n_pow2; size <<= 1) {
-        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
-            if (t < (n_pow2 >> 1)) {
-                const int m = stride - 1;
-                const int i = ((t & ~m) << 1) | (t & m), j = i | stride;
-                const uint32_t a = arr[i], b = arr[j];
-                if (((i & size) == 0) ? (a > b) : (a < b)) { arr[i] = b; arr[j] = a; }
-            }
+// Cold-path in-place bitonic sort for 512 < n_pow2 <= 1024 ascending uint32_t in SMEM on 512 threads.
+__device__ void cta_bitonic_sort_1024(uint32_t* arr) {
+    const int t = threadIdx.x;
+    for (int size = 2; size <= 1024; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int i = (t / stride) * (stride << 1) + (t % stride), j = i + stride;
+            const uint32_t a = arr[i], b = arr[j];
+            if ((a > b) == ((i & size) == 0)) { arr[i] = b; arr[j] = a; }
             __syncthreads();
         }
-        for (int c = warp; c < n_chunks; c += 16) {
-            const int idx = c * 32 + lane;
-            uint32_t v = arr[idx];
-            warp_step(v, (idx & size) == 0, 16);
-            arr[idx] = v;
-        }
-        __syncthreads();
     }
 }
 
@@ -481,8 +473,13 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
         for (int j = 0; j < kEmitPerThread; ++j) {
             const int b = b0 + j;
             const int w = (b < b1) ? weight(b) : 0;
-            kreg[j] = w > 0 ? order_key(sc[b]) : 0u;
-            if (w > 0) { vmask |= (1u << j); if (b == n_bid) tail_j = j; }
+            if (w > 0) {
+                kreg[j] = order_key(sc[b]);
+                vmask |= (1u << j);
+                if (b == n_bid) tail_j = j;
+            } else {
+                kreg[j] = 0u;
+            }
         }
         const uint32_t thr = cta_radix_select_reg<kEmitWarps, kEmitPerThread, false, 4>(
             kreg, vmask, per, tail_j, w_tail, width, hist, s_digit, s_above);
@@ -593,9 +590,15 @@ __device__ __forceinline__ void prep_uncertain_run(int cand_cnt, int n_bid, int 
             if (j >= active) break;
             const int i = j * kPrepThreads + t, b = (i < cand_cnt) ? cblk[i] : -1;
             const int w = (b < 0) ? 0 : (b < n_bid ? R : w_tail);
-            kL[j] = w > 0 ? order_key(cL[i]) : 0u;
-            kU[j] = w > 0 ? order_key(cU[i]) : 0u;
-            if (w > 0) { vmask |= (1u << j); if (b == n_bid) tail_j = j; }
+            if (w > 0) {
+                kL[j] = order_key(cL[i]);
+                kU[j] = order_key(cU[i]);
+                vmask |= (1u << j);
+                if (b == n_bid) tail_j = j;
+            } else {
+                kL[j] = 0u;
+                kU[j] = 0u;
+            }
         }
     }
     uint32_t prefL = 0, prefU = 0;
@@ -791,8 +794,13 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
                 if (j >= active) break;
                 const int i = j * kEmitThreads + t, b = (i < cand_cnt) ? cblk[i] : -1;
                 const int w = (b < 0) ? 0 : (b < n_bid ? R : w_tail);
-                kL[j] = w > 0 ? order_key(cL[i]) : 0u;
-                if (w > 0) { vmask |= (1u << j); if (b == n_bid) tail_j = j; }
+                if (w > 0) {
+                    kL[j] = order_key(cL[i]);
+                    vmask |= (1u << j);
+                    if (b == n_bid) tail_j = j;
+                } else {
+                    kL[j] = 0u;
+                }
             }
             thr = cta_radix_select_reg<kEmitWarps, kEmitPerThread, false, 4>(
                 kL, vmask, active, tail_j, w_tail, width, sm.hist, s_digit, s_above);
@@ -869,7 +877,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
                     if (t < eq_n) sm.s.eq[t] = sorted_eq;
                     __syncthreads();
                 } else {
-                    cta_bitonic_sort_1024(sm.s.eq, eq_p2);
+                    cta_bitonic_sort_1024(sm.s.eq);
                 }
             }
             if (t == 0) {
@@ -904,7 +912,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
                     for (int c = 0; c < take; ++c) out[wpos++] = b * R + c;
                 }
             } else {
-                cta_bitonic_sort_1024(sm.s.chosen, chosen_p2);
+                cta_bitonic_sort_1024(sm.s.chosen);
                 const int j0 = t * 2;
                 const int t0 = (j0 < chosen_n) ? (int) (sm.s.chosen[j0] & 7u) : 0;
                 const int t1 = (j0 + 1 < chosen_n) ? (int) (sm.s.chosen[j0 + 1] & 7u) : 0;
