@@ -495,13 +495,20 @@ __global__ void k_f32_to_f16_scalar_kernel(const float* __restrict__ x, uint16_t
 
 // a launch's rows gathered from the chunk's fp16 latent rows: eight values a thread on the fast path (a uint4 load
 // and store each), one a thread otherwise
-__global__ void k_gather_f16_to_f16_vec8_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
-                                                uint4* __restrict__ dst, int64_t rows, int n8) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n8) return;
-    const int64_t r = blockIdx.y;
-    if (r >= rows) return;
-    dst[(size_t) r * (size_t) n8 + (size_t) c] = x[(size_t) tok[r] * (size_t) n8 + (size_t) c];
+__global__ void k_gather_f16_to_f16_vec8_exact_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                      uint4* __restrict__ dst, int n8) {
+    const int64_t r = blockIdx.x;
+    const int c = threadIdx.x;
+    dst[r * (int64_t) n8 + c] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
+}
+
+__global__ void k_gather_f16_to_f16_vec8_1d_kernel(const uint4* __restrict__ x, const int32_t* __restrict__ tok,
+                                                   uint4* __restrict__ dst, int64_t total, int n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t r = i / n8;
+    const int c = (int) (i - r * n8);
+    dst[i] = __ldg(&x[(int64_t) tok[r] * (int64_t) n8 + c]);
 }
 
 __global__ void k_gather_f16_to_f16_scalar_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ tok,
@@ -556,10 +563,16 @@ void f32_to_f16(const float* x, uint16_t* dst, int64_t total, void* stream) {
 
 void gather_f16_to_f16(const uint16_t* x_f16, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream) {
     if (rows <= 0 || n <= 0) return;
-    if ((n & 7) == 0 && rows <= 65535 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
+    if ((n & 7) == 0 && (((uintptr_t) x_f16 & 15) == 0) && (((uintptr_t) dst & 15) == 0)) {
         const int n8 = n >> 3;
-        k_gather_f16_to_f16_vec8_kernel<<<dim3((unsigned) ((n8 + 255) / 256), (unsigned) rows), 256, 0,
-                                          (cudaStream_t) stream>>>((const uint4*) x_f16, tok, (uint4*) dst, rows, n8);
+        if (n8 <= 512 && (n8 & 31) == 0 && rows <= 65535) {
+            k_gather_f16_to_f16_vec8_exact_kernel<<<(unsigned) rows, (unsigned) n8, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, n8);
+        } else {
+            const int64_t total = rows * (int64_t) n8;
+            k_gather_f16_to_f16_vec8_1d_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+                (const uint4*) x_f16, tok, (uint4*) dst, total, n8);
+        }
     } else {
         const int64_t total = rows * (int64_t) n;
         k_gather_f16_to_f16_scalar_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(

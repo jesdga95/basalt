@@ -231,10 +231,6 @@ private:
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
-    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
-    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
-    // else allocates meanwhile.
-    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -778,7 +774,7 @@ private:
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                       const basalt::model::ModelSession* const* idle, int n_idle);
-    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
+    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk, int64_t tokens);   ///< no result if ownership is unavailable
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     /// each card's KV floor pages no session maps (its reservoir's free pages)

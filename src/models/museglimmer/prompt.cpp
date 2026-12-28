@@ -293,38 +293,39 @@ bool PromptPath::unpark(std::string& err) {
 
 int PromptPath::cap() const { return chunk_rows(m_->geo()); }
 
-const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
-    const auto check = [&](cudaError_t status, const char* operation, bool reuse = false) {
-        if (status == cudaSuccess) return;
-        const auto retire = [&](const char* pending, cudaError_t wait) {
-            try {
-                basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
-                                   operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
-            } catch (...) {
-                // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
-            }
-            core::end_engine(1);
-        };
-        (void) cudaGetLastError();
-        // The previous uploads may be on a different stream from this chunk.
-        if (reuse) {
-            if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse) {
+    if (status == cudaSuccess) return;
+    const auto retire = [&](const char* pending, cudaError_t wait) {
+        try {
+            basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
+                               operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+        } catch (...) {
+            // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
         }
-        // A refused copy or record can leave earlier work using the host and device buffers.
-        if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
-            (void) cudaGetLastError();
-            wait = cudaStreamSynchronize(st);
-            if (wait != cudaSuccess) retire("the prompt stream", wait);
-        }
-        throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+        core::end_engine(1);
     };
-    check(cudaEventSynchronize(staged_), "reuse wait", true);
+    (void) cudaGetLastError();
+    // The previous uploads may be on a different stream from this chunk.
+    if (reuse) {
+        if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+    }
+    // A refused copy or record can leave earlier work using the host and device buffers.
+    if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
+        (void) cudaGetLastError();
+        wait = cudaStreamSynchronize(st);
+        if (wait != cudaSuccess) retire("the prompt stream", wait);
+    }
+    throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+}
+
+const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
     if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[cap() + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
-    if (tokens) check(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), "token copy");
-    check(cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), bytes, cudaMemcpyHostToDevice, st), "position copy");
-    check(cudaEventRecord(staged_, st), "completion record");
+    if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
+    check_stage(cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaEventRecord(staged_, st), st, "completion record");
     return io_ + cap();
 }
 
@@ -335,8 +336,9 @@ const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
-    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
+    check_stage(cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st), st, "picture copy");
+    // Picture rows may be pageable and go away after the call.
+    check_stage(cudaStreamSynchronize(st), st, "picture copy wait");
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
 }
 
@@ -354,7 +356,9 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
         embed_tokens(m, io_, rows, x_, st);
     }
     for (const PictureRows& p : pics)
-        cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
+        check_stage(cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4,
+                                   cudaMemcpyHostToDevice, st),
+                    st, "picture copy");
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
 }
 
@@ -676,8 +680,9 @@ const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t
 const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
-    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);
+    check_stage(cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st), st, "picture copy");
+    // Picture rows may be pageable and go away after the call.
+    check_stage(cudaStreamSynchronize(st), st, "picture copy wait");
     return pos;
 }
 

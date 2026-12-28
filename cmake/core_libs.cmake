@@ -444,6 +444,11 @@ if(BUILD_TESTING)
   # a refill of many slots from the mapped file, its pages in memory or not
   add_executable(expert_cache_refill_test tests/core/expert_cache_refill_test.cpp)
   target_link_libraries(expert_cache_refill_test PRIVATE model_qwen4exp_engine)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(expert_cache_refill_test PRIVATE BASALT_TEST_REFILL_FAILURE=1)
+    target_link_options(expert_cache_refill_test PRIVATE
+      -Wl,--wrap=cudaMemcpyAsync -Wl,--wrap=cudaStreamSynchronize -Wl,--wrap=cudaDeviceSynchronize)
+  endif()
   basalt_gpu_test(NAME expert_cache_refill_test COMMAND expert_cache_refill_test)
   set_tests_properties(expert_cache_refill_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
