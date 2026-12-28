@@ -403,7 +403,7 @@ __global__ void __launch_bounds__(256) q80p_fetch_kernel(const uint4* in, int n1
         bool got = false;
         for (unsigned i = 0;; ++i) {
             if (doorbell_load_relaxed(link + kLinkIn) == want) {
-                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                fence_acquire_system();
                 got = true;
                 break;
             }
@@ -481,7 +481,7 @@ __global__ void __launch_bounds__(256) q80p_merge_kernel(float* __restrict__ y, 
         for (unsigned i = 0;; ++i) {
             d = doorbell_load_relaxed(link + kLinkDone);
             if ((d & ~kLinkFail) == want) {
-                cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
+                fence_acquire_system();
                 break;
             }
             if ((i & 63u) == 0u) {

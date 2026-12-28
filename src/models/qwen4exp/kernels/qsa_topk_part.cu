@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include "qsa_stream.cuh"
 
 namespace basalt::kernels {
 namespace {
@@ -392,6 +393,38 @@ constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;      // a last merge of up t
 constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
 
 }  // namespace
+
+bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, const int32_t* steps, const int32_t* host,
+                       int64_t rows, int64_t pitch, int64_t cap, const QsaShapes& s, float* scores, int32_t* ids,
+                       void* scratch, uint64_t bytes, void* stream) {
+    namespace qs = qsa_stream;
+    static_assert(kStepCount == 4 && kStepNKv == 1 && kStepNBid == 2 && kStepWidth == 3);
+    if (!scratch || bytes < sizeof(qs::Buffer) || !host || !pooled || !query || !steps || !scores || !ids ||
+        (uintptr_t) scratch % alignof(qs::Buffer) || (uintptr_t) pooled % 16 || (uintptr_t) query % 8 ||
+        stride != qs::LD || cap != qs::W || s.idx_n_head != 4 || s.idx_dim != 128 || s.idx_block != 4 || s.idx_top_k != 2048 ||
+        rows < 128 || rows > qs::MaxQ || pitch > qs::MaxB + 2 || pitch <= 16384) return false;
+    for (int i = 0; i < rows; ++i) {
+        const auto* row = host + i * kStepCount;
+        const int n = row[kStepNKv];
+        if (n <= qs::W || n > 4 * qs::MaxB || n != host[kStepNKv] + i || row[kStepPos] != n - 1 ||
+            row[kStepNBid] != n / 4 || n / 4 >= pitch || row[kStepWidth] != qs::W) return false;
+    }
+    auto& buf = *static_cast<qs::Buffer*>(scratch);
+    const int n = (int) rows, tiles = (n + 31) / 32;
+    const auto st = (cudaStream_t) stream;
+    qs::Data d{pooled, query, steps, scores, buf.pilot, buf.pairs, buf.states, n, (int) pitch};
+    qs::score<qs::Pilot><<<dim3(8, tiles), 256, 0, st>>>(d);
+    qs::gate_rows<<<n, 256, 0, st>>>(d);
+    qs::score<qs::Stream><<<dim3(qs::Stripes, tiles), 256, 0, st>>>(d);
+    qs::merge_rows<<<n, 512, 0, st>>>(d, ids);
+    qs::score<qs::Replay><<<dim3(qs::Stripes, tiles), 256, 0, st>>>(d);
+    qs::recovery<1024, 32><<<n, 1024, 0, st>>>(scores, steps, (int) pitch, ids, nullptr, buf.states);
+    if (const auto e = cudaGetLastError(); e != cudaSuccess) {
+        basalt::log::error("basalt", "qsa_prompt_stream: %s", cudaGetErrorString(e));
+        core::end_engine(1);
+    }
+    return true;
+}
 
 uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
     const int64_t parts = (max_blocks + PART - 1) / PART;

@@ -33,6 +33,10 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+A request waiting for a free batch slot keeps its place while sending a heartbeat every ten seconds.
+It holds neither the slot lock nor the control channel during a heartbeat. Client cancellation wakes the
+waiter without waiting for another request to finish.
+
 When `SessionRequest` reports a fatal model read, KV admission or checkpoint error directly,
 `ERR engine_exit: <message>` tells the server to retire the run before waking the caller and
 any batch slots. The server does not replay the failed request. The next request waits for
@@ -146,6 +150,9 @@ or rebuild the engine when updating the Python server.
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
+
+When the same picture appears several times in a batch, `--debug` reports the encoding time once.
+Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
 
 ### Image embedding handles
 

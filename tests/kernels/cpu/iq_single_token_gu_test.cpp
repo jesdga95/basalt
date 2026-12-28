@@ -1,14 +1,51 @@
-// Parity and microbench for single-token native gate/up rows.
+// Parity and dispatch checks for single-token native gate/up rows.
 #include "iq_avx2_test.hpp"
 
+#include "basalt/kernels/cpu/iq1_avx2.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
+
+// The dispatch under test is native_expert.cpp itself, compiled into this file with two of its calls counted: ggml's
+// scalar dot and the IQ1 row kernel.  The counts say which path a layer takes, on any machine under any load.
+namespace {
+
+int64_t g_dots = 0;       // scalar dot calls
+int64_t g_iq1_rows = 0;   // rows through iq1_256_rows, one per token
+ggml_vec_dot_t g_dot = nullptr;
+
+void counted_dot(int n, float* s, size_t bs, const void* x, size_t bx, const void* y, size_t by, int nrc) {
+    ++g_dots;
+    g_dot(n, s, bs, x, bx, y, by, nrc);
+}
+
+// One copy is enough: gate and up have the same type in every case here.
+const ggml_type_traits_cpu* counted_traits(ggml_type type) {
+    static ggml_type_traits_cpu counted;
+    counted = *ggml_get_type_traits_cpu(type);
+    g_dot = counted.vec_dot;
+    counted.vec_dot = counted_dot;
+    return &counted;
+}
+
+void counted_iq1_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
+                          float* const* out, int r0, int r1) {
+    g_iq1_rows += (int64_t) nt * (r1 - r0);
+    basalt::kernels::cpu::iq1_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+}  // namespace
+
+#define ggml_get_type_traits_cpu counted_traits
+#define iq1_256_rows counted_iq1_256_rows
+#include "kernels/cpu/native_expert.cpp"
+#undef ggml_get_type_traits_cpu
+#undef iq1_256_rows
 
 namespace {
 
@@ -17,14 +54,17 @@ using namespace iq_avx2_test;
 
 constexpr int kRows = 5120;
 constexpr int kCols = 2304;
-constexpr int kGuReps = 5;
+constexpr int kPairs = 40;
 constexpr int kMaxTokens = 8;
 
 struct GuCase {
     int type;
     const char* name;
-    double min_ratio;
+    bool fast;   // one token takes the IQ1 row kernel; false: ggml's scalar dot, nothing else
 };
+
+// The fast path's least speed-up over the scalar dots.  The kernel is well above it, so only a real slowdown gets here.
+constexpr double kMinRatio = 1.05;
 
 double now_us() {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -108,7 +148,7 @@ bool dequantize(const uint8_t* src, int type, int n, std::vector<float>& out) {
     return true;
 }
 
-int run_gu_case(const GuCase& c, bool check_ratio) {
+int run_gu_case(const GuCase& c, bool check_speed) {
     NativeFmt f;
     std::string err;
     if (!native_fmt(c.type, GGML_TYPE_IQ2_XXS, kRows, kCols, f, err, 10.f)) {
@@ -202,38 +242,41 @@ int run_gu_case(const GuCase& c, bool check_ratio) {
     }
     std::printf("%s gu double_reference max_abs=%.3g max_rel=%.3g\n", c.name, stats.max_abs, stats.max_rel);
 
-    if (!check_ratio) return 0;
-
     const void* one_act[1] = {acts[0].data()};
     std::vector<float> scalar(kCols), native(kCols);
     float* scalar_op[1] = {scalar.data()};
     float* native_op[1] = {native.data()};
-    std::vector<double> scalar_us, native_us;
-    for (int trial = 0; trial < 5; ++trial) {
-        native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
-        gu_rows_ggml_reference(f, blob.data(), one_act, 1, scalar_op, 0, kCols);
 
-        const double s0 = now_us();
-        for (int it = 0; it < kGuReps; ++it)
-            gu_rows_ggml_reference(f, blob.data(), one_act, 1, scalar_op, 0, kCols);
-        const double s1 = now_us();
-        for (int it = 0; it < kGuReps; ++it) native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
-        const double n1 = now_us();
-        scalar_us.push_back((s1 - s0) / kGuReps);
-        native_us.push_back((n1 - s1) / kGuReps);
+    // Every gate and up row goes through exactly one path.
+    g_dots = g_iq1_rows = 0;
+    native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
+    const int64_t want_dots = c.fast ? 0 : 2 * kCols, want_iq1 = c.fast ? 2 * kCols : 0;
+    std::printf("%s gu one token: %lld scalar dots (want %lld), %lld IQ1 kernel rows (want %lld)\n", c.name,
+                (long long) g_dots, (long long) want_dots, (long long) g_iq1_rows, (long long) want_iq1);
+    if (g_dots != want_dots || g_iq1_rows != want_iq1) {
+        std::printf("FAIL %s single-token gu dispatch took the wrong path\n", c.name);
+        return 1;
     }
-    std::sort(scalar_us.begin(), scalar_us.end());
-    std::sort(native_us.begin(), native_us.end());
-    const double ratio = scalar_us[2] / native_us[2];
-    const double bytes = (double) f.down_off + f.act_bytes;
-    const double scalar_row = scalar_us[2] / kCols, native_row = native_us[2] / kCols;
-    const double scalar_gbs = bytes / (scalar_us[2] * 1e-6) / 1e9;
-    const double native_gbs = bytes / (native_us[2] * 1e-6) / 1e9;
-    std::printf("%s gu scalar=%.1f us/call (%.3f us/row, %.1f GB/s) native=%.1f us/call "
-                "(%.3f us/row, %.1f GB/s) ratio=%.3fx required>=%.3fx\n",
-                c.name, scalar_us[2], scalar_row, scalar_gbs, native_us[2], native_row, native_gbs, ratio, c.min_ratio);
-    if (ratio < c.min_ratio) {
-        std::printf("FAIL %s single-token gu dispatch did not reach the required ratio\n", c.name);
+
+    // The scalar layers run the reference's own dots, so a clock would only compare that code with itself.
+    if (!c.fast || !check_speed) return 0;
+
+    // The best of many short, alternating calls: a busy machine slows some of them, not all.
+    double scalar_us = 1e30, native_us = 1e30;
+    for (int i = 0; i < kPairs; ++i) {
+        const double t0 = now_us();
+        gu_rows_ggml_reference(f, blob.data(), one_act, 1, scalar_op, 0, kCols);
+        const double t1 = now_us();
+        native_gu_rows(f, blob.data(), one_act, 1, native_op, 0, kCols);
+        const double t2 = now_us();
+        scalar_us = std::min(scalar_us, t1 - t0);
+        native_us = std::min(native_us, t2 - t1);
+    }
+    const double ratio = scalar_us / native_us;
+    std::printf("%s gu scalar=%.1f us/call native=%.1f us/call ratio=%.3fx required>=%.3fx\n", c.name, scalar_us,
+                native_us, ratio, kMinRatio);
+    if (ratio < kMinRatio) {
+        std::printf("FAIL %s single-token gu fast path is not faster than the scalar dots\n", c.name);
         return 1;
     }
     return 0;
@@ -248,14 +291,14 @@ int main(int argc, char** argv) {
         return 77;
     }
     const GuCase gu_cases[] = {
-        {19, "IQ1_S_gu", 1.05},
-        {16, "IQ2_XXS_gu_scalar_guard", 0.90},
-        {17, "IQ2_XS_gu_scalar_guard", 0.90},
-        {22, "IQ2_S_gu_scalar_guard", 0.90},
-        {18, "IQ3_XXS_gu_scalar_guard", 0.90},
-        {21, "IQ3_S_gu_scalar_guard", 0.90},
-        {23, "IQ4_XS_gu_scalar_guard", 0.90},
-        {29, "IQ1_M_gu_scalar_guard", 0.90},
+        {19, "IQ1_S_gu", true},
+        {16, "IQ2_XXS_gu_scalar_guard", false},
+        {17, "IQ2_XS_gu_scalar_guard", false},
+        {22, "IQ2_S_gu_scalar_guard", false},
+        {18, "IQ3_XXS_gu_scalar_guard", false},
+        {21, "IQ3_S_gu_scalar_guard", false},
+        {23, "IQ4_XS_gu_scalar_guard", false},
+        {29, "IQ1_M_gu_scalar_guard", false},
     };
     int failures = 0;
     for (const GuCase& c : gu_cases) failures += run_gu_case(c, !parity_only);

@@ -38,6 +38,7 @@ struct AutoInputs {
     int e_cores = 0;
     int cpus = 0;                         ///< logical CPUs, SMT siblings included, 0 = not known
     bool hybrid = false;
+    bool guest_topology = false;
     double cpu_quota = 0;                 ///< cgroup CPU quota in CPUs, 0 = none
     // Pack sizes in bytes.
     uint64_t complement_full = 0;         ///< experts no GPU tier holds, with the peer's also in RAM

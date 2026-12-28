@@ -268,9 +268,9 @@ int sessions(Context& context) {
     uint64_t solo_kv_bytes = 0;   // the solo session's state on CUDA0, reported once it is known to be a session of its own
     // ---- THE ELASTIC KV.  A server backs only the first core::kElasticKvBase cells of each session's elastic arenas at
     // start (K/V pools, pooled keys and rope in whole-VRAM mode; pooled keys, rope and lazy extra slots under
-    // --kv-resident, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to the expert cache
-    // as its tail, and a request that needs more cells takes them back from that tail (kv_fit below), so a short request
-    // decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
+    // --kv-resident and --kv-disk, whose fixed VRAM K/V pools stay whole once backed); the rest of their VRAM goes to
+    // the expert cache as its tail, and a request that needs more cells takes them back from that tail (kv_fit below),
+    // so a short request decodes with the larger cache.  Off under --vram-elastic (that resizes the same tail).
     // With slots a session's base is smaller: the slots' sessions are many, and an idle or short one would hold its
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -848,7 +848,7 @@ int sessions(Context& context) {
                                    (double) slice_bytes / 1048576.0);
                 return 1;
             }
-            const int file = context.reads->file(hr.path);
+            const int file = context.reads->file(hr);
             const uint64_t codes_bytes = (uint64_t) tp.head_r1 * (uint64_t) g.n_embd;
             basalt::core::LoadItem c;
             c.file = file;
