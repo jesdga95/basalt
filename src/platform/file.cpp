@@ -138,12 +138,7 @@ int overlapped_descriptor(HANDLE h) {
 /// descriptor's handle when the file cannot be reopened (it still reads correctly, only in turn).
 HANDLE read_handle(HANDLE cur) {
     if (cur == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-    wchar_t path[4096];
-    const DWORD cap = (DWORD) (sizeof path / sizeof path[0]);
-    const DWORD len = GetFinalPathNameByHandleW(cur, path, cap, VOLUME_NAME_DOS);
-    if (len == 0 || len >= cap) return cur;
-    const HANDLE own = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE own = ReOpenFile(cur, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
     return own == INVALID_HANDLE_VALUE ? cur : own;
 }
 }  // namespace
@@ -472,7 +467,7 @@ int open_unbuffered(int fd) {
     // The descriptor's own path, reopened: /proc/self/fd names the file a descriptor stands for, so this is a second
     // handle on it with the unbuffered flag, and the first keeps its mapping and its cached reads.
     const std::string self = "/proc/self/fd/" + std::to_string(fd);
-    return ::open(self.c_str(), O_RDONLY | O_DIRECT);
+    return ::open(self.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 }
 
 int open_unbuffered(const std::string& path) {
