@@ -5,7 +5,6 @@
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/platform/dynlib.hpp"
-#include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime_api.h>

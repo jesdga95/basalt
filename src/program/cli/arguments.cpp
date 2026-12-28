@@ -10,6 +10,7 @@
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
 
@@ -25,6 +26,9 @@ namespace basalt::program::cli {
 namespace {
 
 using model::Flag;
+
+static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::platform::kDefaultRamReserveBytes,
+              "--ram-reserve-mib starts at the platform's own reserve");
 
 /// Stores one flag whose value the flag table has read (`v`; a Custom flag reads its own from `args`). The flags every
 /// model takes and the ones several models keep in the common options are stored here; a model's own by its adapter.

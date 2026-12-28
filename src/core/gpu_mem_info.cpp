@@ -1,5 +1,6 @@
 // src/core/gpu_mem_info.cpp - a card's free and total memory (gpu_mem_info.hpp).
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/memory.hpp"
 
 namespace basalt::core {
 

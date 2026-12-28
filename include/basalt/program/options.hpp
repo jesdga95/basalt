@@ -12,15 +12,12 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
-#include "basalt/platform/memory.hpp"
 #include "basalt/program/gpu_select.hpp"
 
 namespace basalt::program {
 
 /// The context of every model without --max-context.
 inline constexpr int64_t kDefaultContext = model::flag_default::max_context;
-static_assert((uint64_t) model::flag_default::ram_reserve_mib << 20 == basalt::platform::kDefaultRamReserveBytes,
-              "--ram-reserve-mib starts at the platform's own reserve");
 
 /// The flags every model takes.
 struct CommonOptions {
