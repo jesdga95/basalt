@@ -226,8 +226,9 @@ struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
-    /// Positions between these tokens and the read's stop, -1 unknown. Outside an explicit complete view, state is saved only there: a model
-    /// may leave rows further back short of its last layers.
+    /// Positions between these tokens and the read's stop, -1 unknown. A model may skip the last layers for earlier
+    /// rows. Save an earlier state only from an explicit complete view. Before continuing a partial read, check
+    /// ModelSession::can_resume.
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
@@ -255,6 +256,9 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
+    /// given up before its own stop may have left some short (PrefillRequest::rows_after).
+    virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
     /// Can this solo text read offer a checkpoint inside the staged pass?
     virtual bool prefill_checkpoint(int64_t, int64_t) const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute

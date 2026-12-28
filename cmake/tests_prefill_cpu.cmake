@@ -64,6 +64,10 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
   set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(prefill_hc_combine_test tests/models/qwen4exp/prefill/prefill_hc_combine_test.cpp)
+  target_link_libraries(prefill_hc_combine_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_hc_combine_test COMMAND prefill_hc_combine_test)
+  set_tests_properties(prefill_hc_combine_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -447,6 +451,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME iq_avx2_test COMMAND iq_avx2_test)
   # single-token gate/up dispatch at the DeepSeek geometry, including clamped IQ layers and scalar guards
   add_executable(iq_single_token_gu_test tests/kernels/cpu/iq_single_token_gu_test.cpp)
+  target_include_directories(iq_single_token_gu_test PRIVATE src)   # it compiles native_expert.cpp with its calls counted
   target_link_libraries(iq_single_token_gu_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_single_token_gu_test COMMAND iq_single_token_gu_test)
   set_tests_properties(iq_single_token_gu_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
