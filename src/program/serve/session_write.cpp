@@ -74,7 +74,9 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     return true;
 }
 
-bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit) {
+bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit,
+                                    std::optional<size_t>* tier_charge) {
+    if (tier_charge) tier_charge->reset();
     if (!conversations->enabled()) return true;
     // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
     // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.
@@ -89,6 +91,7 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
     for (const auto& c : cks) bytes += c.bytes();
     if (merge_solo)
         for (const auto& c : solo_checks()) bytes += c.bytes();
+    if (tier_charge) *tier_charge = bytes;
     return conversations->can_fit_slot(bytes, warm_credit);
 }
 

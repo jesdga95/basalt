@@ -27,6 +27,11 @@ std::string python_interpreter(const std::string& root);
 /// such knob.
 void prefer_oom_victim();
 
+/// Raises the default stack size of threads started after this call so that each keeps 2 MiB of usable stack above the
+/// program's static TLS, which glibc lays out inside the thread's stack mapping. Call once, before the first thread
+/// starts. Nothing to do on other systems.
+void ensure_thread_stack_covers_tls();
+
 /// Asks that this process keep running at full speed while its window is in the background or minimized. Windows
 /// otherwise lowers such a process's quality of service, which on a hybrid CPU keeps its threads on the efficiency
 /// cores, where the CPU expert pool's workers wait on each other. False when the OS refused; true where the OS has no

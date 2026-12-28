@@ -16,6 +16,11 @@ Request::~Request() {
 void Request::return_incoming() {
     if (!incoming || !incoming_lent) return;
     incoming_lent = false;
+    put_incoming_back();
+    runtime_.store_spilled();
+}
+
+void Request::put_incoming_back() {
     if (incoming->from_slot) {
         const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
         // A sole untiered park belongs to the displaced conversation when one was captured.

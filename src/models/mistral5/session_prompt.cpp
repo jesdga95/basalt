@@ -9,6 +9,7 @@
 #include "models/mistral5/decode_copies_state.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/pass_plan.hpp"
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -528,6 +529,7 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
     if (!src || chunk_rows <= 0 || row_bytes == 0 || !kv_copy_ || !kv_src_ready_ || !kv_copied_) return nullptr;
     const size_t need_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
     if (need_bytes > kv_stage_cap_) {
+        if (kv_stage_loan_) return nullptr;   // a borrowed slice cannot be freed or resized here
         if (kv_stage_) {
             if (cudaStreamSynchronize(st) != cudaSuccess || cudaStreamSynchronize(kv_copy_) != cudaSuccess) return nullptr;
             cudaFree(kv_stage_);
@@ -538,7 +540,7 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
         }
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return nullptr;
-        const uint64_t keep = m_.tier()->free_floor() + (64ull << 20);
+        const uint64_t keep = m_.tier()->free_floor() + kKvStageMargin;
         if (free_b <= keep || need_bytes > free_b - keep) return nullptr;
         if (cudaMalloc(&kv_stage_, need_bytes) != cudaSuccess) {
             (void) cudaGetLastError();
