@@ -17,6 +17,15 @@ public:
         return low_ram || completed < retry_at_ ? kRows / 2 : kRows;
     }
 
+    // A record prediction needs at least seven drafts. After an early
+    // mismatch, verify just that prefix until it succeeds. Only sampled
+    // record predictions teach this limit, independently of suffix copies.
+    int forecast_drafts(int proposed) const {
+        return probe_forecast_ ? std::min(proposed, kProbeDrafts) : proposed;
+    }
+
+    void observe_forecast(int accepted) { probe_forecast_ = accepted < kProbeDrafts; }
+
     // Price only full windows. A slow one with experts in host memory gives
     // the next few windows a smaller working set before trying full width
     // again. Bound the influence of a single stall on the moving average.
@@ -29,6 +38,8 @@ public:
     }
 
 private:
+    static constexpr int kProbeDrafts = 7;
+    bool probe_forecast_ = false;
     double usual_ms_ = 0;
     int64_t retry_at_ = 0;
 };

@@ -30,6 +30,15 @@ int run_wide_verify_test() {
     check(policy.rows(16, false) == 32, "fast retry resumes full width");
     check(WideVerify{}.rows(0, false) == 32, "new request has its own state");
 
+    check(policy.forecast_drafts(31) == 31, "first record gets full width");
+    policy.observe_forecast(6);
+    check(policy.forecast_drafts(31) == 7 && policy.forecast_drafts(0) == 0, "cap a weak forecast without making one");
+    check(policy.rows(16, false) == 32, "forecast misses leave suffix copies alone");
+    policy.observe_forecast(0);
+    check(policy.forecast_drafts(15) == 7 && WideVerify{}.forecast_drafts(15) == 15, "probe stays local to the request");
+    policy.observe_forecast(7);
+    check(policy.forecast_drafts(31) == 31 && policy.rows(17, true) == 16, "probe success restores width under the RAM limit");
+
     using basalt::model::Status;
     using basalt::program::serve::back_window;
     struct Session {

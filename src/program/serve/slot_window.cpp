@@ -23,6 +23,7 @@ namespace basalt::program::serve {
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
+    w.sampled_forecast = false;
     w.reading = !sl.pend.empty();
     if (sl.gate) {   // a quality gate's forced rows: the gate's tokens at the slot's position, scored as they are fed
         const int64_t remaining = sl.gate->end() - sl.p;
@@ -217,8 +218,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
     }
     if (forecast && (T < 8 || (forecast_copy && T < copy_cap))) {
-        const int n = row_forecast(*this, sl, copy_cap, sl.sbuf.data(), lookup > most);
+        const int proposed = row_forecast(*this, sl, copy_cap, sl.sbuf.data(), lookup > most);
+        const int n = sampled ? sl.wide_verify.forecast_drafts(proposed) : proposed;
         if (n >= T) {
+            w.sampled_forecast = sampled;
             w.win.resize(1);
             w.win.insert(w.win.end(), sl.sbuf.begin(), sl.sbuf.begin() + n);
             w.T = T = 1 + n;
@@ -619,6 +622,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     // and a bad decision can never be unlearned. (w.sfx_skip is the NEXT window's match, never this one's.)
     if (fin == nullptr) {
         const bool sampled = sampled_copies(b);
+        if (w.sampled_forecast) sl.wide_verify.observe_forecast(a);
         if (sampled || (sl.guard && sl.guard->on()))
             sl.wide_copy.observe(s.max_window(), s.max_lookup_window(), w.from_sfx, w.match, T, a);
         const bool mixed = w.from_grammar || (!w.from_sfx && w.n_neural < T - 1);
