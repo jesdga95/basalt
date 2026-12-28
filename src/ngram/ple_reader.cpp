@@ -197,8 +197,12 @@ struct TicketState {
 std::mutex g_diag_mu;
 const PleReader* g_diag_reader = nullptr;
 void diag_open_reader(std::FILE* f) {
-    const std::unique_lock<std::mutex> lk(g_diag_mu, std::try_to_lock);
-    if (lk.owns_lock() && g_diag_reader != nullptr) std::fputs(g_diag_reader->stall_line().c_str(), f);
+    std::string line;
+    {
+        const std::lock_guard<std::mutex> lk(g_diag_mu);
+        if (g_diag_reader != nullptr) line = g_diag_reader->stall_line();
+    }
+    std::fputs(line.c_str(), f);
 }
 
 }  // namespace
