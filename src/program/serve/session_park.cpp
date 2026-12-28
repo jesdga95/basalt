@@ -331,19 +331,9 @@ bool SessionRuntime::park_idle_engine(std::string&) {
 
 bool SessionRuntime::write_behind_wanted(int b, int64_t tokens) {
     if (!disk.enabled() || b < 0 || (size_t) b >= sessions_.size() || tokens <= 0) return false;
-    basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    // Write behind only when this prompt would otherwise take room from the free VRAM or force idle conversations out:
-    // a short prompt beside ample memory is parked normally at park time, without synchronous writes on its read path.
-    if (s.prompt_room_wanted(tokens) > 0 || s.kv_room_wanted(tokens) > 0) return true;
-    const auto raw = pool_idle(b, b != 0);
-    if (raw.empty()) return false;
-    std::vector<const basalt::model::ModelSession*> idle;
-    idle.reserve(raw.size());
-    for (const auto& it : raw) {
-        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;
-        idle.push_back(sessions_[(size_t) (it.second >= 0 ? it.second : 0)].get());
-    }
-    return !idle.empty() && s.prompt_preempt_wanted(0, tokens, idle.data(), (int) idle.size()) > 0;
+    // Only KV backing pressure (the session's cells taking room the experts need). A prompt that merely needs a
+    // smaller read chunk with ample memory for its KV is parked normally at park time, without prompt-path writes.
+    return sessions_[(size_t) b]->kv_room_wanted(tokens) > 0;
 }
 
 void SessionRuntime::kv_ceiling_note() {
