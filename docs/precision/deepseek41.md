@@ -1,9 +1,9 @@
 # DeepSeek-V4.1-Flash precision
 
 Where DeepSeek rounds and how its output compares. Guide: [DeepSeek](../models/deepseek41.md).
-Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-1 figures on this page were measured with [wikitext KLD](quality.md#wikitext-kld).
+Method: the [quality suite](quality-suite.md) is preferred. Unless stated otherwise, the KLD, PPL and top-1 figures use [wikitext KLD](quality.md#wikitext-kld).
 
-Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geometry: 5120 hidden, 40 layers,
+Unless stated otherwise, the test setup was an RTX 5090 at 400 W with an RTX 5060 Ti at 180 W and 121 GiB of RAM. Geometry: 5120 hidden, 40 layers,
 384 routed experts (top-6) plus one shared, a 128-token window, a two-level top-512 indexer, and an Engram table on two layers.
 
 ## Summary
@@ -57,7 +57,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activations and fp32 accumulation for IQ/`Q2_K` routed experts; MMQ `q8_1` for other formats, the second card's share and split mode). Against decode they change numerics:
+Outside the STQ/EXL3 path, GPU prompt products use `moe_iq` with per-32 INT8 activations and fp32 accumulation on supported uniform IQ/`Q2_K` layers, or MMQ with `q8_1` activations. The differences from decode are:
 
 | Part | Change |
 |---|---|
@@ -68,10 +68,10 @@ Prompt chunks run INT8 tensor-core products (`moe_iq` with per-32 INT8 activatio
 | Sparse attention | fp16 tensor cores over the decoded rows (exact in fp16), 2.1e-4 relative RMS against fp32; bitwise independent of token count |
 | Router logits | `f32_rows_dot` tiled FP32 kernel for chunks >= 256 tokens (1.6e-5 max abs vs double ref; 10-chunk KLD 0.25891 vs 0.26042, PPL 1.8583 vs 1.8688); 3.5e-4 relative RMS against llama.cpp's batched path |
 
-With a second card, each layer's experts split between the cards. The main card runs `moe_iq` on the layers it covers and MMQ on
-the rest. The second card runs MMQ, so on a `moe_iq` layer the split also decides which kernel computes an expert. Where both
-cards run MMQ, an expert gives the same bits on either card for the same launch, but MMQ's stream-k split depends on how many
-experts share a launch, so moving experts between launches moves the rounding on either card. The last prompt row's KL, two cards, 400 W + 180 W, RAM tier pinned:
+In peer mode the main card can use `moe_iq` and the second card uses MMQ. In layer-split mode both cards use MMQ. These rules apply
+to routed GPU experts outside the STQ/EXL3 path. Moving an expert can therefore change its activation quantization and product
+kernel. Even with MMQ on both cards, changing the grouping of experts can change stream-k reduction rounding. The following
+launch-grouping and 100-chunk BF16 measurements predate `moe_iq` and used MMQ for the GPU expert products. The last prompt row's KL, 400 W + 180 W, RAM tier pinned:
 
 | Prompt | Split across the cards vs the main card's launches | Main card's launches halved vs whole |
 |---|---:|---:|
@@ -193,7 +193,7 @@ quantization. Isolating quantization error requires a 1214 reference.
 Switching IQ/`Q2_K` prompt routed experts from `moe_mmq` to the INT8 tensor-core `moe_iq` kernel stays within noise against `dsv41-bf16-base.kld` (SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 chunks / 25,500 rows, `--kv fp8 --diag-tier-frozen`, pinned placement 235 VRAM / 149 RAM homes per layer, 80.7% VRAM / 19.3% CPU): mean KLD `0.40044 -> 0.40036` (paired `-0.00008`, chunk-paired bootstrap 95% CI `-0.00221` to `+0.00209`), median `0.10587 -> 0.10511`, p99 `3.6537 -> 3.6388`, top-1 `80.23% -> 80.17%` (`-0.06` pp, 95% CI `-0.29` to `+0.16`), and PPL `3.3791 -> 3.3844` (ratio `1.00158`, 95% CI `0.99846` to `1.00471`).
 
 One cold decode run on an RTX 5090 at 400 W and RTX 5060 Ti at 180 W, 121 GiB RAM, FP8 KV, default drafting.
-The quality and decode runs both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
+The 1214 run that scored 3.3746 PPL and this decode run both placed 37 experts per layer on the main card, 45 on the peer, 302 in RAM and none on disk.
 
 | Fixture | Generated tokens | tok/s | ms/window |
 |---|---:|---:|---:|
@@ -211,21 +211,22 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 
 ### 1214 prompt planner
 
-The planner's cost estimates and offer order can move RAM experts between `moe_iq` on the main card and MMQ on the second. Two
-builds ran UD-IQ1_M in peer mode (`--kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the released FP4/FP8 weights of
-`DeepSeek-V4.1-Flash-1214`, run with DeepSeek's own inference code. The text is 20 WikiText-2 validation windows without
-overlap. Each has 8,192 prefilled tokens and 511 rows scored over the full vocabulary, 10,220 rows in all:
+On two 16 GiB cards at 360 W each, the planner's cost estimates and offer order can move RAM experts between `moe_iq` on the
+main card and MMQ on the second. Two builds ran UD-IQ1_M (`--kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the
+released FP4/FP8 weights of `DeepSeek-V4.1-Flash-1214`, run with DeepSeek's own inference code. The text is 20 WikiText-2
+validation windows without overlap. Each has 8,192 prefilled tokens and 511 rows scored over the full vocabulary, 10,220 in all:
 
-| Build | KLD mean | Top-1 | PPL |
-|---|---:|---:|---:|
-| `ae0b9cf59`, before | 0.204454 | 84.335% | 3.99404 |
-| `ca666ae44`, after | 0.205101 | 84.481% | 4.00166 |
-| Change (95% CI) | +0.000647 (-0.001533 to +0.002905) | +0.147 points (-0.137 to +0.440) | ratio 1.00191 (0.99794 to 1.00567) |
+| | `38abae3a1` | `631b1ef87` | Change | Paired standard error | 95% interval |
+|---|---:|---:|---:|---:|---|
+| Mean KLD, nats | 0.205791 | 0.204661 | -0.001130 | 0.000644 | -0.002407 to +0.000039 |
+| Top-1 | 84.305% | 84.354% | +0.049 points | 0.213 | -0.362 to +0.450 |
+| PPL | 3.98964 | 3.99591 | 1.00157 (ratio) | | 0.99802 to 1.00520 |
 
-The intervals are paired bootstraps over windows. The upper end of the KLD change is 0.000095 below the limit set beforehand,
-+0.003. The comparison measures the planner's relative effect on these prompts. It does not show parity with BF16 and does not
-replace a full [quality suite](quality-suite.md) run. In peer mode, `c45872baa` and `ca666ae44` agreed to every printed digit on
-three windows each at 2,048 and 8,192 prefilled tokens. [Raw rows and scripts](https://github.com/woodsonl/basalt/releases/tag/evidence-5012).
+The intervals are paired bootstraps over windows. The builds picked different top tokens in 382 rows (3.74%), and 13,667 expert
+assignments changed between `moe_iq` and MMQ over 780 prefill layer steps. `caa9dbd29` gives `631b1ef87`'s peer-mode plan for
+identical inputs. The comparison measures the planner's relative effect on these prompts. It does not show parity with BF16,
+cover generated assistant turns or replace a full [quality suite](quality-suite.md) run.
+[Per-row scores, reference checksums and scripts](https://github.com/woodsonl/basalt/releases/download/evidence-5012/raw5012-final.tar.gz).
 
 ### 1214 STQ packs
 
