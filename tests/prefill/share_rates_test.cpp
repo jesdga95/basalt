@@ -88,15 +88,24 @@ int main() {
         const SharePlan p_free = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, 0.0);
         CHECK(p_free.none_seconds == hand_free);
 
-        // activations cross once a layer; the second card's link then carries its experts and the rows back, beside its products
+        // once-per-layer activation transfer with full-duplex rx/tx on the second card
         const double act_bytes = 25.0 * in_row;
         const double in_b = std::min(act_bytes, p_rows * in_row);
         const double t_in = in_b / r.link0 + in_b / r.link1;
-        const double p_bus = (double) ram_rows.size() * blob / r.link1 + p_rows * out_row / r.link1;
-        const double hand_once = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0), t_in + std::max(p_bus, p_rows / r.rows1));
-        const SharePlan p_once = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes);
-        CHECK(p_once.none_seconds == hand_once);
-        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes) == p_once.take);
+        const double p_bus = std::max((double) ram_rows.size() * blob, p_rows * out_row);
+        const double hand_fd = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0),
+                                        t_in + std::max(p_bus / r.link1, p_rows / r.rows1));
+        const SharePlan p_fd = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes);
+        CHECK(p_fd.none_seconds == hand_fd);
+        CHECK(peer_take(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes) == p_fd.take);
+
+        // `add_return`: the rows' way back is added to the experts' time on the second card's link
+        const double p_sum = (double) ram_rows.size() * blob / r.link1 + p_rows * out_row / r.link1;
+        const double hand_add = std::max(std::max(m_bytes / r.link0, m_rows / r.rows0), t_in + std::max(p_sum, p_rows / r.rows1));
+        const SharePlan p_add = peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, 0, -1.0, act_bytes,
+                                          -1.0, 0.0, /*add_return=*/true);
+        CHECK(p_add.none_seconds == hand_add);
+        CHECK(p_add.none_seconds > p_fd.none_seconds);
 
         // peer-side reduction caps return bytes at out_cap_bytes and prices the serial return transfer
         const double out_cap = 25.0 * out_row;

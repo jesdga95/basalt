@@ -169,12 +169,13 @@ inline ShareRates main_kernel_rates(ShareRates r, double macs) {
 /// second card's own experts. `blob`: an expert's bytes; `in_row`, `out_row`: the bytes of one row crossing to the second
 /// card and back (the second card's link carries both, the main card's the way back); `lead`: the main card's head start.
 /// `peer_blob`: the bytes of one expert the second card pays itself; negative means `blob`.
-/// `act_bytes`: when non-negative, the layer's activations cross to the second card once (`min(act_bytes, p_rows * in_row)`)
-/// before its products. Those overlap its other transfers, the blobs and then the returning rows, which its link carries one
-/// after the other. Negative keeps per-row half-duplex accounting.
-/// `out_cap_bytes`: when non-negative, peer-side reduction caps return bytes at `min(out_cap_bytes, p_rows * out_row)`; the
-/// reduced rows return after the products.
+/// `act_bytes`: when non-negative, the layer's activations cross to the second card once (`min(act_bytes, p_rows * in_row)`),
+/// overlapping full-duplex with the return rows (`max(rx, tx)`). Negative keeps per-row half-duplex accounting.
+/// `out_cap_bytes`: when non-negative, peer-side reduction caps return bytes at `min(out_cap_bytes, p_rows * out_row)`.
 /// `peer_lead`: seconds of the second card's link spent pre-staging experts before routing (capped by its staging ring).
+/// `add_return`: with `act_bytes`, prices rows that return unreduced as the second card's staging time plus their return
+/// time, an estimate that allows for incomplete overlap, and at least the main card's time to receive them. A cap that
+/// saves no bytes then counts as no reduction.
 struct SharePlan {
     int take = 0;               ///< the winning `k` (rows taken from the front of `ram_rows`)
     double best_seconds = 0;    ///< the minimum of the layer's time over all `k`
@@ -183,7 +184,7 @@ struct SharePlan {
 inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
                            int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0,
                            double peer_blob = -1.0, double act_bytes = -1.0, double out_cap_bytes = -1.0,
-                           double peer_lead = 0.0) {
+                           double peer_lead = 0.0, bool add_return = false) {
     // Non-positive rates: nothing is taken and no `t` is computed, so every field is 0 - including `none_seconds`,
     // which would be the `k = N` corner's time had the loop run.
     if (r.link0 <= 0 || r.link1 <= 0 || r.rows0 <= 0 || r.rows1 <= 0) return {0, 0, 0};
@@ -208,11 +209,16 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
                 const double in_b = std::min(act_bytes, (double) p_rows * in_row);
                 const double t_in = in_b / r.link0 + in_b / r.link1;
                 const double p_link = std::max(0.0, (double) k * p_blob / r.link1 - p_lead);
-                const double t_prod = (double) p_rows / r.rows1;
-                if (out_cap_bytes >= 0.0 && (double) p_rows * out_row > out_cap_bytes)
-                    t_peer = t_in + std::max(p_link, t_prod) + ret_bytes / std::min(r.link0, r.link1);
-                else
-                    t_peer = t_in + std::max({t_prod, p_link + ret_bytes / r.link1, ret_bytes / r.link0});
+                const bool reduced = out_cap_bytes >= 0.0 && (!add_return || (double) p_rows * out_row > out_cap_bytes);
+                if (reduced) {
+                    const double t_ret = ret_bytes / std::min(r.link0, r.link1);
+                    t_peer = t_in + std::max(p_link, (double) p_rows / r.rows1) + t_ret;
+                } else if (add_return) {
+                    t_peer = t_in + std::max({(double) p_rows / r.rows1, p_link + ret_bytes / r.link1, ret_bytes / r.link0});
+                } else {
+                    const double p_bytes = std::max(p_link * r.link1, ret_bytes);
+                    t_peer = t_in + std::max(p_bytes / r.link1, (double) p_rows / r.rows1);
+                }
             }
         } else {
             const double p_bytes = std::max(0.0, (double) k * p_blob - p_lead * r.link1) + (double) p_rows * in_row + ret_bytes;
@@ -231,9 +237,10 @@ inline SharePlan peer_plan(const ShareRates& r, const std::vector<int64_t>& ram_
 /// The winning `k` of `peer_plan` - the second card's share of the layer's RAM experts, from the front.
 inline int peer_take(const ShareRates& r, const std::vector<int64_t>& ram_rows, int64_t main_rows, double main_bytes,
                      int64_t peer_rows, double blob, double in_row, double out_row, double lead = 0, double peer_blob = -1.0,
-                     double act_bytes = -1.0, double out_cap_bytes = -1.0, double peer_lead = 0.0) {
+                     double act_bytes = -1.0, double out_cap_bytes = -1.0, double peer_lead = 0.0,
+                     bool add_return = false) {
     return peer_plan(r, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead, peer_blob, act_bytes,
-                     out_cap_bytes, peer_lead)
+                     out_cap_bytes, peer_lead, add_return)
         .take;
 }
 

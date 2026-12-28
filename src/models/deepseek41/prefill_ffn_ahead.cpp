@@ -168,7 +168,8 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];
         return tier_->peer_take(layer, ram_rows, main_rows, main_bytes, peer_rows, tokens, pre_cycles,
                                 iq_layer(el) ? prefill::iq::macs_per_sm_cycle(el.gu_type, el.d_type)
-                                             : prefill::kMmqMacsPerSmCycle);
+                                             : prefill::kMmqMacsPerSmCycle,
+                                /*add_return=*/true);
     }
     if (!split_share_) return 0;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + layer)];

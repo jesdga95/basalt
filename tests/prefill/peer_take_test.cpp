@@ -57,8 +57,7 @@ int main() {
     }
     // nothing to take
     CHECK(peer_take(ShareRates{30e9, 30e9, 1e12, 1e12}, {}, 10, 0, 10, blob, in_row, out_row) == 0);
-    // activations that cross once a layer, with products that overlap the other transfers, let the second card take more RAM
-    // experts than activations and results charged per row
+    // full-duplex once-per-layer activation transfer lets the second card take at least as many RAM experts
     {
         const ShareRates r{60e9, 60e9, 2e6, 2e6};
         const std::vector<int64_t> rows(120, 320);
@@ -82,7 +81,8 @@ int main() {
             36, 14, 65, 11, 9, 62, 54, 184, 11, 83, 361, 798, 93, 103, 172, 48, 931, 8};
         const ShareRates mmq = share_rates(63.008e9, 2.929e11, 7.876e9, 2.621e11, 5120, 2304);
         const auto take = [&](double macs, double blob_bytes, double out_cap = -1.0) {
-            return peer_take(main_kernel_rates(mmq, macs), rows, 0, 0, 2150, blob_bytes, 5760, 20480, 0, -1.0, 8192.0 * 5760.0, out_cap);
+            return peer_take(main_kernel_rates(mmq, macs), rows, 0, 0, 2150, blob_bytes, 5760, 20480, 0, -1.0, 8192.0 * 5760.0, out_cap,
+                             0.0, /*add_return=*/true);
         };
         CHECK(take(kMmqMacsPerSmCycle, 7649280) == 9);
         CHECK(take(macs_per_sm_cycle(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS), 7649280) == 3);
@@ -92,7 +92,8 @@ int main() {
         CHECK(take(macs_per_sm_cycle(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K), 11612160) == 9);
         const ShareRates wider = share_rates(63.008e9, 2.929e11, 15.752e9, 2.621e11, 5120, 2304);
         const auto take_q2k = [&](double macs) {
-            return peer_take(main_kernel_rates(wider, macs), rows, 0, 0, 2150, 11612160, 5760, 20480, 0, -1.0, 8192.0 * 5760.0);
+            return peer_take(main_kernel_rates(wider, macs), rows, 0, 0, 2150, 11612160, 5760, 20480, 0, -1.0, 8192.0 * 5760.0, -1.0,
+                             0.0, /*add_return=*/true);
         };
         CHECK(take_q2k(macs_per_sm_cycle(GGML_TYPE_Q2_K, GGML_TYPE_Q2_K)) == 21);
         CHECK(take_q2k(2 * kMmqMacsPerSmCycle) == 9);
@@ -102,8 +103,8 @@ int main() {
         CHECK(iq.link0 == mmq.link0 && iq.link1 == mmq.link1 && iq.sm_hz0 == mmq.sm_hz0);
         CHECK(main_kernel_rates(mmq, kMmqMacsPerSmCycle).rows0 == mmq.rows0);
     }
-    // another layer of that prompt: the second card's link carries its RAM experts and the returning rows one after the other,
-    // so behind a slow link it takes few; behind a link as fast as the main card's, its products are the limit
+    // another layer of that prompt: with the rows' way back added to the experts' time on its link, the second card takes
+    // fewer behind a slow link; behind a link as fast as the main card's, its products are the limit
     {
         const std::vector<int64_t> rows{
             258, 13, 188, 10, 77, 452, 7, 41, 1813, 56, 94, 364, 20, 6, 78, 1923, 1021, 108, 124, 28, 62,
@@ -116,22 +117,25 @@ int main() {
             382, 29, 14, 51, 473, 29, 10, 285, 36, 13, 8, 573, 19, 95, 11, 61, 8, 54, 12, 21, 92, 576, 8,
             94, 639, 55, 39, 25, 50, 11, 7, 131, 15};
         const double macs = macs_per_sm_cycle(GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS);
-        const auto take = [&](double link0, double link1, double out_cap) {
+        const auto take = [&](double link0, double link1, double out_cap, bool add_return = true) {
             const ShareRates r = main_kernel_rates(share_rates(link0, 2.929e11, link1, 2.621e11, 5120, 2304), macs);
-            return peer_take(r, rows, 0, 0, 2021, 7649280, 5760, 20480, 0, -1.0, 8192.0 * 5760.0, out_cap);
+            return peer_take(r, rows, 0, 0, 2021, 7649280, 5760, 20480, 0, -1.0, 8192.0 * 5760.0, out_cap,
+                             0.0, add_return);
         };
         CHECK(take(63.008e9, 7.876e9, -1.0) == 8);
+        CHECK(take(63.008e9, 7.876e9, -1.0, false) == 15);
         CHECK(take(63.008e9, 63.008e9, -1.0) == 43);
         // room for the row sums changes nothing while the second card returns no more rows than the layer has tokens
         CHECK(take(63.008e9, 7.876e9, 8192.0 * 20480.0) == 8);
     }
-    // the row sums return after the products, and only when they are fewer bytes than the rows
+    // with `add_return` the row sums are priced only when they are fewer bytes than the rows
     {
         const ShareRates r{30e9, 10e9, 1e12, 2e6}, reversed{10e9, 30e9, 1e12, 2e6};
         const std::vector<int64_t> none;
         const double rows = 1000, act = 100 * in_row, t_prod = rows / 2e6, t_in = act / 30e9 + act / 10e9;
         const auto seconds = [&](const ShareRates& x, double cap) {
-            return peer_plan(x, none, 0, 0, (int64_t) rows, blob, in_row, out_row, 0, -1.0, act, cap).best_seconds;
+            return peer_plan(x, none, 0, 0, (int64_t) rows, blob, in_row, out_row, 0, -1.0, act, cap, 0.0, /*add_return=*/true)
+                .best_seconds;
         };
         const double raw = t_in + std::max(t_prod, rows * out_row / 10e9);
         CHECK(std::abs(seconds(r, -1.0) - raw) < 1e-12);
@@ -140,6 +144,11 @@ int main() {
         CHECK(std::abs(seconds(r, 0.5 * rows * out_row) - (t_in + t_prod + 0.5 * rows * out_row / 10e9)) < 1e-12);
         // the main card's link carries the rows too, so it can be the slower one
         CHECK(std::abs(seconds(reversed, -1.0) - raw) < 1e-12);
+        // a cap equal to the rows' bytes: only `add_return` treats it as no reduction
+        const std::vector<int64_t> four(4, 256);
+        const double a = 2048 * in_row, cap = 2048 * out_row;
+        CHECK(peer_take(reversed, four, 0, 0, 1536, blob, in_row, out_row, 0, -1.0, a, cap) == 1);
+        CHECK(peer_take(reversed, four, 0, 0, 1536, blob, in_row, out_row, 0, -1.0, a, cap, 0.0, /*add_return=*/true) == 2);
     }
     // a mixed expert's rate lies between its formats' rates, nearer the gate/up format's
     {
