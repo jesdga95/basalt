@@ -386,6 +386,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
     // time is nearly bitrate-independent while PCIe transfer scales linearly with blob size, prefer sending smaller
     // cold scratch misses over PCIe and leaving larger cold blobs for the CPU.
+    // On single-card non-spilling tiers whose main-card homes can swap to RAM, streaming fetch_scratch misses into the
+    // delayed promotion path lets hot fetched misses compete for cold main-card homes instead of thrashing warm ext_
+    // copies or being skipped by promote() once lk.fetched is set.
+    const bool defer_home_promo =
+        !spilling && use_scratch && !warm && peers_.empty() && homes_.main > 0 && cuda_pinned(layer) &&
+        (tiered_ram(layer) || !exact_places(layer) || home_swaps_);
     int order[kMaxK];
     int n_ord = 0;
     bool ord_earns[kMaxK] = {};
@@ -395,7 +401,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (lk.dev[i] || lk.peer[i] || !eligible(i) || warmed(i)) continue;   // pinned sources only
         order[n_ord++] = i;
         if (per_exp) {
-            ord_earns[i] = use_scratch && protect_lru && earns_slot(i);
+            ord_earns[i] = use_scratch && protect_lru && !defer_home_promo && earns_slot(i);
             ord_bytes[i] = blob_bytes_at(layer, lk.experts[i]);
         }
     }
@@ -426,9 +432,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         const uint64_t e_bytes = blob_bytes_at(layer, lk.experts[i]);
         const bool admit = !use_scratch
                                ? true
-                               : (spilling ? false
-                                           : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
-                                                                  : (!protect_lru || earns_slot(i))));
+                               : ((spilling || defer_home_promo)
+                                      ? false
+                                      : (single_miss_scratch ? (lk.again[i] && earns_slot(i))
+                                                             : (!protect_lru || earns_slot(i))));
         if (far > 0 && pc->scratch_fits(e_bytes)) {
             // A read-ahead miss can use peer scratch on its first visit. Only pay for a second transfer
             // to the main card after the expert has earned a slot.
@@ -462,9 +469,9 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
                 cudaMemcpyAsync(dst, lk.host[i], e_bytes, cudaMemcpyHostToDevice, fetch_stream_);
-                // Spill hits stream through scratch without evicting warm slots; count them for the same delayed
-                // promotion path (home or copy slot) as a CPU hit before clearing the host source for this window.
-                if (spilling) promote_pinned(layer, lk, i);
+                // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
+                // delayed promotion path (home or copy slot) before clearing the host source for this window.
+                if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
