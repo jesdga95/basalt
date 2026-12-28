@@ -139,6 +139,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
                 const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
                 std::memcpy(&w[o + 2 * j], &h, 2);
             }
+        } else if (t == 14) {
+            // Q6_K: the fp16 scale d is the last two bytes of the 210-byte block
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -781,6 +785,60 @@ void check_aligned_q4k(int K, int N, cudaStream_t s, std::mt19937& rng, bool pro
     cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(dy);
 }
 
+// Split-K launchers zero only the [ncols][N] tile before the atomicAdd partial sums.  A 1D
+// memset of ncols*ld floats from a non-zero-offset slice of a fused buffer (attn_k/attn_v inside
+// attn_qgkv: ld=8704, N=256) overshoots the allocation on the second column pass and clobbers
+// sibling projections in [N, ld).  This test drives exactly that shape and checks both the
+// outputs and that every sentinel outside the tile is untouched.
+void check_aligned_strided_tail(int type, int K, int N, cudaStream_t s, std::mt19937& rng) {
+    if (!k::iq_mmvq_mma_available()) return;
+    const int ld = 8704, offset = ld - N, ncols = 16;
+    auto w = random_rows(type, N, K, rng);
+    auto x = random_x((size_t) ncols * K, rng);
+    std::copy_n(x.begin(), K, x.begin() + 9 * K);
+    auto* dw = dalloc<uint8_t>(w.size());
+    auto* dx = dalloc<float>(x.size());
+    const size_t stride = K / 32 * 36;
+    auto* q = dalloc<uint8_t>(stride * ncols);
+    auto* buf = dalloc<float>((size_t) ncols * ld);
+    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "tail weights");
+    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "tail inputs");
+    k::quantize_q8_1_rows(dx, ncols, K, q, s);
+    // Reference per column, computed into a scratch output.
+    auto* ref_out = dalloc<float>((size_t) ncols * N);
+    for (int c = 0; c < ncols; ++c)
+        k::native_mmvq(type, dw, q + c * stride, ref_out + (size_t) c * N, K, N, 1, s);
+    ck(cudaStreamSynchronize(s), "tail reference");
+    // Sentinel the whole fused buffer, then run the split-K launcher into the offset slice.
+    std::vector<float> sent((size_t) ncols * ld, 7.0f);
+    ck(cudaMemcpy(buf, sent.data(), sent.size() * 4, cudaMemcpyHostToDevice), "tail sentinel");
+    const bool ran = type == 12 ? k::q4k_mmvq_aligned(dw, q, buf + offset, K, N, ncols, ld, s)
+                   : type == 13 ? k::q5k_mmvq_aligned(dw, q, buf + offset, K, N, ncols, ld, s)
+                                : k::q6k_mmvq_aligned(dw, q, buf + offset, K, N, ncols, ld, s);
+    ck(cudaStreamSynchronize(s), "tail run");
+    std::vector<float> got((size_t) ncols * ld), ref((size_t) ncols * N);
+    ck(cudaMemcpy(got.data(), buf, got.size() * 4, cudaMemcpyDeviceToHost), "tail result");
+    ck(cudaMemcpy(ref.data(), ref_out, ref.size() * 4, cudaMemcpyDeviceToHost), "tail ref");
+    int bad = !ran;
+    double num = 0, den = 0;
+    for (int c = 0; c < ncols; ++c)
+        for (int r = 0; r < ld; ++r) {
+            const float v = got[(size_t) c * ld + r];
+            if (r >= offset && r < offset + N) {   // the tile lives at [offset, offset + N)
+                num += std::fabs((double) v - ref[(size_t) c * N + (r - offset)]);
+                den += std::fabs((double) ref[(size_t) c * N + (r - offset)]);
+                bad += !std::isfinite(v);
+            } else {
+                bad += v != 7.0f;   // outside the tile: the sentinel must survive
+            }
+        }
+    bad += num >= 1e-2 * (den + 1e-30);
+    std::printf("type %2d strided tail %d x %d, offset %d, ld %d: %d discrepancies, ref rel <= %.2e\n",
+                type, N, K, offset, ld, bad, num / (den + 1e-30));
+    if (bad) ++g_fail;
+    cudaFree(dw); cudaFree(dx); cudaFree(q); cudaFree(buf); cudaFree(ref_out);
+}
+
 // Q5_K on the tensor-core kernel vs the scalar native_mmvq at ncols 1.  Same tolerance
 // structure as Q4_K; the CPU double reference is the gold check.
 void check_aligned_q5k(int K, int N, cudaStream_t s, std::mt19937& rng, bool profile) {
@@ -1052,6 +1110,10 @@ int main(int argc, char** argv) {
     check_aligned_q5k(512, 32, s, rng, do_bench);
     check_aligned_q6k(6656, 256, s, rng, do_bench);
     check_aligned_q6k(512, 32, s, rng, do_bench);
+    // The fused attn_qgkv shape: N=256 slices at a non-zero offset of an ld=8704 buffer.
+    check_aligned_strided_tail(12, 6656, 256, s, rng);
+    check_aligned_strided_tail(13, 6656, 256, s, rng);
+    check_aligned_strided_tail(14, 6656, 256, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

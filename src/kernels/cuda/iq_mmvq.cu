@@ -142,6 +142,17 @@ bool iq2s_mmvq_aligned(const void* weights, const void* x, float* y, int K, int 
     return true;
 }
 
+// Zero only the [rows][N] tile at y (rows `ld` apart): a 1D memset of rows*ld floats would overshoot the
+// allocation when y is a non-zero-offset slice of a fused buffer (e.g. K/V inside attn_qgkv) and would
+// clobber the sibling projections in [N, ld) of every row.
+static void zero_tile(float* y, int64_t ld, int N, int rows, cudaStream_t stream) {
+    if (ld == N) {
+        cudaMemsetAsync(y, 0, (size_t) rows * N * sizeof(float), stream);
+    } else {
+        cudaMemset2DAsync(y, (size_t) ld * sizeof(float), 0, (size_t) N * sizeof(float), (size_t) rows, stream);
+    }
+}
+
 bool q5k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
                       void* stream) {
     if (ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
@@ -158,7 +169,7 @@ bool q5k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N
         const int left = ncols - col;
         const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        if (split_k > 1) zero_tile(y + (size_t) col * ld, ld, N, n, (cudaStream_t) stream);
         launch_pdl(mmvq_q5k_mma_kernel<2, true>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
                    (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
                    split_k > 1);
@@ -184,7 +195,7 @@ bool q6k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N
         const int left = ncols - col;
         const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        if (split_k > 1) zero_tile(y + (size_t) col * ld, ld, N, n, (cudaStream_t) stream);
         launch_pdl(mmvq_q6k_mma_kernel<2, false>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
                    (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
                    split_k > 1);
@@ -210,7 +221,7 @@ bool q4k_mmvq_aligned(const void* weights, const void* x, float* y, int K, int N
         const int left = ncols - col;
         const int n = left == kGmCols + 1 ? kGmCols - 1 : std::min(left, kGmCols);
         const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
-        if (split_k > 1) cudaMemsetAsync(y + col * ld, 0, (size_t) n * ld * sizeof(float), (cudaStream_t) stream);
+        if (split_k > 1) zero_tile(y + (size_t) col * ld, ld, N, n, (cudaStream_t) stream);
         launch_pdl(mmvq_q4k_mma_kernel<2, true>, dim3((unsigned) (N / 32), (unsigned) split_k), dim3(256), 0,
                    (cudaStream_t) stream, (const uint8_t*) weights, rb, q, y + col * ld, K, N, n, (int) ld, nc,
                    split_k > 1);
