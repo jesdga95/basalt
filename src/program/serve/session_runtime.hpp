@@ -107,8 +107,10 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
-    bool park_idle_eager() override;
     double next_park_due() const override;
+    /// Whether a prompt of `tokens` on slot `b` should persist blocks during its read: only under memory pressure, so
+    /// short prompts with room to spare keep the prompt path free of synchronous disk writes.
+    bool write_behind_wanted(int b, int64_t tokens);
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;

@@ -184,6 +184,7 @@ protected:
     int64_t at{};
     int64_t behind_next_block{-1};   ///< next 4096-cell K/V block to persist ahead during the prompt read
     bool behind_failed{};            ///< write-ahead stopped for this request; the turn-end park stores everything
+    bool behind_off{};               ///< no memory pressure: skip write-ahead for this request
     int64_t fold_p0{};
     /// A batch admission's short prompt part that its slot reads in the batch windows (BSlot::pend): its first position,
     /// or -1 (read here)

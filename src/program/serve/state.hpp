@@ -218,9 +218,6 @@ public:
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
-    /// Eagerly park one idle cached slot when the engine is between requests (hot-slot release): returns true when
-    /// a conversation left VRAM for the cache tiers, so the caller loops back to check for new input at once.
-    virtual bool park_idle_eager() { return false; }
     /// Seconds until the next conversation becomes parkable - one still inside the `kParkAfterBusy` grace - or <0
     /// when none is waiting to ripen, 0 when one is ripe and the park ladder would not take it.  The idle wait stays
     /// open for a positive wait rather than blocking on the pipe, where nothing parks the conversation until some

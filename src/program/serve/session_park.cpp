@@ -329,23 +329,21 @@ bool SessionRuntime::park_idle_engine(std::string&) {
     return false;
 }
 
-// Eager hot-slot release: with a disk conversation cache, an idle slot's conversation is written out as soon as the
-// engine has no request line to read, instead of waiting for the idle expiry timer or for the next request to force it.
-// The slot is left empty (KV cells trimmed to base) and its conversation is recalled from the disk tier by the next
-// request that starts with it. One slot per call; dispatch() comes back at once to check for new input first.
-bool SessionRuntime::park_idle_eager() {
-    if (o.conversation_cache_disk_mib <= 0) return false;
-    // Qwen4exp reports no kv_above_base(), so idle_slots() sees none of its slots: walk the batch slots directly.
-    // Least recently idle first, so the oldest released conversation leaves VRAM first.
-    std::vector<int> cand;
-    for (int b = 0; b < (int) bs.size(); ++b) {
-        const BSlot& sl = bs[(size_t) b];
-        if (!sl.active && sl.cached && !sl.partial && !sl.ids.empty()) cand.push_back(b);
+bool SessionRuntime::write_behind_wanted(int b, int64_t tokens) {
+    if (!disk.enabled() || b < 0 || (size_t) b >= sessions_.size() || tokens <= 0) return false;
+    basalt::model::ModelSession& s = *sessions_[(size_t) b];
+    // Write behind only when this prompt would otherwise take room from the free VRAM or force idle conversations out:
+    // a short prompt beside ample memory is parked normally at park time, without synchronous writes on its read path.
+    if (s.prompt_room_wanted(tokens) > 0 || s.kv_room_wanted(tokens) > 0) return true;
+    const auto raw = pool_idle(b, b != 0);
+    if (raw.empty()) return false;
+    std::vector<const basalt::model::ModelSession*> idle;
+    idle.reserve(raw.size());
+    for (const auto& it : raw) {
+        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;
+        idle.push_back(sessions_[(size_t) (it.second >= 0 ? it.second : 0)].get());
     }
-    std::sort(cand.begin(), cand.end(), [&](int a, int b) { return bs[(size_t) a].idle_busy < bs[(size_t) b].idle_busy; });
-    for (int b : cand)
-        if (park_idle_slot(b)) return true;
-    return false;
+    return !idle.empty() && s.prompt_preempt_wanted(0, tokens, idle.data(), (int) idle.size()) > 0;
 }
 
 void SessionRuntime::kv_ceiling_note() {

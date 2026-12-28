@@ -280,8 +280,11 @@ Flow SessionRequest::read_to(int64_t to) {
     // Write-behind: each complete 4096-token K/V block is persisted to the disk conversation store as soon as the
     // prompt read passes it.  The turn-end park then stores only the tail and the running state.
     const auto persist_blocks = [&](int64_t upto) {
-        if (behind_failed || ppl != nullptr || !runtime_.disk.enabled() || slot_b < 0 || upto <= 0 || ids32.empty()) return;
-        if (behind_next_block < 0) behind_next_block = read_from / 4096;
+        if (behind_failed || behind_off || ppl != nullptr || !runtime_.disk.enabled() || slot_b < 0 || upto <= 0 || ids32.empty()) return;
+        if (behind_next_block < 0) {
+            if (!rt_.write_behind_wanted(slot_b, n)) { behind_off = true; return; }
+            behind_next_block = read_from / 4096;
+        }
         const int64_t done = upto / 4096;
         while (behind_next_block < done) {
             std::string be;
