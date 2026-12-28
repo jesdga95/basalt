@@ -117,7 +117,7 @@ __device__ __forceinline__ float row_dot(const uint8_t* row, const block_q8_1* x
 template<int TY>
 __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
                                                    const block_q8_1* __restrict__ x, float* __restrict__ y, int n_in,
-                                                   int n_out, int ncols) {
+                                                   int n_out, int ncols, int ld_y) {
     pdl_wait();
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
     const uint8_t* wr = w + (size_t) row * row_bytes;
     for (int c = 0; c < ncols; ++c) {
         const float s = row_dot<TY>(wr, x + (size_t) c * (n_in / 32), nb, lane);
-        if (lane == 0) y[(size_t) c * n_out + row] = s;
+        if (lane == 0) y[(size_t) c * ld_y + row] = s;
     }
 }
 

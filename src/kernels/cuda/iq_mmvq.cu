@@ -53,7 +53,7 @@ int mmvq_mma_sms() {
 // cost more than it saved, while the grouped expert kernels gain from it (bitwise the same either way).
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s, bool prefer_mma = false) {
+                 cudaStream_t s, bool prefer_mma = false, int ld_y = 0) {
     if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21) {
         const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
         if ((prefer_mma || (TY == 21 && g_mmvq_mma)) && !iq_old_kernels() && ncols >= min_cols &&
@@ -61,9 +61,19 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
             if (const int sms = mmvq_mma_sms()) {
                 auto launch = [&](auto kernel, int tile) {
                     launch_pdl(kernel, dim3((unsigned) ((n_out + tile - 1) / tile)), dim3(256), 0, s,
-                               W, rb, X, y, n_in, n_out, ncols);
+                               W, rb, X, y, n_in, n_out, ncols, ld_y);
                 };
-                if (ncols > kGmCols) launch(mmvq_mma_kernel<TY, 1, 2>, 16);
+                if (ncols > kGmCols) {
+                    // 9..16 columns: two row tiles (32 rows) when the matrix has a block per SM or more, else the
+                    // 16-row tile for narrow outputs (N=256, 67) where a 32-row grid would leave SMs idle.  The wide
+                    // tile stages weights with aligned 16-byte cp.async when the rows and output tile allow it.
+                    if ((n_out + 31) / 32 >= sms) {
+                        if ((n_out & 31) == 0 && (((size_t) W & 15) == 0) &&
+                            ((rb & ((TY == 12 || TY == 13) ? 15 : 3)) == 0))
+                            launch(mmvq_mma_kernel<TY, 2, 2, true>, 32);
+                        else launch(mmvq_mma_kernel<TY, 2, 2, false>, 32);
+                    } else launch(mmvq_mma_kernel<TY, 1, 2, false>, 16);
+                }
                 else if constexpr (TY == 21) {
                     if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 1>, 32);
                     else launch(mmvq_mma_kernel<TY, 1, 1>, 16);
@@ -74,7 +84,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
         }
     }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
-    auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols); };
+    auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols, ld_y); };
     if constexpr (!kSplit<TY>) go(mmvq_kernel<TY>);
     else if (iq_old_kernels()) go(mmvq_kernel<TY>);
     else if (ncols <= 1) go(mmvq_multi_kernel<TY, 1>);
@@ -99,14 +109,19 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 }  // namespace
 
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream,
-             bool prefer_mma) {
+             bool prefer_mma, int ld_y) {
+    const int y_ld = ld_y == 0 ? n_out : ld_y;
+    if (y_ld < n_out) {
+        basalt::log::error("basalt", "iq_mmvq: ld_y %d < n_out %d", y_ld, n_out);
+        std::exit(1);
+    }
     iq_files::load_modules();
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
     switch (t) {
-#define MMVQ_CASE(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s, prefer_mma); break;
+#define MMVQ_CASE(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s, prefer_mma, y_ld); break;
         MMVQ_FMTS(MMVQ_CASE)
 #undef MMVQ_CASE
         default: basalt::log::error("basalt", "iq_mmvq: type %d is not supported", t); std::exit(1);

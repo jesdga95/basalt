@@ -66,18 +66,20 @@ __device__ __forceinline__ void gm_decode(const uint8_t* bp, int ib, int t, cons
 #endif
 
 constexpr int kM3ColWords = 148;
-template<int TY, int MT, int NT> struct M3Cfg {
+template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
     using Block = std::conditional_t<TY == 21, block_iq3_s, std::conditional_t<TY == 18, block_iq3_xxs,
                   std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>;
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
-    static constexpr int STAGES = TY == 21 && MT == 1 && NT == 1 ? 5 : 3;
-    static constexpr int WBYTES = R * SEG;
+    static constexpr int STAGES = (MT == 2 && NT == 2) ? 2 : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
+    static constexpr int PITCH = FAST_CP16 && (TY == 18 || TY == 21) ? ((SEG + 12 + 15) / 16) * 16 : SEG;
+    static constexpr int WBYTES = R * PITCH;
     static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
     static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : 0;
     static constexpr int SMEM = RING + GRID * 4;
+    static_assert(!FAST_CP16 || (MT == 2 && NT == 2));
     static_assert(SMEM <= 48 * 1024 && SLOT % 16 == 0 && WBYTES % 16 == 0);
     static_assert(COLS * R * 9 * 4 <= RING);
 };
@@ -87,6 +89,10 @@ static_assert(sizeof(block_iq3_s) == 110 && sizeof(block_q8_1) == 36);
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src) : "memory");
+}
+__device__ __forceinline__ void gm_cp16_z(void* dst, const void* src, int src_size) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(src_size) : "memory");
 }
 // Row `bp` (an IQ3_S block in shared memory, 2-byte aligned), sub-block ib: the signed grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's; sign bit v of the sub-block's 32 is value v's), the integer scale
@@ -121,13 +127,36 @@ __device__ __forceinline__ void mk_decode(const uint8_t* bp, int w, int t, uint3
     dm = __high2float(b->dm) * ((aux[1] >> (8 * (w & 1))) & 63);
 }
 
-template<int TY, int MT, int NT, int IIB>
+template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
-                                        const uint32_t* s_grid, int w, int g, int t) {
-    using C = M3Cfg<TY, MT, NT>;
+                                        const uint32_t* s_grid, int w, int g, int t, int rb_mod16,
+                                        int c_seg_mod16) {
+    using C = M3Cfg<TY, MT, NT, FAST_CP16>;
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const uint32_t* sx = reinterpret_cast<const uint32_t*>(slot + C::WBYTES) + 9 * (8 * s + w);
+        // The activation fragment and the K-quant row sum depend only on the column, not on the row tile: load and
+        // sum them once for all MT tiles (MT=2 would otherwise re-read shared memory and redo the reductions).
+        uint32_t b0[NT], b1[NT];
+        float d8a[NT], d8b[NT];
+        int sx8v[NT][2];
+#pragma unroll
+        for (int ct = 0; ct < NT; ++ct) {
+            const uint32_t* x = sx + ct * kGmCols * kM3ColWords;
+            const uint32_t* xp = x + g * kM3ColWords;
+            b0[ct] = xp[1 + t];
+            b1[ct] = xp[5 + t];
+            d8a[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t) * kM3ColWords));
+            d8b[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t + 1) * kM3ColWords));
+            if constexpr (TY == 12 || TY == 13) {
+                // ds.y is the rounded pre-quantization sum. The scalar K-quants use sum(q8) * ds.x.
+                int sum = ggml_cuda_dp4a(0x01010101, (int) b1[ct], ggml_cuda_dp4a(0x01010101, (int) b0[ct], 0));
+                sum += __shfl_xor_sync(0xffffffff, sum, 1);
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                sx8v[ct][0] = __shfl_sync(0xffffffff, sum, 8 * t);
+                sx8v[ct][1] = __shfl_sync(0xffffffff, sum, 8 * t + 4);
+            }
+        }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             uint32_t a[4];
@@ -135,36 +164,26 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             float dw[2], dm[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const uint8_t* bp = slot + (16 * mt + 8 * h + g) * C::SEG + (C::SEG / 2) * s;
+                const int rr = 16 * mt + 8 * h + g;
+                int pad = 0;
+                if constexpr (FAST_CP16) pad = (rr * rb_mod16 + c_seg_mod16) & 15;
+                const uint8_t* bp = slot + rr * C::PITCH + pad + (C::SEG / 2) * s;
                 if constexpr (TY == 21) m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
             }
 #pragma unroll
             for (int ct = 0; ct < NT; ++ct) {
-                const uint32_t* x = sx + ct * kGmCols * kM3ColWords;
-                const uint32_t* xp = x + g * kM3ColWords;
-                const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
-                const float d8a = __low2float(*reinterpret_cast<const half2*>(x + (2 * t) * kM3ColWords));
-                const float d8b = __low2float(*reinterpret_cast<const half2*>(x + (2 * t + 1) * kM3ColWords));
-                int sum = 0;
-                if constexpr (TY == 12 || TY == 13) {
-                    // ds.y is the rounded pre-quantization sum. The scalar K-quants use sum(q8) * ds.x.
-                    sum = ggml_cuda_dp4a(0x01010101, (int) b1, ggml_cuda_dp4a(0x01010101, (int) b0, 0));
-                    sum += __shfl_xor_sync(0xffffffff, sum, 1);
-                    sum += __shfl_xor_sync(0xffffffff, sum, 2);
-                }
                 int si[4];
-                gm_mma(si, a, b0, b1);
+                gm_mma(si, a, b0[ct], b1[ct]);
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int h = q >> 1;
-                    const float dx = (q & 1) ? d8b : d8a;
+                    const float dx = (q & 1) ? d8b[ct] : d8a[ct];
                     if constexpr (TY == 18) si[q] = (ls[h] * si[q] + si[q] / 2) / 2;
                     else si[q] *= ls[h];
                     if constexpr (TY == 12 || TY == 13) {
-                        const int sx8 = __shfl_sync(0xffffffff, sum, 4 * (2 * t + (q & 1)));
-                        acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8);
+                        acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8v[ct][q & 1]);
                     } else {
                         acc[mt][ct][IIB + s][q] += (dw[h] * dx) * si[q];
                     }
@@ -175,12 +194,12 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
 }
 #endif
 
-template<int TY, int MT, int NT>
+template<int TY, int MT, int NT, bool FAST_CP16 = false>
 __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X, float* __restrict__ y,
-                                                               int n_in, int n_out, int ncols) {
+                                                               int n_in, int n_out, int ncols, int ld_y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = M3Cfg<TY, MT, NT>;
+    using C = M3Cfg<TY, MT, NT, FAST_CP16>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
     uint32_t* s_grid = (uint32_t*) (s_m3 + C::RING);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -197,7 +216,27 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
     auto issue_w = [&](int c) {
         uint8_t* d = s_m3 + (c % C::STAGES) * C::SLOT;
         const uint8_t* src = W + (size_t) c * C::SEG;
-        if (w4) {
+        if constexpr (FAST_CP16) {
+            if constexpr (TY == 18 || TY == 21) {
+                const int i = tid & 15;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int rr = (tid >> 4) + 16 * mt;
+                    const int pad = (rr * (int) rb + c * C::SEG) & 15;
+                    const int left = pad + C::SEG - 16 * i;
+                    if (left > 0) {
+                        const uint8_t* s = W + (size_t) (row0 + rr) * rb + (size_t) c * C::SEG - pad + 16 * i;
+                        gm_cp16_z(d + rr * C::PITCH + 16 * i, s, min(16, left));
+                    }
+                }
+            } else {
+                for (int q = tid; q < C::R * (C::SEG / 16); q += 256) {
+                    const int rr = q / (C::SEG / 16), wq = q - rr * (C::SEG / 16);
+                    gm_cp16(d + rr * C::PITCH + 16 * wq,
+                            src + (size_t) min(row0 + rr, last) * rb + 16 * wq);
+                }
+            }
+        } else if (w4) {
             for (int q = tid; q < C::R * (C::SEG / 4); q += 256) {
                 const int rr = q / (C::SEG / 4), wq = q - rr * (C::SEG / 4);
                 gm_cp4(d + rr * C::SEG + 4 * wq, src + (size_t) min(row0 + rr, last) * rb + 4 * wq);
@@ -240,6 +279,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         gm_commit();
     }
     float acc[MT][NT][4][4]{};
+    const int rb_mod16 = (int) rb & 15;
     for (int c = 0; c < nch; ++c) {
         gm_wait<C::STAGES - 2>();   // slot c is here (this thread's copies) ...
         __syncthreads();            // ... and everyone's; slot (c - 1) % STAGES is free again
@@ -249,8 +289,9 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         }
         gm_commit();
         const uint8_t* slot = s_m3 + (c % C::STAGES) * C::SLOT;
-        if (c & 1) m3_slot<TY, MT, NT, 2>(acc, slot, s_grid, w, g, t);
-        else m3_slot<TY, MT, NT, 0>(acc, slot, s_grid, w, g, t);
+        const int c_seg_mod16 = (c * C::SEG) & 15;
+        if (c & 1) m3_slot<TY, MT, NT, FAST_CP16, 2>(acc, slot, s_grid, w, g, t, rb_mod16, c_seg_mod16);
+        else m3_slot<TY, MT, NT, FAST_CP16, 0>(acc, slot, s_grid, w, g, t, rb_mod16, c_seg_mod16);
     }
     gm_wait<0>();
     __syncthreads();
@@ -273,7 +314,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
             const float* p = s_part + (col * C::R + row) * 9;
             const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
             const float d0 = c0 + c2, d1 = c1 + c3;
-            y[(size_t) col * n_out + row0 + row] = d0 + d1;
+            y[(size_t) col * ld_y + row0 + row] = d0 + d1;
         }
     }
 #elif defined(__CUDA_ARCH__)

@@ -2,10 +2,11 @@
 #pragma once
 
 // Compare the Muse decode path with the V1 launches, including graph replay.
-void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bool measure) {
+void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bool measure, int w_off = 0) {
     constexpr int cols = 16, sample_rows = 8;
     const auto w = random_rows(ty, m, n, rng);
-    auto* dw = dalloc<uint8_t>(w.size());
+    auto* raw = dalloc<uint8_t>(w.size() + 16);
+    auto* dw = raw + w_off;
     ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "muse weights");
     auto x = random_x((size_t) cols * n, rng);
     for (float& v : x) v *= 0.125f;
@@ -69,6 +70,33 @@ void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bo
             const bool close = err < 1e-3 && err / std::max(0.01, std::abs((double) want)) < 1e-3;
             ok &= std::isfinite(have) && ((ty == 18 || ty == 21) ? have == want : close);
         }
+        // Strided output (ld_y = m + odd padding) with sentinel-filled padding: valid columns are bitwise equal to the
+        // contiguous call, and every padding element between columns and after the matrix still holds the sentinel.
+        const int ld = m + 37;
+        auto* outs = dalloc<float>((size_t) cols * ld);
+        const std::vector<float> sent((size_t) cols * ld, 12345.5f);
+        std::vector<float> sgot(sent.size());
+        auto strided = [&](int width, bool prefer, bool mma_launched) {
+            const int first = cols - width;
+            k::iq_mmvq(ty, dw, q + first * stride, out, n, m, width, st, prefer);
+            read(got);
+            ck(cudaMemcpyAsync(outs, sent.data(), sent.size() * sizeof(float), cudaMemcpyHostToDevice, st), "sentinel");
+            const auto launches = k::iq_mmvq_mma_launches();
+            k::iq_mmvq(ty, dw, q + first * stride, outs, n, m, width, st, prefer, ld);
+            ck(cudaMemcpyAsync(sgot.data(), outs, sgot.size() * sizeof(float), cudaMemcpyDeviceToHost, st), "strided");
+            ck(cudaStreamSynchronize(st), "strided synchronize");
+            bool same = k::iq_mmvq_mma_launches() == launches + (mma_launched ? 1 : 0);
+            for (int c = 0; c < width && same; ++c) {
+                same &= std::memcmp(&sgot[(size_t) c * ld], &got[(size_t) c * m], (size_t) m * sizeof(float)) == 0;
+                for (int r = m; r < ld; ++r) same &= sgot[(size_t) c * ld + r] == 12345.5f;
+            }
+            return same;
+        };
+        ok &= strided(16, true, true);
+        ok &= strided(11, true, true);
+        ok &= strided(1, true, false);
+        ok &= strided(11, false, false);
+        cudaFree(outs);
     }
     auto* deq = dalloc<float>((size_t) sample_rows * n);
     k::iq_dequant_f32(ty, dw, (int64_t) sample_rows * n, deq, st);
@@ -108,5 +136,5 @@ void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bo
     cudaFree(out);
     cudaFree(q);
     cudaFree(dx);
-    cudaFree(dw);
+    cudaFree(raw);
 }
