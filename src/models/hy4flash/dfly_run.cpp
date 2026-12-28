@@ -297,9 +297,11 @@ bool DflyRunner::begin(int32_t anchor, int64_t pos, int n, const DflyTap& tap, i
     return true;
 }
 
-void DflyRunner::copy_block(float* host, int rows, void* stream) const {
+void DflyRunner::copy_block(float* host, int rows, void* stream, float* logits) const {
     const core::OnDevice on(p_->device);
     cudaMemcpyAsync(host, p_->z, (size_t) rows * p_->d.E * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (logits && p_->d.lc_rank)
+        cudaMemcpyAsync(logits, p_->logits, (size_t) rows * p_->d.vocab * sizeof(float), cudaMemcpyDeviceToHost, (cudaStream_t) stream);
     cudaStreamSynchronize((cudaStream_t) stream);
 }
 

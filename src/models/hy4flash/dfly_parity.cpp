@@ -61,6 +61,7 @@ struct Mat {
     uint64_t rows = 0, cols = 0;
     std::vector<uint8_t> q8;   // a projection the drafter keeps in Q8_0: its blocks (the reference's product is then MMVQ's)
     std::vector<uint8_t> q4;   // one it keeps in Q4_0
+    std::vector<uint8_t> iq4;  // the GGUF head, dequantized in v for the CPU product
 };
 Mat rand_mat(uint64_t rows, uint64_t cols, float sd) {
     Mat m;
@@ -415,7 +416,7 @@ struct Ref {
     const Mat& head;
 
     std::vector<double> mv(const Mat& w, const std::vector<double>& x) const {
-        if (!w.q8.empty()) return mvq(w, x);
+        if (!w.q8.empty() || !w.iq4.empty()) return mvq(w, x);
         if (!w.q4.empty()) return mvq4(w, x);
         std::vector<double> y(w.rows);
         for (uint64_t r = 0; r < w.rows; ++r) {
@@ -425,8 +426,7 @@ struct Ref {
         }
         return y;
     }
-    // a Q8_0 product as MMVQ makes it: x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16), integer dots
-    // per block, scaled by both blocks' fp16 d
+    // Q8_0 and IQ4_XS read x in q8_1 blocks (q = round(x / d), d = amax / 127 kept as fp16).
     static std::vector<double> mvq(const Mat& w, const std::vector<double>& x) {
         const uint64_t nb = w.cols / 32;
         std::vector<int> qx(w.cols);
@@ -442,6 +442,11 @@ struct Ref {
         for (uint64_t r = 0; r < w.rows; ++r) {
             double s = 0;
             for (uint64_t b = 0; b < nb; ++b) {
+                if (!w.iq4.empty()) {
+                    for (int i = 0; i < 32; ++i)
+                        s += w.v[(r * nb + b) * 32 + i] * dx[b] * qx[b * 32 + i];
+                    continue;
+                }
                 const uint8_t* blk = w.q8.data() + (r * nb + b) * 34;
                 uint16_t dh;
                 std::memcpy(&dh, blk, 2);
@@ -567,8 +572,9 @@ void test_screen_miss() {
     cudaFree(did); cudaFree(dact); cudaFree(dhead);
 }
 
-void test_block(bool lc) {
+void test_block(bool lc, bool gguf = false) {
     DflyDims d;
+    d.gguf_q8 = gguf;
     if (lc) d.lc_rank = 128;
     const std::string c = lc ? "logit_correction." : "hidden_correction.";
     d.layers = 2; d.E = 3072; d.q_lora = 128; d.heads = 8; d.ffn = 192; d.hc_ffn = 96; d.vocab = 300; d.mask_id = 299;
@@ -594,10 +600,13 @@ void test_block(bool lc) {
             basalt::core::device_copy(w.slot(s.name), v.data(), v.size() * 4, cudaMemcpyHostToDevice);
             rf[s.name] = v;
         } else {
-            Mat mat = rand_mat(s.shape[0], s.shape[1], 1.0f / std::sqrt((float) s.shape[1]));
+            const uint64_t cols = s.shape.back();
+            Mat mat = rand_mat(s.elems() / cols, cols, 1.0f / std::sqrt((float) cols));
             if (s.type == GGML_TYPE_Q8_0) {   // what the loader makes of it (core::Conv::Bf16ToQ8_0)
                 mat.q8.resize(s.bytes());
                 basalt::core::quantize_bf16_q8_0(mat.bits.data(), mat.bits.size(), mat.q8.data());
+                if (s.shape.size() == 3)   // per-head key and value products take floating-point activations
+                    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(mat.q8.data(), mat.v.data(), s.elems());
                 basalt::core::device_copy(w.slot(s.name), mat.q8.data(), mat.q8.size(), cudaMemcpyHostToDevice);
             } else if (s.type == kTypeQ4_0) {   // core::Conv::Bf16ToQ4_0
                 mat.q4.resize(s.bytes());
@@ -610,10 +619,22 @@ void test_block(bool lc) {
         }
     }
     Mat head = rand_mat((uint64_t) d.vocab, (uint64_t) E, 2.0f / std::sqrt((float) E));
-    head.q8.resize((size_t) d.vocab * E / 32 * 34);   // the drafts' head, as the loader rounds it (core::Conv::Bf16ToQ8_0)
-    basalt::core::quantize_bf16_q8_0(head.bits.data(), head.bits.size(), head.q8.data());
-    void* dhead_q8 = upload(head.q8);
-    w.head = dhead_q8;
+    if (gguf) {
+        // ggml reads IQ4_XS. Generate the codes directly and give each block a finite FP16 scale.
+        w.head_type = GGML_TYPE_IQ4_XS;
+        head.iq4.resize(ggml_row_size(GGML_TYPE_IQ4_XS, E) * d.vocab);
+        for (auto& x : head.iq4) x = (uint8_t) rng();
+        for (size_t i = 0; i < head.iq4.size(); i += ggml_type_size(GGML_TYPE_IQ4_XS)) {
+            const uint16_t scale = to_f16(std::uniform_real_distribution<float>(2e-5f, 4e-5f)(rng));
+            std::memcpy(head.iq4.data() + i, &scale, sizeof(scale));
+        }
+        ggml_get_type_traits(GGML_TYPE_IQ4_XS)->to_float(head.iq4.data(), head.v.data(), (int64_t) E * d.vocab);
+    } else {
+        head.q8.resize((size_t) d.vocab * E / 32 * 34);
+        basalt::core::quantize_bf16_q8_0(head.bits.data(), head.bits.size(), head.q8.data());
+    }
+    void* dhead = upload(gguf ? head.iq4 : head.q8);
+    w.head = dhead;
     CHECK(w.pack_screen(nullptr, err));
     const Mat proxy = lc ? Mat{} : screen_head(head, w.head_screen);
     std::vector<float> embed((size_t) d.vocab * E);
@@ -746,14 +767,18 @@ void test_block(bool lc) {
                 krow[(size_t) r].insert(krow[(size_t) r].end(), rp.begin(), rp.end());
                 for (double& x : krow[(size_t) r]) x = from_f16(to_f16((float) x));   // the block's rows are held as fp16, as the target's cache
             }
-            const Mat& kvb = r2.m[p + "self_attn.kv_b_proj.weight"];
+            const Mat& kb = r2.m.at(p + (gguf ? "self_attn.k_b_proj.weight" : "self_attn.kv_b_proj.weight"));
+            const Mat& vb = gguf ? r2.m.at(p + "self_attn.v_b_proj.weight") : kb;
             std::vector<std::vector<double>> vout((size_t) R, std::vector<double>((size_t) H * 256));
             for (int r = 0; r < R; ++r)
                 for (int h = 0; h < H; ++h) {
                     std::vector<double> qc(576);
                     for (int c = 0; c < 512; ++c) {
                         double s = 0;
-                        for (int dd = 0; dd < 192; ++dd) s += q[(size_t) r][(size_t) h * 256 + dd] * kvb.v[((size_t) h * 448 + dd) * 512 + c];
+                        for (int dd = 0; dd < 192; ++dd) {
+                            const size_t k = gguf ? (h * 512 + c) * 192 + dd : (h * 448 + dd) * 512 + c;
+                            s += q[(size_t) r][(size_t) h * 256 + dd] * kb.v[k];
+                        }
                         qc[(size_t) c] = s;
                     }
                     std::vector<double> qp(q[(size_t) r].begin() + h * 256 + 192, q[(size_t) r].begin() + h * 256 + 256);
@@ -784,7 +809,8 @@ void test_block(bool lc) {
                         for (int c = 0; c < 512; ++c) ol[(size_t) c] += sc[j] / den * rows[j][(size_t) c];
                     for (int v = 0; v < 256; ++v) {
                         double s = 0;
-                        for (int c = 0; c < 512; ++c) s += ol[(size_t) c] * kvb.v[((size_t) h * 448 + 192 + v) * 512 + c];
+                        const int vr = gguf ? h * 256 + v : h * 448 + 192 + v;
+                        for (int c = 0; c < 512; ++c) s += ol[(size_t) c] * vb.v[vr * 512 + c];
                         vout[(size_t) r][(size_t) h * 256 + v] = s;
                     }
                 }
@@ -806,7 +832,9 @@ void test_block(bool lc) {
         int32_t prev = anchor;
         double worst_conf = 0;
         std::vector<float> device_z((size_t) R * E);
-        run->copy_block(device_z.data(), R, st);
+        std::vector<float> logits(gguf ? (size_t) R * d.vocab : 0);
+        run->copy_block(device_z.data(), R, st, gguf ? logits.data() : nullptr);
+        double head_abs = 0, head_rel = 0;
         int screen_misses = 0;
         int checked = 0;
         for (int j = 0; j < n; ++j) {
@@ -816,6 +844,16 @@ void test_block(bool lc) {
                 const auto start = device_z.begin() + row * E;
                 const double err_z = max_rel(std::vector<float>(start, start + E), z);
                 CHECK(err_z < 3e-2);
+                if (gguf) {
+                    // Isolate head error from the upstream block's floating-point rounding.
+                    const auto want = r2.mv(head, std::vector<double>(start, start + E));
+                    const auto first = logits.begin() + row * d.vocab;
+                    head_rel = std::max(head_rel, max_rel(std::vector<float>(first, first + d.vocab), want));
+                    for (int v = 0; v < d.vocab; ++v) {
+                        CHECK(std::isfinite(first[v]));
+                        head_abs = std::max(head_abs, std::abs(first[v] - want[v]));
+                    }
+                }
             }
             std::vector<double> pe(E);
             for (int i = 0; i < E; ++i) pe[(size_t) i] = embed[(size_t) prev * E + i];
@@ -872,8 +910,16 @@ void test_block(bool lc) {
         // over the block's later rows (7e-4 at three, 1.2e-2 at five). The screened picks must still agree.
         CHECK(worst_conf < 3e-2);
         CHECK(checked >= n - 1);
+        if (gguf) {
+            std::printf("Q8_0 K/V, IQ4_XS head n=%d: max abs %.2e, relative %.2e\n", n, head_abs, head_rel);
+            CHECK(head_rel < 1e-5);
+        }
     }
     cudaStreamDestroy(st);
+    cudaFree(dhead);
+    cudaFree(dhid);
+    cudaFree(dcells);
+    for (auto* ptr : dcache) cudaFree(ptr);
     cudaDeviceSynchronize();
     CHECK(cudaGetLastError() == cudaSuccess);
 }
@@ -886,6 +932,7 @@ int main() {
     test_screen_miss();
     test_block(false);
     test_block(true);
+    test_block(true, true);
     if (g_fail) return 1;
     std::printf("dfly_parity: ok\n");
     return 0;

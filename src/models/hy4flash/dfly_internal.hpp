@@ -195,7 +195,8 @@ public:
                 const std::function<void(int, int32_t)>& on_row = nullptr,
                 const std::function<bool(const float*, int)>& need = nullptr, bool sampled_chance = false);
     /// The block's outputs after the final norm, `rows` rows of E floats, to the host (for the tests against a reference).
-    void copy_block(float* host, int rows, void* stream) const;
+    /// After a full DFly2.1 pass, optionally copy the shared head's logits before logit correction.
+    void copy_block(float* host, int rows, void* stream, float* logits = nullptr) const;
 
 private:
     DflyRunner() = default;
