@@ -1,0 +1,277 @@
+// src/models/flint/session_state.cpp - a Flint session's state out of the forward: the rings' checkpoints, the full
+// layers' cells, the KV pool's growth and trim, and the expert counts.
+#include "models/flint/session_internal.hpp"
+
+namespace basalt::models::flint {
+
+size_t Session::running_bytes() const {   // the window's cells of every ring, side by side in one range
+    for (int l = 0; l < g_.n_layers; ++l)
+        if (g_.swa[(size_t) l]) return (size_t) g_.window * (size_t) caches_[(size_t) l].cs;
+    return 0;
+}
+
+model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
+    if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
+        return {model::Status::Error, "flint: checkpoint past valid cells"};
+    if (save && stale_) return stale();
+    if (save && (int64_t) hist_.size() - pos > kChunk)
+        return {model::Status::Error, "flint: the rings have moved on more than " + std::to_string(kChunk) + " positions past the checkpoint"};
+    if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "flint: a checkpoint past the session's position"};
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (!g_.swa[(size_t) l]) continue;
+        // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (the second piece is empty when
+        // the run does not wrap). The rings lie side by side in one range, so the first ring's runs hold every layer's cells.
+        const SegKv& c = caches_[(size_t) l];
+        uint8_t* base = static_cast<uint8_t*>(c.k);
+        const int64_t w = g_.window;
+        if (pos < w) {   // (the ring maps only the positions held: cells 0 .. pos - 1)
+            st.regions.push_back({base, (size_t) (pos * c.cs)});
+            break;
+        }
+        const int64_t first = (pos - w) % c.cap, run = std::min(w, c.cap - first);
+        st.regions.push_back({base + first * c.cs, (size_t) (run * c.cs)});
+        st.regions.push_back({base, (size_t) ((w - run) * c.cs)});
+        break;
+    }
+    st.stream = stream_;
+    return {};
+}
+
+model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+    if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "flint: restored checkpoint past valid cells"};
+    cells_valid_ = pos;
+    if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
+    stale_ = false;
+    return {};
+}
+
+bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const {
+    if (&from == this || &from.m_ != &m_ || positions < 0 || positions > m_.context() ||
+        positions > from.cells_valid_ || caches_.size() != from.caches_.size() || !pooled_.usable() || !from.pooled_.usable() ||
+        (!from.pooled_.empty() && positions > from.pooled_.backed())) return false;
+    plan.add_stream(m_.device(), stream_);
+    plan.add_stream(m_.device(), from.stream_);
+    for (int l = 0; l < g_.n_layers; ++l) {
+        const SegKv& a = caches_[(size_t) l];
+        const SegKv& b = from.caches_[(size_t) l];
+        if (a.cap != b.cap || a.cs != b.cs) return false;
+        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (positions > a.cap) return false;
+        plan.rows(a.k, b.k, cell_bytes(), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
+        plan.rows(a.v, b.v, cell_bytes(), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
+    }
+    std::string err;
+    return plan.valid(err);
+}
+
+bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    return src != nullptr && cells_plan(*src, positions, plan);
+}
+
+model::Result Session::copy_cells_from(model::ModelSession& from, int64_t positions) {
+    const auto* src = dynamic_cast<const Session*>(&from);
+    core::CellCopyPlan plan;
+    if (src == nullptr || !cells_plan(*src, positions, plan))
+        return {model::Status::NotImplemented, "flint: incompatible positional caches"};
+    std::string err;
+    if (!plan.drain(err)) {
+        cells_valid_ = 0;
+        return {model::Status::Error, "flint: " + err};
+    }
+    const core::OnDevice on(m_.device());
+    if (model::Result r = kv_back(positions); !r.ok()) return r;
+    cells_valid_ = 0;
+    if (!plan.copy(err)) {
+        stale_ = true;
+        return {model::Status::Error, "flint: " + err};
+    }
+    cells_valid_ = positions;
+    return {};
+}
+
+size_t Session::cells_bytes(int64_t positions) const { return (size_t) positions * m_.position_bytes(); }
+
+// A full layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (stale_) return stale();
+    if (positions < 0 || positions > cells_valid_) return {model::Status::Error, "flint: positions past valid cells"};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "flint: the session stream failed"};
+    kv.clear();
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        const size_t run = (size_t) positions * cell_bytes();
+        core::ConversationKv k;
+        k.format = kCellFormat;
+        k.page_size = 1;
+        k.cells = positions;
+        k.heads = g_.n_kv;
+        k.head_dim = kHeadDim;
+        const int64_t cs = caches_[(size_t) l].cs;
+        const size_t row = cell_bytes();
+        const auto down = [&](const void* dev, core::ConversationBuffer& to) {
+            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(p, (uint8_t*) dev, at, n, row, cs, true);
+            });
+        };
+        k.k.resize_for_overwrite(run);
+        k.v.resize_for_overwrite(run);
+        if (!down(caches_[(size_t) l].k, k.k) || !down(caches_[(size_t) l].v, k.v))
+            return {model::Status::Error, "flint: reading a cache back failed"};
+        kv.push_back(std::move(k));
+    }
+    return {};
+}
+
+model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (positions < 0 || positions > m_.context()) return {model::Status::Error, "flint: positions past the context"};
+    if (model::Result b = kv_back(positions); !b.ok()) return b;
+    cells_valid_ = 0;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "flint: the session stream failed"};
+    size_t i = 0;
+    for (int l = 0; l < g_.n_layers; ++l) {
+        if (g_.swa[(size_t) l]) continue;
+        const size_t run = (size_t) positions * cell_bytes();
+        if (i >= kv.size() || kv[i].format != kCellFormat || kv[i].cells != positions || kv[i].heads != g_.n_kv ||
+            kv[i].head_dim != kHeadDim || kv[i].k.size() < run || kv[i].v.size() < run)
+            return {model::Status::Error, "flint: a parked conversation has other caches"};
+        const int64_t cs = caches_[(size_t) l].cs;
+        const size_t row = cell_bytes();
+        const auto up = [&](void* dev, const core::ConversationBuffer& from) {
+            return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
+                return core::cells_copy(const_cast<uint8_t*>(p), (uint8_t*) dev, at, n, row, cs, false);
+            });
+        };
+        if (!up(caches_[(size_t) l].k, kv[i].k) || !up(caches_[(size_t) l].v, kv[i].v))
+            return {model::Status::Error, "flint: writing a cache back failed"};
+        ++i;
+    }
+    if (i != kv.size()) return {model::Status::Error, "flint: a parked conversation has other caches"};
+    cells_valid_ = positions;
+    return {};
+}
+
+// ---- the KV pool (model/adapter.hpp, core/pooled_kv.hpp)
+model::Result Session::kv_back(int64_t positions) {
+    if (pooled_.empty()) return {};
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    core::ExpertTier* tier = m_.tier();
+    bool lent = false;
+    bool lent_all = false;
+    for (int attempt = 0;; ++attempt) {
+        bool refused = false;
+        std::string err;
+        if (pooled_.back(want, m_.kv_pool(), m_.clear_stream(), refused, err, m_.pool_spare())) {
+            if (lent_all && tier) {
+                std::string r;
+                if (!tier->reclaim(r))
+                    basalt::log::warn("basalt flint", "the KV caches took expert slots at %lld positions: %s", (long long) want, r.c_str());
+            }
+            return {};
+        }
+        if (!pooled_.usable() || pooled_.growth(want) > m_.kv_pool().pool.free() || !tier || tier->frozen() ||
+            tier->main_card_homes() > 0 || attempt == 3 || lent_all) {
+            if (lent && tier) {
+                std::string r;
+                tier->reclaim(r);
+            }
+            return {refused ? model::Status::Refused : model::Status::Error, "flint: " + err};
+        }
+        core::window_sync::host_sync(stream_);
+        tier->settle();
+        if (attempt == 0) {
+            tier->shrink();
+        } else if (attempt == 1 && tier->partial_lend()) {
+            const uint64_t need_b = pooled_.growth(want);
+            if (tier->lend(need_b)) lent = true;
+            else {
+                tier->lend_all();
+                lent = lent_all = true;
+            }
+        } else {
+            tier->lend_all();
+            lent = lent_all = true;
+        }
+    }
+}
+
+uint64_t Session::kv_room_wanted(int64_t) {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return 0;
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) return 0;
+    return t->closed_wanted(free_b);
+}
+
+void Session::kv_room_take() {
+    core::ExpertTier* t = m_.tier();
+    if (!t || t->main_card_homes() > 0) return;
+    const uint64_t need = t->closed_wanted(0);
+    const uint64_t closed = need > t->free_floor() ? need - t->free_floor() : 0;
+    if (closed == 0) return;
+    size_t free_b = 0, total_b = 0;
+    const uint64_t need_full = t->free_floor() + closed;
+    const uint64_t need_one = t->free_floor() + (256ull << 20);
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && t->partial_lend() &&
+        free_b < std::min(need_full, need_one))
+        return;
+    cudaDeviceSynchronize();
+    t->settle();
+    std::string e;
+    if (!t->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt flint", "the expert tier stays small: %s", e.c_str());
+    t->grow();
+}
+
+// a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+void Session::kv_trim(int64_t positions) {
+    cells_valid_ = std::min(cells_valid_, std::max<int64_t>(positions, 0));
+    if (pooled_.empty()) return;
+    if (positions <= 0) {
+        cudaStreamSynchronize(stream_);
+        graphs_.clear();
+        direct_.clear();
+        nocapture_.clear();
+    }
+    pooled_.trim(positions, m_.kv_pool());
+}
+
+std::string Session::kv_pool_line() const {
+    if (pooled_.empty()) return {};
+    char line[200];
+    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                  (double) m_.kv_pool().pool.free() / 1048576.0, (double) m_.kv_pool().pool.budget() / 1048576.0,
+                  (long long) pooled_.backed(), (double) pooled_.backing() / 1048576.0);
+    return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    return pooled_.fits_after(std::min<int64_t>(positions, m_.context()), m_.kv_pool(), other->pooled_);
+}
+
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    return {{m_.device(), pooled_.backing()}};
+}
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
+}
+
+// the tier's lookups when experts are off the card; else every lookup is a hit
+Session::ExpertCounts Session::expert_counts() const {
+    const core::ExpertTier* t = m_.tier();
+    if (t && m_.experts()->off_card()) return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups(), t->peer_lookups()};
+    return {lookups_, lookups_, 0, 0};
+}
+
+std::vector<Session::CardExperts> Session::experts_by_card() const {
+    core::ExpertTier* const t = m_.tier();
+    return core::tier_cards({&t, 1});
+}
+
+}  // namespace basalt::models::flint

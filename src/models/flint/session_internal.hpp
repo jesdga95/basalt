@@ -1,0 +1,219 @@
+// src/models/flint/session_internal.hpp - one conversation of Flint: its caches (a window ring per sliding-window layer, a cell
+// per position for each full layer) and the forward of a decode window, replayed from a CUDA graph per window shape.
+//
+// A row's result does not depend on the other rows of its call: the products take a fixed reduction order per row, the
+// experts compute per (row, slot) entry, the attention splits a row's keys by its own key count and the glue runs a block
+// per row. The positions and tokens are read on the card, and the full layers' launch bound (a power of two of keys)
+// only sizes their grid. A batch window (docs/architecture/batching.md) is the same forward over several sessions' rows, each
+// segment's attention reading and writing its own session's caches.
+#pragma once
+
+#include "basalt/core/cell_copy.hpp"
+
+#include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/expert_map.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/graph.hpp"
+#include "basalt/core/head_draws.hpp"
+#include "basalt/core/tier_reports.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/expert_plan.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
+#include "basalt/kernels/row_norm.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/log.hpp"
+#include "basalt/model/batch_driver.hpp"
+#include "basalt/models/flint/kernels.hpp"
+#include "basalt/program/expert_spill.hpp"
+#include "models/flint/experts.hpp"
+#include "models/flint/model.hpp"
+#include "models/flint/products.hpp"
+#include "models/flint/prompt.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::models::flint {
+
+namespace bk = basalt::kernels;
+namespace wg = basalt::kernels::wgemm;
+
+constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+
+// The forward scratch every session of the model shares (one call at a time: each call syncs its stream before it
+// returns, and a batch window syncs every session's stream before it starts) for R rows, and the batch windows' graphs.
+// The main one holds a batch window's rows and the prompt path; `side` a decode window's, for a slot's short prompt chunk
+// read beside the batch windows (on the reading thread).  One session runs no batch window and reads nothing beside one:
+// it has neither `side` nor the batch logits.
+struct Shared {
+    int R = kRows;
+    float *x = nullptr, *xn = nullptr;                                                  // [R][E]
+    float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][n_head * 128] / [R][n_kv * 128]
+    void *act = nullptr, *act2 = nullptr;                                               // a product's bf16 rows; the MLP's inner ones
+    wg::Workspace ws;                                                                   // the products' split-K sums
+    float *rlog = nullptr, *rw = nullptr;
+    int32_t* ids = nullptr;
+    void* xh = nullptr;                                                                 // the experts' f16 input rows
+    unsigned long long* ex_ptr = nullptr;
+    int32_t *ex_start = nullptr, *ex_ng = nullptr, *ex_dst = nullptr, *ex_tok = nullptr;
+    void* ex_h = nullptr;
+    float* ex_rows = nullptr;                                                           // [R * k][E]
+    float* attn_scr = nullptr;
+    float* blog = nullptr;                                                              // a batch's logits [R][V]
+    int32_t* io = nullptr;                                                              // tokens [R], positions [R]
+    model::BatchShared batch;
+    PromptPath prompt;
+    std::unique_ptr<Shared> side;
+    std::vector<void*> bufs;
+    // session.cpp
+    ~Shared();
+    bool init(const FlintModel& m, int rows, bool main, std::string& err);
+};
+
+class Session final : public model::BatchSession {
+public:
+    explicit Session(FlintModel& m) : m_(m), g_(m.geo()) {}
+    // session.cpp
+    ~Session() override;
+    bool init(std::string& err);
+    // session_decode.cpp
+    model::Result decode_window(const model::DecodeRequest& r) override;
+
+    int batch_rows() const override { return sh_->R; }
+
+protected:
+    // the hooks of the shared driver (model/batch_driver.hpp)
+    const char* batch_name() const override { return "flint"; }
+    int64_t batch_context() const override { return m_.context(); }
+    model::BatchShared& batch_shared() override { return sh_->batch; }
+    cudaStream_t batch_stream() const override { return stream_; }
+    bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
+    bool batch_forward(const model::BatchView& v, std::string&) override;
+    void batch_take(const model::BatchView& v, int i) override;
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
+        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
+    }
+public:
+    // session_prompt.cpp
+    model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    // session_decode.cpp
+    model::Result set_logit_bias(const float* bias) override;
+    bool slot_logit_bias() const override { return true; }
+    model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
+    model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
+    std::string info_words() const override;
+    model::Result set_low_memory(bool, int64_t&) override;
+    model::Result copy_logits(int row, float* out) override;
+    model::Result set_history(const int32_t* tokens, int64_t n) override;
+
+    int max_verify_window() const override { return kRows; }
+    bool copy_drafts() const override { return true; }   // prompt lookup: any window's rows verify alike
+
+    // ---- conversations: the full layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
+    // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
+    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // session_state.cpp
+    size_t running_bytes() const override;
+    model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
+    model::Result running_restored(int64_t pos, const uint8_t*) override;
+
+    static constexpr int kCellFormat = 3;   // fp16
+    size_t cell_bytes() const { return (size_t) g_.n_kv * kHeadDim * 2; }
+    size_t cells_bytes(int64_t positions) const override;
+    model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return true; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    model::Result kv_back(int64_t positions) override;
+    void kv_trim(int64_t positions) override;
+    uint64_t kv_room_wanted(int64_t positions) override;
+    void kv_room_take() override;
+    std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
+    int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
+    // it): its chunks read between the windows, which run on the whole tier
+    int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }
+    std::vector<CardKv> kv_by_card() const override;
+    std::vector<CardKv> kv_unmapped_by_card() const override;
+    ExpertCounts expert_counts() const override;
+    std::vector<CardExperts> experts_by_card() const override;
+
+private:
+    bool cells_plan(const Session& from, int64_t positions, core::CellCopyPlan& plan) const;
+    static model::Result stale() {
+        return {model::Status::Error, "flint: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
+    }
+    // session_forward.cpp
+    void* alloc(size_t bytes, bool& ok);
+    static int64_t full_keys_of(int64_t last);
+    int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    bool launch_window(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err);
+    bool check(std::string& err);
+    KvSegs kv_segs(int l) const;
+    void attn_rows(const Attn& a, int64_t qd, int rows);
+    void body(int rows, int head, int64_t full_keys, float* logits);
+    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st);
+
+    FlintModel& m_;
+    const Geometry& g_;
+    cudaStream_t stream_ = nullptr, moe_stream_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
+    std::vector<void*> bufs_;
+    std::vector<void*> pinned_;
+    std::vector<SegKv> caches_;              // [layer]
+    core::PooledKv pooled_;                  // with the KV pool: the full layers' cells, the rings and the logits
+    std::shared_ptr<Shared> sh_;
+    Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
+    std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: full layers' bound, head rows, rows
+    std::set<uint64_t> direct_;                        // the shapes whose first window has run
+    std::set<uint64_t> nocapture_;                     // the shapes whose graph found no device memory: they run direct
+    bool no_graph_noted_ = false;                      // the warning below was given
+    void note_no_graph() {
+        if (!std::exchange(no_graph_noted_, true))
+            basalt::log::warn("basalt flint", "no device memory for a window's graph: such windows run without one, a little slower");
+    }
+    const model::BatchView* view_ = nullptr;
+    float* logits_ = nullptr;
+    float* lp_ = nullptr;
+    int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    cudaEvent_t stage_ev_[kStage] = {};
+    uint64_t stage_n_ = 0;
+    std::vector<int32_t> hist_;
+    int64_t cells_valid_ = 0;                // completed contiguous cells; history alone does not establish them
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
+    bool stale_ = false;
+    core::HeadDraws draws_;                  // the request's bias and the requests on the last window's head rows
+    int32_t* d_hist_ = nullptr;
+    size_t d_hist_len_ = 0;
+    int history_len_ = 0;
+    bk::SamplerParams sampling_;
+    int head_rows_ = 0;
+    int64_t lookups_ = 0;
+};
+
+}  // namespace basalt::models::flint

@@ -332,6 +332,38 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(BASALT_MODEL_FLINT)
+add_library(flint_kernels STATIC src/models/flint/kernels/attn.cu src/models/flint/kernels/attn_mma.cu
+  src/models/flint/kernels/glue.cu)
+target_include_directories(flint_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
+add_library(flint_experts STATIC src/models/flint/kernels/experts.cu)
+set_target_properties(flint_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(flint_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(flint_experts PUBLIC ${_gpu_runtime_target})
+target_link_libraries(flint_kernels PUBLIC flint_experts ${_gpu_runtime_target})
+add_library(model_flint STATIC src/models/flint/adapter.cpp src/models/flint/pack.cpp src/models/flint/model.cpp
+  src/models/flint/prompt.cpp src/models/flint/session.cpp src/models/flint/session_decode.cpp src/models/flint/session_forward.cpp
+  src/models/flint/session_prompt.cpp src/models/flint/session_state.cpp src/models/flint/experts.cpp)
+target_include_directories(model_flint PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer ${_gpu_include_directories})
+target_link_libraries(model_flint PUBLIC model tokenizer engine_session flint_kernels expert_tier tiers session_core kernels kernels_cpu window_gemm prefill_fp4 core
+  ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  add_executable(flint_kernels_parity src/models/flint/kernels/kernels_parity.cpp
+                 src/models/flint/kernels/kernels_parity_experts.cpp)
+  target_include_directories(flint_kernels_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(flint_kernels_parity PRIVATE flint_kernels kernels prefill_fp4 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME flint_kernels_parity COMMAND flint_kernels_parity)
+  add_executable(flint_experts_test src/models/flint/experts_test.cpp)
+  target_include_directories(flint_experts_test PRIVATE ${_gpu_include_directories})
+  target_compile_definitions(flint_experts_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(flint_experts_test PRIVATE model_flint warnings)
+  basalt_embed_manifest(flint_experts_test)
+  basalt_gpu_test(NAME flint_experts_test COMMAND flint_experts_test)
+  set_tests_properties(flint_experts_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+endif()
+
 if(BASALT_MODEL_GEMMA4)
 add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/gemma4/kernels/attn_mma.cu
   src/models/gemma4/kernels/glue.cu)
