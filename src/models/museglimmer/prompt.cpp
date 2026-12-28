@@ -453,7 +453,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     bk::PdlScope pdl(m.pack().has_stq, true);
     // The attention output is spent before the MLP writes its rows. Share that space on the first card
     // of a pipelined split so tmp_ can hold the previous chunk's tap sum throughout the next chunk.
-    float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
+    float* const out = l0 == 0 && adapter < 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
@@ -560,7 +560,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
-            stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
+            if (!mx8 && !w.stq_qgkv.blob)
+                stq_rms_norm_f32(x_, w.attn_norm_local ? w.attn_norm_local : w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
         }
         Prep p;

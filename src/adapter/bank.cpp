@@ -76,9 +76,17 @@ bool Bank::upload_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers,
             card.rows.assign(adapters_.size() * places_.list.size(), {});
         if (!place(card, cut.device, false, cut.first, cut.last, c, cards, err)) return false;
         if (experts_ && !place(card, cut.device, true, cut.first, cut.last, c, cards, err)) return false;
-        if (!holds_on(cut.device, cut.first, cut.last, true, c, cards, err)) return false;
+        if (!holds_on(cut.device, cut.first, cut.last, experts_, c, cards, err)) return false;
     }
     return true;
+}
+
+void Bank::clear_cards() {
+    for (auto& [device, card] : cards_) {
+        const core::OnDevice on(device);
+        for (void* p : card.owned) cudaFree(p);
+    }
+    cards_.clear();
 }
 
 bool Bank::place(Card& card, int device, bool experts, int64_t first, int64_t last, int card_index, int cards,
@@ -242,6 +250,17 @@ bool Bank::holds(int64_t first, int64_t last, bool experts, std::string& err) co
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { err = "adapters: no current device"; return false; }
     return holds_on(device, first, last, experts, 0, 1, err);
+}
+
+bool Bank::holds_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, bool experts, std::string& err) const {
+    if (adapters_.empty()) return true;
+    if (!validate_cuts(cuts, n_layers, err)) return false;
+    const int cards = (int) cuts.size();
+    for (int c = 0; c < cards; ++c) {
+        const CardRange& cut = cuts[(size_t) c];
+        if (!holds_on(cut.device, cut.first, cut.last, experts, c, cards, err)) return false;
+    }
+    return true;
 }
 
 bool Bank::holds_on(int device, int64_t first, int64_t last, bool experts, int card_index, int cards,

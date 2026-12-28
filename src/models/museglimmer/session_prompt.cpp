@@ -62,7 +62,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
     // else where the second card has room to hold them
-    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
+    const bool pipeline = adapter_ < 0 && !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
     const bool taps_wait = pipeline && split_ahead(m_.pack(), m_.cut(), true);
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop

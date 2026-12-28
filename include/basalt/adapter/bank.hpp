@@ -35,10 +35,14 @@ public:
     /// embedding on card 0, a head on the last card), then each card checked with `holds` for its part. An empty cut
     /// uploads nothing. Before any graph is captured there.
     bool upload_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, std::string& err);
+    /// Release all per-card adapter factor allocations (e.g. before retrying a moved split cut).
+    void clear_cards();
 
     /// Whether the current device holds every adapter's factors for layers [first, last) and outside the layers, the routed experts' too
     /// with `experts`; false with a line naming the card and the first place it lacks. For a start, once every card has its layers.
     bool holds(int64_t first, int64_t last, bool experts, std::string& err) const;
+    /// Whether every card of `cuts` over `n_layers` holds its assigned adapter factors (and routed experts when `experts`).
+    bool holds_for_cuts(const std::vector<CardRange>& cuts, int64_t n_layers, bool experts, std::string& err) const;
 
     /// The adapter of a request that names `name` (empty: names none).
     int find(const std::string& name) const;

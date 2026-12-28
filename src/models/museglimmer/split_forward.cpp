@@ -323,7 +323,7 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
     for (int c = 1; c < n; ++c) {   // the rows' tokens and positions, as the main card staged them
         SplitShared::Card& cd = sp.cards[(size_t) c];
         const core::OnDevice on(cd.dev);
-        const auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
+        const auto e = cudaMemcpyAsync(cd.sh->io, staged_h_, (size_t) (adapted_ ? 3 : 2) * x_->R * 4, cudaMemcpyHostToDevice, cd.stream);
         if (e != cudaSuccess) {
             err = std::string("split input copy: ") + cudaGetErrorString(e);
             return false;
@@ -339,7 +339,7 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
     std::vector<SplitGraph>* gs = nullptr;
     std::vector<uint64_t> key;
     if (view_) {
-        key = {(uint64_t) rows};
+        key = {(uint64_t) rows, (uint64_t) adapted_};
         for (int i = 0; i < view_->n; ++i) {
             key.insert(key.end(), {(uint64_t) (uintptr_t) view_->ss[i], (uint64_t) view_->w.segs[(size_t) i].rows, (uint64_t) view_->head[i]});
             if (m_.kv_host_vmm()) {
@@ -524,8 +524,8 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
     if (!staged) {
-        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), -1, taps);
-        else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
+        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0), adapter_, taps);
+        else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0), adapter_);
     }
     const PromptPath* prev = &sh_->prompt;
     cudaStream_t prev_st = stream_;
@@ -554,7 +554,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             const core::OnDevice primary(before.dev);
             split_check(cudaStreamWaitEvent(stream_, cd.done, 0), "cudaStreamWaitEvent");
         }
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, -1, taps, kv_only);
+        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, adapter_, taps, kv_only);
         prev = &p;
         prev_st = cd.stream;
     }
@@ -565,7 +565,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
     }
     if (next) {
         if (taps && m_.has_drafter()) sh_->prompt.rotate_taps();
-        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0), -1, next_taps);
+        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0), adapter_, next_taps);
     }
     split_check(cudaStreamWaitEvent(stream_, last.done, 0), "cudaStreamWaitEvent");
     if (next && taps && m_.has_drafter()) sh_->prompt.finish_taps(last.sh->prompt, last.dev, n, stream_);
