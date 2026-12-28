@@ -69,7 +69,8 @@ constexpr int kM3ColWords = 148;
 template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
     using Block = std::conditional_t<TY == 21, block_iq3_s, std::conditional_t<TY == 18, block_iq3_xxs,
                   std::conditional_t<TY == 23, block_iq4_xs,
-                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>;
+                  std::conditional_t<TY == 14, block_q6_K,
+                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>>;
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
@@ -148,6 +149,38 @@ __device__ __forceinline__ void iq4xs_decode(const uint8_t* bp, int ib, int t, u
     dw = __half2float(*(const __half*) bp);
 }
 
+// d = A (16 x 16 s8, row) * B (16 x 8 s8, col), C = 0: the exact int32 dots for one 16-value half
+__device__ __forceinline__ void gm_mma16(int (&d)[4], const uint32_t (&a)[2], uint32_t b) {
+    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b), "r"(0));
+}
+// Row `bp` (a Q6_K block in shared memory), sub-block w, 16-value half h: the A fragment's 8 values
+// (one uint32 word: row g's half for h == 0, row g + 8's half for h == 1), the sub-block's signed int8
+// scale and the block scale.  SEG / 2 = 210 is 2 mod 4, so the second block of a segment is only
+// 2-byte aligned (aligned4 == (s == 0)); ql_base and qh_base are multiples of 4 either way.
+__device__ __forceinline__ void q6k_decode(const uint8_t* bp, int w, int t, int h, bool aligned4, uint32_t& word,
+                                           int& sc, float& dw) {
+    const uint8_t* ql = bp;                    // 128 bytes: the low nibbles
+    const uint8_t* qh = bp + 128;              // 64 bytes: the high 2 bits
+    const int8_t* scales = (const int8_t*) (bp + 192);   // 16 signed scales
+    const int p = w & 3, half128 = w >> 2;
+    const int ql_base = half128 * 64 + (p & 1) * 32 + 16 * h + 4 * t;
+    const int qh_base = half128 * 32 + 16 * h + 4 * t;
+    uint32_t ql_word, qh_word;
+    if (aligned4) {
+        ql_word = *(const uint32_t*) (ql + ql_base);
+        qh_word = *(const uint32_t*) (qh + qh_base);
+    } else {
+        ql_word = *(const uint16_t*) (ql + ql_base) | ((uint32_t) *(const uint16_t*) (ql + ql_base + 2) << 16);
+        qh_word = *(const uint16_t*) (qh + qh_base) | ((uint32_t) *(const uint16_t*) (qh + qh_base + 2) << 16);
+    }
+    const uint32_t lo = (p & 2) ? (ql_word >> 4) & 0x0F0F0F0F : ql_word & 0x0F0F0F0F;
+    const uint32_t hi5 = ((qh_word >> (2 * p)) & 0x03030303u) << 4;
+    word = (lo | (hi5 & 0x10101010u)) + ((~hi5) & 0x20202020u) * 7u;
+    sc = scales[half128 * 8 + 2 * p + h];
+    dw = __half2float(*(const __half*) (bp + 208));
+}
+
 template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
                                         const uint32_t* s_grid, int w, int g, int t, int rb_mod16,
@@ -183,6 +216,8 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             uint32_t a[4];
             int ls[2];
             float dw[2], dm[2];
+            uint32_t a0[2], a1[2];   // TY == 14 only: the two 16-value halves' A fragments
+            int sc0[2], sc1[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int rr = 16 * mt + 8 * h + g;
@@ -193,9 +228,26 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                 if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 23) iq4xs_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
+                if constexpr (TY == 14) {
+                    q6k_decode(bp, w, t, 0, s == 0, a0[h], sc0[h], dw[h]);
+                    q6k_decode(bp, w, t, 1, s == 0, a1[h], sc1[h], dw[h]);
+                }
             }
 #pragma unroll
             for (int ct = 0; ct < NT; ++ct) {
+                if constexpr (TY == 14) {
+                    // two m16n8k16 MMAs (one per 16-value half), each with its own signed int8 scale
+                    int si0[4], si1[4];
+                    gm_mma16(si0, a0, b0[ct]);
+                    gm_mma16(si1, a1, b1[ct]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int si = sc0[q >> 1] * si0[q] + sc1[q >> 1] * si1[q];
+                        const float d8 = (q & 1) ? d8b[ct] : d8a[ct];
+                        acc[mt][ct][IIB + s][q] += dw[q >> 1] * d8 * (float) si;
+                    }
+                    continue;
+                }
                 int si[4];
                 gm_mma(si, a, b0[ct], b1[ct]);
 #pragma unroll

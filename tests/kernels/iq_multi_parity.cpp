@@ -76,6 +76,7 @@ const char* name_of(int t) {
         case 39: return "MXFP4";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
@@ -137,6 +138,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
                 const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
                 std::memcpy(&w[o + 2 * j], &h, 2);
             }
+        } else if (t == 14) {
+            // Q6_K: the fp16 scale d is the LAST two bytes of the 210-byte block (bytes 0..1 are ql data)
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else {
             const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
             std::memcpy(&w[o], &h, 2);
@@ -613,7 +618,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
     if (argc > 1 && std::string(argv[1]) == "--muse") {
-        for (int t : {12, 13, 18, 21, 23}) {
+        for (int t : {12, 13, 18, 21, 23, 14}) {
             check_muse_mma(t, 6656, 19968, s, rng, true);
             check_muse_mma(t, 19968, 6656, s, rng, true);
             check_muse_mma(t, 4096, 6656, s, rng, true);
@@ -623,7 +628,7 @@ int main(int argc, char** argv) {
         cudaStreamDestroy(s);
         return g_fail ? 1 : 0;
     }
-    for (int t : {12, 13, 18, 21, 23}) {
+    for (int t : {12, 13, 18, 21, 23, 14}) {
         check_muse_mma(t, 67, 1024, s, rng, false);        // (67+31)/32 = 3 < sms: MT=1, NT=2
         check_muse_mma(t, 2560, 1024, s, rng, false);      // aligned tile 32: MT=2, NT=2, FAST_CP16=true
         check_muse_mma(t, 2565, 1024, s, rng, false);      // n_out tail: MT=2, NT=2, FAST_CP16=false fallback
