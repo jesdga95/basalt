@@ -1,6 +1,7 @@
 // src/models/mistral5/tp_experts_async.hpp - Deferred-publication async promotion state for TpExpertStore.
 #pragma once
 
+#include "models/mistral5/tp_experts_homes.hpp"
 #include "models/mistral5/tp_limits.hpp"
 
 #include <cuda_runtime.h>
@@ -197,13 +198,13 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
 // Plans balanced main-layer compaction for cache[r] below `keep_main` across all `n_moe` layers. Because async
 // staging swaps can redistribute low/high physical slot indices across layers, pooling vacant slots `< keep_main`
 // prevents any single layer from losing more slots than others during prefill lend().
-template <class LiveFn>
+template <class LiveFn, class BlobBytesFn>
 inline void plan_main_compact(int n_moe, int n_expert, int64_t keep_main,
                               const std::vector<std::vector<int32_t>>& lslots_r, const std::vector<int32_t>& slot_exp_r,
                               const std::vector<int32_t>& slot_of, const std::vector<uint16_t>& looks,
-                              const std::vector<uint64_t>& stamp, LiveFn&& is_live,
+                              const std::vector<uint64_t>& stamp, LiveFn&& is_live, BlobBytesFn&& blob_bytes,
                               std::vector<std::pair<int32_t, int32_t>>& moves,
-                              std::vector<std::pair<int, int>>& ev_out) {
+                              std::vector<tp_ex_homes::EvictSrc>& ev_out) {
     if (n_moe <= 0 || keep_main < 0) return;
     std::vector<std::vector<int32_t>> low_s((size_t) n_moe);
     std::vector<std::vector<int>> res((size_t) n_moe);
@@ -235,8 +236,10 @@ inline void plan_main_compact(int n_moe, int n_expert, int64_t keep_main,
         n_keep[(size_t) l] = std::min(res[(size_t) l].size(), target[(size_t) l]);
         const size_t base = (size_t) l * n_expert;
         for (size_t i = 0; i < n_keep[(size_t) l]; ++i) kept_flag[base + res[(size_t) l][i]] = 1;
-        for (size_t i = n_keep[(size_t) l]; i < res[(size_t) l].size(); ++i)
-            ev_out.emplace_back(l, res[(size_t) l][i]);
+        for (size_t i = n_keep[(size_t) l]; i < res[(size_t) l].size(); ++i) {
+            const int e = res[(size_t) l][i];
+            ev_out.push_back(tp_ex_homes::EvictSrc{slot_of[base + e], l, e, blob_bytes(l)});
+        }
     }
     std::vector<int32_t> free_s;
     free_s.reserve(avail_low);
