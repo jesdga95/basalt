@@ -481,11 +481,19 @@ class EngineLogTail(unittest.TestCase):
                 self.assertEqual(out.getvalue(), "")          # neither engine loaded yet
                 two.engine.known_ctx = 4096                   # not the one that started the tail, but sharing its log
                 two.engine.loading = False
+                two.engine.unloaded = False
                 two.engine.log_ready_pos = 0
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     echo("basalt serve: warning: from the second entry", 100)
                 self.assertEqual(out.getvalue(), "basalt serve: warning: from the second entry\n")
+                # Unload keeps known_ctx. The old writer must not echo the next writer's startup warnings.
+                two.engine.unload()
+                one.engine.loading = True
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    echo("basalt serve: warning: loading the first entry", 180)
+                self.assertEqual(out.getvalue(), "")
 
 
 class Lazily(unittest.TestCase):
