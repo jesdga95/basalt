@@ -98,9 +98,7 @@ struct VirtualGguf {
     std::shared_ptr<const platform::OpenedFile> file;   // the open data file whose offsets were validated
 };
 
-std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry();
-
-void gguf_register_virtual(const std::string& path, std::shared_ptr<const VirtualGguf> v);
+void gguf_register_virtual(const std::string& path, const std::shared_ptr<const VirtualGguf>& v);
 
 class GgufFile {
 public:

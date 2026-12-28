@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -158,6 +159,27 @@ int main() {
                   g.shard(0).tensor_data(*t)[0] == (uint8_t) 200,
               "a tensor is at the section offset + its own, and its bytes are in the mapping");
         check(g.in_bounds(*t, 0), "in_bounds");
+    }
+
+    {
+        const auto first = d.path / "view-lifetime-01.basalt";
+        write_parts(first, {{"meta", meta, 0}, {"gguf", gg, 1}}, 2, 42);
+        std::weak_ptr<const basalt::platform::OpenedFile> descriptor;
+        std::unique_ptr<basalt::GgufFile> view;
+        {
+            ModelFile pack;
+            const bool ready = pack.open(first.string(), err, true) && pack.load_meta(err) && pack.register_gguf_view(err);
+            check(ready, "register a split pack for the GGUF lifetime test");
+            if (ready) {
+                descriptor = pack.range("gguf").file;
+                view = std::make_unique<basalt::GgufFile>(first.string());
+            }
+        }
+        const auto* tensor = view ? view->find("a.weight") : nullptr;
+        check(tensor && !descriptor.expired() && view->tensor_data(*tensor)[5] == 5,
+              "an open GGUF view keeps the split pack data alive");
+        view.reset();
+        check(descriptor.expired(), "the virtual registry releases the pack descriptor with its last reader");
     }
 
 #if !defined(_WIN32)

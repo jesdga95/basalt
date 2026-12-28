@@ -330,6 +330,7 @@ bool read_head(const platform::OpenedFile& file, std::vector<uint8_t>& head) {
 }  // namespace
 
 bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts) {
+    gguf_view_.reset();
     path_ = path;
     sections_.clear();
     part_paths_.clear();
@@ -546,7 +547,8 @@ bool ModelFile::register_gguf_view(std::string& err) const {
     }
     view->file = part_files_[gg != nullptr ? gg->part : 0];
     if (gg != nullptr && gg->path != path_) view->data_path = gg->path;
-    gguf_register_virtual(path_, std::move(view));
+    gguf_register_virtual(path_, view);
+    gguf_view_ = std::move(view);
     return true;
 }
 

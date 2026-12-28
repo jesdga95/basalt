@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+namespace basalt { struct VirtualGguf; }
 namespace basalt::platform { class OpenedFile; }
 
 namespace basalt::core {
@@ -123,7 +124,7 @@ public:
     const Json& meta() const { return meta_; }
 
     /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the
-    /// part that holds it).
+    /// part that holds it) while a ModelFile owns the registration.
     bool register_gguf_view(std::string& err) const;
 
 private:
@@ -131,6 +132,7 @@ private:
     uint64_t file_bytes_ = 0, pack_bytes_ = 0;
     std::vector<std::string> part_paths_;
     std::vector<std::shared_ptr<const platform::OpenedFile>> part_files_;
+    mutable std::shared_ptr<const VirtualGguf> gguf_view_;
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
