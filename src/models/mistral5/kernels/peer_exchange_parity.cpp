@@ -284,6 +284,7 @@ void test_peer_return() {
                     cudaSetDevice(0);
                     cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
                     cudaMemset(done, 0, 8);
+                    cudaDeviceSynchronize();
                     cudaSetDevice(1);
                     ++count;
                     cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);
@@ -336,6 +337,7 @@ void test_peer_return() {
             cudaSetDevice(0);
             cudaMemset(back, 0xab, (size_t) kPeerPairs * width * 4);
             cudaMemset(done, 0, 8);
+            cudaDeviceSynchronize();
             cudaSetDevice(1);
             ++count;
             cudaMemcpy(last, &count, 8, cudaMemcpyHostToDevice);

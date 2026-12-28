@@ -183,8 +183,15 @@ bool Session::prompt_end(std::string& err, bool defer_peer) {
     return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err, defer_peer);
 }
 
+int Session::prefill_window_rows() const {
+    if (m_.slots() <= 1) return 0;
+    if (m_.tp2()) return m_.experts_off() ? 4 * kGridRows : kGridRows;
+    return m_.experts() && !m_.experts()->all_on_card() ? prompt_->pass_limit() * kGridRows : kGridRows;
+}
+
 int Session::prefill_alone_rows() const {
-    return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)
+    if (m_.tp2() && m_.slots() > 1) return 4 * kGridRows;
+    return m_.slots() > 1 && !m_.tp2() ? std::max(prompt_->pass_rows(), prefill_window_rows()) : prefill_window_rows();
 }
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
