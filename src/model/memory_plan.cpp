@@ -5,6 +5,7 @@
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/platform/memory.hpp"
 #include <cstdio>
 
 namespace basalt::model {
@@ -18,6 +19,71 @@ void reclaim(CardRoom& r, uint64_t bytes) {
     const uint64_t add = std::min<uint64_t>(bytes, r.total > r.free ? r.total - r.free : 0);
     r.free += add;
     r.reclaimed += add;
+}
+
+namespace {
+
+uint64_t add_capped(uint64_t value, uint64_t add, uint64_t cap, bool bounded) {
+    if (!bounded || cap == ~uint64_t{0}) return value > ~uint64_t{0} - add ? ~uint64_t{0} : value + add;
+    return value >= cap ? value : value + std::min<uint64_t>(add, cap - value);
+}
+
+}  // namespace
+
+void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t host_total) {
+    if (bytes == 0) return;
+    ask.host_reclaim_requested = add_capped(ask.host_reclaim_requested, bytes, 0, false);
+    const bool has_total = host_total > 0;
+    const uint64_t cma = ask.host_pinnable.has_value() && ask.host_available > *ask.host_pinnable
+                             ? ask.host_available - *ask.host_pinnable
+                             : 0;
+    const uint64_t next = add_capped(ask.host_available, bytes, host_total, has_total);
+    const uint64_t add = next - ask.host_available;
+    ask.host_available = next;
+    ask.host_reclaimed += add;
+    if (ask.host_pinnable.has_value()) *ask.host_pinnable = next > cma ? next - cma : 0;
+}
+
+void apply_host_reclaim(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t requested, uint64_t host_total) {
+    platform::HostMemory after = hm;
+    ask.host_reclaim_requested = requested;
+    if (requested > 0) reclaim_host_memory(after, requested, host_total);
+    ask.host_available = after.available;
+    ask.host_pinnable = after.pinnable;
+    ask.host_reclaimed = after.available > hm.available ? after.available - hm.available : 0;
+}
+
+void reclaim_host_memory(platform::HostMemory& hm, uint64_t reclaimed, uint64_t host_total) {
+    if (reclaimed == 0) return;
+    const bool has_total = host_total > 0;
+    const uint64_t observed_gap =
+        hm.host_available > 0
+            ? (hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0)
+            : (hm.available > hm.pinnable ? hm.available - hm.pinnable : 0);
+    const uint64_t cma = std::max(std::max(hm.cma_free, hm.cma_total), observed_gap);
+    if (hm.host_available > 0) {
+        hm.host_available = add_capped(hm.host_available, reclaimed, host_total, has_total);
+        hm.host_pinnable = hm.host_available > cma ? hm.host_available - cma : 0;
+    }
+    if (hm.cgroup_available != ~uint64_t{0})
+        hm.cgroup_available = add_capped(hm.cgroup_available, reclaimed, hm.cgroup_limit, true);
+    if (hm.ancestor_available != ~uint64_t{0})
+        hm.ancestor_available = add_capped(hm.ancestor_available, reclaimed, hm.ancestor_limit, true);
+    if (hm.physical_available > 0) {
+        hm.physical_available = add_capped(hm.physical_available, reclaimed, host_total, has_total);
+        if (hm.commit_available != ~uint64_t{0})
+            hm.commit_available = add_capped(hm.commit_available, reclaimed, 0, false);
+    }
+    const uint64_t lim = std::min(hm.cgroup_available, hm.ancestor_available);
+    if (hm.host_available > 0) {
+        hm.available = std::min(hm.host_available, lim);
+        hm.pinnable = std::min(hm.host_pinnable, lim);
+    } else {
+        const uint64_t avail_next = add_capped(hm.available, reclaimed, host_total, has_total);
+        const uint64_t pin_next = avail_next > cma ? avail_next - cma : 0;
+        hm.available = std::min(avail_next, lim);
+        hm.pinnable = std::min(pin_next, lim);
+    }
 }
 
 bool MemoryPlan::fits_full() const {
@@ -226,7 +292,7 @@ std::string plan_json(const MemoryPlan& p) {
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
            "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
            quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
-           ",\"available\":" + num(h.available) + "}";
+           ",\"available\":" + num(h.available) + ",\"reclaimed\":" + num(h.reclaimed) + "}";
 }
 
 // the step the largest contexts are counted in
@@ -306,6 +372,7 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
         plan.cards[i].visible = ask.cards[i].visible;
         plan.cards[i].reclaimed = ask.cards[i].reclaimed;
     }
+    plan.host.reclaimed = ask.host_reclaimed;
     settle(plan);
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;

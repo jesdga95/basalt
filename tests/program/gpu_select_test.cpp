@@ -61,18 +61,26 @@ static std::string cards(const GpuChoice& c) {
 }
 
 int main() {
-    // --plan-reclaim-mib: CARD:MIB pairs by --gpu number, in bytes; the card each names, else 0
+    // --plan-reclaim-mib: CARD:MIB and host:MIB pairs, in bytes; the card or host each names, else 0
     {
         std::vector<GpuReclaim> r;
         std::string err;
-        CHECK(parse_plan_reclaim("", r, err) && r.empty());
+        CHECK(parse_plan_reclaim("", r, err) && r.empty() && reclaim_host_of(r) == 0);
         CHECK(parse_plan_reclaim(" 0:21504, 1:3100 ", r, err) && r.size() == 2);
-        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0);
+        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_of(r, 2) == 0 && reclaim_host_of(r) == 0);
+        CHECK(parse_plan_reclaim("host:16384", r, err) && r.size() == 1);
+        CHECK(reclaim_host_of(r) == 16384ull << 20 && reclaim_of(r, 0) == 0);
+        CHECK(parse_plan_reclaim(" 0:21504, host : 8192 , 1:3100 ", r, err) && r.size() == 3);
+        CHECK(reclaim_of(r, 0) == 21504ull << 20 && reclaim_of(r, 1) == 3100ull << 20 && reclaim_host_of(r) == 8192ull << 20);
+        CHECK(parse_plan_reclaim("host:0", r, err) && r.size() == 1 && reclaim_host_of(r) == 0);
         CHECK(!parse_plan_reclaim("0:1,0:2", r, err));
         CHECK_STR(err, "plan-reclaim-mib 0:1,0:2: GPU 0 is listed twice");
-        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x"}) {
+        CHECK(!parse_plan_reclaim("host:1,host:2", r, err));
+        CHECK_STR(err, "plan-reclaim-mib host:1,host:2: host is listed twice");
+        for (const char* bad : {"0", "0:", ":5", "0:-1", "a:1", "0:1,", "0:1x", "host", "host:", "host:-1", "host:1x",
+                                "HOST:1024", "Host:1024", "host:1234567890", "0:1:2"}) {
             CHECK(!parse_plan_reclaim(bad, r, err));
-            CHECK(err.find("expected CARD:MIB pairs like 0:21504,1:3100") != std::string::npos);
+            CHECK(err.find("expected CARD:MIB or host:MIB pairs like 0:21504,1:3100,host:16384") != std::string::npos);
         }
     }
     // Parsing: a number, a list, all; any other word (the removed "auto" too) gets the one error.

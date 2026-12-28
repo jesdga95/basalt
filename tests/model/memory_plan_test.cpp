@@ -5,6 +5,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
+#include "basalt/platform/memory.hpp"
 #include "peer_keep.hpp"
 
 #include <algorithm>
@@ -67,6 +68,7 @@ public:
         }
         p.host.experts = 64 - c.experts;
         p.host.expert_bytes = (uint64_t) p.host.experts * 32 * kMiB;
+        p.host.available = ask.host_available;
         p.cards.push_back(c);
     }
 };
@@ -348,6 +350,168 @@ int main() {
         reclaim(r, 4096 * kMiB);
         CHECK(r.free == 16384 * kMiB && r.reclaimed == 1384 * kMiB);
         CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"reclaimed\":0,"));
+        // host reclaim: adds to host_available and host_pinnable (clamped to total), emits host.reclaimed, and credits HostMemory
+        MemoryAsk h = ask("fp16", 32768);
+        h.host_available = 12 * kGiB;
+        h.host_pinnable = 10 * kGiB;
+        reclaim_host(h, 8 * kGiB, 32 * kGiB);
+        CHECK(h.host_available == 20 * kGiB && h.host_pinnable == 18 * kGiB && h.host_reclaimed == 8 * kGiB);
+        const std::string hj = memory_json(planner, h);
+        CHECK(has(hj, "\"available\":21474836480,\"reclaimed\":8589934592}"));
+        CHECK(has(memory_json(planner, ask("fp16", 32768)), "\"available\":0,\"reclaimed\":0}"));
+        // clamping to total physical RAM and preserving nullopt host_pinnable
+        MemoryAsk h2 = ask("fp16", 32768);
+        h2.host_available = 28 * kGiB;
+        reclaim_host(h2, 10 * kGiB, 32 * kGiB);
+        CHECK(h2.host_available == 32 * kGiB && !h2.host_pinnable.has_value() && h2.host_reclaimed == 4 * kGiB);
+        // unknown host_total (0): unbounded addition; zero bytes is a no-op
+        MemoryAsk h3 = ask("fp16", 32768);
+        h3.host_available = 10 * kGiB;
+        reclaim_host(h3, 0, 32 * kGiB);
+        CHECK(h3.host_available == 10 * kGiB && h3.host_reclaimed == 0);
+        reclaim_host(h3, 16 * kGiB, 0);
+        CHECK(h3.host_available == 26 * kGiB && h3.host_reclaimed == 16 * kGiB);
+        // reclaim_host_memory: preserves CMA gap, clamps cgroup/ancestor ceilings and updates commit-limited readings
+        basalt::platform::HostMemory hm;
+        hm.host_available = 40 * kGiB;
+        hm.host_pinnable = 36 * kGiB;   // 4 GiB CMA
+        hm.cgroup_available = 12 * kGiB;
+        hm.cgroup_limit = 32 * kGiB;
+        hm.available = 12 * kGiB;
+        hm.pinnable = 12 * kGiB;
+        reclaim_host_memory(hm, 30 * kGiB, 64 * kGiB);
+        CHECK(hm.host_available == 64 * kGiB && hm.host_pinnable == 60 * kGiB);
+        CHECK(hm.cgroup_available == 32 * kGiB && hm.available == 32 * kGiB && hm.pinnable == 32 * kGiB);
+        // CMA larger than MemAvailable (live host_pinnable == 0): reclaim and capacity() must honor cma_total/cma_free
+        {
+            basalt::platform::HostMemory cma_hm;
+            cma_hm.host_available = 10 * kGiB;
+            cma_hm.host_pinnable = 0;
+            cma_hm.cma_total = 16 * kGiB;
+            cma_hm.cma_free = 0;
+            cma_hm.available = 10 * kGiB;
+            cma_hm.pinnable = 0;
+            CHECK(cma_hm.capacity(64 * kGiB).host_pinnable == 48 * kGiB);
+            basalt::platform::HostMemory big = cma_hm;
+            reclaim_host_memory(big, 50 * kGiB, 64 * kGiB);
+            CHECK(big.host_available == 60 * kGiB && big.host_pinnable == 44 * kGiB &&
+                  big.available == 60 * kGiB && big.pinnable == 44 * kGiB);
+            CHECK(big.capacity(64 * kGiB).host_pinnable == 48 * kGiB);
+            MemoryAsk big_ask = ask("fp16", 32768);
+            apply_host_reclaim(big_ask, cma_hm, 50 * kGiB, 64 * kGiB);
+            CHECK(big_ask.host_available == 60 * kGiB && big_ask.host_pinnable == 44 * kGiB &&
+                  big_ask.host_reclaimed == 50 * kGiB && big_ask.host_reclaim_requested == 50 * kGiB);
+            basalt::platform::HostMemory small = cma_hm;
+            reclaim_host_memory(small, 4 * kGiB, 64 * kGiB);
+            CHECK(small.host_available == 14 * kGiB && small.host_pinnable == 0 &&
+                  small.available == 14 * kGiB && small.pinnable == 0);
+            CHECK(small.capacity(64 * kGiB).host_pinnable == 48 * kGiB);
+            MemoryAsk small_ask = ask("fp16", 32768);
+            apply_host_reclaim(small_ask, cma_hm, 4 * kGiB, 64 * kGiB);
+            CHECK(small_ask.host_available == 14 * kGiB && small_ask.host_pinnable == 0 &&
+                  small_ask.host_reclaimed == 4 * kGiB);
+            basalt::platform::HostMemory cma_free_dom = cma_hm;
+            cma_free_dom.cma_free = 20 * kGiB;
+            reclaim_host_memory(cma_free_dom, 50 * kGiB, 64 * kGiB);
+            CHECK(cma_free_dom.host_pinnable == 40 * kGiB && cma_free_dom.pinnable == 40 * kGiB);
+        }
+        // ancestor_available / ancestor_limit ceiling clamps independently of leaf cgroup
+        {
+            basalt::platform::HostMemory anc;
+            anc.host_available = 40 * kGiB;
+            anc.host_pinnable = 40 * kGiB;
+            anc.cgroup_available = 20 * kGiB;
+            anc.cgroup_limit = 32 * kGiB;
+            anc.ancestor_available = 18 * kGiB;
+            anc.ancestor_limit = 24 * kGiB;
+            anc.available = 18 * kGiB;
+            anc.pinnable = 18 * kGiB;
+            reclaim_host_memory(anc, 30 * kGiB, 64 * kGiB);
+            CHECK(anc.host_available == 64 * kGiB && anc.cgroup_available == 32 * kGiB &&
+                  anc.ancestor_available == 24 * kGiB && anc.available == 24 * kGiB &&
+                  anc.pinnable == 24 * kGiB && anc.shared_room(true) == 24 * kGiB);
+        }
+        // hm.host_available == 0 fallback branch (plain cgroup and CMA with pinnable == 0)
+        {
+            basalt::platform::HostMemory fb;
+            fb.available = 12 * kGiB;
+            fb.pinnable = 12 * kGiB;
+            fb.cgroup_available = 10 * kGiB;
+            fb.cgroup_limit = 24 * kGiB;
+            reclaim_host_memory(fb, 20 * kGiB, 64 * kGiB);
+            CHECK(fb.available == 24 * kGiB && fb.pinnable == 24 * kGiB && fb.cgroup_available == 24 * kGiB);
+            basalt::platform::HostMemory fb_cma;
+            fb_cma.available = 10 * kGiB;
+            fb_cma.pinnable = 0;
+            fb_cma.cma_total = 16 * kGiB;
+            basalt::platform::HostMemory fb_big = fb_cma, fb_small = fb_cma;
+            reclaim_host_memory(fb_big, 50 * kGiB, 64 * kGiB);
+            CHECK(fb_big.available == 60 * kGiB && fb_big.pinnable == 44 * kGiB);
+            reclaim_host_memory(fb_small, 4 * kGiB, 64 * kGiB);
+            CHECK(fb_small.available == 14 * kGiB && fb_small.pinnable == 0);
+        }
+        // split-domain cgroup with high --ram-reserve-mib: adapter apply_host_reclaim preserves raw requested bytes so
+        // host domain clamps to phys (128G) while leaf clamps to cgroup_limit (72G), avoiding false SSD spills
+        {
+            basalt::platform::HostMemory split;
+            split.host_available = 40 * kGiB;
+            split.host_pinnable = 40 * kGiB;
+            split.cgroup_available = 60 * kGiB;
+            split.cgroup_limit = 72 * kGiB;
+            split.available = 40 * kGiB;
+            split.pinnable = 40 * kGiB;
+            MemoryAsk sa = ask("fp16", 32768);
+            apply_host_reclaim(sa, split, 60 * kGiB, 128 * kGiB);
+            CHECK(sa.host_available == 72 * kGiB && sa.host_pinnable == 72 * kGiB &&
+                  sa.host_reclaimed == 32 * kGiB && sa.host_reclaim_requested == 60 * kGiB &&
+                  sa.host_reclaim_bytes() == 60 * kGiB);
+            basalt::platform::HostMemory live = split;
+            reclaim_host_memory(live, sa.host_reclaim_bytes(), 128 * kGiB);
+            CHECK(live.host_available == 100 * kGiB && live.cgroup_available == 72 * kGiB);
+            TierAsk st;
+            st.blob.assign(10, 80 * kMiB);   // 800 MiB per slot; 64 experts = 50 GiB
+            st.n_expert = 64;
+            st.top_k = 8;
+            st.copies = 512 * kMiB;
+            st.homes = 2560 * kMiB;
+            st.beside_homes = 1024 * kMiB;
+            st.modules = 512 * kMiB;
+            st.free = 4096 * kMiB;
+            st.ram_reserve = 32 * kGiB;
+            st.host_total = live.capacity(128 * kGiB).shared_room(true);
+            st.host_available = live.shared_room(true);
+            st.cgroup_available = live.cgroup_available;
+            st.cgroup_limit = live.cgroup_limit;
+            CHECK(plan_tier(st).file == 0);
+            // Regression guard: passing pre-clamped host_reclaimed (32G) amputates host_available to 72G and spills
+            basalt::platform::HostMemory truncated = split;
+            reclaim_host_memory(truncated, sa.host_reclaimed, 128 * kGiB);
+            st.host_available = truncated.shared_room(true);
+            st.cgroup_available = truncated.cgroup_available;
+            CHECK(plan_tier(st).file > 0);
+        }
+        // commit-limited HostMemory (Windows)
+        basalt::platform::HostMemory win = basalt::platform::commit_limited_memory(40 * kGiB, 16 * kGiB);
+        reclaim_host_memory(win, 12 * kGiB, 64 * kGiB);
+        CHECK(win.available == 28 * kGiB && win.pinnable == 28 * kGiB && win.physical().available == 52 * kGiB);
+        // plan_tier sees reclaimed host RAM when sizing RAM homes
+        TierAsk tight;
+        tight.blob = {64 * kMiB, 64 * kMiB};
+        tight.n_expert = 64;
+        tight.free = 2 * kGiB;
+        tight.copies = 256 * kMiB;
+        tight.homes = 256 * kMiB;
+        tight.beside_homes = 256 * kMiB;
+        tight.ram_reserve = 2 * kGiB;
+        tight.host_total = 32 * kGiB;
+        tight.host_available = 4 * kGiB;
+        const TierFit before_reclaim = plan_tier(tight);
+        basalt::platform::HostMemory tier_hm;
+        tier_hm.host_available = tier_hm.host_pinnable = tier_hm.available = tier_hm.pinnable = tight.host_available;
+        reclaim_host_memory(tier_hm, 16 * kGiB, tight.host_total);
+        tight.host_available = tier_hm.shared_room(true);
+        const TierFit after_reclaim = plan_tier(tight);
+        CHECK(before_reclaim.ram == 0 && after_reclaim.ram == 64 && after_reclaim.file == 0);
     }
     // the planner reads its pack once for the asked plan and every plan of the largest-context search, and the answer is
     // the one it gives reading for each; a new ask reads again

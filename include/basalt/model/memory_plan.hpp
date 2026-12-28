@@ -22,6 +22,9 @@
 namespace basalt::core {
 class ModelFile;
 }
+namespace basalt::platform {
+struct HostMemory;
+}
 
 namespace basalt::model {
 
@@ -65,13 +68,31 @@ struct MemoryAsk {
     LoadRequest req;
     const core::ModelFile* file = nullptr;
     std::vector<CardRoom> cards;
-    uint64_t host_available = 0;            ///< RAM available now (platform::available_memory)
-    std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory); nullopt: unknown
+    uint64_t host_available = 0;            ///< RAM available now (platform::available_memory), with `host_reclaimed`
+    std::optional<uint64_t> host_pinnable;  ///< page-locked RAM available now (platform::known_pinnable_memory), with `host_reclaimed`; nullopt: unknown
+    uint64_t host_reclaimed = 0;            ///< of `host_available`: host RAM processes the start replaces hold now (--plan-reclaim-mib host:MIB)
+    uint64_t host_reclaim_requested = 0;    ///< raw `--plan-reclaim-mib host:MIB` bytes before clamping to `host_available`
     std::string kv;
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
     std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
+
+    /// Host reclaim bytes to credit per domain in `reclaim_host_memory` (prefers raw requested bytes so host, cgroup,
+    /// and ancestor ceilings clamp independently; falls back to `host_reclaimed` when set directly).
+    uint64_t host_reclaim_bytes() const { return host_reclaim_requested > 0 ? host_reclaim_requested : host_reclaimed; }
 };
+
+/// `bytes` more of host RAM counted free on `ask`, up to `host_total` (0 = unknown: unbounded).
+void reclaim_host(MemoryAsk& ask, uint64_t bytes, uint64_t host_total);
+
+/// Populates `ask`'s host fields from a single live `HostMemory` reading and credits `requested` bytes of host reclaim
+/// (`--plan-reclaim-mib host:MIB`) against `host_total` (0 = unknown), preserving `host_reclaim_requested` so per-model
+/// planners clamp host, cgroup, and ancestor domains independently.
+void apply_host_reclaim(MemoryAsk& ask, const platform::HostMemory& hm, uint64_t requested, uint64_t host_total);
+
+/// Credits `reclaimed` host bytes (MemoryAsk::host_reclaim_bytes) to a live HostMemory reading, clamping each ceiling
+/// against `host_total` (0 = unknown) and any finite cgroup or ancestor limit while preserving CMA bounds.
+void reclaim_host_memory(platform::HostMemory& hm, uint64_t reclaimed, uint64_t host_total);
 
 /// One card's part of the start.
 struct CardMemory {
@@ -104,7 +125,8 @@ struct HostMemory {
     uint64_t ple = 0;              ///< the table in RAM mode, or direct mode's planned row-cache metadata
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
     uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
-    uint64_t available = 0;        ///< RAM available before the start
+    uint64_t available = 0;        ///< RAM available before the start, with `reclaimed`
+    uint64_t reclaimed = 0;        ///< of `available`: MemoryAsk::host_reclaimed
     uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
 

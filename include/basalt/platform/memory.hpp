@@ -261,9 +261,12 @@ struct HostMemory {
     /// Placement by capacity ignores current usage but preserves both the shared and leaf ceilings.
     HostMemory capacity(uint64_t physical) const {
         HostMemory m;
-        const uint64_t cma = host_available > host_pinnable ? host_available - host_pinnable : 0;
+        const uint64_t gap = host_available > host_pinnable ? host_available - host_pinnable : 0;
+        const uint64_t cma = std::max(std::max(cma_free, cma_total), gap);
         m.host_available = physical;
         m.host_pinnable = physical > cma ? physical - cma : 0;
+        m.cma_free = cma_free;
+        m.cma_total = cma_total;
         m.ancestor_available = m.ancestor_limit = ancestor_limit;
         m.cgroup_available = m.cgroup_limit = cgroup_limit;
         m.available = std::min(physical, cgroup_limit);

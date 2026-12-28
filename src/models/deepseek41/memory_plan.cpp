@@ -89,11 +89,19 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     if (rfd >= 0) platform::close_fd(rfd);
     c.weights += adapters.dense;
+    const uint64_t phys = platform::total_physical_memory();
+    const uint64_t ram_res = platform::ram_reserve();
+    platform::HostMemory hm;
+    const bool have_hm = platform::host_available_memory(hm);
+    if (have_hm) model::reclaim_host_memory(hm, ask.host_reclaim_bytes(), phys);
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
         p.host.ple = req.ple_io == "ram" ? m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes
                                          : ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
-    if (p.host.ple_mode == "direct" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
+    const uint64_t ple_budget =
+        have_hm ? platform::ram_usable(hm, ram_res, /*pinned=*/false)
+                : (ask.host_available > 0 ? (ask.host_available > ram_res ? ask.host_available - ram_res : 0) : UINT64_MAX);
+    if (p.host.ple_mode == "direct" && p.host.ple > ple_budget) {
         p.reason = "deepseek41: not enough RAM for --ple-row-cache";
         return;
     }
@@ -150,8 +158,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
-    platform::HostMemory hm;
-    if (platform::host_available_memory(hm)) {
+    if (have_hm) {
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -165,10 +172,9 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         t.host_physical -= std::min(t.host_physical, p.host.ple);
         if (t.cgroup_available != ~uint64_t{0}) t.cgroup_available -= std::min(t.cgroup_available, p.host.ple);
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple;
-    t.ram_reserve = platform::ram_reserve();
+    t.ram_reserve = ram_res;
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;

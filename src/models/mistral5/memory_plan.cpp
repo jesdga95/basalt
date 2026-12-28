@@ -253,7 +253,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.pinned += TpPromptPath::host_bytes(vr);
     platform::HostMemory hm;
     const bool have_hm = platform::host_available_memory(hm);
-    const uint64_t pin = have_hm ? hm.pinnable : ask.host_available;
+    if (have_hm) model::reclaim_host_memory(hm, ask.host_reclaim_bytes(), platform::total_physical_memory());
+    const uint64_t pin = have_hm ? hm.pinnable : ask.host_pinnable.value_or(ask.host_available);
     // plan_tp2 stages the encoder before opening the expert store. The dry run has not paid for it yet.
     if (req.vision && g.vision)
         p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
@@ -414,14 +415,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             w_bytes += draft_head_bytes(g, ids.size());
         }
     }
+    const uint64_t phys = platform::total_physical_memory();
+    platform::HostMemory hm;
+    const bool have_hm = platform::host_available_memory(hm);
+    if (have_hm) model::reclaim_host_memory(hm, ask.host_reclaim_bytes(), phys);
     if (const TensorRef* t = read.pack.find("token_embd")) p.host.pinned += t->bytes;
     if (req.vision) {
         if (!g.vision) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
-            platform::HostMemory vis_hm;
-            const bool have_hm = platform::host_available_memory(vis_hm);
-            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
+            p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, hm, platform::ram_reserve())
                                      : ImageEncoder::staged_bytes_ring(g);
         }
     }
@@ -463,8 +466,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     t.resident_budget = req.resident_budget;
     if (req.mmap_experts) t.diag_tier_ram = 0;
-    platform::HostMemory hm;
-    if (platform::host_available_memory(hm)) {
+    if (have_hm) {
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
         t.cgroup_available = hm.cgroup_available;
@@ -472,7 +474,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else {
         t.host_available = ask.host_available;
     }
-    const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();

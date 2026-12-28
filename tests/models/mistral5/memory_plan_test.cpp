@@ -17,17 +17,20 @@ constexpr uint64_t GiB = 1ull << 30;
 constexpr int layers = 28, experts = 512;
 constexpr uint64_t blob = 3342336;   // two MXFP4 matrices of 768 x 4096
 constexpr uint64_t unit = layers * blob;
-uint64_t available = 50 * GiB, container = ~uint64_t{0};
+uint64_t available = 50 * GiB, container = ~uint64_t{0}, container_limit = ~uint64_t{0};
+uint64_t phys_total = 64 * GiB, reserve_bytes = 2 * GiB;
 }  // namespace
 
 namespace basalt::platform {
 bool host_available_memory(HostMemory& h, const std::string&, const std::string&, const std::string&) {
-    h.host_available = h.host_pinnable = h.available = h.pinnable = available;
+    h.host_available = h.host_pinnable = available;
     h.cgroup_available = container;
+    h.cgroup_limit = container_limit;
+    h.available = h.pinnable = std::min(available, container);
     return true;
 }
-uint64_t total_physical_memory() { return 64 * GiB; }
-uint64_t ram_reserve() { return 2 * GiB; }
+uint64_t total_physical_memory() { return phys_total; }
+uint64_t ram_reserve() { return reserve_bytes; }
 }  // namespace basalt::platform
 
 namespace basalt::core {
@@ -324,6 +327,145 @@ int main() {
             multi.why.find("--max-running 1") == std::string::npos) {
             std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
                          missing.why.c_str(), multi.why.c_str());
+            ++failures;
+        }
+    }
+    // Host reclaim (--plan-reclaim-mib host:MIB) credits the live HostMemory reading used by the RAM tier and routed room.
+    {
+        available = 12 * GiB;
+        container = container_limit = ~uint64_t{0};
+        phys_total = 64 * GiB;
+        reserve_bytes = 2 * GiB;
+        basalt::model::MemoryAsk r = ask;
+        r.req.gpus = {};
+        r.req.paths = {"metadata"};
+        r.req.resident_budget = 0;
+        r.req.expert_cache = 0;
+        r.req.vision = false;
+        r.req.sessions = 1;
+        r.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        r.host_available = available;
+        basalt::model::MemoryPlan tight_p, reclaimed_p, direct_p;
+        basalt::models::mistral5::plan_memory(r, tight_p);
+        basalt::model::reclaim_host(r, 40 * GiB, 64 * GiB);
+        basalt::models::mistral5::plan_memory(r, reclaimed_p);
+        available = 52 * GiB;
+        basalt::model::MemoryAsk direct = r;
+        direct.host_reclaimed = direct.host_reclaim_requested = 0;
+        direct.host_available = available;
+        basalt::models::mistral5::plan_memory(direct, direct_p);
+        if (!tight_p.why.empty() || !reclaimed_p.why.empty() || !direct_p.why.empty() ||
+            tight_p.host.expert_bytes >= reclaimed_p.host.expert_bytes ||
+            reclaimed_p.host.expert_bytes != direct_p.host.expert_bytes ||
+            reclaimed_p.host.pinned != direct_p.host.pinned ||
+            reclaimed_p.host.pageable != direct_p.host.pageable ||
+            reclaimed_p.cards[0].experts != direct_p.cards[0].experts) {
+            std::fprintf(stderr, "host reclaim mismatch: tight=%llu reclaimed=%llu direct=%llu\n",
+                         (unsigned long long) tight_p.host.expert_bytes,
+                         (unsigned long long) reclaimed_p.host.expert_bytes,
+                         (unsigned long long) direct_p.host.expert_bytes);
+            ++failures;
+        }
+    }
+    // Host reclaim in plan_tensor and single-card --vision: upgrades vision staging from ring to full and satisfies tp_ram_fits.
+    {
+        using namespace basalt::models::mistral5;
+        Pack pack;
+        std::string err;
+        open_pack("vision", pack, err);
+        available = 3 * GiB;
+        container = container_limit = ~uint64_t{0};
+        phys_total = 64 * GiB;
+        reserve_bytes = 2 * GiB;
+        basalt::platform::HostMemory live_hm;
+        basalt::platform::host_available_memory(live_hm);
+        basalt::model::MemoryAsk t;
+        t.req.paths = {"vision"};
+        t.req.gpus.mode = basalt::program::GpuMode::Tensor;
+        t.req.sessions = 1;
+        t.req.vision = true;
+        t.cards = {{0, 0, 14 * GiB, 16 * GiB}, {1, 1, 8 * GiB, 8 * GiB}};
+        t.context = 32768;
+        t.kv = "fp8";
+        basalt::model::apply_host_reclaim(t, live_hm, 0, phys_total);
+        basalt::model::MemoryPlan tp_tight, tp_reclaimed, tp_direct;
+        plan_memory(t, tp_tight);
+        basalt::model::apply_host_reclaim(t, live_hm, 61 * GiB, phys_total);
+        plan_memory(t, tp_reclaimed);
+        available = 64 * GiB;
+        basalt::platform::HostMemory direct_hm;
+        basalt::platform::host_available_memory(direct_hm);
+        basalt::model::apply_host_reclaim(t, direct_hm, 0, phys_total);
+        plan_memory(t, tp_direct);
+        if (tp_tight.why.empty() || !tp_reclaimed.why.empty() || !tp_direct.why.empty() ||
+            tp_reclaimed.host.pinned != tp_direct.host.pinned ||
+            tp_tight.host.pinned >= tp_reclaimed.host.pinned) {
+            std::fprintf(stderr, "tensor host reclaim vision mismatch: tight_why='%s' rec_why='%s' pin=%llu/%llu\n",
+                         tp_tight.why.c_str(), tp_reclaimed.why.c_str(),
+                         (unsigned long long) tp_reclaimed.host.pinned,
+                         (unsigned long long) tp_direct.host.pinned);
+            ++failures;
+        }
+        // Single-card --vision: tight 3 GiB uses ring staging; reclaiming 61 GiB upgrades to full staging.
+        available = 3 * GiB;
+        basalt::platform::host_available_memory(live_hm);
+        basalt::model::MemoryAsk v;
+        v.req.paths = {"vision"};
+        v.req.vram_reserve_given = true;
+        v.req.vram_reserve_mib = 512;
+        v.req.vision = true;
+        v.req.reproducible = true;   // isolate vision staging from routed_room_opens
+        v.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        v.context = 32768;
+        v.kv = "fp8";
+        basalt::model::apply_host_reclaim(v, live_hm, 0, phys_total);
+        basalt::model::MemoryPlan v_tight, v_reclaimed;
+        plan_memory(v, v_tight);
+        basalt::model::apply_host_reclaim(v, live_hm, 61 * GiB, phys_total);
+        plan_memory(v, v_reclaimed);
+        const uint64_t delta = ImageEncoder::staged_bytes_full(pack.geo) - ImageEncoder::staged_bytes_ring(pack.geo);
+        if (!v_tight.why.empty() || !v_reclaimed.why.empty() || v_reclaimed.host.pinned - v_tight.host.pinned != delta) {
+            std::fprintf(stderr, "single-card vision host reclaim mismatch: tight=%llu rec=%llu want_delta=%llu\n",
+                         (unsigned long long) v_tight.host.pinned, (unsigned long long) v_reclaimed.host.pinned,
+                         (unsigned long long) delta);
+            ++failures;
+        }
+    }
+    // Split-domain cgroup with high --ram-reserve-mib: apply_host_reclaim keeps raw requested reclaim so mistral5 clamps
+    // host domain to phys (128G) and leaf cgroup to 72G independently, holding every expert in RAM without false SSD spill.
+    {
+        phys_total = 128 * GiB;
+        reserve_bytes = 32 * GiB;
+        available = 40 * GiB;
+        container = 60 * GiB;
+        container_limit = 72 * GiB;
+        basalt::platform::HostMemory live_hm;
+        basalt::platform::host_available_memory(live_hm);
+        basalt::model::MemoryAsk cg;
+        cg.req.paths = {"metadata"};
+        cg.req.vram_reserve_given = true;
+        cg.req.vram_reserve_mib = 512;
+        cg.req.reproducible = true;
+        cg.cards = {{0, 0, 14 * GiB, 16 * GiB}};
+        cg.context = 32768;
+        cg.kv = "fp8";
+        basalt::model::apply_host_reclaim(cg, live_hm, 60 * GiB, phys_total);
+        basalt::model::MemoryPlan cg_reclaimed, cg_direct;
+        basalt::models::mistral5::plan_memory(cg, cg_reclaimed);
+        available = 100 * GiB;
+        container = 72 * GiB;
+        basalt::platform::HostMemory direct_hm;
+        basalt::platform::host_available_memory(direct_hm);
+        basalt::model::apply_host_reclaim(cg, direct_hm, 0, phys_total);
+        basalt::models::mistral5::plan_memory(cg, cg_direct);
+        if (!cg_reclaimed.why.empty() || !cg_direct.why.empty() ||
+            cg_reclaimed.host.expert_bytes != experts * unit ||
+            cg_reclaimed.host.expert_bytes != cg_direct.host.expert_bytes ||
+            cg_reclaimed.cards[0].experts != cg_direct.cards[0].experts) {
+            std::fprintf(stderr, "mistral5 split-domain cgroup reclaim mismatch: rec=%llu direct=%llu want=%llu\n",
+                         (unsigned long long) cg_reclaimed.host.expert_bytes,
+                         (unsigned long long) cg_direct.host.expert_bytes,
+                         (unsigned long long) (experts * unit));
             ++failures;
         }
     }
