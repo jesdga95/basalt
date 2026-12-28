@@ -10,9 +10,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import model_file  # noqa: E402
 import convert  # noqa: E402
 import convert_splice  # noqa: E402
-import model_file  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
@@ -308,7 +308,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
     def test_foreign_or_f16_dspark_is_refused(self):
-        with self.assertRaises(SystemExit):
+        with self.assertRaisesRegex(SystemExit, "dflash"):
             convert.convert(self.args(dspark=str(self.gguf)))
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
@@ -319,7 +319,7 @@ class DeepSeek41Test(unittest.TestCase):
         return type("A", (), d)()
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
-        d = self._attachment_draft()
+        d = self.drafter()
         convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
@@ -347,9 +347,6 @@ class DeepSeek41Test(unittest.TestCase):
         convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), before)
 
-    def _attachment_draft(self):
-        return self.drafter(fc="BF16")
-
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
         convert.convert(self.args(dspark=str(d)))
@@ -376,7 +373,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_rejects_drafter_changed_during_preflight(self):
-        draft = self._attachment_draft()
+        draft = self.drafter()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         initial = pack.read_bytes()
@@ -395,7 +392,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_detects_changed_drafter_before_committing(self):
-        draft = self._attachment_draft()
+        draft = self.drafter()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         initial = pack.read_bytes()
@@ -423,7 +420,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertEqual(ModelFile(str(pack)).read("dspark/gguf"), original)
 
     def test_append_refuses_changed_section_table_with_unchanged_meta(self):
-        draft = self._attachment_draft()
+        draft = self.drafter()
         pack, other = self.t / "out.basalt", self.t / "other.basalt"
         convert.convert(self.args())
         meta = ModelFile(str(pack)).read("meta")
@@ -446,7 +443,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_checks_and_hashes_one_open_drafter(self):
-        draft = self._attachment_draft()
+        draft = self.drafter(fc="BF16")
         convert.convert(self.args())
         original_open = Path.open
         opens = []
@@ -462,7 +459,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertTrue(ModelFile(str(self.t / "out.basalt")).verify("dspark/gguf"))
 
     def test_append_refuses_a_different_base_after_preflight(self):
-        draft = self._attachment_draft()
+        draft = self.drafter()
         pack = self.t / "out.basalt"
         convert.convert(self.args())
         other = self.t / "other.basalt"
@@ -481,7 +478,7 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertFalse((self.t / "undo").exists())
 
     def test_append_handles_missing_and_duplicate_source_records(self):
-        draft = self._attachment_draft()
+        draft = self.drafter()
         record = convert_splice.source_record(draft)
         convert.convert(self.args())
         target = json.loads(ModelFile(str(self.t / "out.basalt")).read("meta"))
