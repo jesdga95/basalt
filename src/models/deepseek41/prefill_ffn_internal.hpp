@@ -317,6 +317,7 @@ private:
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
     core::FileReads blob_reads_;
+    bool open_reads(core::FileReads& reads, std::string& err);
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
     // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
     struct LayerFiles {

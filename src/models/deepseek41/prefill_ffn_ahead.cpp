@@ -835,10 +835,16 @@ cudaError_t PrefillFfnImpl::stop_prefetch() {
     return recorded;
 }
 
-// Blobs of the pack's file, around the file cache; all have landed on return. The read-ahead's thread and the plain path
-// never read at the same time: stop_prefetch() comes between them.
+// Opens a reader of the pack's file for its first batch.
+bool PrefillFfnImpl::open_reads(core::FileReads& reads, std::string& err) {
+    return reads.is_open() || reads.open(m_.pack().experts_range.path, m_.experts_fd(), err,
+                                         tier_ ? tier_->prompt_cache() : platform::FileCache::Bypass);
+}
+
+// Blobs of the pack's file; all have landed on return. The read-ahead's thread and the plain path never read at the
+// same time: stop_prefetch() comes between them.
 bool PrefillFfnImpl::read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err) {
-    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    if (!open_reads(blob_reads_, err)) return false;
     blob_reads_.start(blobs);
     return blob_reads_.wait(err);
 }
@@ -864,8 +870,7 @@ bool PrefillFfnImpl::start_files(int tl, std::string& err) {
     const size_t stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
     const size_t places = (size_t) (host.ring ? host.ring_pieces : kStageExperts) * slot_ / stride;
     file_at_ = host.ring ? host.ring : host.stage[0];
-    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
-    if (!blob_reads_.wait(err)) return false;
+    if (!open_reads(blob_reads_, err) || !blob_reads_.wait(err)) return false;
     if (cudaEventSynchronize(ring_free_) != cudaSuccess) {
         err = "deepseek41: waiting for the prompt ring's copies failed";
         return false;

@@ -90,10 +90,13 @@ void PromptPath::open_files() {
     }
     // past what the driver backs a card stops answering: it gets the room back then
     ok = ok && core::devices_allocate({-1}, why);
+    bool cached = false;   // the RAM has the room to keep the whole file cached
     if (ok) {
         uint8_t* host = static_cast<uint8_t*>(file_pin_);
         if (const uint64_t in = reinterpret_cast<uintptr_t>(host) % PromptFileRing::kAlign) host += PromptFileRing::kAlign - in;
-        ok = file_ring_.open(experts.path, m_.fd(), experts.offset + experts.bytes, host, banks, largest, why);
+        cached = core::should_keep_page_cache(experts.bytes);
+        ok = file_ring_.open(experts.path, m_.fd(), experts.offset + experts.bytes, host, banks, largest, why,
+                             cached ? platform::FileCache::BypassOnLinux : tier->prompt_cache());
     }
     if (!ok) {
         close_files();
@@ -102,7 +105,7 @@ void PromptPath::open_files() {
         return;
     }
     // Where the RAM keeps the whole file cached the mapping gives them as fast as RAM does: no reads around that cache.
-    if (file_ring_.unbuffered() && core::should_keep_page_cache(experts.bytes)) {
+    if (file_ring_.unbuffered() && cached) {
         close_files();
         basalt::log::info("basalt mistral5", "prompt path: experts only the pack file holds are copied in from the file cache, which has room for all");
         return;

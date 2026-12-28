@@ -540,10 +540,11 @@ int main() {
         using basalt::platform::FileCache;
         for (const bool several_cards : {false, true}) {
             CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
-            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+            for (const bool ram_given : {false, true})   // a cache too small for them all is read around
+                CHECK(refill_cache(ram_given, several_cards, 27, 26) == FileCache::Bypass);
         }
-        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
-        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+        CHECK(refill_cache(false, true, 27, 27) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 27) == FileCache::BypassOnLinux);
     }
 
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM

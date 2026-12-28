@@ -182,10 +182,10 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   what filled it. Below the RAM reserve the engine parks no conversations in RAM and says `commit charge low`. It stops with
   `commit charge used up` only when under 64 MiB are left and Windows refuses to commit more (a system-managed page file
   grows first).
-- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
-  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
-  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
-  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
+- The shared expert tier and the prompt paths beside it read file experts around the file cache unless the free RAM can
+  cache every one of them, so the cache does not grow into the RAM reserve. NTFS runs such reads one at a time, since the
+  pack is also mapped, so each takes up to several MiB. A failed direct read falls back to the file cache. Where they all
+  fit, the reads stay cached, except beside an automatically sized tier of a layer split's stage or with peer cards.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.

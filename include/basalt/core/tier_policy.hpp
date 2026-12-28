@@ -112,12 +112,14 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
-/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
-/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
-/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+/// How the tier refills experts from the file. A cache that keeps evicting them is slower than reading around it, so they
+/// go around it unless `room`, the RAM left for the cache, holds all the `spilled` bytes. Then they go through it beside a
+/// given budget. An automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache
+/// out of that.
 inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
-    if (ram_given && spilled <= room) return platform::FileCache::Use;
-    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+    if (spilled > room) return platform::FileCache::Bypass;
+    if (ram_given) return platform::FileCache::Use;
+    return several_cards ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
 }
 
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
