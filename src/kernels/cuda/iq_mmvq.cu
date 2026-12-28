@@ -54,7 +54,7 @@ int mmvq_mma_sms() {
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s, bool prefer_mma = false, int ld_y = 0) {
-    if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21) {
+    if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21 || TY == 23) {
         const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
         if ((prefer_mma || (TY == 21 && g_mmvq_mma)) && !iq_old_kernels() && ncols >= min_cols &&
             ncols <= (prefer_mma ? 16 : kGmCols) && n_in % 512 == 0) {
@@ -69,7 +69,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
                     // tile stages weights with aligned 16-byte cp.async when the rows and output tile allow it.
                     if ((n_out + 31) / 32 >= sms) {
                         if ((n_out & 31) == 0 && (((size_t) W & 15) == 0) &&
-                            ((rb & ((TY == 12 || TY == 13) ? 15 : 3)) == 0))
+                            ((rb & ((TY == 12 || TY == 13 || TY == 23) ? 15 : 3)) == 0))
                             launch(mmvq_mma_kernel<TY, 2, 2, true>, 32);
                         else launch(mmvq_mma_kernel<TY, 2, 2, false>, 32);
                     } else launch(mmvq_mma_kernel<TY, 1, 2, false>, 16);

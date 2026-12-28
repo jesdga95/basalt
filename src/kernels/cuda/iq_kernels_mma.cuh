@@ -68,7 +68,8 @@ __device__ __forceinline__ void gm_decode(const uint8_t* bp, int ib, int t, cons
 constexpr int kM3ColWords = 148;
 template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
     using Block = std::conditional_t<TY == 21, block_iq3_s, std::conditional_t<TY == 18, block_iq3_xxs,
-                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>;
+                  std::conditional_t<TY == 23, block_iq4_xs,
+                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>;
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
@@ -127,6 +128,26 @@ __device__ __forceinline__ void mk_decode(const uint8_t* bp, int w, int t, uint3
     dm = __high2float(b->dm) * ((aux[1] >> (8 * (w & 1))) & 63);
 }
 
+// Row `bp` (an IQ4_XS block in shared memory, 4-byte aligned), sub-block ib: the A fragment's 4 values
+// 4t..4t+3 (low nibbles of qs[16*ib + 4t .. +3]) and 16+4t..16+4t+3 (high nibbles), plus the sub-block's
+// 6-bit scale and the block scale.  The 4-bit quants map through the 16-entry kvalues_iq4nl codebook.
+__device__ __forceinline__ void iq4xs_decode(const uint8_t* bp, int ib, int t, uint32_t& lo, uint32_t& hi,
+                                             int& ls, float& dw) {
+    const uint32_t w = *(const uint32_t*) (bp + 8 + 16 * ib + 4 * t);
+    lo = 0;
+    hi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t byte = (w >> (8 * i)) & 0xFFu;
+        lo |= (uint32_t) (uint8_t) kvalues_iq4nl[byte & 0xFu] << (8 * i);
+        hi |= (uint32_t) (uint8_t) kvalues_iq4nl[byte >> 4] << (8 * i);
+    }
+    const uint16_t scales_h = *(const uint16_t*) (bp + 2);
+    const uint8_t* scales_l = bp + 4;
+    ls = (int) ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (int) (((scales_h >> (2 * ib)) & 3) << 4);
+    dw = __half2float(*(const __half*) bp);
+}
+
 template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
                                         const uint32_t* s_grid, int w, int g, int t, int rb_mod16,
@@ -170,6 +191,7 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                 const uint8_t* bp = slot + rr * C::PITCH + pad + (C::SEG / 2) * s;
                 if constexpr (TY == 21) m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 23) iq4xs_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
             }
 #pragma unroll
@@ -180,7 +202,8 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                 for (int q = 0; q < 4; ++q) {
                     const int h = q >> 1;
                     const float dx = (q & 1) ? d8b[ct] : d8a[ct];
-                    if constexpr (TY == 18) si[q] = (ls[h] * si[q] + si[q] / 2) / 2;
+                    if constexpr (TY == 23) si[q] *= (ls[h] - 32);
+                    else if constexpr (TY == 18) si[q] = (ls[h] * si[q] + si[q] / 2) / 2;
                     else si[q] *= ls[h];
                     if constexpr (TY == 12 || TY == 13) {
                         acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8v[ct][q & 1]);
