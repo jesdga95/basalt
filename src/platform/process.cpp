@@ -15,6 +15,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -417,6 +418,20 @@ void child_close(Child& c) {
 #else
     ::_exit(code);
 #endif
+}
+
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept {
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true, std::memory_order_acq_rel)) return;
+    if (timeout_ms <= 0) hard_exit(code);
+    try {
+        std::thread([code, timeout_ms]() noexcept {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            hard_exit(code);
+        }).detach();
+    } catch (...) {
+        hard_exit(code);
+    }
 }
 
 namespace {

@@ -569,8 +569,10 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
 
 void PromptPath::stage_kv_wait(cudaStream_t st) {
     if (!kv_copy_pending_) return;
-    (void) cudaStreamWaitEvent(st, kv_copied_, 0);
     kv_copy_pending_ = false;
+    const cudaError_t e = cudaStreamWaitEvent(st, kv_copied_, 0);
+    if (e != cudaSuccess)
+        throw std::runtime_error("mistral5: host-KV stage wait failed: " + core::cuda_error_text(e));
 }
 
 }  // namespace basalt::models::mistral5
