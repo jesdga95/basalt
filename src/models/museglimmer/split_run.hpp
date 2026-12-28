@@ -113,6 +113,7 @@ struct SplitShared {
     float* head_dk = nullptr;
     float* head_dv = nullptr;
     kernels::wgemm::Workspace head_ws;
+    StqDecodeScratch head_stq;
     std::vector<void*> pipe_bufs;
 
     ~SplitShared();
