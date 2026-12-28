@@ -54,6 +54,19 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
 
+The prompt attention multiplies in fp16. A window layer accumulates in fp32 throughout. A global layer accumulates 32
+channels of a score, and one tile of values, in fp16 and adds these partial sums in fp32. Against an fp64 reference
+(`museglimmer_attn_parity`, rows 2,048 to 2,347 over every key) that moves the relative rms error of a global layer's
+output from 8.2e-05 to 1.0e-03. Its measured cost, on a community STQ pack of about 2.8 bpw (fp16 KV, the full [quality
+suite](quality-suite.md), 417 conversations, 322,164 assistant rows, paired with the fp32 accumulation at the same
+positions, conversation bootstrap):
+
+| accumulation in global layers | mean KLD | top-1 |
+| --- | ---: | ---: |
+| fp32 | 0.170307 | 87.111% |
+| fp16 partial sums | 0.170220 | 87.099% |
+| paired difference | -0.000087 +- 0.000051 | -0.012 +- 0.012 pp |
+
 ## KV cache
 
 `--kv fp16` (the default) keeps the keys and values in fp16; `int8` keeps signed 8-bit codes with an fp16 scale per 64
