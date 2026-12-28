@@ -654,7 +654,7 @@ static void test_explicit_buffered_open() {
     check(cleanup.mem != nullptr, "explicit buffered buffer allocation");
     DirectFile f;
     std::string error;
-    call_ok(f.open(path, error, 2, /*mapped_elsewhere=*/false, /*buffered=*/true), error, "explicit buffered open");
+    call_ok(f.open(path, error, 2, FileCache::Use), error, "explicit buffered open");
     check(f.is_open(), "explicit buffered DirectFile not open");
     check(!f.bypasses_cache(), "explicit buffered open reported bypasses_cache() == true");
     check(f.size() == (uint64_t) pages * page + tail, "explicit buffered DirectFile size mismatch");
