@@ -238,6 +238,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
 
+    if (!tj->get("output.weight")) {
+        err = path + ": pack has no output.weight tensor";
+        return false;
+    }
     p.vision = p.file.range("vision/mmproj");
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
@@ -245,7 +249,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = (int) num_or(t.get("type_id"), 0);
         if (const Json* sh = t.get("shape"))
             for (const Json& d : sh->items) r.shape.push_back(d.u64());
-        r.bytes = (uint64_t) num_or(t.get("bytes"), 0);
         std::string section = "gguf";
         if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
         const core::ModelFile::Section* sec = p.file.find(section);
@@ -253,11 +256,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        const Json* off = t.get("offset");
-        if (!off || !off->is_number() || off->neg) {
-            err = path + ": tensor " + name + " has no offset";
+        const Json *off = t.get("offset"), *bytes = t.get("bytes");
+        if (!off || off->type != Json::Type::Int || off->neg || !bytes || bytes->type != Json::Type::Int || bytes->neg) {
+            err = path + ": tensor " + name + " requires a nonnegative integer offset and byte count";
             return false;
         }
+        r.bytes = bytes->u64();
         if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
             err = path + ": tensor " + name + " exceeds section " + section;
             return false;

@@ -5,6 +5,7 @@
 #include "models/hy4flash/pack.hpp"
 #include "models/hy4flash/stq_launches.hpp"
 #include "models/hy4flash/stq_peer_prefill.hpp"
+#include "model_file_fixture.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -20,6 +21,34 @@ int failures = 0;
 void check(bool ok, const std::string& what) {
     std::printf("%-64s %s\n", what.c_str(), ok ? "ok" : "FAIL");
     failures += !ok;
+}
+
+void test_output_head() {
+    namespace fixture = basalt::core::fixture;
+    fixture::TempDir dir;
+    const std::string prefix = R"({"arch":"hy4flash","geometry":{
+        "block_count":1,"embedding_length":256,"vocab_size":2,"expert_count":1,"expert_used_count":1,
+        "expert_feed_forward_length":1536,"expert_latent_length":1536,"expert_shared_count":1,
+        "attention.q_lora_rank":1024,"attention.kv_lora_rank":512,"attention.key_length_mla":256,
+        "attention.value_length_mla":256,"rope.dimension_count":64,"attention.indexer.kpool":4,
+        "attention.indexer.key_length":128,"attention.head_count":[8],"attention.sliding_window_pattern":[1],
+        "attention.indexer.types":[0]},"tensors":{)";
+    auto opens = [&](const std::string& entry) {
+        const auto path = fixture::write_model(dir.path / "head.basalt", {
+            {"meta", prefix + entry + "}}"}, {"gguf", std::string(1024, 'x')},
+            {"experts.layout", "0 8 8 0 16\n"}, {"experts", std::string(16, 'x')}});
+        Pack pack;
+        std::string err;
+        return open_pack(path, pack, err);
+    };
+    const std::string head = R"("output.weight":{"shape":[256,2],"type_id":23,)";
+    check(opens(head + R"("offset":32,"bytes":272})"), "open a pack with an IQ4_XS head");
+    check(opens(R"("output.weight":{"shape":[256,2],"type_id":30,"offset":0,"bytes":1024})"), "open a pack with a BF16 head");
+    check(!opens(""), "require an output head even without a drafter");
+    check(!opens(head + R"("offset":0,"bytes":271})"), "reject a truncated head at pack open");
+    check(!opens(head + R"("offset":768,"bytes":272})"), "reject a head outside its section");
+    check(!opens(head + R"("offset":32.0,"bytes":272})"), "reject a floating-point tensor offset");
+    check(!opens(head + R"("offset":32,"bytes":272.5})"), "reject a fractional tensor size");
 }
 
 // A pack's geometry: 4 dense lead layers and 2 with experts, 4 experts, 1536 wide latent and experts.
@@ -52,6 +81,7 @@ constexpr uint64_t kBlobRate56W18 = 3115008;
 }  // namespace
 
 int main(int argc, char** argv) {
+    test_output_head();
     const Geometry g = geo();
     const uint64_t section = 1ull << 30;
     std::vector<ExpertLayer> out;
