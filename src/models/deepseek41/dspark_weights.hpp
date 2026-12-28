@@ -11,9 +11,6 @@
 
 namespace basalt::models::deepseek41::dspark_detail {
 
-constexpr float kExpertClamp = 10.f;
-constexpr float kExpertWeightScale = 1.5f;
-
 struct RoutedWeights {
     // MXFP4 keeps three matrices. The native kernels take one gate/up/down blob per kept expert.
     void *mx_gate = nullptr, *mx_up = nullptr, *mx_down = nullptr;

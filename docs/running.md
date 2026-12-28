@@ -100,6 +100,7 @@ name the parent session), and each conversation keeps the slot its K/V is in. A 
 takes an unowned one first (but see the rule for a much longer conversation above), then an empty idle slot before displacing one of its own conversations.
 A request without a session that takes an owned slot clears its previous session binding.
 If a parallel agent shares only a short prefix with a long conversation, it can take a shorter slot from an older session that is entirely idle and has another slot left.
+When all slots are idle and owned, a new session may take an older session's slot if its shared start covers less than half of both its prompt and the matching conversation. The older slot may hold up to the length of the shared start more tokens than the matching conversation.
 With `--max-running` above 1, agents cycling through more conversations than slots may have to read most of a displaced conversation again.
 If RAM permits, give displaced conversations a [RAM budget](configuration/index.md#conversation-cache) with `--conversation-cache-mib` (default 0, off).
 

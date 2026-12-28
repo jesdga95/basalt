@@ -6,6 +6,21 @@
 #include <algorithm>
 
 namespace basalt::models::deepseek41 {
+namespace dspark_detail {
+
+bool dspark_routed_shape(const TensorInfo& t, bool down) {
+    return t.shape.size() == 3 && t.shape[down ? 1 : 0] == kN && t.shape[down ? 0 : 1] == kFF && t.shape[2] == kExperts;
+}
+
+bool dspark_fp32_matrix(const TensorInfo* t, uint64_t width, uint64_t rows, std::string& err) {
+    if (!t) return false;
+    if (t->type == 0 && t->shape.size() == 2 && t->shape[0] == width && t->shape[1] == rows) return true;
+    err = "dspark: " + t->name + " must be FP32 with shape [" + std::to_string(width) + ", " + std::to_string(rows) + "]";
+    return false;
+}
+
+}  // namespace dspark_detail
+
 namespace {
 
 // What a DSpark GGUF must be for this build, whatever else the file holds.
@@ -174,15 +189,11 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         if (!t) err = "dspark: missing tensor " + n;
         return t;
     };
-    // the shared reader has no MXFP4 geometry: 32 elements in 17 bytes
-    auto bytes_of = [&](const TensorInfo& t) {
-        return t.type == kMxfp4 ? (size_t) (t.elements() / kMxfp4BlockElems) * kMxfp4BlockBytes : (size_t) tensor_payload_bytes(t);
-    };
     auto wt = [&](const std::string& n, W& w) {
         const TensorInfo* t = find(n);
         if (!t) return false;
         w.type = (int) t->type;
-        return upload_t(*t, bytes_of(*t), &w.p, t->type == kMxfp4 ? kMxfp4Pad : 0);
+        return upload_t(*t, tensor_payload_bytes(*t), &w.p, t->type == GGML_TYPE_MXFP4 ? kMxfp4Pad : 0);
     };
     auto ft = [&](const std::string& n, float*& p, size_t expect) {
         const TensorInfo* t = find(n);
@@ -191,7 +202,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
             err = "dspark: " + n + " is not the expected fp32 tensor";
             return false;
         }
-        return upload_t(*t, bytes_of(*t), (void**) &p);
+        return upload_t(*t, tensor_payload_bytes(*t), (void**) &p);
     };
     // a stage's kept experts, and their router rows and biases, in ascending order
     const std::vector<std::vector<int>> keep = kept_experts(ranking, keep_asked);
@@ -230,7 +241,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
+    if (!upload_t(*t1, tensor_payload_bytes(*t1), (void**) &w1) || !upload_t(*t2, tensor_payload_bytes(*t2), (void**) &w2)) {
         err = "dspark: out of device memory (Markov tables)";
         return false;
     }
@@ -450,8 +461,7 @@ bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vect
         err = "dspark: invalid kept experts for " + b + "ffn";
         return false;
     }
-    if (gate->shape != std::vector<uint64_t>{kN, kFF, kExperts} || up->shape != gate->shape ||
-        down->shape != std::vector<uint64_t>{kFF, kN, kExperts}) {
+    if (!dspark_routed_shape(*gate, false) || up->shape != gate->shape || !dspark_routed_shape(*down, true)) {
         err = "dspark: unexpected routed expert shape in " + b + "ffn";
         return false;
     }
@@ -462,12 +472,7 @@ bool dspark_place_routed(RoutedWeights& s, const std::string& b, const std::vect
         return false;
     }
     const TensorInfo* router = find(b + "ffn_gate_inp.weight");
-    if (!router) return false;
-    if (router->type != 0 || router->shape != std::vector<uint64_t>{kN, kExperts}) {
-        err = "dspark: " + router->name + " must be FP32 with shape [" + std::to_string(kN) + ", " +
-              std::to_string(kExperts) + "]";
-        return false;
-    }
+    if (!dspark_fp32_matrix(router, kN, kExperts, err)) return false;
     const TensorInfo* bias = find(b + "exp_probs_b.bias");
     if (!bias) return false;
     if (bias->type != 0 || bias->elements() != kExperts) {
