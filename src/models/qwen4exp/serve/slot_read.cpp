@@ -2,6 +2,7 @@
 // reads, pause and loan release), and the reads beside the windows: when, how they split, a chunk of one.
 #include "basalt/core/green_ctx.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -321,7 +322,30 @@ bool Engine::read_pause(std::string& e) {
     return read_release({}, false, e);
 }
 
+// The loan of a read that is over and whose own return failed: nothing but a prompt read would try again, so an image does
+// before it borrows. An open read returns its own.
+bool Engine::prompt_loan_return(std::string& e) {
+    const bool open = !reading_claims.empty();
+    bool owed = false;
+    for (const PfPart& p : pf_parts) owed = owed || basalt::program::prompt_loan_owed(open, p.lent.size(), p.lent_chunk);
+    if (!owed) return true;
+    loan_part_complete_ = false;   // drained first and copied synchronously: a failure keeps the loan for the next try
+    std::string why;
+    if (loan_release({}, true, why)) return true;
+    e = "a prompt's loan is still out: " + why;
+    return false;
+}
+
 bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
+    const bool ok = loan_release(hist, release_own, e);
+    sp.set_session(ss);
+    if (tp.active) tp.sp.set_session(tp.ss);
+    for (auto& st : stages) st->sp.set_session(st->ss);
+    if (mtp_on) mtp.set_ple_session(&ss);
+    return ok;
+}
+
+bool Engine::loan_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e) {
     PromptRead rd(*this, nullptr, nullptr, 0, -1);
     const bool ok = rd.finish(hist, e, release_own);
     // A failed serving read already ends the engine through the error path; this check is the loan-return path's
@@ -346,10 +370,6 @@ bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, s
             basalt::core::end_engine(1);
         }
     }
-    sp.set_session(ss);
-    if (tp.active) tp.sp.set_session(tp.ss);
-    for (auto& st : stages) st->sp.set_session(st->ss);
-    if (mtp_on) mtp.set_ple_session(&ss);
     return ok;
 }
 

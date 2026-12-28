@@ -231,10 +231,6 @@ private:
     // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
     static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
-    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
-    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
-    // else allocates meanwhile.
-    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -384,15 +380,17 @@ private:
     void vis_table_shift(int32_t off);
     int32_t vis_sel_off_ = 0;          ///< the rows vis_select has moved the table by (0: the identity rows)
     std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
-    void size_tp_vision();   ///< tensor mode: vis_max_tokens from the second card's free VRAM
+    void size_vision();   ///< snapshot the room for image encodes after startup allocations
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
+    bool vis_loan_return(std::string& e);
     bool aux_vis_attach(int64_t tokens, std::string& e);
     void aux_vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);
     basalt::model::Result slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid);
     int64_t vis_attached_tokens = 0;
     int vis_max_tokens = 0;   ///< tensor mode: the merged tokens an image is scaled down to (0: the model's own limit)
+    int vis_cache_limit = 0;  ///< outside tensor mode: refit only canvases that exceed the entire main cache
     void* vis_tp_buf = nullptr;   // TP=2 dynamic vision: on-demand arena on tp.dev, freed on vis_detach()
     void* aux_vis_buf = nullptr;  // CUDA0's paired encoder arena, retained only across one ENC command
     size_t aux_vis_bytes = 0;
@@ -777,7 +775,7 @@ private:
     uint64_t read_room_wanted(int64_t tokens);   ///< prompt_read.cpp: what a read of `tokens` lacks for buffers of its own
     uint64_t slot_preempt_room_wanted(int b, int64_t positions, int64_t prompt_tokens,
                                       const basalt::model::ModelSession* const* idle, int n_idle);
-    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk);   ///< no result if the prompt cannot use owned buffers
+    std::optional<uint64_t> own_chunk_shortfall(int64_t chunk, int64_t tokens);   ///< no result if ownership is unavailable
     int64_t room_above_reserve(int side = 0) const;   ///< side's free device memory past the reserve and the window graphs' room
     std::vector<basalt::model::ModelSession::CardKv> slot_kv_by_card(int b);
     /// each card's KV floor pages no session maps (its reservoir's free pages)
@@ -804,6 +802,8 @@ private:
     bool read_back(int b, int64_t positions, std::string& e);   // the cells a prompt read writes; false with kv_short: no room
     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool loan_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool prompt_loan_return(std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);

@@ -13,7 +13,7 @@ Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-
   MXFP8. The base is the official release with its experts dequantized to BF16, so its KLD is not comparable with the other
   models' true-BF16 KLDs.
 - **The experts are the release's bits.** Layers 0 to 19 keep the release's NVFP4 codes and scales as they are; layers 20 to 23 keep the release's MXFP8 codes and UE8M0 scales bit for bit in the MX8 pack, and as Q8_0 of those values in the DQ8 pack.
-- **Drafting does not change output.** Greedy drafted decoding gives plain decoding's tokens.
+- **[Drafting](#drafting).** The target verifies every draft. Greedy tokens can differ across starts if the drafter changes which experts fit on the card.
 
 ## Weights
 
@@ -232,6 +232,16 @@ RTX 5070 at 250 W, MX8 pack. Kernel decode attention (`inkling2_kv_nvfp4_parity 
 Pinned-placement ABBA (`basalt-bench -t conv -p 16384 -r 1 --seed 20261122 --spec 5 --max-context 32768 --expert-cache 900`, RTX 5070 at 250 W): `--kv nvfp4` averaged 46.38 tok/s (41.31 ms/window, 24.21 passes/s, 75.5% accept, 1.22 draft len, 5,254 tok/s 16K prefill) against `--kv fp8`'s 46.24 tok/s (39.66 ms/window, 25.22 passes/s, 73.7% accept, 1.13 draft len, 5,184 tok/s 16K prefill). At `--max-context 131072` without `--expert-cache`, `--kv nvfp4` placed 4.5 GiB of weights on the card against `--kv fp8`'s 3.7 GiB (+0.8 GiB), passed needle retrieval at 50% depth for 50K, 75K and 112K prompts, and read prompts at 4,361, 4,032 and 3,468 tok/s against FP8's 3,729, 3,387 and 3,158 tok/s.
 
 ## Drafting
+
+Compare the startup expert counts before comparing `--spec 1` with drafting enabled. The drafter takes room on the main
+card for its weights, buffers and K/V. An expert displaced to the CPU can round differently. As the context grows,
+check the `elastic spill` lines too. The card can give up expert copies to make room for K/V.
+
+On the MX8 pack with FP8 K/V, plain decoding and DSpark (`--spec 5`) matched for all 128 greedy tokens after each
+of four prompts (8,192, 32,768, 131,072 and 250,000 tokens) with every expert on the card. In a peer run with
+experts also on the CPU, the CPU count at startup rose from 1,095 to 1,354 with drafting enabled. The first
+differences were at tokens 8, 16, 10 and 16 respectively, counting from one. The two runs changed both drafting
+and placement, so these differences alone cannot identify a verification error.
 
 The DSpark drafter only proposes; the target checks every draft, and a decode row rounds the same in any window. In the checks
 run with the drafter's K/V in fp16 (prose, struct and conversation, after short and 16K-token prompts, and a 2,405-token

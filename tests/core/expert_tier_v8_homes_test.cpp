@@ -760,6 +760,86 @@ int main() {
         }
     }
 
+    // 6. Non-spilling main-card homes with fetch_scratch: repeated RAM misses served through scratch still reach
+    //    promote_pinned() and claim cold main-card homes instead of staying permanently evicted once lk.fetched is set.
+    {
+        core::ExpertTierSpec s8;
+        s8.area = "basalt test";
+        s8.name = "test-v8-homes-scratch-promote";
+        s8.n_layers = kLayers;
+        s8.n_expert = kExperts;
+        s8.top_k = 4;
+        s8.n_embd = kDim;
+        s8.n_ff = kDim;
+        s8.layers = layers;
+        s8.path = path;
+        s8.fd = fd;
+        s8.range = core::FileRange(path, 0, data.size());
+        s8.diag_tier_vram = 24;
+        s8.diag_tier_ram = 24;
+        s8.keep_homes = true;   // homes_.main = 24, homes_.ram = 24, homes_.file = 0, home_swaps_ = true
+        s8.fetch_scratch = 4;
+        s8.admit_uses = 2;
+        s8.admit_margin = 2;
+        s8.victim_half_life = 64;
+        auto tier8 = std::make_unique<core::ExpertTier>(s8);
+        core::LoadPlan plan8;
+        core::ExpertTier::Reserve res8;
+        std::string err;
+        bool ok = tier8->open(res8, h_rows, plan8, err);
+        if (ok) {
+            core::Loader loader8;
+            ok = loader8.run(plan8, err) && tier8->attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "%s: %s\n", s8.name.c_str(), err.c_str());
+        CHECK(ok);
+        if (ok) {
+            CHECK(tier8->spill().experts == 0);
+            // Route two RAM misses (expert 25 SM and expert 24 XL) beside two resident homes so adaptive_bus_count
+            // fetches 1 of 2 misses per layer; mixed-rate ordering picks the smaller SM miss (25) for fetch_scratch
+            // on both tokens while leaving XL (24) on the CPU. Without home promotion on scratch fetches, expert 25
+            // stays off the card because promote() skips lk.fetched entries.
+            const int32_t ids[4] = {1, 2, 25, 24};
+            int fetched_25 = 0;
+            for (int t = 0; t < 2 && ok; ++t) {
+                tier8->begin_token(1);
+                for (int l = 0; l < kLayers && ok; ++l) {
+                    core::ExpertTier::Lookup lk;
+                    tier8->pump(l, 0);
+                    ok = tier8->lookup(l, ids, 4, lk, err);
+                    CHECK(ok);
+                    if (!ok) break;
+                    const int nf = tier8->fetch(l, lk);
+                    if (lk.fetched[2]) ++fetched_25;
+                    if (nf > 0) {
+                        ok = tier8->await_fetch(nullptr, err);
+                        CHECK(ok);
+                        tier8->release_fetch(nullptr);
+                    }
+                    tier8->promote(l, lk);
+                    tier8->mark_gap(nullptr);
+                    tier8->pump(-1, 3);
+                }
+            }
+            tier8->settle();
+            CHECK(ok && fetched_25 == 2 * kLayers);
+            std::vector<uint8_t> buf(l_xl.bytes);
+            for (int l = 0; l < kLayers; ++l) {
+                const core::ExpertTier::Source src = tier8->locate(l, 25);
+                CHECK(src.dev != nullptr);
+                if (src.dev) {
+                    const auto& ly = layers[(size_t) l];
+                    const uint64_t sz = ly.expert_bytes[25];
+                    const uint8_t* want = data.data() + ly.offset + ly.expert_offset[25];
+                    CHECK(cudaMemcpy(buf.data(), src.dev, sz, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(std::memcmp(buf.data(), want, sz) == 0);
+                }
+            }
+            std::printf("expert_tier_v8_homes_test: %s ok (fetched_25=%d, promoted expert 25 into main-card homes)\n",
+                        s8.name.c_str(), fetched_25);
+        }
+    }
+
     cudaFreeHost(h_rows);
     platform::close_fd(fd);
     std::printf("expert_tier_v8_homes_test: %s\n", g_fail ? "FAILED" : "ok");

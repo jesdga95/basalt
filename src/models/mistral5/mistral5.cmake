@@ -10,7 +10,8 @@ target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/model_tp2.cpp
-  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_gdp_tc.cpp
+  src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_file_ring.cpp
+  src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
   src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
@@ -121,6 +122,13 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_prompt_peer_ping_test PRIVATE warnings)
   basalt_embed_manifest(mistral5_prompt_peer_ping_test)
   basalt_cpu_test(NAME mistral5_prompt_peer_ping_test COMMAND mistral5_prompt_peer_ping_test)
+  add_executable(mistral5_prompt_file_ring_test src/models/mistral5/prompt_file_ring_test.cpp
+    src/models/mistral5/prompt_file_ring.cpp src/core/file_reads.cpp)
+  target_include_directories(mistral5_prompt_file_ring_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_definitions(mistral5_prompt_file_ring_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(mistral5_prompt_file_ring_test PRIVATE platform warnings Threads::Threads)
+  basalt_embed_manifest(mistral5_prompt_file_ring_test)
+  basalt_cpu_test(NAME mistral5_prompt_file_ring_test COMMAND mistral5_prompt_file_ring_test)
   add_executable(mistral5_scan_fork_plan_test src/models/mistral5/scan_fork_plan_test.cpp)
   target_include_directories(mistral5_scan_fork_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(mistral5_scan_fork_plan_test PRIVATE warnings)
