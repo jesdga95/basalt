@@ -603,14 +603,23 @@ def body_reading(shared):
                         seen += len(piece)
                         yield piece
 
-            buf = b""
+            # The carry contains no newline. Only search each new piece.
+            carry = bytearray()
             for piece in pieces():
-                buf += piece
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
+                start = 0
+                while (end := piece.find(b"\n", start)) != -1:
+                    line = piece[start:end]
+                    if carry:
+                        carry.extend(line)
+                        line = bytes(carry)
+                        carry.clear()
                     yield line[:-1] if line.endswith(b"\r") else line
-            if buf:
-                yield buf
+                    start = end + 1
+                carry.extend(piece[start:])
+            if carry:
+                line = bytes(carry)
+                carry.clear()
+                yield line
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"
