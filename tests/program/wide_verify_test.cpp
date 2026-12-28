@@ -12,6 +12,11 @@ int run_wide_verify_test() {
             ++failed;
         }
     };
+    for (int neural : {2, 3}) {
+        check(!WideVerify::rejoin(5 + neural, neural, true), "predicted tokens alone do not qualify a sampled rejoin");
+        check(WideVerify::rejoin(6 + neural, neural, true), "six committed tokens qualify a sampled rejoin");
+        check(!WideVerify::rejoin(5, neural, false) && WideVerify::rejoin(6, neural, false), "greedy rejoin unchanged");
+    }
     WideVerify policy;
     check(policy.rows(0, false) == 32, "full width before measurements");
     check(policy.rows(0, true) == 16 && policy.rows(1, true) == 16, "RAM guard narrows immediately");

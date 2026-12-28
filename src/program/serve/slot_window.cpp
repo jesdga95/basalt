@@ -208,7 +208,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (solo_copy && !appended && !guarded && (T == 3 || T == 4) && w.n_neural == T - 1 &&
         sl.n_dr >= T - 1 && !w.from_sfx && !w.from_grammar && !is_tree) {
         const int cap = std::min(16, copy_cap);
-        const int n = rejoin_tail(*this, *sl.sfx, w.win.data() + 1, sl.dprob, T, cap, sl.sbuf.data());
+        const int n = rejoin_tail(*this, *sl.sfx, w.win.data() + 1, sl.dprob, T, cap, sl.sbuf.data(), sampled);
         if (n) {
             w.win.resize((size_t) T);
             w.win.insert(w.win.end(), sl.sbuf.begin(), sl.sbuf.begin() + n);

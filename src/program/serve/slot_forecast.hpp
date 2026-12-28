@@ -226,7 +226,7 @@ inline int row_forecast(const Runtime& rt, const Slot& sl, int cap, int32_t* out
 // only this slot's existing history. A disagreement ends verification.
 inline int rejoin_tail(const Runtime& rt, const basalt::spec::SuffixDrafter& index,
                        const int32_t* picks, const float* probability, int rows,
-                       int capacity, int32_t* tail) {
+                       int capacity, int32_t* tail, bool sampled) {
     if (rows < 3 || rows > 4 || capacity < 8) return 0;
     float confidence = 1.0f;
     for (int i = 0; i < rows - 1; ++i) {
@@ -237,7 +237,7 @@ inline int rejoin_tail(const Runtime& rt, const basalt::spec::SuffixDrafter& ind
     if (confidence < 0.80f) return 0;
     int matched = 0;
     const int available = index.propose_after(picks, rows - 1, std::min(16, capacity) - rows, tail, &matched);
-    if (matched < 6 || available < 8 - rows) return 0;
+    if (!WideVerify::rejoin(matched, rows - 1, sampled) || available < 8 - rows) return 0;
     const int n = (matched >= 16 && available >= 16 - rows ? 16 : 8) - rows;
     for (int i = 0; i < n; ++i)
         if (tail[i] < 0 || tail[i] >= rt.n_vocab || rt.token_bytes(tail[i]).empty())

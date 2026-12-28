@@ -17,6 +17,12 @@ public:
         return low_ram || completed < retry_at_ ? kRows / 2 : kRows;
     }
 
+    // propose_after counts the speculative prefix too. For sampled text
+    // require six committed tokens before paying for a wide copy.
+    static bool rejoin(int matched, int neural, bool sampled) {
+        return matched >= 6 + (sampled ? neural : 0);
+    }
+
     // A record prediction needs at least seven drafts. After an early
     // mismatch, verify just that prefix until it succeeds. Only sampled
     // record predictions teach this limit, independently of suffix copies.
