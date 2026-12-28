@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -604,8 +605,8 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def dspark_source(path: Path) -> dict:
-    """Check and fingerprint the same open drafter."""
+def dspark_source(path: Path) -> tuple[dict, bytes]:
+    """Bind the source record and the digest used at write time to the drafter we inspected."""
     def stamp(info):
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
@@ -616,11 +617,13 @@ def dspark_source(path: Path) -> dict:
             before = stamp(os.fstat(f.fileno()))
             check_dspark(path, stream=f)
             record = source_record(path, stream=f)
+            f.seek(0)
+            digest = hashlib.file_digest(f, "sha256").digest()
             if stamp(os.fstat(f.fileno())) != before or stamp(path.stat()) != before:
                 raise S.ConvertError(f"{path}: DSpark input changed during preflight")
     except OSError as e:
         raise S.ConvertError(f"{path}: {e}") from e
-    return record
+    return record, digest
 
 
 def dspark_record(size: int) -> dict:
@@ -647,13 +650,17 @@ def add_dspark(a) -> None:
             raise ValueError("expected a deepseek41 pack")
         if "dspark/gguf" in m.sections:
             raise ValueError("pack already has a dspark/gguf section")
-        draft = dspark_source(dspark)
+        draft, digest = dspark_source(dspark)
+        sources = meta.setdefault("sources", [])
+        if not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources):
+            raise ValueError("invalid meta.sources")
+        if draft not in sources:
+            sources.append(draft)
         meta["dspark"] = dspark_record(draft["size"])
-        meta["sources"].append(draft)
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)
     except (S.ConvertError, ValueError, KeyError, OSError, struct.error) as e:
         die(f"cannot add DSpark to {pack}: {e}")
     m = ModelFile(str(pack))
-    if not m.verify("dspark/gguf") or not m.verify("meta"):
+    if m.sections["dspark/gguf"][2] != digest or not m.verify("dspark/gguf") or not m.verify("meta"):
         die(f"{pack}: the new sections do not read back as written; --roll-back puts the file back")
     print(f"done: {pack} is {pack.stat().st_size} bytes, {len(m.names())} sections")
