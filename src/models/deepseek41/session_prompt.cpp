@@ -53,6 +53,15 @@ static int lab_step_prompt() {
     static const int n = [] { const char* v = std::getenv("LAB_STEP_PROMPT"); return v != nullptr ? std::atoi(v) : 0; }();
     return n;
 }
+// lab: whether a card really gives another 32 MiB. The one with the screen calls 125 MiB free that it never gives (the other one here
+// 4 MiB): when a prompt's workspaces had just fitted, the read's first kernel found nothing left and ended the engine
+static bool lab_gives_more(int device) {
+    const core::OnDevice here(device);
+    void* p = nullptr;
+    const bool ok = cudaMalloc(&p, 32ull << 20) == cudaSuccess;
+    if (ok) cudaFree(p);
+    return ok;   // make_prefill_fit clears the error of a refusal
+}
 static int lab_own_chunk(int tokens) { return std::clamp((tokens + 63) / 64 * 64, prefillp::least_chunk(), prefillp::max_chunk()); }
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -574,7 +583,7 @@ bool Session::make_prefill_fit(int tokens, std::string& err, bool lent) {
         for (int c = 0; fits && c < nc_; ++c) {
             uint64_t f = 0;
             std::string w;
-            fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after;
+            fits = core::device_memory(m_.card_device(c), f, total_b, w) && f >= after && (lab_tight() < 0 || lab_gives_more(m_.card_device(c)));
         }
         if (fits) {
             cudaGetLastError();   // a larger size that did not fit left its error behind
