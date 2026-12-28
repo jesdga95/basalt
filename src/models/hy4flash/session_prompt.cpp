@@ -278,6 +278,17 @@ void Session::release_prompt_card() {
                       (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
     if (n_stage_file_ > 0)
         basalt::log::info("basalt hy4flash", "prompt experts read from the pack: %lld, waited for %.0f ms", (long long) n_stage_file_.load(), t_file_ms_.load());
+    {
+        const auto pst = m_.engram_reader().snapshot();
+        basalt::log::info("basalt hy4flash", "ple io (cumulative): %llu rows, %.1f%% row-cache hits, %llu SSD reads (%.1f MB), read p50 %.0f us p99 %.0f us, blocked %.3f ms total (submit %.3f ms), cache %llu/%llu rows",
+                          (unsigned long long) pst.requests,
+                          pst.requests ? 100.0 * (double) pst.cache_hits / (double) pst.requests : 0.0,
+                          (unsigned long long) pst.reads, (double) pst.bytes / 1e6,
+                          pst.percentile(0.5), pst.percentile(0.99),
+                          pst.wait_us / 1000.0, pst.submit_us / 1000.0,
+                          (unsigned long long) m_.engram_reader().cache_size(),
+                          (unsigned long long) m_.engram_reader().cache_capacity());
+    }
     use(sc_->dec);
     ring_close();
     big_.release();

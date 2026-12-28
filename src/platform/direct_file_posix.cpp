@@ -1,6 +1,7 @@
 // src/platform/direct_file_posix.cpp - POSIX/io_uring backend for DirectFile.
 #if !defined(_WIN32)
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/log.hpp"
 #include "direct_file_internal.hpp"
 
 #include "basalt/platform/clock.hpp"
@@ -574,8 +575,12 @@ bool DirectFile::finish_open(const std::string& path, std::string& err, int work
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size.store((uint64_t) st.st_size, std::memory_order_release);
 #if defined(BASALT_HAS_IO_URING)
-    if (impl_->uring.init(512)) return true;
+    if (impl_->uring.init(512)) {
+        basalt::log::info("direct_file", "io_uring backend selected");
+        return true;
+    }
 #endif
+    basalt::log::info("direct_file", "io_uring unavailable; thread-pool pread backend");
     // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
     const int n = workers == 0 ? 256 : workers;
     try {
