@@ -12,6 +12,10 @@ foreach(_t router_parity norm_parity hc_parity engram_parity attn_index_parity p
     add_executable(ds41_${_t} src/models/deepseek41/kernels/${_t}.cpp)
     target_include_directories(ds41_${_t} PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(ds41_${_t} PRIVATE deepseek41_kernels kernels artifact ${_gpu_runtime_target})
+    # the inputs behind the frozen hashes are computed on the host: no FMA contraction, which C++ applies by default
+    # whenever the flags carry FMA
+    target_compile_options(ds41_${_t} PRIVATE $<$<CXX_COMPILER_ID:GNU,Clang>:-ffp-contract=off>)
+    set_target_properties(ds41_${_t} PROPERTIES DISABLE_PRECOMPILE_HEADERS ON)
     basalt_gpu_test(NAME ds41_${_t} COMMAND ds41_${_t})
   endif()
 endforeach()

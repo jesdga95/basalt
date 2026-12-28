@@ -4,6 +4,7 @@
 // chunks the card's free memory holds.
 #pragma once
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/models/hy4flash/kv_row.hpp"
 
@@ -19,6 +20,26 @@ constexpr int kRowWidth = 576;             ///< a latent row: 512 latent values 
 constexpr int kRowBytes = kRowWidth * 2;   ///< fp16
 constexpr int kPoolDim = 128, kPoolSize = 4;
 constexpr int kPoolRowBytes = kPoolDim * 2;   ///< a pooled key, fp16
+constexpr int kStqChunkRows = 2048;           ///< row sub-chunk for the STQ prompt's FP16 GEMMs (fits stq_gu_)
+constexpr int kStqDqSlots = 4;                ///< FP16 dequant ring depth (per-slot events overlap dequant with GEMMs)
+
+/// Device bytes the STQ prompt FP16 dequant ring maps on one card: each slot allocates gate/up (2*F*L*2) and down
+/// (L*F*2) separately, rounded to CUDA's allocation granule (core::cuda_malloc_bytes).
+constexpr uint64_t stq_dequant_ring_bytes(int64_t n_latent, int64_t n_ff_exp, int slots = kStqDqSlots) {
+    if (n_latent <= 0 || n_ff_exp <= 0 || slots <= 0) return 0;
+    const uint64_t gu = core::cuda_malloc_bytes(2ull * (uint64_t) n_latent * (uint64_t) n_ff_exp * 2ull);
+    const uint64_t dn = core::cuda_malloc_bytes((uint64_t) n_latent * (uint64_t) n_ff_exp * 2ull);
+    return (uint64_t) slots * (gu + dn);
+}
+
+/// Per-card STQ prompt scratch included in Hy4Model::split_spec: the FP16 dequant ring, the gate/up FP32
+/// intermediate, and the fused-path + staging allowance.
+constexpr uint64_t stq_split_room_bytes(int64_t n_latent, int64_t n_ff_exp) {
+    if (n_latent <= 0 || n_ff_exp <= 0) return 0;
+    return stq_dequant_ring_bytes(n_latent, n_ff_exp) +
+           core::cuda_malloc_bytes(2ull * (uint64_t) kStqChunkRows * (uint64_t) n_ff_exp * 4ull) +
+           (64ull << 20);
+}
 
 /// Device bytes of the sparse layers' caches for `positions` positions.
 inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) {

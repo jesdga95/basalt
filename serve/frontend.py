@@ -737,8 +737,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    functions = [t.get("function", t) if t.get("type") == "function" else t
-                 for t in _tool_list(req.get("tools"), "function")]
+    functions = []
+    for t in _tool_list(req.get("tools"), "function"):
+        fn = t.get("function", t) if t.get("type") == "function" else t
+        if fn is not t and t.get("strict") is True and "strict" not in fn:
+            fn = {**fn, "strict": True}
+        functions.append(fn)
     tools = stable_tool_order(functions, lambda t: t["name"]) or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,
     # a "reasoning": {"enabled": false}), then chat_template_kwargs.reasoning_effort, "reasoning_effort" or
@@ -847,8 +851,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
     eager, deferred = [], []
     for t in _tool_list(req.get("tools"), None):
         target = deferred if t.get("defer_loading") is True else eager
-        target.append({"name": t["name"], "description": t.get("description") or "",
-                       "parameters": t.get("input_schema") or {}})
+        tool = {"name": t["name"], "description": t.get("description") or "",
+                "parameters": t.get("input_schema") or {}}
+        if t.get("strict") is True:
+            tool["strict"] = True
+        target.append(tool)
     # A search can add many tools at once. Only the names in the prompt prefix decide its stable order.
     eager = stable_tool_order(eager, lambda t: t["name"])
     tools = ToolsWithDeferred(eager, deferred) if deferred else eager or None

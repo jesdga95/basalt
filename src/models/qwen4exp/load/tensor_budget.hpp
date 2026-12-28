@@ -28,6 +28,34 @@ inline int64_t tensor_graph_refund(int64_t budget, int64_t floor, int64_t shortf
     return std::max<int64_t>(0, std::min(shortfall, budget - floor));
 }
 
+/// Smallest chunk step init_prompt can fall back to on tensor ranks.
+inline constexpr int64_t kTensorMinPromptChunk = 256;
+
+/// FP32 reduction elements per slot for TP=2 prompt sync at `chunk` tokens.
+inline int tensor_pf_f32_elems(int64_t chunk, int64_t n_expert_used) {
+    const int64_t pf_rows = std::min<int64_t>(16384, chunk);
+    return (int) ((std::max<int64_t>(16384, 3 * pf_rows * n_expert_used + 4) + 3) & ~3ll);
+}
+
+/// Per-rank VRAM taken by TP=2 decode and prompt sync buffers at `chunk` tokens.
+inline uint64_t tensor_sync_vram_bytes(int64_t chunk, int64_t n_embd, int64_t n_expert_used, int window_rows,
+                                       bool host_link, int sync_slots = 4) {
+    if (chunk <= 0 || n_embd <= 0) return 0;
+    const int64_t pf_rows = std::min<int64_t>(16384, chunk);
+    const int64_t half_elems = (pf_rows * n_embd) / 2;
+    if (host_link) return (uint64_t) half_elems * sizeof(float) + (1ull << 20);
+    const int64_t dec_max_elems = (int64_t) std::max(window_rows, 64) * n_embd;
+    const int64_t f32_elems = dec_max_elems + (int64_t) tensor_pf_f32_elems(chunk, n_expert_used);
+    return (uint64_t) sync_slots * (uint64_t) f32_elems * sizeof(float) +
+           (uint64_t) half_elems * (sizeof(float) + sizeof(uint16_t)) + (2ull << 20);
+}
+
+/// Minimum free VRAM a tensor rank keeps beyond its prompt and sync buffers during init_prompt.
+inline int64_t tensor_prompt_headroom(int64_t floor_headroom, int64_t reserve_bytes, int64_t post_prompt_bytes) {
+    const int64_t need = std::max<int64_t>(0, reserve_bytes) + std::max<int64_t>(0, post_prompt_bytes);
+    return std::max(floor_headroom, need);
+}
+
 inline int64_t tensor_slots(uint64_t free, uint64_t fixed, uint64_t reserve, uint64_t late,
                             uint64_t half_bytes, int64_t total) {
     const uint64_t stride = tensor_stride(half_bytes);
