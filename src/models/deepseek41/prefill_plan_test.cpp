@@ -119,10 +119,10 @@ int main() {
         }
         CHECK(file_pieces(0, page) == kRingPieces);
         CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
-        // Single-card all-STQ packs use the banked file reader; peer, split, and non-STQ packs stay off it.
+        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
         CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, true, true));
-        CHECK(!stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, false, false));
         CHECK(!stq_file_reader_allowed(0, false, true));
         // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
@@ -155,10 +155,15 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;

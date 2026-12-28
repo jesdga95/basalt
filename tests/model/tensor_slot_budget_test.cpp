@@ -45,5 +45,17 @@ int main() {
     const uint64_t before = slot + kept + unpaid - lost;   // free while part of the handle is missing
     if (!slot_fits_vram(before, slot, kept) || slot_fits_vram(before - unpaid, slot, kept) ||
         !slot_fits_vram(slot + kept, slot, kept)) return 1;
+    // Tensor prompt sizing keeps the VRAM reserve and post-prompt allocations (not only the 384 MiB floor) free.
+    if (tensor_prompt_headroom(384 * mib, 544 * mib, 602 * mib) != 1146 * mib) return 1;
+    if (tensor_prompt_headroom(384 * mib, 128 * mib, 100 * mib) != 384 * mib) return 1;
+    if (tensor_prompt_headroom(384 * mib, -1, -1) != 384 * mib) return 1;
+
+    // TP=2 sync sizing scales with prompt chunk size and link mode (Host vs P2P).
+    const uint64_t sync_host_256 = tensor_sync_vram_bytes(kTensorMinPromptChunk, 2048, 8, 24, true);
+    const uint64_t sync_host_8192 = tensor_sync_vram_bytes(8192, 2048, 8, 24, true);
+    const uint64_t sync_p2p_256 = tensor_sync_vram_bytes(kTensorMinPromptChunk, 2048, 8, 24, false);
+    if (sync_host_256 != 2 * mib || sync_host_8192 != 33 * mib || sync_p2p_256 <= sync_host_256) return 1;
+    if (tensor_sync_vram_bytes(0, 2048, 8, 24, true) != 0) return 1;
+
     return card.halves(0) || card.halves(consumed - 1);
 }

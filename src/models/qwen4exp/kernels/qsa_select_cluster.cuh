@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int n = (int) (hi - lo);
     const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
     const float* sc = scores + qi * max_blocks;
-    const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
+    const uint32_t tail_key = wtail > 0 ? kTailOrderKey : 0;
     if (t < 256) hloc[0][t] = 0;
     __syncthreads();
     uint32_t prefix = 0;
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             if (i + CL_T < n) nx = sc[lo + i + CL_T];
             int bin = -1;
             if (i < n) {
-                const uint32_t k = order_key(cur);
+                const uint32_t k = block_order_key(cur, i == tail_i);
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
             const unsigned same = __match_any_sync(0xffffffffu, bin);
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     unsigned long long m_gt2 = 0, m_eq2 = 0;
     unsigned long long m_gt3 = 0, m_eq3 = 0;
     for (int i = s0; i < s1; ++i) {
-        const uint32_t k = order_key(sc[lo + i]), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
+        const uint32_t k = block_order_key(sc[lo + i], i == tail_i), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
         const int d = i - s0;
         if (k > thr) {
             gt += w;

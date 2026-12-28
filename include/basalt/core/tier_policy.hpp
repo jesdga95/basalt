@@ -2,6 +2,8 @@
 // CPU test can drive them with synthetic id streams.
 #pragma once
 
+#include "basalt/platform/direct_file.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -31,18 +33,30 @@ inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
 /// Whether the tokens from `token` to `token + n` cross a kUseHalfLife boundary.
 inline bool use_half_life(uint64_t token, uint64_t n) { return crosses(token, n, kUseHalfLife); }
 
-/// The most lookups a tier that picks its main card victims by use counts for an expert: one that was hot long ago gives way
-/// within a few halvings.
+/// Cap lookup counts so an expert that was hot long ago gives way within a few halvings.
 constexpr uint16_t kLookCap = 15;
 
-/// One more lookup of an expert, for a tier that picks its main card victims by use; the count stops at kLookCap.
+/// One more lookup of an expert, including hits.
 inline void count_look(uint16_t& looks) {
     if (looks < kLookCap) ++looks;
 }
 
+/// The stamp clock advances once per layer lookup. Give a burst of hits eight windows of extra weight.
+inline uint64_t recent_look_span(int n_layers) { return 8ull * n_layers; }
+
 /// A recent hit is worth two extra lookups for replacement only. Zero is an untouched slot.
 inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_t recent_span) {
     return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
+}
+
+/// Use the latest chunk for as many verification rows as it read. Each prompt row made top_k picks.
+inline uint64_t mark_prompt_hits(const std::vector<int>& rows, int top_k, uint64_t now, uint8_t* hits) {
+    uint64_t picks = 0;
+    for (size_t e = 0; e < rows.size(); ++e) {
+        hits[e] = rows[e] > 0;
+        if (hits[e]) picks += (uint64_t) rows[e];
+    }
+    return top_k > 0 ? now + picks / (uint64_t) top_k : now;
 }
 
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
@@ -70,6 +84,12 @@ struct Homes {
     int file = 0;   ///< read from the pack
 };
 
+/// RAM shares the card's lookup history when enabled. A file cache on its own uses the CPU use boundary.
+inline int look_half_life(int victim_half_life, const Homes& homes, bool frozen) {
+    if (victim_half_life > 0) return victim_half_life;
+    return homes.file > 0 && homes.ram > 0 && !frozen ? kUseHalfLife : 0;
+}
+
 /// `main_slots`: what the main card can hold through a prompt at the full context; `peer_slots`: the room on the second
 /// card (0 without one); `ram_slots`: the room in RAM above the floor right now; `ram_cap`: the places per layer the
 /// machine has for the tier whatever else is running (its total RAM less the engine's own buffers and the floor, not
@@ -92,6 +112,14 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     return (whole_room / t) * n + (whole_room % t) * n / t;
 }
 
+/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
+/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
+/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
+    if (ram_given && spilled <= room) return platform::FileCache::Use;
+    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
+}
+
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
 /// needs for its off-GPU experts (0 when all experts fit on its GPU), and `one_each_ram` is one RAM place per layer.
 struct SplitRamStage {
@@ -102,7 +130,7 @@ struct SplitRamStage {
 /// Overflow-safe pure integer floor(total * part / whole), always <= total.
 uint64_t scale_share(uint64_t total, uint64_t part, uint64_t whole);
 
-/// Splits `total_ram_bytes` across split stages in proportion to each stage's `demand_bytes`, preserving a 1-slot LRU
+/// Splits `total_ram_bytes` across split stages in proportion to each stage's `demand_bytes`, preserving a 1-slot cache
 /// floor (`2 * one_each_ram`: 1 resident slot plus 1 swap spare) for every active stage whenever the floors fit.
 /// Guarantees `0 <= out[i] <= stages[i].demand_bytes`, exact `demand_bytes` when their sum fits, and
 /// `sum(out) == min(total_ram_bytes, sum(demand_bytes))`.
@@ -137,7 +165,7 @@ inline uint64_t unified_ram_need_avail(uint64_t tier_reserve, uint64_t one_each_
     return tier_reserve <= UINT64_MAX - need_above ? tier_reserve + need_above : UINT64_MAX;
 }
 
-/// Target pinned RAM LRU slots per layer to carve from `main_homes` on a unified-memory GPU when experts spill to the
+/// Target pinned RAM slots per layer to carve from `main_homes` on a unified-memory GPU when experts spill to the
 /// file (`main_homes + peer_slots < n_expert`). Keeping a small pinned RAM cache lets the async file reader and VRAM
 /// promotion stay active instead of leaving cold domain experts permanently unpromotable on synchronous mmap faults.
 int unified_file_cache_slots(int n_expert, int main_homes, int peer_slots, int top_k);
@@ -567,6 +595,48 @@ inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, 
         if (best < 0 || stamp[e] < stamp[best]) best = e;
     }
     return best;
+}
+
+/// A returning home may also have to skip places still being read. Check that only for a better candidate.
+/// A null lookup history ranks by stamp alone, including when the caller supplies visit stamps.
+template <class CapFn, class Evictable>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      uint64_t now, uint64_t recent_span, uint64_t need_bytes, CapFn&& cap_of,
+                                      Evictable&& evictable) {
+    int best = -1;
+    uint16_t best_score = 0;
+    uint64_t best_cap = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        const uint64_t cap = cap_of(idx[e]);
+        if (cap < need_bytes) continue;
+        const uint16_t score = looks ? look_score(looks[e], stamp[e], now, recent_span) : 0;
+        if (best >= 0) {
+            const bool tied = score == best_score && stamp[e] == stamp[best];
+            if (tied ? cap >= best_cap : !yields_before(score, stamp[e], best_score, stamp[best])) continue;
+        }
+        if (!evictable(e)) continue;
+        best = e;
+        best_score = score;
+        best_cap = cap;
+    }
+    return best;
+}
+
+/// For demand reads, protect every pick in the window. Break equal scores by age, then tightest fit, then id.
+template <class CapFn>
+inline int pick_fitting_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                                      const int* busy, int n_busy, uint64_t now, uint64_t recent_span,
+                                      uint64_t need_bytes, CapFn&& cap_of) {
+    const auto available = [&](int e) { return n_busy == 0 || std::find(busy, busy + n_busy, e) == busy + n_busy; };
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, now, recent_span, need_bytes, cap_of, available);
+}
+
+/// Uniform places all fit and have equal capacity.
+inline int pick_victim_by_use(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                              const int* busy, int n_busy, uint64_t now, uint64_t recent_span) {
+    return pick_fitting_victim_by_use(idx, stamp, looks, n_expert, busy, n_busy, now, recent_span, 0,
+                                      [](int32_t) { return uint64_t{0}; });
 }
 
 /// Peer VRAM budget for prompt-share tuning: protects `peer_reserve` (plus `prefill_keep`) and `acc_keep` before
