@@ -4,12 +4,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import convert  # noqa: E402
+import convert_splice  # noqa: E402
 import verify_pack  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import SECTION_ALIGN, ModelFile  # noqa: E402
@@ -304,11 +306,11 @@ class DeepSeek41Test(unittest.TestCase):
         self.assertNotIn("dspark/gguf", m.names())
         self.assertNotIn("dspark", json.loads(m.read("meta")))
 
-    def test_foreign_or_bf16_dspark_is_refused(self):
+    def test_foreign_or_f16_dspark_is_refused(self):
         with self.assertRaises(SystemExit):
             convert.convert(self.args(dspark=str(self.gguf)))
         with self.assertRaises(SystemExit):
-            convert.convert(self.args(dspark=str(self.drafter(fc="BF16"))))
+            convert.convert(self.args(dspark=str(self.drafter(fc="F16"))))
 
     def into_args(self, **kw):
         d = dict(into=str(self.t / "out.basalt"), dspark=None, undo_dir=str(self.t / "undo"), roll_back=False)
@@ -316,7 +318,7 @@ class DeepSeek41Test(unittest.TestCase):
         return type("A", (), d)()
 
     def test_adding_to_a_pack_leaves_every_other_section_alone(self):
-        d = self.drafter()
+        d = self._attachment_draft()
         convert.convert(self.args(dspark=str(d), out=str(self.t / "whole.basalt")))
         convert.convert(self.args())
         pack = self.t / "out.basalt"
@@ -344,11 +346,19 @@ class DeepSeek41Test(unittest.TestCase):
         convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), before)
 
+    def _attachment_draft(self):
+        return self.drafter(fc="BF16")
+
     def test_adding_refuses_what_does_not_fit(self):
         d = self.drafter()
         convert.convert(self.args(dspark=str(d)))
-        with self.assertRaises(SystemExit):   # it has one already
-            convert.add_dspark(self.into_args(dspark=str(d)))
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        with patch.object(convert_splice, "dspark_source") as preflight:
+            with self.assertRaisesRegex(SystemExit, "already has a dspark/gguf section"):
+                convert.add_dspark(self.into_args(dspark=str(d)))
+            preflight.assert_not_called()
+        self.assertEqual(pack.read_bytes(), original)
         self.assertFalse((self.t / "undo").exists())
 
     def test_foreign_mmproj_is_refused(self):
@@ -368,10 +378,6 @@ class DeepSeek41Test(unittest.TestCase):
         p = g.write(self.t / "bad-00001-of-00001.gguf")
         with self.assertRaises(SystemExit):
             convert.convert(self.args(gguf=[str(p)]))
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class FromBaseTest(DeepSeek41Test):
@@ -499,3 +505,7 @@ class DenseTypeValidationTest(unittest.TestCase):
                 self.arch.check_tensors({name: self._t(tid, tname)})
             self.assertIn(name, str(cm.exception))
             self.assertIn(want, str(cm.exception))
+
+
+if __name__ == "__main__":
+    unittest.main()

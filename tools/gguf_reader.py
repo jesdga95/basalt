@@ -8,7 +8,8 @@ from __future__ import annotations
 import dataclasses
 import pathlib
 import struct
-from typing import Any
+from contextlib import nullcontext
+from typing import Any, BinaryIO
 
 GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
 
@@ -73,14 +74,15 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, stream: BinaryIO | None = None):
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
+        with (self.path.open("rb") if stream is None else nullcontext(stream)) as fh:
+            fh.seek(0)
             self._parse(fh)
         self.data_start = self._data_start
 
