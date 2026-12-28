@@ -1,0 +1,39 @@
+{
+  "submitter": "Clifton",
+  "date": "2026-12-28",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 270,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 31.2,
+      "sm_mhz": 2782,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "13th Gen Intel Core i7-13700K, 16 cores",
+  "ram_gbps": 73.3,
+  "os": "Windows",
+  "quant": "STQ_P1_N36",
+  "kv": "int8",
+  "prefill_16k_tps": 6473.6,
+  "prefill_64k_tps": 7739.9,
+  "decode_tps": 487.7,
+  "decode_conv_tps": 299.0,
+  "decode_struct_tps": 653.0,
+  "decode_prose_tps": 245.5,
+  "accept_conv_pct": 59.8,
+  "accept_struct_pct": 91.6,
+  "accept_prose_pct": 52.3,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 2.1,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Abliterated STQ trellis pack (orcarouter base); ~7.5 GB VRAM cap design for ComfyUI co-residency. 270 W limit; h2d measured low (31.2 GB/s) this run."
+}
