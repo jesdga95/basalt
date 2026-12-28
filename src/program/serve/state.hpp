@@ -375,6 +375,7 @@ public:
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
+    uint64_t next_ahead_lease_ = 0, solo_ahead_lease_ = 0;
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const;
@@ -509,6 +510,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
+        uint64_t ahead_lease = 0;      ///< write-ahead block lease held for this slot's conversation (0: none)
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
         bool decode_only = false;      ///< prompt/checkpoints stay on base; decode_adapter steers decode only
         std::optional<ConvCheckpoint> neutral_snap;   ///< neutral prompt snapshot at n - 1 restored when slot ends
@@ -624,6 +626,10 @@ public:
     void end_slot(int b, const char* fin);
     /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
     void drop_slot(int b);
+    /// The write-ahead lease of slot `b`'s conversation (a new one when it has none; b < 0: the solo session).
+    uint64_t ahead_lease_for(int b);
+    /// Releases the write-ahead block holds of slot `b` (or the solo session) and clears its lease.
+    void release_ahead_lease(int b);
     /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
     /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
     /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold

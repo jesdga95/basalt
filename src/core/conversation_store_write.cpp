@@ -170,6 +170,35 @@ bool ConversationStore::may_take(uint64_t bytes) const {
     return bytes <= budget_ && fits(bytes, std::numeric_limits<uint64_t>::max());
 }
 
+void ConversationStore::hold_ahead_locked(const std::string& name, uint64_t lease) {
+    ++behind_held_[name][lease];
+}
+
+// A published snapshot takes one reference of every part it names; drop the matching write-ahead hold, if any.
+void ConversationStore::consume_held_locked(const std::vector<std::string>& names) {
+    for (const std::string& name : names) {
+        auto bit = behind_held_.find(name);
+        if (bit == behind_held_.end() || bit->second.empty()) continue;
+        if (auto pit = parts_.find(name); pit != parts_.end() && pit->second.refs > 0) --pit->second.refs;
+        auto lit = bit->second.begin();
+        if (--lit->second <= 0) bit->second.erase(lit);
+        if (bit->second.empty()) behind_held_.erase(bit);
+    }
+}
+
+void ConversationStore::release_ahead_locked(uint64_t lease) {
+    for (auto it = behind_held_.begin(); it != behind_held_.end();) {
+        auto lit = it->second.find(lease);
+        if (lit != it->second.end()) {
+            if (auto pit = parts_.find(it->first); pit != parts_.end())
+                pit->second.refs = std::max(0, pit->second.refs - lit->second);
+            it->second.erase(lit);
+        }
+        if (it->second.empty()) it = behind_held_.erase(it);
+        else ++it;
+    }
+}
+
 namespace {
 thread_local const ConversationStore* t_writing = nullptr;   // the store whose write() runs on this thread
 }
@@ -333,6 +362,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         why = "cannot replace " + job.name;
     }
     if (ok) {
+        // the snapshot's references now own the parts; the write-ahead holds they replace can go
+        consume_held_locked(job.held);
         fresh->refs = std::move(job.held);
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
@@ -355,6 +386,143 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
 } catch (const std::bad_alloc&) {
     error = "conversation store: allocation failed";
     return false;
+}
+
+bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error, uint64_t lease) try {
+    if (!open_ || !img.ids || !img.imgs) { error = "conversation store: nothing to write"; return false; }
+    if (img.kv.empty() || block < 0) { error = "conversation store: no such block"; return false; }
+    const std::vector<int32_t>& ids = *img.ids;
+    const std::vector<ConversationImageKey>& imgs = *img.imgs;
+    const int64_t n_ids = (int64_t) ids.size();
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t need_cells = (block + 1) * kBlockCells;
+    std::vector<Rate> rates(img.kv.size());
+    bool blocky = kBlockCells % ib == 0;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& kv = img.kv[i];
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t size = kv.parts[(size_t) k].size;
+            rates[i].cell[k] = kv.cells > 0 ? size / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || size % (uint64_t) kv.cells) blocky = false;
+        }
+        const uint64_t pooled = kv.parts[4].size;
+        rates[i].row = kv.pooled_rows > 0 ? pooled / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && pooled % (uint64_t) kv.pooled_rows) || (kv.pooled_rows == 0 && pooled != 0))
+            blocky = false;
+        if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < need_cells ||
+            (kv.pooled_rows > 0 && kv.pooled_rows < need_cells / ib))
+            blocky = false;
+    }
+    const int64_t c0 = block * kBlockCells;
+    if (!blocky || need_cells > n_ids) { error = "conversation store: the block is not complete"; return false; }
+    Xxh64Stream prefix_stream(adapter_seed(img.adapter));
+    prefix_stream.update(ids.data(), (size_t) (c0 + kBlockCells) * sizeof(int32_t));
+    const uint64_t prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
+    Srcs srcs;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& kv = img.kv[i];
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t rate = k < 4 ? rates[i].cell[k] : rates[i].row;
+            const uint64_t base = rate * (uint64_t) (k < 4 ? c0 : c0 / ib);
+            const uint64_t n = rate * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+            add(srcs, kK + (uint32_t) k, (uint32_t) i, n, kv.parts[(size_t) k], base);
+        }
+    }
+    Header h;
+    std::memset(&h, 0, sizeof h);
+    h.file_kind = kBlockFile;
+    h.prefix_key = prefix_key;
+    h.n_kv = (int64_t) img.kv.size();
+    h.block_cells = kBlockCells;
+    h.position = block;
+    std::unique_lock<std::timed_mutex> wl(write_mu_, std::try_to_lock);
+    if (!wl.owns_lock()) { error = "conversation store: writer busy"; return false; }
+    Aligned stage(kStage);
+    if (!stage.p) { error = "conversation store: no write buffer"; return false; }
+    // A speculative block can always fall back to the turn-end write.
+    struct WriterGuard {
+        basalt::platform::FileLock lock;
+        ~WriterGuard() { basalt::platform::unlock_file(lock); }
+    } writer;
+    if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, writer.lock)) {
+        error = "conversation store: cannot lock the store for writing";
+        return false;
+    }
+    {
+        DirLock dl(*this);
+        if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
+        std::lock_guard<std::mutex> lk(mu_);
+        refresh_locked();
+    }
+    number_blocks(srcs);
+    std::vector<uint64_t> hashes;
+    if (!hash_srcs(srcs, stage, hashes)) {
+        error = "conversation store: cannot read the block to write";
+        return false;
+    }
+    const uint64_t key = content_key(table_of(srcs), hashes, prefix_key);
+    const std::string name = part_name(identity_, 'b', key);
+    uint64_t file_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto pit = parts_.find(name);
+        if (pit != parts_.end()) {
+            ++pit->second.refs;
+            hold_ahead_locked(name, lease);
+            return true;
+        }
+    }
+    h.identity = identity_;
+    h.key = key;
+    std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
+    h.layer_lo = img.layer_lo;
+    h.layer_hi = img.layer_hi;
+    const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+    if (!write_container(tmp, h, srcs, &hashes, stage, file_bytes, error)) return false;
+    // Check the store and volume limits before publishing the block: a speculative block must not push the store
+    // over its budget or the volume below its floor, and a refusal must leave nothing behind.
+    bool room = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t counted = counted_bytes_locked();
+        if (file_bytes > budget_ || counted > budget_ - file_bytes) {
+            room = false;
+            error = "conversation store: the disk budget has no room for the block";
+        } else if (basalt::platform::disk_free_bytes(dir_) < kSpaceFloor) {
+            room = false;
+            error = "conversation store: the volume has no room for the block";
+        }
+    }
+    if (!room) {
+        basalt::platform::remove_file(tmp);
+        return false;
+    }
+    if (!place(tmp, path, error)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        PartFile& pf = parts_[name];
+        pf.bytes = file_bytes;
+        ++pf.refs;
+        pf.mtime = basalt::platform::file_time_now();
+        hold_ahead_locked(name, lease);
+    }
+    return true;
+} catch (const std::bad_alloc&) {
+    error = "conversation store: allocation failed";
+    return false;
+}
+
+void ConversationStore::release_ahead(uint64_t lease) {
+    if (!open_) return;
+    DirLock dl(*this);
+    std::lock_guard<std::mutex> lk(mu_);
+    release_ahead_locked(lease);
+    if (!dl.held()) return;   // the local hold is gone, but only a locked cleanup may remove files
+    try {
+        if (queue_.empty()) gc_locked(0);
+        unlink_unread_locked();
+    } catch (const std::bad_alloc&) {
+    }
 }
 
 void ConversationStore::writer() {
@@ -424,6 +592,7 @@ void ConversationStore::writer() {
                     mine->bytes = file_bytes;
                     mine->blocks = std::move(job->blocks);
                     mine->check_keys = std::move(job->check_keys);
+                    consume_held_locked(job->held);
                     mine->refs = std::move(job->held);
                     mine->job.reset();
                     ++stats_.written;

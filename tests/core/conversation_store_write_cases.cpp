@@ -749,5 +749,119 @@ void interrupted_write(const std::string& dir, uint64_t id) {
     }
 }
 
+// A rewrite of the same tokens with different K/V bytes must store and restore the new bytes: neither write() nor a
+// write-ahead block may reuse a block file by token prefix alone.
+void rewritten_kv_not_stale(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation src = image(ids, {2048, 4096, 5000});
+    SavedConversation changed = src;
+    bool flipped = false;
+    changed.kv.front().k.visit(0, 1, [&](uint8_t* p, size_t, size_t) {
+        if (p == nullptr) return false;
+        p[0] ^= 1;
+        flipped = true;
+        return true;
+    });
+    CHECK(flipped);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    {
+        Store st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir + "-write", id, 1ull << 30, err));
+        CHECK(st.write(source(src), err));
+        CHECK(st.write(source(changed), err));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
+        CHECK(same_kv(got.kv, changed.kv));
+        remove_dir(dir + "-write");
+    }
+    {
+        Store st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir + "-ahead", id, 1ull << 30, err));
+        CHECK(st.write_block(source(src), 0, err, 5));
+        CHECK(st.write(source(changed), err));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
+        CHECK(same_kv(got.kv, changed.kv));
+        st.release_ahead(5);
+        remove_dir(dir + "-ahead");
+    }
+}
+
+// Write-ahead blocks respect the store and volume limits before they are published, are released when a prefill is
+// abandoned, and a successful snapshot consumes their hold so nothing is left for GC.
+void write_ahead_limits_and_release(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids(10000);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation src = image(ids, {2048, 4096, 5000});
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    {
+        Store st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir + "-small", id, 4096, err));
+        CHECK(!st.write_block(source(src), 0, err, 1));
+        CHECK(files_of(dir + "-small", 'b').empty());
+        CHECK(st.stats().bytes == 0 && st.stats().counted == 0 && ConversationStoreFixture::ahead_holds(st) == 0);
+        remove_dir(dir + "-small");
+    }
+    {
+        Store st;
+        st.set_row_cells(4);
+        const std::string path = dir + "-fault";
+        CHECK(st.open(path, id, 1ull << 30, err));
+        auto broken = source(src);
+        broken.kv.front().parts[0].read = [](uint64_t, uint8_t*, uint64_t) -> bool { throw std::bad_alloc{}; };
+        CHECK(!st.write_block(broken, 0, err, 2) && err == "conversation store: allocation failed");
+        basalt::platform::FileLock probe;
+        CHECK(basalt::platform::try_lock_file(path + "/.shared/writer", probe));
+        if (probe.handle != -1) CHECK(!st.write_block(source(src), 0, err, 2));
+        basalt::platform::unlock_file(probe);
+        CHECK(st.stats().counted == 0 && ConversationStoreFixture::ahead_holds(st) == 0);
+        remove_dir(path);
+    }
+    {
+        Store st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir + "-abort", id, 1ull << 30, err));
+        CHECK(st.write_block(source(src), 0, err, 7));
+        CHECK(files_of(dir + "-abort", 'b').size() == 1 && ConversationStoreFixture::ahead_holds(st) == 1);
+        CHECK(st.stats().counted > 0);
+        // A failed directory lock defers file removal, but the caller will never release this lease again.
+        const std::string lock = dir + "-abort/.shared/lock";
+        CHECK(basalt::platform::remove_file(lock));
+        CHECK(basalt::platform::make_dirs(lock));
+        st.release_ahead(7);
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 0);
+        CHECK(files_of(dir + "-abort", 'b').size() == 1 && st.stats().counted > 0);
+        CHECK(basalt::platform::remove_file(lock));
+        st.release_ahead(8);   // the next cleanup collects the unreferenced block
+        CHECK(files_of(dir + "-abort", 'b').empty());
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 0 && st.stats().counted == 0);
+        CHECK(st.write(source(src), err) && st.stats().files == 1);
+        remove_dir(dir + "-abort");
+    }
+    {
+        Store st;
+        st.set_row_cells(4);
+        CHECK(st.open(dir + "-success", id, 1ull << 30, err));
+        CHECK(st.write_block(source(src), 0, err, 9));
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 1);
+        CHECK(st.write(source(src), err));
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 0);   // the snapshot owns the block now
+        st.release_ahead(9);                                      // harmless once consumed
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(st.stats().files == 1 && m.tokens == (int64_t) ids.size() && st.load(m, got, err));
+        CHECK(same_kv(got.kv, src.kv));
+        remove_dir(dir + "-success");
+    }
+}
+
 #include "conversation_store_hash_cases.inc"
 }  // namespace conversation_store_test

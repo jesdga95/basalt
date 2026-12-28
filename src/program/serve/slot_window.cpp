@@ -657,7 +657,31 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.first_token_timing.reset();
 }
 
+uint64_t Runtime::ahead_lease_for(int b) {
+    if (b >= 0 && (size_t) b < bs.size()) {
+        BSlot& sl = bs[(size_t) b];
+        if (sl.ahead_lease == 0) sl.ahead_lease = ++next_ahead_lease_;
+        return sl.ahead_lease;
+    }
+    if (solo_ahead_lease_ == 0) solo_ahead_lease_ = ++next_ahead_lease_;
+    return solo_ahead_lease_;
+}
+
+void Runtime::release_ahead_lease(int b) {
+    if (b >= 0 && (size_t) b < bs.size()) {
+        BSlot& sl = bs[(size_t) b];
+        if (sl.ahead_lease != 0) {
+            disk.release_ahead(sl.ahead_lease);
+            sl.ahead_lease = 0;
+        }
+    } else if (solo_ahead_lease_ != 0) {
+        disk.release_ahead(solo_ahead_lease_);
+        solo_ahead_lease_ = 0;
+    }
+}
+
 void Runtime::drop_slot(int b) {
+    release_ahead_lease(b);
     BSlot& sl = bs[(size_t) b];
     sl.ids.clear();
     sl.imgs.clear();

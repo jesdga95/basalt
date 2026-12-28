@@ -108,6 +108,9 @@ public:
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
     double next_park_due() const override;
+    /// Whether a prompt of `tokens` on slot `b` should persist blocks during its read: only under memory pressure, so
+    /// short prompts with room to spare keep the prompt path free of synchronous disk writes.
+    bool write_behind_wanted(int b, int64_t tokens);
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
@@ -140,6 +143,8 @@ public:
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
+    bool write_behind_block(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, int64_t block_end,
+                            std::string& e);
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
@@ -403,7 +408,11 @@ private:
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
-    Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+    Flow slot_bind() override {
+        rt_.release_ahead_lease(slot_b);   // a new use of the slot replaces any write-ahead lease of its last one
+        rt_.set_active(slot_b);
+        return Flow::proceed;
+    }
     void slot_init(BSlot& sl) override;
     bool disk_kv_in_files(bool whole) const override { return !whole && rt_.session().streams_cells(); }
     Flow restore_image() override;

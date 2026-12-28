@@ -290,8 +290,10 @@ Flow Request::complete() {
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             auto sfx = std::move(sb.sfx);
+            const uint64_t ahead_lease = sb.ahead_lease;
             sb = BSlot{};
             sb.sfx = std::move(sfx);
+            sb.ahead_lease = ahead_lease;
             sb.ids = runtime_.live;
             sb.adapter = runtime_.adapter_cached;
             sb.imgs = runtime_.live_imgs;
@@ -308,6 +310,7 @@ Flow Request::complete() {
                 sb.cached = false;
             }
         }
+        if (cancelled || !runtime_.bs[(size_t) slot_b].cached) runtime_.release_ahead_lease(slot_b);
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!leave_in_slot()) {
