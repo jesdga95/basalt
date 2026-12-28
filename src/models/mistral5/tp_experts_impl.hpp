@@ -479,7 +479,7 @@ struct TpExpertStore::Impl {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
                 if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && !promo_busy[idx] &&
-                    core::policy::count_use(uses[idx], kAdmitUses))
+                    tp_note_pending_use(uses[idx], kAdmitUses))
                     cand.push_back(e);
             }
         }
@@ -499,6 +499,7 @@ struct TpExpertStore::Impl {
                 const int e = layer_cand[(size_t) l][round];
                 const size_t idx = (size_t) l * NE + e;
                 if (owner[idx] == kCpu && !promo_busy[idx] && promote(l, e, pass0, per_card)) {
+                    tp_finish_enqueue(uses[idx], true);  // Clear only once queued so deferred experts retry next miss.
                     ++claims;
                     next_cursor = (l + 1) % NM;
                     advanced = true;
