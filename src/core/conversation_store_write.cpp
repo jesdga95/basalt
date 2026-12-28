@@ -102,8 +102,9 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     const Checks checks = refs_of(image.checkpoints);
     if (!storable(image.live.ids, image.live.imgs, checks)) return false;
     if (const size_t end = stored_end(image.live.ids, checks); end > 0) {
+        auto imgs = imgs_below(image.live.imgs, (int64_t) end);
         image.live.ids.resize(end);
-        image.live.imgs = imgs_below(image.live.imgs, (int64_t) end);
+        image.live.imgs = std::move(imgs);
         image.live.state_a = {};
         image.live.state_b = {};
         image.live.state_c = {};
