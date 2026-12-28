@@ -121,15 +121,8 @@ inline constexpr double kWakeQuantileUp   = 0.01;
 /// (predict_q_wake is still seeded, adapted and snapshotted - for reversibility and comparison - but no longer
 /// steers the wake).  The q_cap gradient (catch_spin_cap_ns) is unchanged.
 ///
-/// 0.025, not 0.05: the burn:latency trade was shifted one more step toward latency on 2026-12-27 (the 0.1 ->
-/// 0.05 move halved overshoot; this halves it again).  A faithful port of the shipped rule
-/// (scratch/lambda_ship_sweep.py - closed-form unclamped quantile, censored dur/2 feed, exploration, clip) on a
-/// live-calibrated workload (the 2026-12-27 slice's 24 window buckets, per-bucket means/mix) puts overshoot at
-/// 2.3% vs 4.4% and win lat mean/p99 at 18/619us vs 34/1062us, catching 96.4% vs 94.3%.  The caught burn stays
-/// below the main-spin anchor at every sim cell (gpu=1 hinted 5596 vs 6566us, bimodal 8823 vs 10051us), and the
-/// wake-target trace is stable first-to-second half - no censored-feed self-reinforcement.  The earlier wake
-/// lengthens the sliver-paced tail, whose core duty stays a fraction of wall (the tail sliver-paces with the
-/// sleep phase's dispatch).
+/// Waking earlier lengthens the sliver-paced catch tail, whose core duty stays a fraction of wall (the tail
+/// sliver-paces with the sleep phase's dispatch).
 inline constexpr double kWakeCostLambda   = 0.025;
 inline constexpr double kWakeCostQuantile = kWakeCostLambda / (1.0 + kWakeCostLambda);
 
