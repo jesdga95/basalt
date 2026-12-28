@@ -139,6 +139,18 @@ inline int64_t user_turn_boundary(const std::vector<int64_t>& ids, int64_t turn_
     return -1;
 }
 
+/// Source for the checkpoint a prompt read saves at `to`: the declared root is kRoot; the prompt's turn end,
+/// the non-reply turn before it, and the document/media boundaries are turn checkpoints; every other stop (a
+/// stride inside a long part, a shared-prompt cut) is periodic.
+inline basalt::core::ConversationCheckpoint::Source checkpoint_source(
+    int64_t to, int64_t root_at, int64_t turn_at, int64_t user_at, int64_t document_at, int64_t media_at,
+    int64_t media_prefix_at) {
+    if (to == root_at) return basalt::core::ConversationCheckpoint::kRoot;
+    if (to == turn_at || to == user_at || to == document_at || to == media_at || to == media_prefix_at)
+        return basalt::core::ConversationCheckpoint::kTurnEnd;
+    return basalt::core::ConversationCheckpoint::kPeriodic;
+}
+
 /// The chain's root of a prompt read from token 0: its first turn boundary below `below` (the end of the system prompt,
 /// with the tools), when at least `min_tokens` precede it; -1 for none.  A boundary whose role is `reply_role` opens
 /// the model's own reply: that is the new turn's header (a prompt with no system turn), which no other chat shares, so

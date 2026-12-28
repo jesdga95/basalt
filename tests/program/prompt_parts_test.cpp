@@ -153,6 +153,18 @@ int run_prompt_parts_test() {
         turn(one, kReply, 2);
         check(user_turn_boundary(one, t1, r1, kTurn, kReply) == -1,
               "user_turn_boundary returns -1 when the only user turn starts at root");
+        using basalt::program::serve::checkpoint_source;
+        using Source = basalt::core::ConversationCheckpoint::Source;
+        constexpr Source kT = basalt::core::ConversationCheckpoint::kTurnEnd;
+        constexpr Source kP = basalt::core::ConversationCheckpoint::kPeriodic;
+        constexpr Source kR = basalt::core::ConversationCheckpoint::kRoot;
+        check(checkpoint_source(root, root, t_at, u2, 40, 41, 42) == kR, "a declared root is tagged kRoot");
+        check(checkpoint_source(u2, root, t_at, u2, 40, 41, 42) == kT && checkpoint_source(t_at, root, t_at, u2, 40, 41, 42) == kT,
+              "the prompt's turn end and the non-reply turn before it are turn checkpoints");
+        check(checkpoint_source(40, root, t_at, u2, 40, 41, 42) == kT && checkpoint_source(41, root, t_at, u2, 40, 41, 42) == kT &&
+                  checkpoint_source(42, root, t_at, u2, 40, 41, 42) == kT,
+              "document and media boundaries are turn checkpoints");
+        check(checkpoint_source(50, root, t_at, u2, 40, 41, 42) == kP, "a stride or shared-prompt cut is periodic");
     }
     {
         using Groups = std::vector<std::vector<size_t>>;

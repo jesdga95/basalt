@@ -147,6 +147,45 @@ void test_slot_meets_stride() {
     CHECK(m[0].match == 4 && !m[0].turn);
 }
 
+// The user-turn checkpoint competes as a turn end, not a stride: with room for only three states, the older
+// non-anchor turn leaves before it in both the solo chain and a one-slot batch admission. A five-state batch pool
+// hides a kPeriodic mislabel because the stride survives beside the three turn states.
+void test_user_turn_retention() {
+    using Ck = ConvCheckpoint;
+    const auto kept = [](int64_t prompt_cache, int admit_slot) {
+        basalt::program::CommonOptions opts{};
+        opts.prompt_cache = prompt_cache;
+        opts.batch = 1;
+        basalt::core::ModelFile model_file{};
+        std::string err_s{};
+        int64_t nv = 0;
+        std::optional<basalt::program::grammar::PackVocab> pv{};
+        TestRuntime rt(opts, model_file, err_s, nv, pv);
+        rt.bs.resize(1);
+        rt.admit_slot = admit_slot;
+        rt.check_pool = 3;
+        rt.check_bytes = 100;
+        const auto add = [&](int n, Ck::Source source) {
+            Ck c;
+            c.source = source;
+            c.ids.assign((size_t) n, 1);
+            c.state_a.assign(100, 1);
+            rt.keep_check(std::move(c));
+        };
+        constexpr int64_t root = 256, old_turn = 750, user_at = 1400, turn_at = 1800;
+        add((int) root, Ck::kRoot);
+        add((int) old_turn, Ck::kTurnEnd);
+        add((int) user_at, checkpoint_source(user_at, root, turn_at, user_at, -1, -1, -1));
+        add((int) turn_at, checkpoint_source(turn_at, root, turn_at, user_at, -1, -1, -1));
+        std::vector<size_t> out;
+        for (const Ck& c : rt.checks) out.push_back(c.ids.size());
+        return out;
+    };
+    const std::vector<size_t> want{256, 1400, 1800};
+    CHECK(kept(3, -1) == want);
+    CHECK(kept(2, 0) == want);
+}
+
 // The strides are what the pool gives up, a park sets aside and a yield moves, and nothing goes while a write reads the chains.
 void test_stride_room() {
     basalt::program::CommonOptions opts{};
@@ -392,6 +431,7 @@ int main() {
     test_slot_meets_turn();
     test_slot_meets_stride();
     test_slot_meets_respelled_checkpoint();
+    test_user_turn_retention();
     test_stride_room();
     test_trim_waits_for_read();
     test_slot_meets_media_prefix();

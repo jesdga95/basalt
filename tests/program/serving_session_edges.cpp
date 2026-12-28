@@ -197,6 +197,53 @@ void serving_session_edges() {
         fixture.finish();
         check(fixture.counts.full_reads == 1, "sharing checkpoints do not turn warm system roots into full rereads");
     }
+    for (const auto& [slots, prompt_cache] : {std::pair{1, 3}, std::pair{2, 2}}) {
+        // A live-slot restore in a pool with room for three states: root 512, the older turn 800, the last user turn
+        // 1400 and the new turn 1800.  The older turn leaves; user_at stays beside root and turn_at as a turn checkpoint.
+        Fixture fixture(true, 16 << 20, slots);
+        auto& rt = *fixture.runtime;
+        fixture.options.prompt_cache = prompt_cache;
+        fixture.options.prompt_cache_root = 256;
+        fixture.options.turn_token = 211;
+        fixture.options.reply_role_token = 3;
+        fixture.options.system_role_token = 1;
+        rt.check_pool = 3;
+        rt.check_bytes = sizeof(Session::Head);
+        std::vector<int32_t> first(810, 17);
+        first[0] = 5;
+        first[512] = 211;
+        first[513] = 2;
+        first[800] = 211;
+        first[801] = 3;
+        check(fixture.admit(0, fixture.hold(first)) == 0, "the first bounded-pool turn reads from the start");
+        fixture.finish();
+        check(rt.bs[0].checks.size() == 2 && rt.bs[0].checks[0].ids.size() == 512 &&
+                  rt.bs[0].checks[0].source == ConvCheckpoint::kRoot && rt.bs[0].checks[1].ids.size() == 800 &&
+                  rt.bs[0].checks[1].source == ConvCheckpoint::kTurnEnd,
+              "the first turn keeps only its root and turn end in a three-state pool");
+        std::vector<int32_t> second = rt.bs[0].ids;
+        const size_t live_size = second.size();
+        check(live_size < 1810, "the generated reply is shorter than the next prompt");
+        second.resize(1810, 17);
+        second[1400] = 211;
+        second[1401] = 2;
+        second[1800] = 211;
+        second[1801] = 3;
+        const int64_t reused = fixture.admit(0, fixture.hold(second));
+        check(reused == (int64_t) live_size, "the second turn restores the live slot's whole conversation");
+        fixture.finish();
+        const auto& kept = rt.bs[0].checks;
+        check(kept.size() == 3 && kept[0].ids.size() == 512 && kept[0].source == ConvCheckpoint::kRoot &&
+                  kept[1].ids.size() == 1400 && kept[1].source == ConvCheckpoint::kTurnEnd &&
+                  kept[2].ids.size() == 1800 && kept[2].source == ConvCheckpoint::kTurnEnd,
+              "a bounded pool keeps the user-turn checkpoint beside root and turn end");
+        std::vector<int32_t> edited = second;
+        edited[1700] = 23;
+        check(fixture.admit(0, fixture.hold(edited)) == 1400,
+              "editing inside the last user turn reuses the retained user-turn checkpoint");
+        fixture.finish();
+        check(fixture.counts.full_reads == 1, "the live-slot restore and user-turn edit add no full prompt read");
+    }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
     {

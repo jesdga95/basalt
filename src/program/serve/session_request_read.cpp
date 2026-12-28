@@ -694,10 +694,10 @@ Flow SessionRequest::read_to(int64_t to) {
             return Flow::error;
         }
     }
-    if (ck_to >= 0 &&
-        !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot
-                                  : (ck_to == turn_at || ck_to == document_at || ck_to == media_at || ck_to == media_prefix_at)
-                                        ? ConvCheckpoint::kTurnEnd : ConvCheckpoint::kPeriodic, ids)) {
+    if (ck_to >= 0 && !rt_.checkpoint_at(ck_to,
+                                         checkpoint_source(ck_to, root_at, turn_at, user_at, document_at, media_at,
+                                                           media_prefix_at),
+                                         ids)) {
         emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
         return Flow::error;
     }
