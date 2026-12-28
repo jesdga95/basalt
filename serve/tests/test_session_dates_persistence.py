@@ -57,6 +57,31 @@ class SessionDatesPersistence(unittest.TestCase):
         self.assertEqual(store.lookup("s1"), "2026-12-26")
         self.assertIsNone(SessionDates(4).lookup("s1"))
 
+    def test_evicted_pin_stays_absent_after_the_deferred_commit(self):
+        # issue #4993 review boundary: a request resolves the session's pinned date and holds the commit
+        # while it waits for admission; other sessions fill the store and evict that pin; the late
+        # implicit commit must not resurrect it - in memory, in the file, or after a reload.
+        from serve.session_dates import session_date_kw
+
+        class ClockDialect:
+            @staticmethod
+            def session_date():
+                return ("current_date", "2026-12-27")
+
+        store = SessionDates(2, self.path)
+        _, first = session_date_kw(store, ClockDialect, {}, {}, "whale", pin=True)
+        first()                                                # the first render pins the day
+        self.assertEqual(store.lookup("whale"), "2026-12-27")
+        resolved, commit = session_date_kw(store, ClockDialect, {}, {}, "whale", pin=True)
+        self.assertEqual(resolved["current_date"], "2026-12-27")   # admission-pending: the commit waits
+        for i in range(2):                                     # other sessions fill the store; lookup kept
+            session_date_kw(store, ClockDialect, {}, {}, f"filler-{i}", pin=True)[1]()   # the pin next out
+        self.assertIsNone(store.lookup("whale"))               # evicted while the request waited
+        commit()                                               # the deferred implicit commit runs late
+        self.assertIsNone(store.lookup("whale"))
+        self.assertIsNone(SessionDates(2, self.path).lookup("whale"))          # absent in the file too
+        self.assertEqual(SessionDates(2, self.path).lookup("filler-1"), "2026-12-27")
+
 
 if __name__ == "__main__":
     unittest.main()
