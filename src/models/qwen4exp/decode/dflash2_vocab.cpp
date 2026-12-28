@@ -51,7 +51,7 @@ std::string draft_list_parse_text(const std::vector<uint8_t>& raw, int64_t n_voc
             const std::string word = line.substr(i, j - i);
             i = j;
             int64_t id = -1;
-            if (!decimal(word, id)) return "'" + word + "' is not a token id";
+            if (!decimal(word, id)) return "entry " + std::to_string(ids.size() + 1) + " is not a token id";
             ids.push_back((int32_t) id);
         }
     }
@@ -169,9 +169,14 @@ bool draft_list_read(const std::string& path, int64_t n_vocab, FileRange& out, s
         file.bytes = sz;
         std::vector<uint8_t> raw;
         if (!read_range(file, raw, err)) return false;
-        err = draft_list_parse_text(raw, n_vocab, *bytes);
-        if (!err.empty()) return false;
-        file.bytes = bytes->size();
+        // Packed Qwen ids have a zero high byte. Keep reading old binary lists even under a .txt name.
+        if (std::find(raw.begin(), raw.end(), 0) != raw.end()) {
+            bytes->swap(raw);
+        } else {
+            err = draft_list_parse_text(raw, n_vocab, *bytes);
+            if (!err.empty()) return false;
+            file.bytes = bytes->size();
+        }
     } else {
         const uint64_t most = (uint64_t) std::max<int64_t>(n_vocab - Dflash2CtxRows::kRows, 0) * 4;
         if (sz == 0 || sz % 4 != 0) { err = "not a file of int32 token ids"; return false; }

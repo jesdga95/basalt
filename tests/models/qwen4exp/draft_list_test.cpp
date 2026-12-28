@@ -24,8 +24,8 @@ static std::vector<uint8_t> bytes_of(const std::vector<int32_t>& ids) {
 
 static bool accepted(const std::vector<int32_t>& ids, int64_t n_vocab) { return draft_list_check(bytes_of(ids), n_vocab).empty(); }
 
-static std::string write_file(const std::string& name, const std::vector<uint8_t>& b) {
-    const std::string path = "draft_list_test_" + name + ".bin";
+static std::string write_file(const std::string& name, const std::vector<uint8_t>& b, const char* suffix = ".bin") {
+    const std::string path = "draft_list_test_" + name + suffix;
     FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) {
         std::printf("FAIL   cannot write the fixture %s\n", path.c_str());
@@ -100,6 +100,18 @@ int main() {
           "a valid text file: held as int32 bytes");
     std::vector<uint8_t> tback;
     check(read_range(tr, tback, err) && tback == bytes_of(ids), "a valid text file: bytes match binary");
+    const std::string packed = write_file("packed", bytes_of(ids), ".txt");
+    check(draft_list_read(packed, V, tr, err) && read_range(tr, tback, err) && tback == bytes_of(ids),
+          "a packed list with a .txt name keeps both tiers");
+    const std::string repeated = write_file("repeated", bytes_of({12, 12}), ".TxT");
+    check(!draft_list_read(repeated, V, tr, err) && err == "token id 12 is listed twice",
+          "a malformed packed list with a text suffix gets the binary diagnostic");
+    const std::string control = write_file("control", {'1', ' ', 'x', 1, 'y'}, ".txt");
+    check(!draft_list_read(control, V, tr, err) && err.find("not a token id") != std::string::npos &&
+          err.find(char(1)) == std::string::npos, "a text error does not echo control bytes");
+    std::remove(packed.c_str());
+    std::remove(repeated.c_str());
+    std::remove(control.c_str());
     const std::string txt_wrong_vocab = "draft_list_test_wrong_vocab.txt";
     {
         FILE* f = std::fopen(txt_wrong_vocab.c_str(), "wb");
