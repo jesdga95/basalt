@@ -546,10 +546,16 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
+    const uint64_t reserve = platform::ram_reserve();
     // cached file pages take RAM and no commit charge; the host buffers beside them take both
-    const uint64_t ram = hm.physical().available;
+    const uint64_t ram = platform::ram_usable(hm.physical(), reserve, /*pinned=*/false);
+    const uint64_t avail = platform::ram_usable(hm, reserve, /*pinned=*/false);
     if (available_bytes_out != nullptr) *available_bytes_out = ram;
-    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
+    const uint64_t cg_res = platform::cgroup_ram_reserve(reserve);
+    const uint64_t cg_lim = hm.cgroup_limit == ~uint64_t{0}
+                                ? hm.cgroup_limit
+                                : (hm.cgroup_limit > cg_res ? hm.cgroup_limit - cg_res : 0);
+    return extra_host_bytes <= avail && page_cache_fits(file_bytes, extra_host_bytes, ram, cg_lim);
 }
 
 namespace {
