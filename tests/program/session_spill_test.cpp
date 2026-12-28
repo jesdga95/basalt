@@ -549,6 +549,29 @@ void test_idle_image_short_ram(const std::string& dir, bool pool, int queue_mib)
     remove_dir(dir);
 }
 
+// The outgoing conversation's park with the RAM tier off: the writer's queue cap alone decides, and
+// in auto mode a streamable model must reach the disk by streaming - the queue would drop its image.
+void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = 64;
+        cfg.mode = ParkMode::Auto;
+        cfg.queue_mib = 0;
+        cfg.can_stream = can_stream;
+        EngineInstance e(cfg);   // no RAM tier: conversations is not emplaced
+        e.run_gen(32, make_tokens(1024, 11));
+        e.rt->bs.resize(1);
+        CHECK(e.rt->park_current(0, 0));
+        e.rt->disk.flush();
+        const auto st = e.rt->disk.stats();
+        if (can_stream) CHECK(st.written == 1u && st.streamed == 1u);
+        else CHECK(st.written == 0u && st.streamed == 0u);   // a copy-cells model's lever stays the queue cap
+    }
+    remove_dir(dir);
+}
+
 void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     const auto prompt1024 = make_tokens(1024, 11);
     const auto extra128 = make_tokens(128, 703);
@@ -819,6 +842,8 @@ int main() {
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
     test_streamed_repark_skips_prefix_blocks(base_dir);
+    test_park_queue_refuses_streams(base_dir + "-parkq", true);
+    test_park_queue_refuses_streams(base_dir + "-parkq", false);
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {

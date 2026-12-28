@@ -411,9 +411,12 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
+    // the writer's queue would drop a whole image larger than --conversation-cache-disk-queue-mib: a streamable
+    // model streams instead of capturing an image the writer refuses (a write from the session never pays the cap)
+    const bool queue_refuses = estimate > disk_queue_cap();
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
-    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses,
+    if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses || queue_refuses,
                                         capture_admit(allocation - std::min(allocation, reuse_credit()), floor)) ==
                       basalt::program::serve::ParkRoute::Stream) {
         const auto t0 = Clock::now();

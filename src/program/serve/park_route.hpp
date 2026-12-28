@@ -11,7 +11,9 @@ enum class ParkModeRoute { Auto, Stream, Image };
 
 /// Which route a park asks for first.
 ///   can_stream: this model's KV can be written from the session a piece at a time (`streams_cells`);
-///   tier_refuses: the target image tier (the RAM cache, or the writer's queue in spill_to_disk) refuses this size;
+///   tier_refuses: the target image tier refuses this size: the RAM cache, or the writer's queue
+///     (a whole image the queue cannot hold is dropped, so it never reaches disk: in spill_to_disk,
+///     and in park_current where the RAM tier itself left for the disk route);
 ///   ram_admits: RAM admits a whole image of it, the guard floor and any park already in flight apart.
 /// `image` never streams.  `stream` streams wherever it can, whatever RAM could have held.  `auto` streams only
 /// where the park was never going to stay in RAM: a tier that refuses a park that size, or an image RAM cannot
