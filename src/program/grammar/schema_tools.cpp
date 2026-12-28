@@ -140,7 +140,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 }
                 const JsonValue* ty = ps && ps->is(Type::Object) ? ps->get("type") : nullptr;
                 const JsonValue* en = ps && ps->is(Type::Object) ? ps->get("enum") : nullptr;
-                bool raw = false, mixed_split = false;
+                bool raw = false, mixed_split = false, enum_allows_empty = false;
                 std::string value;
                 JsonValue json_rest;
                 const JsonValue* json_schema = ps;
@@ -153,7 +153,10 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                                                [](const JsonValue& v) { return v.is(Type::String); });
                     if (all_str) {
                         std::vector<std::string> vals;
-                        for (const JsonValue& v : en->items) vals.push_back(literal(v.s));
+                        for (const JsonValue& v : en->items) {
+                            if (v.s.empty()) enum_allows_empty = true;
+                            vals.push_back(literal(v.s));
+                        }
                         value = c.add_rule(fn_id + "-" + m.first + "-enum", "(" + join(vals, " | ") + ")");
                         raw = true;
                     }
@@ -217,7 +220,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 // a model writes an empty text value with one newline as often as with two: without this branch its close
                 // is read as the value, and the next parameter's tag is masked into that text
                 const std::string empty_item =
-                    raw && value == text_rule && !form.text_end.empty() && pclose == "\n" + form.text_end + "\n"
+                    raw && (value == text_rule || enum_allows_empty) && !form.text_end.empty() && pclose == "\n" + form.text_end + "\n"
                         ? literal(form.param_open + m.first + form.param_mid_text + form.text_end + "\n") : std::string();
                 const auto or_empty = [&](const std::string& rule) {
                     return empty_item.empty() ? rule : "(" + empty_item + " | " + rule + ")";

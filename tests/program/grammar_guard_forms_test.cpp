@@ -401,6 +401,25 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         CHECK(scan_text(missing, "<tool_call>\n<function=f>\n<parameter=a>\n</parameter>\n</function>\n</tool_call>") != -1);
         set_tool_form(saved_tf);
     }
+    {   // A short empty string is legal for a finite text choice only when the enum lists it.
+        const ToolForm saved_tf = tool_form();
+        basalt::program::grammar::set_tool_form(basalt::program::qwen_tool_form());
+        const PackVocab cv = load_chars();
+        for (bool allow_empty : {false, true}) {
+            const std::string choices = allow_empty ? R"(["","auto"])" : R"(["auto","manual"])";
+            const std::string tools =
+                std::string(R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)") +
+                R"("properties":{"mode":{"type":"string","enum":)" + choices + R"(}},"required":["mode"]}}}],"tool_choice":"auto"})";
+            for (const std::string body : {"", "\n", "auto\n", "bogus\n"}) {
+                Guard g(cv);
+                CHECK(g.begin(tools, nullptr, 0, err));
+                const bool ok = scan_text(g, "<tool_call>\n<function=f>\n<parameter=mode>\n" + body +
+                                              "</parameter>\n</function>\n</tool_call>") == -1;
+                CHECK(ok == (body == "auto\n" || (allow_empty && (body.empty() || body == "\n"))));
+            }
+        }
+        set_tool_form(saved_tf);
+    }
     {   // Reply-opened thinking (<|channel>thought\n ... <channel|>): the prompt ends at <|turn>model\n without
         // opening thinking, so the model itself emits <|channel> before the answer (Gemma 4).
         const ReplyForm saved_rf = reply_form();
