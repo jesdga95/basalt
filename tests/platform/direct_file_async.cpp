@@ -23,6 +23,7 @@
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::FileCache;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
