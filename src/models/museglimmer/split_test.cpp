@@ -539,6 +539,55 @@ int main() {
     check_stq_sizing(c);
     check_mx8_sizing(c);
 
+    // A mixed pack (CPU only): per-layer slab/split bytes, tight MXFP8 host embedding, and combined prompt/pipe scratch.
+    {
+        Pack pm;
+        pm.geo.n_layers = 4, pm.geo.n_embd = 6656, pm.geo.n_ff = 19968, pm.geo.n_head = 32, pm.geo.n_kv = 2, pm.geo.hd = 128;
+        pm.geo.window = 2048, pm.geo.n_vocab = 202048, pm.geo.swa = {true, true, true, false};
+        const auto add = [&](const std::string& name, int64_t rows, int64_t K, bool mx8) {
+            pm.tensors[name + ".weight"] = {name + ".weight", mx8 ? kTypeMxfp8 : kTypeNvfp4Planes, {(uint64_t) K, (uint64_t) rows}, 0,
+                                            mx8 ? mx8_bytes(rows, K) : (uint64_t) (rows * K / 2 + rows * K / 16)};
+            if (!mx8) pm.tensors[name + ".scale"] = {name + ".scale", 0, {1}, 0, 4};
+        };
+        add("token_embd", pm.geo.vocab_rows(), 6656, true), add("output", pm.geo.vocab_rows(), 6656, true);
+        for (int l = 0; l < 4; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const bool mx8 = l == 0 || l == 3;
+            add(b + "attn_qgkv", 8704, 6656, mx8), add(b + "attn_output", 6656, 4096, mx8), add(b + "ffn_down", 6656, 19968, mx8);
+            if (mx8) add(b + "ffn_gate_up", 2 * 19968, 6656, true);
+            else add(b + "ffn_gate", 19968, 6656, false), add(b + "ffn_up", 19968, 6656, false);
+        }
+        std::string err;
+        check(text_table(pm, err) && !pm.mx8 && pm.has_mx8 && pm.has_nvfp4 && pm.layer_mx8 == std::vector<bool>({true, false, false, true}),
+              "text_table takes a mixed pack, each layer in its own format");
+        const auto cb = basalt::core::cuda_malloc_bytes;
+        const auto aligned = [](uint64_t n) { return (n + 4095) & ~4095ull; };
+        const uint64_t mx_bytes = aligned(mx8_bytes(8704, 6656)) + aligned(mx8_bytes(6656, 4096)) + aligned(mx8_bytes(2 * 19968, 6656)) +
+                                  aligned(mx8_bytes(6656, 19968));
+        const uint64_t mx_layer = cb(mx_bytes);
+        LayerSlab mx_slab, fp4_slab;
+        check(make_layer_slab(pm, 0, mx_slab) && mx_slab.slab_bytes == mx_bytes && mx_slab.off_up == mx_slab.off_down &&
+                  make_layer_slab(pm, 1, fp4_slab) && fp4_slab.off_up < fp4_slab.off_down,
+              "a mixed pack packs each layer into a slab of its own format");
+        const uint64_t fp4_layer = cb(fp4_slab.slab_bytes) + 5 * cb(4);
+        const basalt::model::SplitSpec sm = split_spec_of(pm, 8192, KvType::I8, c, 0, 0, kSplitMargin);
+        const uint64_t rcell = ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, true), 2, 128) + 15) & ~(uint64_t) 15;
+        const uint64_t gcell = ((uint64_t) kv_cell_bytes(layer_kv(KvType::I8, false), 2, 128) + 15) & ~(uint64_t) 15;
+        const uint64_t ring = 2 * rcell * (uint64_t) ring_cells(pm.geo), cells = 2 * gcell * 8192;
+        check(sm.layer[0] == mx_layer + ring && sm.layer[1] == fp4_layer + ring && sm.layer[2] == fp4_layer + ring && sm.layer[3] == mx_layer + cells, "a mixed pack's layers");
+        const uint64_t pm_embd = pm.tensors.at("token_embd.weight").bytes;
+        const SingleCardPlacement pl_mx = decide_single_card_placement(pm, 10ull << 30, 1ull << 30, 1ull << 30, 1ull << 30, 8ull << 30, true, 16ull << 30);
+        check(pl_mx.map_embd_host && pl_mx.host_embedding == pm_embd && pl_mx.gpu_weights == (10ull << 30) - cb(pm_embd), "mixed pack maps MXFP8 token_embd to host RAM");
+        const uint64_t pp_nv = PromptPath::bytes(pm.geo, false, false), pp_mx = PromptPath::bytes(pm.geo, false, false, 0, true), pp_mixed = PromptPath::bytes(pm.geo, false, false, 0, pm.mx8_use());
+        check(pp_mixed > pp_nv && pp_mixed > pp_mx && pp_mixed < pp_nv + pp_mx, "mixed prompt path holds both formats");
+        // Every split feature an 8-bit pack turns off stays off when only some of its layers are 8-bit.
+        CardCut pair;
+        pair.first = {0, 2}, pair.devices = {0, 1}, pair.n_layers = 4;
+        check(!peer_heads_eligible(pm, pair, 1, false, KvType::I8) && !split_ahead(pm, pair, false) &&
+                  split_stage(pm, pair, 0, KvType::I8) == SplitStage::None && split_stage(pm, pair, 2, KvType::I8) == SplitStage::Whole,
+              "a mixed pack splits as an 8-bit one");
+    }
+
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.
     {
         namespace cpu = basalt::kernels::cpu;

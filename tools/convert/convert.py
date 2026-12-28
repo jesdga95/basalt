@@ -112,9 +112,9 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
   A BF16 checkpoint of the model (meta-models/Muse-Glimmer-1.5-30B or a tune of it; config.json names no quantization)
   becomes an 8-bit pack: every text matrix rounded to MXFP8 (type 46, scales computed as for Mistral 5), norms BF16.
-  --vision-from DIR  with a BF16 checkpoint: the vision tower taken from the NVFP4 release in DIR, every byte as
-                     released (a BF16 tower is not rounded); without it the pack has no tower. --verify takes the same
-                     --vision-from DIR
+  --vision-from DIR  with a BF16 checkpoint: the vision tower from the NVFP4 release in DIR, byte for byte
+  --mx8-layers SPEC  BF16 checkpoint: only these layers MXFP8, rest NVFP4 ("0-5,7,50-51", "all", "auto:N"); --embd-nvfp4 for NVFP4 embd/head
+  --drafter-from-basalt PACK, --vision-from-basalt PACK  copy drafter or vision tower from a Muse Glimmer pack (--verify too)
 
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
@@ -650,13 +650,12 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or a Hy4 BF16 GGUF")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
-        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter and --vision-from for a Muse "
-                     "Glimmer pack)")
+        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer) or a.mx8_layers is not None or a.embd_nvfp4:
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter, --vision-from and their -from-basalt forms for Muse Glimmer)")
         try:
             if glimmer:
                 import verify_museglimmer
-                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from)
+                ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter, a.vision_from, a.drafter_from_basalt, a.vision_from_basalt, a.workers)
             else:
                 import verify_mistral5
                 ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
@@ -741,7 +740,7 @@ def main():
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
             if a.head or a.dflash2:
-                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --name, --workers and --force")
+                ap.error("a Muse Glimmer --checkpoint takes only --out, --drafter, --vision-from, --drafter-from-basalt, --vision-from-basalt, --mx8-layers, --embd-nvfp4, --name, --workers and --force")
             import checkpoint_museglimmer as MG
             MG.build(a, Job, fingerprint, die)
             return

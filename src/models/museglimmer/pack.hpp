@@ -60,6 +60,14 @@ struct TensorRef {
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
 };
 
+/// Which of a text model's matrices are MXFP8, for sizing the scratch its two kinds of products take. From a bool: all of
+/// them or none.
+struct Mx8Use {
+    bool any = false, all = false;   ///< some, or every one, of the text matrices is MXFP8
+    bool fp4_dynamic = false;        ///< an NVFP4 MLP without static input scales (Pack::fp4_dynamic)
+    constexpr Mx8Use(bool every = false) : any(every), all(every) {}
+};
+
 /// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
 /// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
 struct StqMat {
@@ -81,7 +89,13 @@ struct Pack {
     bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
     bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
     bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
-    bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
+    // the text matrices' formats (text_table)
+    bool mx8 = false;                ///< an 8-bit pack: the embedding, the head and every layer are MXFP8
+    bool has_mx8 = false;            ///< at least one text matrix is MXFP8 (with `mx8` false: a mixed pack)
+    bool has_nvfp4 = false;          ///< at least one text matrix is NVFP4
+    bool embd_mx8 = false, head_mx8 = false;
+    std::vector<bool> layer_mx8;     ///< per layer: its four matrices are MXFP8 (from attn_qgkv's type)
+    bool fp4_dynamic = false;        ///< an NVFP4 layer has no static input scales: its prompt MLP scales every token's row
 
     /// Whether the text trunk holds STQ_PAIR1 tensors (also true when a synthetic pack sets `has_stq` directly).
     bool stq_trunk() const { return has_stq_trunk || (has_stq && !has_stq_drafter); }
@@ -90,6 +104,14 @@ struct Pack {
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);
         return it == tensors.end() ? nullptr : &it->second;
+    }
+    /// Whether layer `l`'s matrices are MXFP8 (also true when a synthetic pack sets `mx8` directly).
+    bool layer_is_mx8(int l) const { return mx8 || (l >= 0 && (size_t) l < layer_mx8.size() && layer_mx8[(size_t) l]); }
+    Mx8Use mx8_use() const {
+        Mx8Use u(mx8);
+        u.any = mx8 || has_mx8;
+        u.fp4_dynamic = fp4_dynamic;
+        return u;
     }
 };
 
@@ -116,11 +138,15 @@ constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
-/// The text model's weight format from the tensor table (`p.geo` and `p.tensors` read): `p.mx8` when the embedding is
-/// MXFP8. An 8-bit pack must then hold every text matrix as MXFP8 of the geometry's shape (the gate and up projections
-/// stacked as ffn_gate_up) and none of an NVFP4 pack's tensor scales, input scales, separate gate or up, or STQ
-/// tensors: false with the first offender in `err`. Any other pack is left to the loader.
+/// The text model's weight formats from the tensor table (`p.geo` and `p.tensors` read): the embedding, the head and each
+/// layer are MXFP8 or not, each on its own. An MXFP8 one must hold its matrices as MXFP8 of the geometry's shape (a layer's
+/// gate and up projections stacked as ffn_gate_up) and none of an NVFP4 one's tensor scales, input scales, separate gate or
+/// up, or STQ tensors; another layer holds no MXFP8 matrix: false with the first offender in `err`. The other formats'
+/// shapes are left to the loader.
 bool text_table(Pack& p, std::string& err);
+
+/// The text matrices' formats as the load log names them.
+std::string text_format(const Pack& p);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this
 /// engine does not run.

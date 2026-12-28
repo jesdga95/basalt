@@ -14,7 +14,7 @@ namespace basalt::models::museglimmer {
 namespace {
 
 template <class A>
-void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, bool mx8, bool has_stq_drafter, A&& a) {
+void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter, Mx8Use mx8, bool has_stq_drafter, A&& a) {
     const int64_t E = g.n_embd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
@@ -24,7 +24,7 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
     sp.pipe[1].io0 = i(2 * R);
     sp.head_xn = f(R * E);
     sp.head_act = a(std::max<size_t>(wg::act_bytes(E), (size_t) R * E * 2));
-    if (mx8) {
+    if (mx8.any) {
         sp.head_mx_in = f(R * E);
         sp.head_mx_q = a(bk::native_q8_1_bytes((int) E, (int) R));
     }
@@ -42,7 +42,7 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
             stq_decode_scratch_init(sp.head_stq, p, (int) R, E, max_out);
         }
     }
-    window_workspace(g, sp.head_ws.partial_floats, sp.head_ws.tickets_n, mx8);
+    window_workspace(g, sp.head_ws.partial_floats, sp.head_ws.tickets_n, mx8.all);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;
     sp.head_ws.partial_floats *= (size_t) groups;
     sp.head_ws.tickets_n *= (size_t) groups;
@@ -54,7 +54,7 @@ void lay_pipe_card0(SplitShared& sp, const Geometry& g, int64_t R, bool drafter,
 
 }  // namespace
 
-uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, bool mx8, bool has_stq_drafter) {
+uint64_t split_pipe_bytes(const Geometry& g, int sessions, bool drafter, Mx8Use mx8, bool has_stq_drafter) {
     if (sessions <= 1) return 0;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -203,7 +203,7 @@ bool SplitShared::init(const MuseGlimmerModel& m, Shared& main_sh, int rows, std
         pipe_bufs.push_back(q);
         return q;
     };
-    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8, m.pack().stq_drafter(), alloc0);
+    lay_pipe_card0(*this, m.geo(), rows, m.has_drafter(), m.pack().mx8_use(), m.pack().stq_drafter(), alloc0);
     if (ok && head_ws.tickets_n && cudaMemset(head_ws.tickets, 0, head_ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (!ok) {
         cudaGetLastError();
@@ -540,7 +540,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         split_check(cudaStreamWaitEvent(cd.stream, before.done, 0), "cudaStreamWaitEvent");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         split_check(cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
-        if (m_.pack().mx8 || m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {   // the next layer's input as fp32 normed rows
+        if (f32_input(m_.layer(m_.cut().begin(c)))) {   // the next layer's input as fp32 normed rows
             split_check(cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream), "cudaMemcpyPeerAsync");
         } else {
             split_check(cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream), "cudaMemcpyPeerAsync");

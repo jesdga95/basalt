@@ -85,8 +85,8 @@ struct Shared {
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xn = nullptr;   // [R][E]
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
-    void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
-    float* mx_in = nullptr;                                              // an 8-bit pack's, for act_h: a product's bf16 rows widened [R][max(E, qd)]
+    void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product (unless every matrix is MXFP8)
+    float* mx_in = nullptr;                                              // with any MXFP8 matrix: its product's bf16 rows widened [R][max(E, qd)]
     void* mx_q = nullptr;                                                // a product's input as Q8_1 blocks [R][max(E, qd, n_ff)]
     float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
@@ -162,7 +162,7 @@ public:
     // Keep an even block per slot, including the anchor, so a steady round takes one drafter pass.
     bool short_blocks(int slots) const {
         return slots >= kOneRowSlots && slots <= 24 && slots <= batch_rows() / kBlockStep &&
-               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8 && !m_.pack().has_stq &&
+               !m_.cut().split() && !m_.adapters() && !m_.pack().mx8_use().any && !m_.pack().has_stq &&
                !m_.kv_host_vmm() && m_.kv_type() == KvType::F16 && max_window() == kRows && g_.draft.block == kRows;
     }
     int one_row_slots() const { return one_row_slots(batch_stage0_capable()); }
@@ -186,7 +186,7 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8_use().any || m_.pack().has_stq ||
             m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
             g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
         return 2 * kRows / slots;

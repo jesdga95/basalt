@@ -119,8 +119,8 @@ def parse_args(description):
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
                          "that section in place of PACK's")
     ap.add_argument("--drafter-hc-mean", action="store_true", help="with --drafter and --into: it was trained on the mean of the hyper-connection streams")
-    ap.add_argument("--vision-from", metavar="DIR", help="with a BF16 Muse Glimmer --checkpoint: the NVFP4 release whose "
-                    "vision tower the 8-bit pack carries, byte for byte")
+    import checkpoint_museglimmer_pack as MGP
+    MGP.add_cli_args(ap)
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -137,10 +137,7 @@ def parse_args(description):
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
-    if a.vision_from and not Path(a.vision_from).is_dir():
-        ap.error(f"missing input: {a.vision_from}")
-    if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
-        ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
+    MGP.validate_cli_args(a, ap, bool(a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"))
     if a.drafter_hc_mean and not (a.drafter and a.into):
         ap.error("--drafter-hc-mean goes with --drafter DIR --into a qwen4exp pack")
     if a.max_part_gb <= 0:
