@@ -476,8 +476,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return fail("cannot open " + path);
+    fd_ = platform::duplicate_fd(pack_.file.file()->fd());
+    if (fd_ < 0) return fail("cannot duplicate the descriptor for " + path);
     const int file = reads.file_fd(fd_);
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;

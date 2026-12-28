@@ -368,6 +368,8 @@ public:
     void wake_park_prefault();
     void run_park_prefault();
     void release_park_heap();
+    /// What the RAM cache has pushed out goes to the disk tier. Until then no lookup finds it and no budget counts it.
+    void store_spilled();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
