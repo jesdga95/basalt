@@ -1,11 +1,18 @@
 // src/models/mistral5/vision_test.cpp - a picture's plan and preprocessing against mistral_common 1.13.1's ImageEncoder
 // (its cell grid, its block of tokens, and the processed array's sums and three sampled values) for three synthetic
 // pictures: one upscaled to its cells, one within the limit, one shrunk to 1,540 pixels.
+#include "basalt/core/cuda_error.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <cuda_runtime.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -31,9 +38,105 @@ struct Want {
     double sum, abs, s0, s1, s2;
 };
 
+int weights_fallback_cpu_case() {
+    int fail = 0;
+    auto check = [&](bool ok, const char* msg) { std::printf("%s %s\n", ok ? "ok  " : "FAIL", msg); fail += !ok; };
+    uint8_t* ptr = nullptr; bool pinned = true; std::string err;
+    check(!alloc_staged_weights(ptr, pinned, 0, err) && !ptr && !pinned, "zero-byte staging fails cleanly");
+    pinned = true;
+    check(free_staged_weights(ptr, pinned) == (int) cudaSuccess && !ptr && !pinned, "free_staged_weights handles null");
+    for (const int sim : {(int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem, (int) cudaErrorNotSupported}) {
+        pinned = true; err.clear();
+        bool ok = alloc_staged_weights(ptr, pinned, 8192, err, sim) && ptr && !pinned && ((uintptr_t) ptr % 4096) == 0;
+        if (ok) { ptr[0] = 0x5a; ptr[8191] = 0xa5; ok = ptr[0] == 0x5a && ptr[8191] == 0xa5; }
+        const bool freed = free_staged_weights(ptr, pinned) == (int) cudaSuccess && !ptr && !pinned;
+        check(ok && freed, "pin refusal falls back to 4 KiB-aligned pageable RAM");
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        pinned = true; err.clear();
+        check(!alloc_staged_weights(ptr, pinned, 8192, err, sim) && !ptr && !pinned &&
+              err.find(basalt::core::cuda_error_text(static_cast<cudaError_t>(sim))) != std::string::npos,
+              "non-pin CUDA error propagates without fallback");
+    }
+    ImageEncoder enc;
+    check(!enc.staged() && !enc.weights_pinned(), "unstaged encoder reports unpinned weights");
+    return fail;
+}
+
+int pageable_fallback_gpu_case() {
+    int ndev = 0;
+    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { std::printf("mistral5_vision_fallback_gpu_test: SKIP (no CUDA GPU)\n"); return 77; }
+    Pack pack;
+    Geometry& g = pack.geo;
+    g.vision = true;
+    g.n_embd = g.v_width = 64; g.v_ff = 128; g.v_heads = 4;
+    g.v_patch = 14; g.v_merge = 2; g.v_image = 56; g.v_layers = 3;
+    const uint64_t W = g.v_width, F = g.v_ff, E = g.n_embd, pp = 3ull * g.v_patch * g.v_patch, bf16 = W * pp * 2 + 1024;
+    std::vector<uint16_t> weights(bf16 / 2);
+    for (uint32_t i = 0, s = 1; i < weights.size(); ++i) {
+        s = s * 1664525u + 1013904223u;
+        weights[i] = static_cast<uint16_t>(((s & 1u) ? 0xbd00u : 0x3d00u) | ((s >> 8) & 0x3fu));
+    }
+    const std::vector<float> norms(W, 1.f);
+    struct Spec { const char* name; int type; uint64_t off, bytes; };
+    for (const Spec& s : {Spec{"v.patch_embd", kTypeBF16, 0, W * pp * 2}, {"v.ln_pre", kTypeF32, bf16, W * 4},
+                          {"v.pre_proj_norm", kTypeF32, bf16, W * 4}, {"v.merger", kTypeBF16, 64, W * W * 8},
+                          {"v.adapter_in", kTypeBF16, 128, E * W * 2}, {"v.adapter_out", kTypeBF16, 192, E * E * 2}})
+        pack.tensors[s.name] = {s.name, s.type, {}, s.off, s.bytes};
+    for (int l = 0; l < g.v_layers; ++l) {
+        const std::string pfx = "v.blk." + std::to_string(l) + ".";
+        for (const Spec& s : {Spec{"attn_qkv", kTypeBF16, 0, 6 * W * W}, {"attn_out", kTypeBF16, 32, 2 * W * W},
+                              {"ffn_gate_up", kTypeBF16, 64, 4 * F * W}, {"ffn_down", kTypeBF16, 96, 2 * W * F},
+                              {"attn_norm", kTypeF32, bf16, 4 * W}, {"ffn_norm", kTypeF32, bf16, 4 * W}})
+            pack.tensors[pfx + s.name] = {pfx + s.name, s.type, {}, s.type == kTypeF32 ? s.off : s.off + (uint64_t) l * 256, s.bytes};
+    }
+    struct Guard {
+        int fd = -1; std::string p;
+        ~Guard() { if (fd >= 0) basalt::platform::close_fd(fd); if (!p.empty()) (void) basalt::platform::remove_file(p); }
+    } tmp;
+    std::FILE* f = nullptr;
+    for (int n = 0; n < 32 && !f; ++n) {
+        const std::string cand = basalt::platform::temp_dir() + "/basalt_mistral5_vision_" + std::to_string((long long) basalt::platform::process_id()) + "_" + std::to_string(n) + ".bin";
+        if ((f = basalt::platform::open_file_utf8(cand, "wbx")) != nullptr) tmp.p = cand;
+    }
+    bool wrote = f && std::fwrite(weights.data(), 2, weights.size(), f) == weights.size() &&
+                 std::fwrite(norms.data(), 4, norms.size(), f) == norms.size();
+    if (f && std::fclose(f) != 0) wrote = false;
+    if (!wrote || (tmp.fd = basalt::platform::open_fd_utf8(tmp.p)) < 0) return 1;
+    const ImagePlan p = plan_image(56, 56, g.v_image);
+    std::vector<float> planar, ref_full, got_ring, got_page;
+    preprocess(synth(56, 56), p, planar);
+    int fail = 0; bool pin_refused = false;
+    auto run_mode = [&](bool fail_pin, uint64_t gib, bool want_pinned, uint64_t want_bytes,
+                        std::vector<float>& out, const char* label) {
+        basalt::platform::HostMemory hm{};
+        hm.host_available = hm.host_pinnable = hm.available = hm.pinnable = gib << 30;
+        ImageEncoder enc; enc.set_fail_pinned_weights(fail_pin); std::string err;
+        const bool staged = enc.stage(pack, tmp.fd, err, 0, &hm);
+        if (staged && want_pinned && !enc.weights_pinned() && enc.weights_bytes() == ImageEncoder::staged_bytes_ring(g) &&
+            cudaGetLastError() == cudaSuccess) { pin_refused = true; return; }
+        const bool ok = staged && enc.weights_pinned() == want_pinned && enc.weights_bytes() == want_bytes &&
+                        cudaGetLastError() == cudaSuccess && enc.run(planar, p, out, err);
+        std::printf("%s %s%s\n", ok ? "ok  " : "FAIL", label, ok || err.empty() ? "" : (": " + err).c_str());
+        fail += !ok;
+    };
+    run_mode(true, 16, false, ImageEncoder::staged_bytes_ring(g), got_page, "pageable fallback stages and encodes");
+    run_mode(false, 16, true, ImageEncoder::staged_bytes_full(g), ref_full, "pinned full stages and encodes");
+    run_mode(false, 1, true, ImageEncoder::staged_bytes_ring(g), got_ring, "pinned 2-layer ring stages and encodes");
+    const bool valid = !got_page.empty() && std::all_of(got_page.begin(), got_page.end(), [](float v) { return std::isfinite(v); }) &&
+                       std::any_of(got_page.begin(), got_page.end(), [](float v) { return v != 0.f; });
+    if (pin_refused && !fail && valid) { std::printf("mistral5_vision_fallback_gpu_test: SKIP (host refused pinned weights)\n"); return 77; }
+    const bool same = valid && ref_full.size() == got_page.size() && got_ring.size() == got_page.size() &&
+                      std::memcmp(ref_full.data(), got_page.data(), got_page.size() * sizeof(float)) == 0 &&
+                      std::memcmp(got_ring.data(), got_page.data(), got_page.size() * sizeof(float)) == 0;
+    std::printf("%s bitwise parity across pinned full, pinned ring, and pageable fallback\n", same ? "ok  " : "FAIL");
+    return (fail || !same) ? 1 : 0;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--gpu") == 0) return pageable_fallback_gpu_case();
     // python: ImageEncoder(ImageConfig(14, 1540, spatial_merge_size=2), ...)(ImageChunk(image=PIL synth(w, h)))
     const Want wants[] = {
         {61, 37, 56, 84, 8, 2087.954102, 11963.003900, -1.803921, 1.271495, -1.560959},
@@ -131,5 +234,6 @@ int main() {
                     (unsigned long long) most);
         ++fail;
     }
+    fail += weights_fallback_cpu_case();
     return fail ? 1 : 0;
 }
