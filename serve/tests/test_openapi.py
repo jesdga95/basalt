@@ -102,6 +102,16 @@ class Spec(unittest.TestCase):
         self.assertNotIn("reasoning_budget_tokens", chat["required"])
         self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
 
+    def test_raw_completion_advertises_only_its_own_stream_controls(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        raw = schemas["CompletionRequest"]
+        chat = schemas["ChatRequest"]["properties"]
+        for key in ("logprobs", "top_logprobs", "stream_options"):
+            self.assertNotIn(key, raw["properties"])
+            self.assertIn(key, chat)
+        self.assertIn("usage", raw["properties"]["stream"]["description"])
+        self.assertTrue(raw["additionalProperties"])   # existing clients may still send extra fields
+
     def test_the_schemas_hold_what_the_server_accepts(self):
         # #2613's review: a text part matches two of ContentPart's branches, a completion names its prompt, and a
         # chat tool names its function inside "function"
