@@ -368,6 +368,7 @@ void the_writers_are_told_apart(const std::string& dir, uint64_t id);
 void written_from_source(const std::string& dir, uint64_t id);
 void rewritten_kv_not_stale(const std::string& dir, uint64_t id);
 void write_ahead_limits_and_release(const std::string& dir, uint64_t id);
+void write_ahead_generation_proof(const std::string& dir, uint64_t id);
 void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void put_failure_keeps_stored(const std::string& dir, uint64_t id);

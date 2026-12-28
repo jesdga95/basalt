@@ -141,13 +141,25 @@ public:
     /// begun, and one whose files do not fit it is not put in place, so it evicts nothing), or evicted by the budget
     /// at once.  `progress` is called while it waits for the writer thread, about once a second, and for every piece
     /// it copies from `src`.
-    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {});
+    bool write(const ConversationSource& src, std::string& error, const std::function<void()>& progress = {},
+               uint64_t proof_lease = 0, uint64_t proof_gen = 0);
     /// Writes the block file of block `block` (kBlockCells tokens; 0-based) ahead of the conversation snapshot, from
     /// a source whose K/V holds at least that prefix.  The file is registered against GC under `lease`; a successful
     /// write() that stores the same block consumes one such reference, and release_ahead() drops the rest.
+    /// `proof_gen`: an opaque generation (0: none) that the caller promises still names the exact K/V cells the block
+    /// was read from; write() with the same `lease` and generation may reuse the file without reading those cells again.
     /// False with `error` when it cannot be written within the store and volume limits; the caller leaves the normal
     /// turn-end write to store everything.
-    bool write_block(const ConversationSource& src, int64_t block, std::string& error, uint64_t lease = 0);
+    bool write_block(const ConversationSource& src, int64_t block, std::string& error, uint64_t lease = 0,
+                     uint64_t proof_gen = 0);
+    /// Snapshots block `block` of `src` on the calling thread into host memory and queues it for the store's block
+    /// writer: the D2H copy is paid here, the hashing and disk write overlap the caller's next work.  The source may
+    /// be invalidated once this returns.  `lease` and `proof_gen` as write_block's.
+    bool queue_block(const ConversationSource& src, int64_t block, std::string& error, uint64_t lease = 0,
+                     uint64_t proof_gen = 0);
+    /// Waits until every queued or running block snapshot under `lease` has finished (written or failed).  A failed
+    /// block leaves no proof, so the turn-end write() hashes and stores that block itself.
+    void wait_blocks(uint64_t lease);
     /// Releases every write-ahead block reference held under `lease`: a cancelled prefill, a failed parking or a
     /// replaced slot conversation.  A reference a successful write() already consumed is simply gone.
     void release_ahead(uint64_t lease);
@@ -214,6 +226,7 @@ private:
     friend struct ConversationStoreFixture;   // loses the read buffers for the test of a read that has none
     struct Entry;
     struct Job;
+    struct BlockJob;
     struct PartFile {                        ///< a block or state file: its size and the conversations that use it
         uint64_t bytes = 0;
         int refs = 0;
@@ -223,6 +236,10 @@ private:
     class KvQueuedRead;
     class DirLock;                           ///< the directory's lock file, held for this process at one level
     void writer();
+    void block_writer();
+    bool prepare_block_job(const ConversationSource& src, int64_t block, BlockJob& job, std::string& error);
+    bool publish_prepared_block(BlockJob& job, uint64_t lease, uint64_t proof_gen, bool background, std::string& error);
+    bool block_lease_pending_locked(uint64_t lease) const;
     /// The index entry of the conversation file `f`: null with `why` when it does not check out (`stopped`: it could
     /// not be read for want of a read buffer, and stays).
     std::unique_ptr<Entry> index_file(const basalt::platform::DirFile& f, std::string& why, bool& stopped);
@@ -282,10 +299,31 @@ private:
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     /// Block files written ahead, held from GC until a snapshot takes them: by file name, then by lease and count.
     std::map<std::string, std::map<uint64_t, int>> behind_held_;
+    /// Write-ahead blocks whose bytes the caller proved unchanged since write_block: per lease, the generation and
+    /// each block's file key/name, token-prefix key and K/V shape key.  A turn-end write() under the same lease and
+    /// generation takes these files without reading or hashing those cells again; a mismatch or missing entry falls
+    /// back to hashing the source.  Cleared when the lease is consumed, released, or the index is cleared.
+    struct AheadBlockProof {
+        int64_t block = 0;
+        uint64_t name_key = 0;
+        std::string name;
+        uint64_t prefix_key = 0, shape = 0;
+    };
+    struct AheadProof {
+        uint64_t gen = 0;
+        std::map<int64_t, AheadBlockProof> blocks;
+    };
+    std::map<uint64_t, AheadProof> ahead_proofs_;
     void hold_ahead_locked(const std::string& name, uint64_t lease);
     void consume_held_locked(const std::vector<std::string>& names);
     void release_ahead_locked(uint64_t lease);
+    void record_ahead_proof_locked(const std::string& name, uint64_t key, uint64_t prefix_key, uint64_t shape,
+                                   int64_t block, uint64_t lease, uint64_t proof_gen);
     std::deque<std::shared_ptr<Job>> queue_;
+    std::deque<std::shared_ptr<BlockJob>> block_queue_;
+    BlockJob* active_block_ = nullptr;
+    std::condition_variable block_cv_;
+    std::thread block_thread_;
     Job* active_write_ = nullptr;           ///< whose remaining on-disk reservation is held under mu_
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped

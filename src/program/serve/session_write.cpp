@@ -5,7 +5,10 @@
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace basalt::program::serve {
@@ -92,7 +95,26 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
     return conversations->can_fit_slot(bytes, warm_credit);
 }
 
-/// The session's conversation written to the disk tier from where it is, a write buffer at a time: its running state
+namespace {
+// Test hooks for measuring the two write-behind changes separately (both on by default): ASYNC=0 keeps the block
+// hash/write on the engine thread; PROOF=0 disables the generation proof so the turn-end write re-hashes blocks.
+bool write_behind_async_enabled() {
+    static const bool on = [] {
+        const char* s = std::getenv("BASALT_WRITE_BEHIND_ASYNC");
+        return s == nullptr || std::strcmp(s, "0") != 0;
+    }();
+    return on;
+}
+bool write_behind_proof_enabled() {
+    static const bool on = [] {
+        const char* s = std::getenv("BASALT_WRITE_BEHIND_PROOF");
+        return s == nullptr || std::strcmp(s, "0") != 0;
+    }();
+    return on;
+}
+}  // namespace
+
+// The session's conversation written to the disk tier from where it is, a write buffer at a time: its running state
 /// copied out, its cells read from the session's buffers (ModelSession::cells_source), no image of it in RAM.  The
 /// request waits for the write, whose progress is its heartbeat.  With `failed` the batch slots decode beside it
 /// (write_beside) when they can; `failed` then tells a failed window, which ends the request.  True when the disk
@@ -117,7 +139,13 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
         }
         if (failed != nullptr && writes_beside(src)) return write_beside(src, e, *failed);
         // no window runs in this write, so nothing trims the checkpoints `src` points at: checks_read is write_beside's
-        return disk.write(src, e, [] { basalt::core::progress_beat(); });
+        uint64_t proof_lease = 0, proof_gen = 0;
+        const int b = active_slot();
+        if (b >= 0 && (size_t) b < bs.size() && bs[(size_t) b].ahead_lease != 0) {
+            proof_lease = bs[(size_t) b].ahead_lease;
+            if (write_behind_proof_enabled()) proof_gen = slot_kv_generation(b);
+        }
+        return disk.write(src, e, [] { basalt::core::progress_beat(); }, proof_lease, proof_gen);
     } catch (const std::bad_alloc&) {
         e = "allocation failed";
         return false;
@@ -127,6 +155,8 @@ bool SessionRuntime::write_from_session(const std::vector<int32_t>& ids, const s
 // Write ahead one complete 4096-token K/V block of a conversation being prefilled, so the turn-end park only has to
 // store the tail and the running state.  Reads the block from the slot's K/V where it is and hands it to the store's
 // content-addressed block writer; the block's content and prefix are fixed once the prompt read has passed it.
+// The slot's generation proof is recorded with the block so the turn-end write can reuse the file without re-hashing
+// the same cells when nothing rewrote them.
 bool SessionRuntime::write_behind_block(int b, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                                         int64_t block_end, std::string& e) {
     if (!disk.enabled() || b < 0 || (size_t) b >= sessions_.size()) return false;
@@ -141,7 +171,16 @@ bool SessionRuntime::write_behind_block(int b, const std::vector<int32_t>& ids, 
     src.ids = &ids;
     src.imgs = &imgs;
     src.kv = std::move(kv);
-    return disk.write_block(src, block_end / 4096 - 1, e, ahead_lease_for(b));
+    const uint64_t lease = ahead_lease_for(b);
+    // A layer marked shared reads a buffer other sessions' windows write too (a working draft state): its bytes
+    // cannot be proven unchanged by the slot generation alone, so those blocks fall back to turn-end hashing.
+    const bool private_cells = std::all_of(kv.begin(), kv.end(), [](const basalt::core::ConversationKvSource& k) {
+        return !k.shared;
+    });
+    const uint64_t proof = write_behind_proof_enabled() && private_cells ? slot_kv_generation(b) : 0;
+    if (write_behind_async_enabled())
+        return disk.queue_block(src, block_end / 4096 - 1, e, lease, proof);
+    return disk.write_block(src, block_end / 4096 - 1, e, lease, proof);
 }
 
 /// Whether the batch slots can decode beside a write of the active session's `src`: some run, none of them is that
@@ -562,6 +601,7 @@ bool SessionRuntime::restore_slot_checkpoint(int b, const ConvCheckpoint& c) {
     basalt::model::Result r = restore_running_from(c.state_a, (int64_t) c.ids.size());
     if (r.ok()) r = session().set_history(c.ids.data(), (int64_t) c.ids.size());
     if (!r.ok()) err = r.message;
+    else bump_kv_generation(b);
     return r.ok();
 }
 

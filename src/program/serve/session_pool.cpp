@@ -275,6 +275,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         return false;
     }
     session().kv_trim(0);
+    bump_kv_generation(b);
     set_active(active);
     if (b >= 0) bs[(size_t) b].cached = false;
     else live_ok = false;

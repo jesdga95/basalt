@@ -324,6 +324,7 @@ struct ConversationStore::Job {
     SavedConversation image;                  ///< what put() queued (empty for a write())
     std::string name;
     uint64_t key = 0, bytes = 0;
+    uint64_t proof_lease = 0, proof_gen = 0;  ///< write-ahead proof this turn-end write may reuse (0: none)
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
 };

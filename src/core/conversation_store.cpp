@@ -47,7 +47,9 @@ ConversationStore::~ConversationStore() {
         stop_ = true;
     }
     cv_.notify_all();
+    block_cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (block_thread_.joinable()) block_thread_.join();
 }
 
 bool ConversationStore::another_writes_locked() {
@@ -84,6 +86,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         entries_.clear();
         parts_.clear();
         queue_.clear();
+        ahead_proofs_.clear();
         queue_bytes_ = 0;
         writing_bytes_ = 0;
     };
@@ -149,6 +152,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     gc_locked(kOrphanAge);
     evict_locked();
     thread_ = std::thread([this] { writer(); });
+    block_thread_ = std::thread([this] { block_writer(); });
     return true;
 }
 
@@ -531,6 +535,7 @@ ConversationStore::Cleared ConversationStore::clear() {
         if (auto it = parts_.find(name); it != parts_.end()) it->second.refs = std::max(0, it->second.refs - count);
     }
     behind_held_.clear();
+    ahead_proofs_.clear();
     const uint64_t before = counted_bytes_locked();
     for (size_t i = entries_.size(); i-- > 0;) {
         if (!entries_[i]->mine) continue;

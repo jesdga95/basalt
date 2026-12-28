@@ -863,5 +863,61 @@ void write_ahead_limits_and_release(const std::string& dir, uint64_t id) {
     }
 }
 
+// A block queued with the caller's generation proof is reused by the turn-end write without reading or hashing its
+// cells again; a different generation (the cells changed incarnation) falls back to hashing and stores the new bytes.
+void write_ahead_generation_proof(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids(10001);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    const SavedConversation src = image(ids, {});
+    SavedConversation changed = src;
+    bool flipped = false;
+    changed.kv.front().k.visit(0, 1, [&](uint8_t* p, size_t, size_t) {
+        if (p == nullptr) return false;
+        p[0] ^= 1;
+        flipped = true;
+        return true;
+    });
+    CHECK(flipped);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    {
+        Store st;
+        CHECK(st.open(dir + "-same", id, 1ull << 30, err));
+        CHECK(st.queue_block(source(src), 0, err, 5, 11));
+        // write() waits for the queued block, then reuses its file by proof even though this source's block bytes differ
+        CHECK(st.write(source(changed), err, {}, 5, 11));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, src.kv));
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 0);
+        st.release_ahead(5);
+        remove_dir(dir + "-same");
+    }
+    {
+        Store st;
+        CHECK(st.open(dir + "-gen", id, 1ull << 30, err));
+        CHECK(st.write_block(source(src), 0, err, 7, 1));
+        // a new generation invalidates the old proof: the turn-end write hashes the changed block and stores it
+        CHECK(st.write(source(changed), err, {}, 7, 2));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, changed.kv));
+        st.release_ahead(7);
+        remove_dir(dir + "-gen");
+    }
+    {
+        // a proof under another lease is never reused
+        Store st;
+        CHECK(st.open(dir + "-lease", id, 1ull << 30, err));
+        CHECK(st.queue_block(source(src), 0, err, 9, 11));
+        CHECK(st.write(source(changed), err, {}, 10, 11));
+        const auto m = st.best(p.data(), p.size(), {}, 0);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, changed.kv));
+        st.release_ahead(9);
+        remove_dir(dir + "-lease");
+    }
+}
+
 #include "conversation_store_hash_cases.inc"
 }  // namespace conversation_store_test

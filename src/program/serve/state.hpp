@@ -376,6 +376,7 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     uint64_t next_ahead_lease_ = 0, solo_ahead_lease_ = 0;
+    uint64_t solo_kv_generation_ = 1;
     virtual int64_t disk_min_tokens() const = 0;
     // the disk tier's floor: --conversation-cache-disk-min-tokens when set, else the model's own
     int64_t disk_min_floor() const;
@@ -511,6 +512,10 @@ public:
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
         uint64_t ahead_lease = 0;      ///< write-ahead block lease held for this slot's conversation (0: none)
+        /// Monotonic proof of the slot's K/V cell incarnation: bumped whenever an operation can rewrite or replace
+        /// cells already covered by a write-ahead block (restore, copy, swap, trim to zero, slot reuse).  Appends
+        /// leave the cells of completed blocks unchanged, so they do not bump it.
+        uint64_t kv_generation = 1;
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
         bool decode_only = false;      ///< prompt/checkpoints stay on base; decode_adapter steers decode only
         std::optional<ConvCheckpoint> neutral_snap;   ///< neutral prompt snapshot at n - 1 restored when slot ends
@@ -554,6 +559,7 @@ public:
             BSlot fresh{};
             fresh.sfx = std::move(sfx);
             fresh.ahead_lease = ahead_lease;
+            fresh.kv_generation = kv_generation;
             *this = std::move(fresh);
         }
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
@@ -637,6 +643,9 @@ public:
     uint64_t ahead_lease_for(int b);
     /// Releases the write-ahead block holds of slot `b` (or the solo session) and clears its lease.
     void release_ahead_lease(int b);
+    /// The slot's current K/V incarnation proof (b < 0: the solo session's), and a bump when cells are rewritten.
+    uint64_t slot_kv_generation(int b) const;
+    void bump_kv_generation(int b);
     /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
     /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
     /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold

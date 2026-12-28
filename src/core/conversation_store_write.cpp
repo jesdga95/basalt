@@ -61,7 +61,149 @@ size_t stored_end(const std::vector<int32_t>& ids, const Checks& checks) {
     return deepest >= 2 && deepest < ids.size() && ids.size() - deepest <= (size_t) kLiveSlack ? deepest : 0;
 }
 
+// What a write-ahead block's exact K/V shape is: geometry, layer carve and adapter, and every layer's format and
+// buffer extents.  A proof from write_block is reused only when the turn-end image has the same shape (so the file's
+// sections still name these dimensions), the same token/image prefix, and the caller's generation still matches.
+uint64_t block_shape_of(const ConversationSource& img) {
+    std::vector<uint64_t> v;
+    v.reserve(18 + 3 + 3 + img.kv.size() * 13);
+    for (int64_t x : img.geometry) v.push_back((uint64_t) x);
+    v.push_back((uint64_t) img.layer_lo);
+    v.push_back((uint64_t) img.layer_hi);
+    v.push_back(img.adapter);
+    v.push_back((uint64_t) img.kv.size());
+    for (const ConversationKvSource& kv : img.kv) {
+        v.push_back((uint64_t) kv.format);
+        v.push_back((uint64_t) kv.heads);
+        v.push_back((uint64_t) kv.head_dim);
+        v.push_back((uint64_t) kv.page_size);
+        v.push_back((uint64_t) kv.idx_dim);
+        v.push_back((uint64_t) kv.held_from);
+        v.push_back(kv.pooled_rows > 0 ? 1u : 0u);
+        // per-cell / per-row rates, not the total extent: a block written at 8192 tokens and the turn-end image at
+        // 10001 tokens have different backing sizes and cell counts, but the same slice dimensions per block
+        for (int k = 0; k < 4; ++k)
+            v.push_back(kv.cells > 0 ? kv.parts[(size_t) k].size / (uint64_t) kv.cells : 0);
+        v.push_back(kv.pooled_rows > 0 ? kv.parts[4].size / (uint64_t) kv.pooled_rows : 0);
+    }
+    return conversation_store_hash(v.data(), v.size() * sizeof(uint64_t), 0x9e3779b97f4a7c15ull);
+}
+
 }  // namespace
+
+/// A block snapshot queued on the caller's thread: every K/V slice of one 4096-token block copied into host memory
+/// with the shapes and readers the store's block writer needs.  The readers point into `data`, which never moves once
+/// the job is queued; the device-side source can be appended to, restored or freed while the worker hashes and writes.
+struct ConversationStore::BlockJob {
+    struct PartData {
+        std::vector<uint8_t> bytes;
+        uint64_t base = 0;
+    };
+    std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> imgs;
+    std::array<int64_t, 18> geometry{};
+    int64_t layer_lo = 0, layer_hi = 0;
+    uint64_t adapter = 0;
+    int64_t block = 0, block_end = 0;
+    uint64_t lease = 0, proof_gen = 0;
+    uint64_t prefix_key = 0, shape = 0;
+    std::vector<ConversationKvSource> kv;
+    std::vector<std::array<PartData, 5>> data;
+    Srcs srcs;
+    Header header{};
+    std::string error;
+    bool ok = false;
+};
+
+// Validates one complete block exactly as write_block does and copies its K/V bytes out of `img` into `job` (on the
+// caller's thread).  The caller catches allocation failures and reports them in `error`.
+bool ConversationStore::prepare_block_job(const ConversationSource& img, int64_t block, BlockJob& job, std::string& error) {
+    if (!img.ids || !img.imgs) { error = "conversation store: nothing to write"; return false; }
+    if (img.kv.empty() || block < 0) { error = "conversation store: no such block"; return false; }
+    const int64_t n_ids = (int64_t) img.ids->size();
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t need_cells = (block + 1) * kBlockCells;
+    std::vector<Rate> rates(img.kv.size());
+    bool blocky = kBlockCells % ib == 0;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& kv = img.kv[i];
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t size = kv.parts[(size_t) k].size;
+            rates[i].cell[k] = kv.cells > 0 ? size / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || size % (uint64_t) kv.cells) blocky = false;
+        }
+        const uint64_t pooled = kv.parts[4].size;
+        rates[i].row = kv.pooled_rows > 0 ? pooled / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && pooled % (uint64_t) kv.pooled_rows) || (kv.pooled_rows == 0 && pooled != 0))
+            blocky = false;
+        if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < need_cells ||
+            (kv.pooled_rows > 0 && kv.pooled_rows < need_cells / ib))
+            blocky = false;
+    }
+    const int64_t c0 = block * kBlockCells;
+    if (!blocky || need_cells > n_ids) { error = "conversation store: the block is not complete"; return false; }
+    // Only the token prefix up to this block is needed by the worker: a later append does not change the block's name.
+    job.ids.assign(img.ids->begin(), img.ids->begin() + (std::ptrdiff_t) (c0 + kBlockCells));
+    job.imgs = *img.imgs;
+    job.geometry = img.geometry;
+    job.layer_lo = img.layer_lo;
+    job.layer_hi = img.layer_hi;
+    job.adapter = img.adapter;
+    job.block = block;
+    job.block_end = c0 + kBlockCells;
+    job.shape = block_shape_of(img);
+    Xxh64Stream prefix_stream(adapter_seed(img.adapter));
+    prefix_stream.update(job.ids.data(), job.ids.size() * sizeof(int32_t));
+    job.prefix_key = key_from_ids_hash(prefix_stream.digest(), job.ids.size(), job.imgs);
+
+    job.kv.resize(img.kv.size());
+    job.data.resize(img.kv.size());
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKvSource& in = img.kv[i];
+        ConversationKvSource& out = job.kv[i];
+        out.format = in.format;
+        out.cells = in.cells;
+        out.heads = in.heads;
+        out.head_dim = in.head_dim;
+        out.page_size = in.page_size;
+        out.pooled_rows = in.pooled_rows;
+        out.idx_dim = in.idx_dim;
+        out.held_from = in.held_from;
+        out.shared = in.shared;
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t rate = k < 4 ? rates[i].cell[k] : rates[i].row;
+            const uint64_t base = rate * (uint64_t) (k < 4 ? c0 : c0 / ib);
+            const uint64_t n = rate * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+            BlockJob::PartData& pd = job.data[i][(size_t) k];
+            pd.base = base;
+            pd.bytes.resize((size_t) n);
+            if (n > 0 && (!in.parts[(size_t) k].read || !in.parts[(size_t) k].read(base, pd.bytes.data(), n))) {
+                error = "conversation store: cannot read the block to write";
+                return false;
+            }
+            out.parts[(size_t) k].size = in.parts[(size_t) k].size;
+            BlockJob::PartData* part = &pd;
+            out.parts[(size_t) k].view = [part](uint64_t o, uint64_t c) -> const uint8_t* {
+                if (o < part->base || c > part->bytes.size() || o - part->base > part->bytes.size() - c) return nullptr;
+                return part->bytes.data() + (o - part->base);
+            };
+            out.parts[(size_t) k].read = [part](uint64_t o, uint8_t* d, uint64_t c) -> bool {
+                if (o < part->base || o - part->base > part->bytes.size() || c > part->bytes.size() - (o - part->base))
+                    return false;
+                if (c) std::memcpy(d, part->bytes.data() + (o - part->base), (size_t) c);
+                return true;
+            };
+            add(job.srcs, kK + (uint32_t) k, (uint32_t) i, n, out.parts[(size_t) k], base);
+        }
+    }
+    std::memset(&job.header, 0, sizeof job.header);
+    job.header.file_kind = kBlockFile;
+    job.header.prefix_key = job.prefix_key;
+    job.header.n_kv = (int64_t) img.kv.size();
+    job.header.block_cells = kBlockCells;
+    job.header.position = block;
+    return true;
+}
 
 // The entry of a conversation of `bytes`, not indexed yet: what its indexing allocates, allocated.
 std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const ConversationSource& c, uint64_t bytes) const {
@@ -197,6 +339,24 @@ void ConversationStore::release_ahead_locked(uint64_t lease) {
         if (it->second.empty()) it = behind_held_.erase(it);
         else ++it;
     }
+    ahead_proofs_.erase(lease);
+}
+
+void ConversationStore::record_ahead_proof_locked(const std::string& name, uint64_t key, uint64_t prefix_key,
+                                                  uint64_t shape, int64_t block, uint64_t lease, uint64_t proof_gen) {
+    if (lease == 0 || proof_gen == 0) return;
+    AheadProof& ap = ahead_proofs_[lease];
+    if (ap.gen == 0) ap.gen = proof_gen;
+    else if (ap.gen != proof_gen) {   // the cells changed incarnation: earlier blocks can no longer be proven
+        ap.blocks.clear();
+        ap.gen = proof_gen;
+    }
+    auto it = ap.blocks.find(block);
+    if (it != ap.blocks.end() && (it->second.name != name || it->second.prefix_key != prefix_key ||
+                                  it->second.shape != shape))
+        ap.blocks.erase(it);   // conflicting proof for one generation: do not reuse either file
+    else if (it == ap.blocks.end())
+        ap.blocks.emplace(block, AheadBlockProof{block, key, name, prefix_key, shape});
 }
 
 namespace {
@@ -208,10 +368,14 @@ bool ConversationStore::writing_here() const {
 }
 
 bool ConversationStore::write(const ConversationSource& src, std::string& error,
-                              const std::function<void()>& progress) try {
+                              const std::function<void()>& progress,
+                              uint64_t proof_lease, uint64_t proof_gen) try {
     if (!open_ || !src.ids || !src.imgs) { error = "conversation store: nothing to write"; return false; }
     // from its own progress it would wait for write_mu_, which it holds or will take next
     if (writing_here()) { error = "conversation store: a write is in progress on this thread"; return false; }
+    // queued write-ahead blocks of this lease must have published their files and proofs before the snapshot reads
+    // them; a failed block simply leaves no proof and the snapshot hashes that block itself
+    if (proof_lease != 0) wait_blocks(proof_lease);
     struct Here {
         const ConversationStore* was;
         ~Here() { t_writing = was; }
@@ -234,6 +398,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         img.live = {};
     }
     Job job;
+    job.proof_lease = proof_lease;
+    job.proof_gen = proof_gen;
     job.key = key_of(*img.ids, *img.imgs, img.adapter);
     job.name = snapshot_name(identity_, job.key, img.checkpoints);
     job.bytes = img.bytes();
@@ -364,6 +530,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     if (ok) {
         // the snapshot's references now own the parts; the write-ahead holds they replace can go
         consume_held_locked(job.held);
+        if (job.proof_lease != 0) ahead_proofs_.erase(job.proof_lease);
         fresh->refs = std::move(job.held);
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
@@ -388,7 +555,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     return false;
 }
 
-bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error, uint64_t lease) try {
+bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error, uint64_t lease,
+                                    uint64_t proof_gen) try {
     if (!open_ || !img.ids || !img.imgs) { error = "conversation store: nothing to write"; return false; }
     if (img.kv.empty() || block < 0) { error = "conversation store: no such block"; return false; }
     const std::vector<int32_t>& ids = *img.ids;
@@ -418,6 +586,7 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     Xxh64Stream prefix_stream(adapter_seed(img.adapter));
     prefix_stream.update(ids.data(), (size_t) (c0 + kBlockCells) * sizeof(int32_t));
     const uint64_t prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
+    const uint64_t shape = proof_gen != 0 ? block_shape_of(img) : 0;
     Srcs srcs;
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKvSource& kv = img.kv[i];
@@ -469,6 +638,7 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         if (pit != parts_.end()) {
             ++pit->second.refs;
             hold_ahead_locked(name, lease);
+            record_ahead_proof_locked(name, key, prefix_key, shape, block, lease, proof_gen);
             return true;
         }
     }
@@ -505,6 +675,7 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         ++pf.refs;
         pf.mtime = basalt::platform::file_time_now();
         hold_ahead_locked(name, lease);
+        record_ahead_proof_locked(name, key, prefix_key, shape, block, lease, proof_gen);
     }
     return true;
 } catch (const std::bad_alloc&) {
@@ -512,8 +683,174 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     return false;
 }
 
+namespace {
+constexpr size_t kBlockQueueDepth = 2;   // host block snapshots queued/running at once (one 1M block is ~50 MiB)
+}
+
+bool ConversationStore::publish_prepared_block(BlockJob& job, uint64_t lease, uint64_t proof_gen, bool background,
+                                               std::string& error) try {
+    if (!open_) { error = "conversation store: not open"; return false; }
+    std::unique_lock<std::timed_mutex> wl(write_mu_, std::defer_lock);
+    if (background)
+        wl.lock();
+    else if (!wl.try_lock()) {
+        error = "conversation store: writer busy";
+        return false;
+    }
+    Aligned stage(kStage);
+    if (!stage.p) { error = "conversation store: no write buffer"; return false; }
+    struct WriterGuard {
+        basalt::platform::FileLock lock;
+        ~WriterGuard() { basalt::platform::unlock_file(lock); }
+    } writer;
+    if (background) {
+        if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, writer.lock, {})) {
+            error = "conversation store: cannot lock the store for writing";
+            return false;
+        }
+    } else if (!basalt::platform::try_lock_file(dir_ + "/" + kWriterName, writer.lock)) {
+        error = "conversation store: cannot lock the store for writing";
+        return false;
+    }
+    {
+        DirLock dl(*this);
+        if (!dl.held()) { error = "conversation store: cannot lock the directory"; return false; }
+        std::lock_guard<std::mutex> lk(mu_);
+        refresh_locked();
+    }
+    number_blocks(job.srcs);
+    std::vector<uint64_t> hashes;
+    if (!hash_srcs(job.srcs, stage, hashes)) {
+        error = "conversation store: cannot read the block to write";
+        return false;
+    }
+    const uint64_t key = content_key(table_of(job.srcs), hashes, job.prefix_key);
+    const std::string name = part_name(identity_, 'b', key);
+    uint64_t file_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto pit = parts_.find(name);
+        if (pit != parts_.end()) {
+            ++pit->second.refs;
+            hold_ahead_locked(name, lease);
+            record_ahead_proof_locked(name, key, job.prefix_key, job.shape, job.block, lease, proof_gen);
+            return true;
+        }
+    }
+    Header h = job.header;
+    h.identity = identity_;
+    h.key = key;
+    std::copy(job.geometry.begin(), job.geometry.end(), h.geometry);
+    h.layer_lo = job.layer_lo;
+    h.layer_hi = job.layer_hi;
+    const std::string path = dir_ + "/" + name, tmp = temp_path(path);
+    if (!write_container(tmp, h, job.srcs, &hashes, stage, file_bytes, error)) return false;
+    bool room = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t counted = counted_bytes_locked();
+        if (file_bytes > budget_ || counted > budget_ - file_bytes) {
+            room = false;
+            error = "conversation store: the disk budget has no room for the block";
+        } else if (basalt::platform::disk_free_bytes(dir_) < kSpaceFloor) {
+            room = false;
+            error = "conversation store: the volume has no room for the block";
+        }
+    }
+    if (!room) {
+        basalt::platform::remove_file(tmp);
+        return false;
+    }
+    if (!place(tmp, path, error)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        PartFile& pf = parts_[name];
+        pf.bytes = file_bytes;
+        ++pf.refs;
+        pf.mtime = basalt::platform::file_time_now();
+        hold_ahead_locked(name, lease);
+        record_ahead_proof_locked(name, key, job.prefix_key, job.shape, job.block, lease, proof_gen);
+    }
+    return true;
+} catch (const std::bad_alloc&) {
+    error = "conversation store: allocation failed";
+    return false;
+}
+
+bool ConversationStore::queue_block(const ConversationSource& src, int64_t block, std::string& error, uint64_t lease,
+                                    uint64_t proof_gen) try {
+    if (!open_) { error = "conversation store: not open"; return false; }
+    auto job = std::make_shared<BlockJob>();
+    if (!prepare_block_job(src, block, *job, error)) return false;
+    job->lease = lease;
+    job->proof_gen = proof_gen;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        block_cv_.wait(lk, [&] {
+            return stop_ || block_queue_.size() + (active_block_ != nullptr ? 1u : 0u) < kBlockQueueDepth;
+        });
+        if (stop_) { error = "conversation store: stopping"; return false; }
+        block_queue_.push_back(std::move(job));
+    }
+    block_cv_.notify_all();
+    return true;
+} catch (const std::bad_alloc&) {
+    error = "conversation store: allocation failed";
+    return false;
+}
+
+bool ConversationStore::block_lease_pending_locked(uint64_t lease) const {
+    if (active_block_ != nullptr && active_block_->lease == lease) return true;
+    for (const auto& j : block_queue_)
+        if (j->lease == lease) return true;
+    return false;
+}
+
+void ConversationStore::wait_blocks(uint64_t lease) {
+    if (lease == 0) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    block_cv_.wait(lk, [&] { return !block_lease_pending_locked(lease); });
+}
+
+void ConversationStore::block_writer() {
+    platform::low_priority_thread_io();
+    for (;;) {
+        std::shared_ptr<BlockJob> job;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            block_cv_.wait(lk, [&] { return stop_ || !block_queue_.empty(); });
+            if (block_queue_.empty()) {
+                if (stop_) return;
+                continue;
+            }
+            job = std::move(block_queue_.front());
+            block_queue_.pop_front();
+            active_block_ = job.get();
+            block_cv_.notify_all();
+        }
+        std::string err;
+        bool ok = false;
+        try {
+            ok = publish_prepared_block(*job, job->lease, job->proof_gen, /*background=*/true, err);
+        } catch (const std::bad_alloc&) {
+            err = "conversation store: allocation failed";
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            job->ok = ok;
+            job->error = err;
+            active_block_ = nullptr;
+            block_cv_.notify_all();
+        }
+        if (!ok) basalt::log::info("basalt serve", "write-behind: queued K/V block %lld not persisted ahead (%s); the turn-end park writes it",
+                                  (long long) job->block, err.c_str());
+        job.reset();
+    }
+}
+
 void ConversationStore::release_ahead(uint64_t lease) {
     if (!open_) return;
+    wait_blocks(lease);   // queued blocks may still publish holds under this lease
     DirLock dl(*this);
     std::lock_guard<std::mutex> lk(mu_);
     release_ahead_locked(lease);
@@ -792,6 +1129,8 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     };
     // the K/V blocks below the tail
     job.blocks.clear();
+    int64_t reused_blocks = 0;
+    const uint64_t proof_shape = job.proof_gen != 0 ? block_shape_of(img) : 0;
     const uint64_t prefix_seed = adapter_seed(img.adapter);
     Xxh64Stream prefix_stream(prefix_seed);
     for (int64_t b = 0; b < nb; ++b) {
@@ -815,9 +1154,33 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.block_cells = kBlockCells;
         h.position = b;
         uint64_t key = 0;
-        if (!part('b', srcs, h, key)) return false;
+        bool reused = false;
+        if (proof_shape != 0 && job.proof_lease != 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto lit = ahead_proofs_.find(job.proof_lease);
+            if (lit != ahead_proofs_.end() && lit->second.gen == job.proof_gen) {
+                auto bit = lit->second.blocks.find(b);
+                if (bit != lit->second.blocks.end() && bit->second.prefix_key == h.prefix_key &&
+                    bit->second.shape == proof_shape) {
+                    auto pit = parts_.find(bit->second.name);
+                    if (pit != parts_.end()) {
+                        job.held.push_back(bit->second.name);
+                        ++pit->second.refs;
+                        whole += pit->second.bytes;
+                        key = bit->second.name_key;
+                        reused = true;
+                        ++reused_blocks;
+                    }
+                }
+            }
+        }
+        if (!reused && !part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
     }
+    if (job.proof_lease != 0 || proof_shape != 0)
+        basalt::log::info("basalt serve", "write-behind: turn-end write reused %lld of %lld K/V blocks by generation proof%s",
+                          (long long) reused_blocks, (long long) nb,
+                          proof_shape == 0 ? " (proof off)" : job.proof_gen == 0 ? " (no proof generation)" : "");
     // the checkpoints' states
     job.check_keys.clear();
     Xxh64Stream ck_stream(prefix_seed);

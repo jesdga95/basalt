@@ -46,6 +46,7 @@ bool SessionRuntime::swap_out(int b) {
         return false;
     }
     s.kv_trim(0);
+    bump_kv_generation(b);
     sl.swapped = true;
     ++preempted_total_;
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, its cells in RAM (%s)", b, (long long) sl.p,
@@ -120,6 +121,7 @@ bool SessionRuntime::swap_in(int b) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.swapped = false;
+    bump_kv_generation(b);
     basalt::log::info("basalt serve", "KV pool: slot %d resumes at %lld positions (%s)", b, (long long) sl.p, s.kv_pool_line().c_str());
     return true;
 }

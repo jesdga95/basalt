@@ -29,6 +29,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
         ckd_finish();
         const Result r = session().copy_idle_end(*sessions_[(size_t) b], pos);
         if (!r.ok()) { e = r.message; return false; }
+        bump_kv_generation(active_slot());
         return true;
     }
     if (!slot_copy_possible(b, (int64_t) at->ids.size())) {
@@ -47,7 +48,10 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     if (result.ok()) {
         result = restore_running_from(at->state_a, pos);
         if (result.ok()) result = session().set_history(at->ids.data(), pos);
-        if (result.ok()) return true;
+        if (result.ok()) {
+            bump_kv_generation(active_slot());
+            return true;
+        }
     }
     if (!conversations || !conversations->enabled()) { e = result.message; return false; }
 
@@ -95,6 +99,7 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
     (void) conversations->put_back(std::move(*image), bs.size());
     conversations->limit_reuse(0);
     if (!result.ok()) { e = result.message; return false; }
+    bump_kv_generation(active_slot());
     return true;
 }
 

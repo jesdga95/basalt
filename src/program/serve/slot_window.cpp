@@ -681,6 +681,16 @@ void Runtime::release_ahead_lease(int b) {
     }
 }
 
+uint64_t Runtime::slot_kv_generation(int b) const {
+    if (b >= 0 && (size_t) b < bs.size()) return bs[(size_t) b].kv_generation;
+    return solo_kv_generation_;
+}
+
+void Runtime::bump_kv_generation(int b) {
+    if (b >= 0 && (size_t) b < bs.size()) ++bs[(size_t) b].kv_generation;
+    else ++solo_kv_generation_;
+}
+
 void Runtime::drop_slot(int b) {
     release_ahead_lease(b);
     BSlot& sl = bs[(size_t) b];
@@ -692,6 +702,7 @@ void Runtime::drop_slot(int b) {
     sl.neutral_snap.reset();
     slot_session(b).set_adapter(0);
     slot_session(b).kv_trim(0);
+    bump_kv_generation(b);
     if (b == 0 && slot0_solo()) clear_solo_book();
 }
 

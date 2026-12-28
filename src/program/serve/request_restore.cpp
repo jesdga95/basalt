@@ -557,6 +557,7 @@ Flow Request::restore() {
         if (const Flow flow = admit_room(); flow != Flow::proceed) {
             if (slot_source >= 0) {
                 runtime_.slot_session(slot_b).kv_trim(0);
+                runtime_.bump_kv_generation(slot_b);
                 runtime_.live.clear();
                 runtime_.live_imgs.clear();
                 runtime_.live_ok = false;
