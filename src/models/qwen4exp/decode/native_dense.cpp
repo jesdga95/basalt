@@ -278,7 +278,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 LoadItem it;
-                it.file = file_plan.file(gguf.path());
+                it.file = file_plan.file(gguf.path(), gguf.file());
                 it.off = gguf.data_start() + tensor.offset;
                 it.bytes = bytes;
                 it.dev = where;

@@ -326,7 +326,7 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
             }
             cur_base = pack.files[r.file].offset;
             cur_size = pack.files[r.file].bytes;
-            cur_plan_file = plan.file(pack.files[r.file].path);
+            cur_plan_file = plan.file(pack.files[r.file]);
         }
 
         // ---- the segment list: what this tensor's bytes are, plane by plane, in both forms

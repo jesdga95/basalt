@@ -85,7 +85,7 @@ private:
     float* h_ = nullptr;                                                      // the experts' H [C k][n_ff_exp]
     float* ex_ = nullptr;                                                     // the experts' outputs [C k][E]
     void *k16_ = nullptr, *v16_ = nullptr;   // a full layer's keys (and an E4M3 cache's values) as fp16, [context][n_kv][hd]
-    // with no such buffers (a dense model's E4M3 caches): the chunk's buffers a full layer's attention finds spent, which
+    // with no such buffers (E4M3 caches): the chunk's buffers a full layer's attention finds spent, which
     // hold those keys and values a run of positions at a time (AttnPrompt::planes)
     void* planes_ = nullptr;
     size_t plane_bytes_ = 0;

@@ -478,7 +478,8 @@ bool Engine::vis_loan_return(std::string& e) {
     const basalt::core::OnDevice on_main(0);
     std::string why;
     if (!basalt::program::return_loan(p.lent, host_res, [&] {
-            return p.cache->refill_queued(*srcp, p.lent, why) && p.cache->sync_queued(why);
+            return p.cache->refill_queued(*srcp, p.lent, why) &&
+                   p.cache->sync_queued(why, /*drain_on_failure=*/true);
         })) {
         e = "image encoder: refilling the expert cache failed: " + why;
         return false;
