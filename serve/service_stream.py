@@ -50,7 +50,7 @@ class ServiceStream:
         ids_so_far: list[int] = []        # ... and the session's tokens so far (ids mode)
         image_sources: list[str] = []     # every image in prompt order, for rebuilding a full media file
         session_media = None              # the complete MediaFile/MediaManifest for ids_so_far's images
-        retired_media = []                # replaced files, also cleaned if unlinking one failed earlier
+        retired_paths = []                # only paths whose unlink failed; never retain replaced MediaFile objects
         index, total, reused = 0, 0, 0
         finish = "stop"
         prompt_tokens = 0
@@ -90,17 +90,18 @@ class ServiceStream:
                         own = {k: v for k, v in own.items() if k != "max_new"}
                 if mode == "ids":
                     if chunk.multi_modal_data is not None:
-                        old_media = session_media
+                        old_path = Path(session_media) if session_media is not None else None
                         prompt = self._image_chunk_ids(prompt, chunk.multi_modal_data, image_sources)
                         new_media = self.embeddings.path
                         # Commit only after encoding and wrapper validation have succeeded. The new file
                         # contains every prior image as well as this one, in prompt order.
                         image_sources.append(chunk.multi_modal_data["image"])
                         session_media = new_media
-                        if old_media is not None and old_media is not new_media:
-                            retired_media.append(old_media)
-                            if Path(old_media) != Path(new_media):
-                                _unlink_quietly(Path(old_media))
+                        if old_path is not None and old_path != Path(new_media):
+                            try:
+                                old_path.unlink(missing_ok=True)
+                            except OSError:
+                                retired_paths.append(old_path)
                     elif image_sources:
                         if session_media is None:
                             # Do not silently send an image-bearing prompt without media. This is only a
@@ -176,7 +177,7 @@ class ServiceStream:
             # early or a later chunk fails. run_raw only removes per-request files when keep_embeddings=False.
             current = getattr(self.embeddings, "path", None)
             self.embeddings.path = None
-            for media in (current, session_media, *retired_media):
+            for media in (current, session_media, *retired_paths):
                 if media is not None:
                     _unlink_quietly(Path(media))
 

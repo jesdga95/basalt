@@ -4,12 +4,14 @@ encoder's token count, and hands the engine the embeddings file - so prompt_toke
 the session's prefix continues exactly. The refusals are the request's own (400 before the answer starts,
 an error event after), as the route's other bad chunks are."""
 import base64
+import gc
 import hashlib
 import json
 import os
 import tempfile
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -213,6 +215,83 @@ class StreamImageChunks(base.StreamSession):
         self.assertFalse(any(p.exists() for p in self.vision.paths))
         session = [e["done"] for e in evs if "done" in e and "chunk" not in e][0]
         self.assertEqual(session["prompt_tokens"], len(self.seen[-1][0]))
+
+    def test_replaced_media_objects_are_released_between_image_chunks(self):
+        self.vision = MediaFileVision(rows=3)
+        self.svc.vision = self.vision
+        self.addCleanup(self.vision.tempdir.cleanup)
+        self.engine = self.svc.engine = MockEngine(self.tok, ["one", "two"], max_context=4096)
+        refs = []
+        encode = self.vision.encode
+
+        def recording_encode(datas):
+            media, rows = encode(datas)
+            refs.append(weakref.ref(media))
+            return media, rows
+
+        self.vision.encode = recording_encode
+        stream = InputStream()
+        for i in range(3):
+            uri = DATA if i == 0 else "data:image/png;base64," + base64.b64encode(f"png-{i}".encode()).decode()
+            stream.push(StreamingInput([65 + i, *self.wrap], multi_modal_data={"image": uri}))
+        stream.close()
+        gen = self.svc.run_stream(stream, 8, None, threading.Event())
+        try:
+            for kind, _ in gen:
+                if kind == "piece" and len(refs) == 3:
+                    gc.collect()
+                    self.assertIsNone(refs[0](), "the first replaced MediaFile is still retained")
+                    self.assertIsNone(refs[1](), "the second replaced MediaFile is still retained")
+                    self.assertIsNotNone(refs[2](), "the current MediaFile must remain alive")
+                    break
+            else:
+                self.fail("the third image chunk did not produce a piece")
+        finally:
+            gen.close()
+        self.assertFalse(any(p.exists() for p in self.vision.paths))
+        self.assertIsNone(self.svc.embeddings.path)
+
+    def test_a_failed_replacement_unlink_is_retried_at_cleanup(self):
+        for close_early in (False, True):
+            with self.subTest(close_early=close_early):
+                vision = MediaFileVision(rows=3)
+                self.vision = self.svc.vision = vision
+                self.addCleanup(vision.tempdir.cleanup)
+                self.engine = self.svc.engine = MockEngine(self.tok, ["one", "two"], max_context=4096)
+                stream = InputStream()
+                for i in range(2):
+                    uri = DATA if i == 0 else "data:image/png;base64," + base64.b64encode(b"png-1").decode()
+                    stream.push(StreamingInput([65 + i, *self.wrap], multi_modal_data={"image": uri}))
+                stream.close()
+                gen = self.svc.run_stream(stream, 8, None, threading.Event())
+                while True:
+                    kind, value = next(gen)
+                    if kind == "chunk" and value[0] == 0:
+                        break
+                old_path = vision.paths[0]
+                real_unlink = Path.unlink
+                failed = []
+
+                def flaky_unlink(path, *args, **kwargs):
+                    if path == old_path and not failed:
+                        failed.append(path)
+                        raise PermissionError("injected unlink failure")
+                    return real_unlink(path, *args, **kwargs)
+
+                with mock.patch.object(Path, "unlink", flaky_unlink):
+                    try:
+                        if close_early:
+                            while True:
+                                kind, _ = next(gen)
+                                if kind == "piece" and len(vision.paths) == 2:
+                                    break
+                        else:
+                            list(gen)
+                    finally:
+                        gen.close()
+                self.assertEqual(failed, [old_path])
+                self.assertFalse(any(p.exists() for p in vision.paths))
+                self.assertIsNone(self.svc.embeddings.path)
 
     def test_an_ids_session_without_images_is_unchanged(self):
         body = ndjson(REQUEST, {"prompt_tokens": [65]}, {"prompt_tokens": [66]})
