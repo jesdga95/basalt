@@ -428,8 +428,8 @@ namespace {
 
 std::mutex virtual_gguf_mutex;
 
-std::map<std::string, std::weak_ptr<const VirtualGguf>>& gguf_virtual_registry() {
-    static std::map<std::string, std::weak_ptr<const VirtualGguf>> r;
+auto& gguf_virtual_registry() {
+    static std::multimap<std::string, std::weak_ptr<const VirtualGguf>> r;
     return r;
 }
 
@@ -439,7 +439,7 @@ void gguf_register_virtual(const std::string& path, const std::shared_ptr<const 
     const std::lock_guard<std::mutex> lock(virtual_gguf_mutex);
     auto& registry = gguf_virtual_registry();
     std::erase_if(registry, [](const auto& entry) { return entry.second.expired(); });
-    registry[path] = v;
+    registry.emplace(path, v);
 }
 
 GgufFile::GgufFile(const std::string& path) : path_(path) {
@@ -480,7 +480,9 @@ void GgufFile::open() {
     if (!range_bytes_) {
         const std::lock_guard<std::mutex> lock(virtual_gguf_mutex);
         const auto& registry = gguf_virtual_registry();
-        if (const auto it = registry.find(path_); it != registry.end()) view = it->second.lock();
+        // A temporary registration shadows an older pack only while its owner is alive.
+        auto [first, last] = registry.equal_range(path_);
+        while (last != first && !view) view = (--last)->second.lock();
     }
     const std::string& data_path = view && !view->data_path.empty() ? view->data_path : path_;
     if (view) file_ = view->file;

@@ -204,6 +204,15 @@ int main() {
         if (!registered)
             check(original.load_meta(err) && original.register_gguf_view(err), "register the held pack after replacement");
 
+        // A nested inspection may temporarily register the replacement under the same name.
+        {
+            ModelFile probe;
+            check(probe.open(active, err) && probe.load_meta(err) && probe.register_gguf_view(err),
+                  "register the replacement alongside the held pack");
+            const basalt::GgufFile current(active);
+            const auto* weight = current.find("a.weight");
+            check(weight && current.tensor_data(*weight)[5] == 6, "the latest live registration wins");
+        }
         const basalt::GgufFile view(active);
         const auto* experts = view.get("qwen4exp.expert_count");
         const auto* tensor = view.find("a.weight");
