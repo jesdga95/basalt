@@ -545,9 +545,9 @@ private:
     // scheduler preempts or waits), so the placement stays the start's.
     bool grow_failed_ = false;   // the last ensure_positions found no room in a pool (a refusal: nothing was run past `backed_`)
     bool ensure_positions(int64_t positions, std::string& err);
-    void sync_rope(int64_t pos);
+    bool reserve_rope(int64_t pos, int rows, std::string& err);
     int64_t text_rope(int64_t pos) const;
-    void place_rope(int64_t pos0, int R);
+    bool place_rope(int64_t pos0, int R, std::string& err);
 
     // diagnostic: a layer whose inner tensors are dumped (the first three)
     bool diag(int l) const { return !m_.diag_dump().empty() && l < 3; }

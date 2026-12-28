@@ -84,6 +84,30 @@ int main(int argc, char** argv) {
     }
     std::printf("%-44s %s\n", "canvas grid against smart_resize", failures ? "FAIL" : "ok");
 
+    // Refusing a table allocation or upload must leave the original track usable.
+    {
+        hy4::RopeTrack track;
+        int calls = 0;
+        const auto reject = [&](const hy4::RopePos*) { ++calls; return false; };
+        check(track.place(0, 3, 0, 0, 0, reject) && calls == 0, "text needs no rotary upload");
+        check(!track.place(3, 6, 3, 3, 0, reject) && calls == 1 &&
+              !track.has_image() && track.size() == 3 && track.next() == 3, "failed first picture leaves the text prefix");
+        const auto accept = [](const hy4::RopePos* rows) {
+            return rows[8].t == 3 && rows[8].h == 4 && rows[8].w == 5;
+        };
+        check(track.place(3, 6, 3, 3, 0, accept) && track.has_image() && track.next() == 6,
+              "picture retry uploads all three axes");
+        std::vector<uint8_t> before, after;
+        hy4::RopeTrack restored;
+        check(track.save_checkpoint(9, before) && restored.restore_checkpoint(before.data(), before.size(), 9) &&
+              !restored.place(5, 2, 0, 0, 0, reject) && calls == 2 &&
+              restored.save_checkpoint(9, after) && before == after && restored.size() == 9,
+              "failed restored upload rolls back the displaced suffix");
+        check(restored.place(9, 1, 0, 0, 0, accept) && restored.at(9).t == 6, "text resumes after a failed upload");
+        check(restored.place(2, 1, 0, 0, 0, reject) && calls == 2 && !restored.has_image(),
+              "rewind before the first picture restores text mode");
+    }
+
     // rotary positions: the reference's get_rope_index, the shared prompt rule, and the session's cell-by-cell track
     const std::vector<RopeCase> ropes = {
         {"1 image 2x3", {5,5,5,900,900,900,900,900,900,900,900,5,5,5,5},
