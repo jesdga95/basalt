@@ -41,10 +41,14 @@ bool image_loan_owed(bool encoder_attached, size_t lent, int64_t lent_chunk);
 /// them, their chunk and their layout as they are.
 bool prompt_loan_out(size_t lent, int64_t lent_chunk);
 
-/// Gives the slots of `lent` (expert, slot) their experts back: `refill` copies every one of them and waits. Only then
-/// does `slot_of` name the slots again and the list empty. A failure changes neither, so a later call can try again.
-bool return_image_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
-                       const std::function<bool()>& refill);
+/// Whether a prompt read's loan has to be returned for it: its slots are still lent and no read is open. The chunk alone
+/// names the owner, not whether its read is over.
+bool prompt_loan_owed(bool read_open, size_t lent, int64_t lent_chunk);
+
+/// Gives the slots of `lent` (expert, slot) their experts back once `landed` says every copy is there. Only then does
+/// `slot_of` name the slots again and the list empty. A failure changes neither, so a later call can try again.
+bool return_loan(std::vector<std::pair<int32_t, int32_t>>& lent, std::vector<int32_t>& slot_of,
+                 const std::function<bool()>& landed);
 
 /// One session's elastic KV: the cells it backs now, the cells it must keep (what it holds, and a decoding slot's
 /// next window), and whether a request is decoding in it.

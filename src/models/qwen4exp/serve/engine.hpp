@@ -805,6 +805,8 @@ private:
     bool read_back(int b, int64_t positions, std::string& e);   // the cells a prompt read writes; false with kv_short: no room
     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool loan_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
+    bool prompt_loan_return(std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);
