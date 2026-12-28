@@ -103,8 +103,13 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
 
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
                                 const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt,
-                                int32_t* __restrict__ tail_tags) {
+                                int32_t* __restrict__ tail_tags, int write_kv) {
     bk::pdl_wait();
+    if (!write_kv) {
+        const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        if (tail_tags && g == 0 && lane == 0) kv_tail_invalidate(tail_tags, pos[r]);
+        return;
+    }
     kv_store_stage(k, v, ld, pos, cache, cs, fmt, tail_tags);
 }
 
@@ -517,9 +522,9 @@ void launch_sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const 
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
               bool write_kv) {
-    if (rows <= 0 || !write_kv) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c),
-                   (int) c.fmt, c.tail_tags);
+    if (rows <= 0 || (!write_kv && !c.tail_tags)) return;
+    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(write_kv ? 128 : 32), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv,
+                   kv_stride(c), (int) c.fmt, c.tail_tags, write_kv ? 1 : 0);
     check("kv_store");
 }
 

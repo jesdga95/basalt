@@ -323,10 +323,14 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm) {
     const uint64_t full_row = cell_bytes(local_geo, kv, mtp);
     const uint64_t idx_row = (uint64_t) (local_geo.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
+    const uint64_t tail_cache = kv_host_vmm
+                                    ? (uint64_t) local_geo.sdsa_layers() * (kv_tail_data_bytes(kv) + kv_tail_tag_bytes()) +
+                                          (mtp ? kv_tail_data_bytes(KvFmt::Bf16) + kv_tail_tag_bytes() : 0)
+                                    : 0;
     TpKvSizing s;
     s.vram_row = kv_host_vmm ? idx_row : full_row;
     s.host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) want : 0;
-    s.state_slack = kv_host_vmm ? (4ull << 20) : 0;
+    s.state_slack = kv_host_vmm ? (4ull << 20) + tail_cache : 0;
     s.cells = s.vram_row * (uint64_t) want + (4ull << 20);
     return s;
 }

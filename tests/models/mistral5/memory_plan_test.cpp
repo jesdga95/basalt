@@ -355,11 +355,17 @@ int main() {
         const TpKvSizing dev_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, false);
         const TpKvSizing host_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, true);
         const TpKvSizing host_mtp = tp_kv_sizing(lg, KvFmt::Fp8, true, 32768, true);
+        const uint64_t tail_s = (uint64_t) lg.sdsa_layers() *
+                                (basalt::models::mistral5::kv_tail_data_bytes(KvFmt::Fp8) +
+                                 basalt::models::mistral5::kv_tail_tag_bytes());
+        const uint64_t tail_mtp = tail_s + basalt::models::mistral5::kv_tail_data_bytes(KvFmt::Bf16) +
+                                  basalt::models::mistral5::kv_tail_tag_bytes();
         if (dev_s.vram_row != 5376 || dev_s.host_bytes != 0 || dev_s.state_slack != 0 ||
             host_s.vram_row != 1152 || host_s.host_bytes != 4224ull * 32768ull ||
-            host_s.state_slack != (4ull << 20) ||
+            host_s.state_slack != (4ull << 20) + tail_s ||
             host_s.cells != 1152ull * 32768ull + (4ull << 20) ||
-            host_mtp.vram_row != 1296 || host_mtp.host_bytes != 5248ull * 32768ull) {
+            host_mtp.vram_row != 1296 || host_mtp.host_bytes != 5248ull * 32768ull ||
+            host_mtp.state_slack != (4ull << 20) + tail_mtp) {
             std::fprintf(stderr,
                          "tp_kv_sizing mismatch: dev=%llu/%llu host=%llu/%llu/%llu mtp=%llu/%llu\n",
                          (unsigned long long) dev_s.vram_row, (unsigned long long) dev_s.host_bytes,

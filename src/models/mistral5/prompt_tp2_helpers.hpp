@@ -15,6 +15,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
+#include "models/mistral5/kv_stage_plan.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -314,7 +315,7 @@ inline uint8_t* stage_tp_kv_begin(TpRankPf& p, int layer, const uint8_t* src, in
     const size_t min_bytes = (size_t) chunk_rows * row_bytes;
     const size_t want_bytes = (size_t) std::max(chunk_rows, pass_rows) * row_bytes;
     if (want_bytes > p.kv_stage_cap) {
-        const uint64_t keep = p.kv_free_floor + (16ull << 20);
+        const uint64_t keep = p.kv_free_floor + kKvStageMargin;
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             (void) cudaGetLastError();

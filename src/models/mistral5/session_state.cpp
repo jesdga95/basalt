@@ -300,21 +300,41 @@ void Session::kv_trim(int64_t positions) {
 }
 
 bool Session::clear_tail_tags() {
-    bool has_any = mtp_cache_.tail_tags != nullptr;
-    for (const auto& c : caches_) has_any = has_any || c.tail_tags != nullptr;
-    if (!has_any) return true;
-    const core::OnDevice on(m_.device());
-    bool ok = true;
-    const auto clr = [&](int32_t* tags) {
-        if (!tags) return;
-        if (cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), stream_) != cudaSuccess) {
-            (void) cudaGetLastError();
-            ok = false;
-        }
+    auto has_tags = [](const std::vector<SdsaCache>& cs, const SdsaCache& mc) {
+        if (mc.tail_tags != nullptr) return true;
+        for (const auto& c : cs)
+            if (c.tail_tags != nullptr) return true;
+        return false;
     };
-    for (const auto& c : caches_) clr(c.tail_tags);
-    clr(mtp_cache_.tail_tags);
-    return ok;
+    const bool h0 = has_tags(caches_, mtp_cache_);
+    const bool h1 = m_.tp2() && has_tags(r1_.caches, r1_.mtp_cache);
+    if (!h0 && !h1) return true;
+    const auto clr_set = [&](const std::vector<SdsaCache>& cs, const SdsaCache& mc, cudaStream_t st) -> bool {
+        bool ok = true;
+        const auto clr = [&](int32_t* tags) {
+            if (!tags) return;
+            if (cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                ok = false;
+            }
+        };
+        for (const auto& c : cs) clr(c.tail_tags);
+        clr(mc.tail_tags);
+        return ok;
+    };
+    bool ok0 = true, ok1 = true;
+    if (h1 && m_.tp_worker().active()) {
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                if (h0) ok0 = clr_set(caches_, mtp_cache_, stream_);
+            },
+            [&] { ok1 = clr_set(r1_.caches, r1_.mtp_cache, r1_.stream); });
+    } else if (h0) {
+        const core::OnDevice on(m_.device());
+        ok0 = clr_set(caches_, mtp_cache_, stream_);
+    }
+    return ok0 && ok1;
 }
 
 bool Session::evict_graphs(int64_t keep_keys) {

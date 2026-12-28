@@ -157,12 +157,39 @@ bool Session::init_tp2(std::string& err) {
             cs = kv_layer_cs[0];
             cells = kv_layers[0];
             idx_cells = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
+            const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
+            const size_t tag_bytes = kv_tail_tag_bytes();
+            size_t data_bytes = 0;
+            for (int i = 0; i < n_kv; ++i) {
+                const KvFmt fmt = (mtp && i == g_.sdsa_layers()) ? KvFmt::Bf16 : m_.kv_fmt();
+                data_bytes += kv_tail_data_bytes(fmt);
+            }
+            const size_t all_tag_bytes = (size_t) n_kv * tag_bytes;
+            const size_t total_tail = data_bytes + all_tag_bytes;
+            uint8_t* tail_base = nullptr;
+            if (total_tail > 0) {
+                bool ok = true;
+                tail_base = (uint8_t*) core::device_take(rank == 0 ? bufs_ : r1_.bufs, total_tail, ok);
+                if (!ok || cudaMemsetAsync(tail_base + data_bytes, 0xff, all_tag_bytes, st) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    er = "cannot allocate the host-VMM KV VRAM cache";
+                    return false;
+                }
+            }
+            size_t data_off = 0;
             caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-            for (size_t i = 0; i < caches.size(); ++i)
-                caches[i] = SdsaCache{kv_layers[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs[i], idx_cs};
-            if (mtp)
+            for (size_t i = 0; i < caches.size(); ++i) {
+                uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+                int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + i * tag_bytes) : nullptr;
+                data_off += kv_tail_data_bytes(m_.kv_fmt());
+                caches[i] = SdsaCache{kv_layers[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs[i], idx_cs, td, tt};
+            }
+            if (mtp) {
+                uint8_t* td = tail_base ? tail_base + data_off : nullptr;
+                int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + caches.size() * tag_bytes) : nullptr;
                 mtp_cache = SdsaCache{kv_layers[caches.size()], (uint8_t*) idx_at[caches.size()],
-                                      KvFmt::Bf16, kv_layer_cs[caches.size()], idx_cs};
+                                      KvFmt::Bf16, kv_layer_cs[caches.size()], idx_cs, td, tt};
+            }
         } else {
             std::vector<void*> at;
             cs = pk.add_cells(sizes, m_.context(), at, er);
@@ -395,6 +422,8 @@ void Session::kv_trim_tp2(int64_t positions) {
                             [&] { cudaStreamSynchronize(r1_.stream); });
     m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
                             [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on tensor-mode trim");
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
     if (positions == 0) stale_ = false;
