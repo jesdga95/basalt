@@ -39,6 +39,8 @@ namespace cpu = kernels::cpu;
 namespace tp_ex_detail {
 // Admission constants (kAdmitUses, kVictimHalfLife, kAdmitMargin, kClaimsPerRow) are shared with ExpertTier in pack.hpp.
 constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
+// Replacing a live home requires victim D2H + incoming H2D, so homes mode uses higher hysteresis (margin 4 with S2).
+constexpr int kHomeAdmitUses = 3, kHomeAdmitMargin = 4;
 constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a prompt borrows at a time
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
@@ -334,7 +336,8 @@ struct TpExpertStore::Impl {
 
     void commit_promo(int r) {
         tp_ex_async::commit_batch(
-            dev[r], NE, async[r], promo_busy, lslots[r], slot_layer[r], slot_exp[r],
+            dev[r], NE, homes_mode, async[r], promo_busy, lslots[r], slot_layer[r], slot_exp[r],
+            ram_idx, spare[r], swap_used[r],
             [&](int32_t s) { return live(r, s); },
             [&](int l, int v) { evict(l, v); },
             [&](int l, int e, int32_t s) { assign(l, e, r, s); },
@@ -343,18 +346,22 @@ struct TpExpertStore::Impl {
 
     void poll_promotions(TpWorker& worker) {
         if (!async[0].busy && !async[1].busy) return;
-        cudaError_t q[2] = {cudaErrorNotReady, cudaErrorNotReady};
-        auto qry = [&](int r) { q[r] = cudaEventQuery(async[r].done_ev); };
+        cudaError_t q[2] = {cudaErrorNotReady, cudaErrorNotReady}, qd[2] = {cudaSuccess, cudaSuccess};
+        auto qry = [&](int r) {
+            q[r] = cudaEventQuery(async[r].done_ev);
+            if (async[r].d2h_armed && async[r].d2h_done_ev) qd[r] = cudaEventQuery(async[r].d2h_done_ev);
+        };
         if (async[0].busy && async[1].busy) worker.run_pair([&] { const core::OnDevice on(dev[0]); qry(0); }, [&] { qry(1); });
         else for (int r = 0; r < 2; ++r) if (async[r].busy) on_rank(r, worker, [&] { qry(r); });
         for (int r = 0; r < 2; ++r) {
             if (!async[r].busy) continue;
-            if (q[r] == cudaSuccess) {
+            if (q[r] == cudaSuccess && qd[r] == cudaSuccess) {
                 on_rank(r, worker, [&] { async[r].record_batch_ms(); });
                 commit_promo(r);
-            } else if (q[r] != cudaErrorNotReady) {
+            } else if ((q[r] != cudaSuccess && q[r] != cudaErrorNotReady) || (qd[r] != cudaSuccess && qd[r] != cudaErrorNotReady)) {
                 (void) cudaGetLastError();
-                fail("GPU " + std::to_string(dev[r]) + " async promotion query: " + cudaGetErrorString(q[r]));
+                const cudaError_t err_e = (q[r] != cudaSuccess && q[r] != cudaErrorNotReady) ? q[r] : qd[r];
+                fail("GPU " + std::to_string(dev[r]) + " async promotion query: " + cudaGetErrorString(err_e));
             }
         }
     }
@@ -365,10 +372,10 @@ struct TpExpertStore::Impl {
         bool ok = true;
         for (int r = 0; r < 2; ++r) {
             if (!inflight[r] && !async[r].busy) continue;
-            cudaError_t ce = cudaSuccess;
-            on_rank(r, worker, [&] { ce = cudaStreamSynchronize(copy_st[r]); });
-            if (ce != cudaSuccess) {
-                fail("GPU " + std::to_string(dev[r]) + " expert copies: " + cudaGetErrorString(ce));
+            cudaError_t ce = cudaSuccess, cd = cudaSuccess;
+            on_rank(r, worker, [&] { ce = cudaStreamSynchronize(copy_st[r]); cd = async[r].sync_d2h(); });
+            if (ce != cudaSuccess || cd != cudaSuccess) {
+                fail("GPU " + std::to_string(dev[r]) + " expert copies: " + cudaGetErrorString(ce != cudaSuccess ? ce : cd));
                 ok = false;
                 continue;
             }
@@ -384,9 +391,9 @@ struct TpExpertStore::Impl {
         if (pending[0].empty() && pending[1].empty() && pending_swap[0].empty() && pending_swap[1].empty() &&
             async[0].queued.empty() && async[1].queued.empty()) return;
         auto issue_r = [&](int r) {
-            if (!homes_mode && !async[r].queued.empty()) {
+            if (!async[r].queued.empty()) {
                 std::string ae;
-                if (!tp_ex_async::issue_batch(async[r], copy_st[r],
+                if (!tp_ex_async::issue_batch(async[r], homes_mode, copy_st[r],
                                               [&](int32_t s) { return slot_ptr(r, s); }, ae))
                     fail(ae);
                 return;
@@ -463,12 +470,12 @@ struct TpExpertStore::Impl {
         uint16_t vl[2];
         uint64_t vt[2];
         bool em[2] = {false, false}, has[2] = {false, false};
-        const bool use_a[2] = {!homes_mode && async[0].uses_async(), !homes_mode && async[1].uses_async()};
+        const bool use_a[2] = {async[0].uses_async(), async[1].uses_async()};
+        const int async_lim = homes_mode ? std::max(1, kAsyncStageSlots / 2) : kAsyncStageSlots;
         size_t q_len[2] = {0, 0};
         for (int r = 0; r < 2; ++r) {
             q_len[r] = use_a[r] ? async[r].queued.size() : (homes_mode ? pending_swap[r].size() : pending[r].size());
-            const bool room = use_a[r] ? (!async[r].busy && (int) q_len[r] < kAsyncStageSlots)
-                                       : ((int) q_len[r] < max_per_card);
+            const bool room = use_a[r] ? (!async[r].busy && (int) q_len[r] < async_lim) : ((int) q_len[r] < max_per_card);
             has[r] = room && victim(r, l, pass0, vs[r], vl[r], vt[r], em[r]);
             if (has[r] && use_a[r] && !em[r] && async[r].free_slots.empty()) has[r] = false;
             if (has[r] && homes_mode && !em[r] && (spare[r][(size_t) l] < 0 || swap_used[r][(size_t) l])) has[r] = false;
@@ -478,10 +485,15 @@ struct TpExpertStore::Impl {
         if (has[0] && has[1])
             r = tp_pick_promo_rank(em[0], em[1], vl[0], vt[0], q_len[0], async[0].dma_ms_per_item,
                                    vl[1], vt[1], q_len[1], async[1].dma_ms_per_item);
-        if (!em[r] && (int) looks[idx_e] < (int) vl[r] + kAdmitMargin) return false;
+        const int admit_m = homes_mode ? kHomeAdmitMargin : kAdmitMargin;
+        if (!em[r] && (int) looks[idx_e] < (int) vl[r] + admit_m) return false;
         if (use_a[r]) {
-            tp_ex_async::queue_promo(async[r], l, e, NE, em[r], vs[r], em[r] ? -1 : slot_exp[r][(size_t) vs[r]],
-                                     blob_bytes(l), host_blob(l, e), promo_busy);
+            const int32_t src_rs = homes_mode ? ram_idx[idx_e] : -1;
+            const uint8_t* src_host = homes_mode ? ram_slot_ptr(l, src_rs) : host_blob(l, e);
+            const int32_t dst_rs = (homes_mode && !em[r]) ? spare[r][(size_t) l] : -1;
+            uint8_t* dst_spare = dst_rs >= 0 ? ram_slot_ptr(l, dst_rs) : nullptr;
+            tp_ex_async::queue_promo(async[r], homes_mode, l, e, NE, em[r], vs[r], em[r] ? -1 : slot_exp[r][(size_t) vs[r]],
+                                     blob_bytes(l), src_host, dst_spare, src_rs, dst_rs, promo_busy, swap_used[r]);
             return true;
         }
         if (!homes_mode) {
@@ -520,6 +532,7 @@ struct TpExpertStore::Impl {
         token += (uint64_t) kept_n;
         const uint64_t pass0 = tick + 1;
         tick += (uint64_t) kept_n;
+        const int admit_u = homes_mode ? kHomeAdmitUses : kAdmitUses;
         promo_cand.clear();
         if ((int) learn_seen.size() < NE) learn_seen.assign((size_t) NE, 0);
         for (int l = 0; l < NM; ++l) {
@@ -546,7 +559,7 @@ struct TpExpertStore::Impl {
                 core::policy::count_look(looks[idx]);
                 const bool in_ram = !homes_mode || ram_idx[idx] >= 0;
                 if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx] &&
-                    tp_note_pending_use(uses[idx], kAdmitUses))
+                    tp_note_pending_use(uses[idx], admit_u))
                     promo_cand.emplace_back(l, e);
             }
         }
@@ -985,7 +998,7 @@ struct TpExpertStore::Impl {
                         cuda_ok(cudaStreamCreateWithFlags(&copy_st[r], cudaStreamNonBlocking), "copy stream", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&up_ev[r], cudaEventDisableTiming), "event", e[r]) &&
                         cuda_ok(cudaEventCreateWithFlags(&copy_done_ev[r], cudaEventDisableTiming), "copy event", e[r]) &&
-                        async[r].init_events(e[r]);
+                        async[r].init_events(dev[r], homes_mode, e[r]);
                 done_ev[r].assign((size_t) ((NM + 3) / 4), nullptr);   // 4-layer groups on the rank's own card
                 for (cudaEvent_t& ev : done_ev[r])
                     ok[r] = ok[r] && cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "layer event", e[r]);

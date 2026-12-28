@@ -21,6 +21,9 @@ struct InflightPromo {
     int32_t old_slot = -1;            // live victim slot kept valid during DMA; retired after commit + place()
     int32_t new_slot = -1;            // unused staging slot (or empty slot when victim < 0)
     const uint8_t* src_host = nullptr;
+    uint8_t* dst_spare = nullptr;     // homes mode: untouched host RAM spare slot for victim D2H
+    int32_t src_rs = -1;              // homes mode: incoming slot index in ram[layer]
+    int32_t dst_rs = -1;              // homes mode: victim spare slot index in ram[layer]
     uint64_t bytes = 0;
     bool uses_stage = false;          // true iff new_slot came from free_slots
 };
@@ -31,12 +34,15 @@ struct AsyncState {
     std::vector<int32_t> retiring_slots;   // old victim slots awaiting window completion in place() / settle()
     std::vector<int32_t> dormant_stage;    // staging slots temporarily unmapped by shrink() during lend()
     std::vector<InflightPromo> queued;     // selected by learn_one(), awaiting issue()
-    std::vector<InflightPromo> inflight;   // transferring on copy_st[r] until done_ev signals
+    std::vector<InflightPromo> inflight;   // transferring on copy_st[r] (and optional d2h_st) until events signal
     std::vector<uint8_t> slot_busy;        // [total_slots] 1 while reserved as old_slot or new_slot
     bool busy = false;
     bool start_armed = false;
+    bool d2h_armed = false;
     cudaEvent_t done_ev = nullptr;         // recorded on copy_st[r] strictly for async promotion batches
+    cudaEvent_t d2h_done_ev = nullptr;     // recorded on d2h_st when victim D2H runs on a second copy engine
     cudaEvent_t start_ev = nullptr;        // recorded on copy_st[r] before async H2D copies to estimate copy rate
+    cudaStream_t d2h_st = nullptr;         // optional dedicated D2H copy stream on dual-copy-engine GPUs
     double dma_ms_per_item = 0.0;          // EMA of copy_st elapsed ms per promotion item
 
     void init(int64_t n_stage, int64_t total_slots) {
@@ -51,6 +57,7 @@ struct AsyncState {
         slot_busy.assign((size_t) total_slots, 0);
         busy = false;
         start_armed = false;
+        d2h_armed = false;
     }
 
     void record_batch_ms() {
@@ -62,21 +69,36 @@ struct AsyncState {
         else (void) cudaGetLastError();
     }
 
-    bool init_events(std::string& err) {
+    bool init_events(int dev, bool homes_mode, std::string& err) {
         if (cudaEventCreateWithFlags(&done_ev, cudaEventDefault) != cudaSuccess ||
             cudaEventCreateWithFlags(&start_ev, cudaEventDefault) != cudaSuccess) {
             err = std::string("mistral5 tensor-mode experts: promo event: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+        int ae = 0;
+        if (homes_mode && cudaDeviceGetAttribute(&ae, cudaDevAttrAsyncEngineCount, dev) == cudaSuccess && ae >= 2) {
+            if (cudaStreamCreateWithFlags(&d2h_st, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&d2h_done_ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = std::string("mistral5 tensor-mode experts: promo d2h stream: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
         return true;
     }
 
+    cudaError_t sync_d2h() const { return d2h_armed && d2h_st ? cudaStreamSynchronize(d2h_st) : cudaSuccess; }
+
     // Caller must synchronize copy_st before destroying these events.
     void destroy_events() {
+        if (d2h_st) (void) cudaStreamSynchronize(d2h_st), (void) cudaStreamDestroy(d2h_st);
+        if (d2h_done_ev) (void) cudaEventDestroy(d2h_done_ev);
         if (start_ev) (void) cudaEventDestroy(start_ev);
         if (done_ev) (void) cudaEventDestroy(done_ev);
-        start_ev = done_ev = nullptr;
-        start_armed = false;
+        d2h_st = nullptr;
+        d2h_done_ev = start_ev = done_ev = nullptr;
+        start_armed = d2h_armed = false;
     }
 
     bool uses_async() const { return !free_slots.empty() || !retiring_slots.empty() || !queued.empty() || busy; }
@@ -111,20 +133,25 @@ struct AsyncState {
 };
 
 // Enqueues one deferred-publication promotion (no host-side ownership mutation until commit_batch()).
-inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, int32_t vs, int victim,
-                        uint64_t bytes, const uint8_t* src_host, std::vector<uint8_t>& promo_busy) {
+inline void queue_promo(AsyncState& a, bool homes_mode, int l, int e, int n_expert, bool empty, int32_t vs, int victim,
+                        uint64_t bytes, const uint8_t* src_host, uint8_t* dst_spare, int32_t src_rs, int32_t dst_rs,
+                        std::vector<uint8_t>& promo_busy, std::vector<uint8_t>& swap_used_r) {
     InflightPromo p;
     p.layer = l;
     p.incoming = e;
     p.bytes = bytes;
     p.src_host = src_host;
+    p.src_rs = src_rs;
     if (!empty) {
         p.victim = victim;
         p.old_slot = vs;
         p.new_slot = a.free_slots.back();
         a.free_slots.pop_back();
         p.uses_stage = true;
+        p.dst_spare = dst_spare;
+        p.dst_rs = dst_rs;
         a.slot_busy[(size_t) p.old_slot] = 1;
+        if (homes_mode) swap_used_r[(size_t) l] = 1;
     } else {
         p.new_slot = vs;
     }
@@ -133,28 +160,47 @@ inline void queue_promo(AsyncState& a, int l, int e, int n_expert, bool empty, i
     a.queued.push_back(p);
 }
 
-// Issues all queued async promotions on copy_st with no event wait on compute streams:
-// new_slot is unused staging/empty VRAM, and old_slot remains immutable live weights until commit + place().
+// Issues all queued async promotions on copy_st (and d2h_st when available on dual-CE GPUs for homes mode) with no
+// event wait on compute streams: new_slot is unused staging/empty VRAM, old_slot is immutable live weights, and
+// dst_spare/src_host are disjoint RAM slots.
 template <class SlotPtrFn>
-inline bool issue_batch(AsyncState& a, cudaStream_t copy_st, SlotPtrFn&& slot_ptr, std::string& err) {
+inline bool issue_batch(AsyncState& a, bool homes_mode, cudaStream_t copy_st, SlotPtrFn&& slot_ptr, std::string& err) {
     if (a.queued.empty() || a.busy) return true;
+    const bool dual = homes_mode && a.d2h_st != nullptr && a.d2h_st != copy_st && a.d2h_done_ev != nullptr;
     a.start_armed = a.start_ev && (cudaEventRecord(a.start_ev, copy_st) == cudaSuccess);
     if (a.start_ev && !a.start_armed) (void) cudaGetLastError();
     cudaError_t ce = cudaSuccess;
+    bool issued_d2h = false;
     for (const InflightPromo& p : a.queued) {
-        ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
+        if (ce == cudaSuccess && homes_mode && p.victim >= 0 && p.dst_spare) {
+            ce = cudaMemcpyAsync(p.dst_spare, slot_ptr(p.old_slot), p.bytes, cudaMemcpyDeviceToHost,
+                                 dual ? a.d2h_st : copy_st);
+            issued_d2h = issued_d2h || (dual && ce == cudaSuccess);
+        }
+        if (ce == cudaSuccess)
+            ce = cudaMemcpyAsync(slot_ptr(p.new_slot), p.src_host, p.bytes, cudaMemcpyHostToDevice, copy_st);
         if (ce != cudaSuccess) {
             (void) cudaGetLastError();
-            a.start_armed = false;
+            a.start_armed = a.d2h_armed = false;
             err = std::string("async promotion copy: ") + cudaGetErrorString(ce);
             return false;
         }
     }
     if (const cudaError_t ev_e = cudaEventRecord(a.done_ev, copy_st); ev_e != cudaSuccess) {
         (void) cudaGetLastError();
-        a.start_armed = false;
+        a.start_armed = a.d2h_armed = false;
         err = std::string("async promotion event: ") + cudaGetErrorString(ev_e);
         return false;
+    }
+    a.d2h_armed = false;
+    if (issued_d2h) {
+        if (const cudaError_t ev_e = cudaEventRecord(a.d2h_done_ev, a.d2h_st); ev_e != cudaSuccess) {
+            (void) cudaGetLastError();
+            a.start_armed = false;
+            err = std::string("async promotion D2H event: ") + cudaGetErrorString(ev_e);
+            return false;
+        }
+        a.d2h_armed = true;
     }
     a.inflight.swap(a.queued);
     a.queued.clear();
@@ -164,9 +210,10 @@ inline bool issue_batch(AsyncState& a, cudaStream_t copy_st, SlotPtrFn&& slot_pt
 
 // Publishes a completed async promotion batch into host ownership tables and defers old_slot reuse via retiring_slots.
 template <class LiveFn, class EvictFn, class AssignFn, class FailFn>
-inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uint8_t>& promo_busy,
+inline void commit_batch(int dev_r, int n_expert, bool homes_mode, AsyncState& a, std::vector<uint8_t>& promo_busy,
                          std::vector<std::vector<int32_t>>& lslots_r, std::vector<int32_t>& slot_layer_r,
-                         std::vector<int32_t>& slot_exp_r, LiveFn&& is_live, EvictFn&& evict_fn,
+                         std::vector<int32_t>& slot_exp_r, std::vector<int32_t>& ram_idx, std::vector<int32_t>& spare_r,
+                         std::vector<uint8_t>& swap_used_r, LiveFn&& is_live, EvictFn&& evict_fn,
                          AssignFn&& assign_fn, FailFn&& fail_fn) {
     for (const InflightPromo& p : a.inflight) {
         const size_t idx_in = (size_t) p.layer * n_expert + p.incoming;
@@ -186,13 +233,19 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
             slot_exp_r[(size_t) p.old_slot] = -1;
             slot_layer_r[(size_t) p.new_slot] = p.layer;
             evict_fn(p.layer, p.victim);
+            if (homes_mode) {
+                ram_idx[(size_t) p.layer * n_expert + p.victim] = p.dst_rs;
+                spare_r[(size_t) p.layer] = p.src_rs;
+            }
             a.retiring_slots.push_back(p.old_slot);
         }
+        if (homes_mode) ram_idx[idx_in] = -1;
         assign_fn(p.layer, p.incoming, p.new_slot);
     }
     a.inflight.clear();
     a.busy = false;
-    a.start_armed = false;
+    a.start_armed = a.d2h_armed = false;
+    if (homes_mode) std::fill(swap_used_r.begin(), swap_used_r.end(), (uint8_t) 0);
 }
 
 // Plans balanced main-layer compaction for cache[r] below `keep_main` across all `n_moe` layers. Because async

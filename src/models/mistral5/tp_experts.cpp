@@ -208,8 +208,7 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     warn_short(short_of);
     init_tables();
     p.lent.init(p.tab_n());
-    const int64_t no_stage[2] = {0, 0};
-    if (!p.open_caches(sp, no_stage, worker, err)) return false;
+    if (!p.open_caches(sp, stage_n, worker, err)) return false;
     const bool huge = !core::pin_reaches_cma(p.ram_total);
     p.ram.resize((size_t) p.NL);
     for (int l = 0; l < p.NL; ++l) {
