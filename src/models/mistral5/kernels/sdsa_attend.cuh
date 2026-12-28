@@ -115,33 +115,30 @@ __device__ __forceinline__ float4 load_f4_checked(const uint8_t* p, bool aligned
     return make_float4(f[0], f[1], f[2], f[3]);
 }
 
+struct ResolvedRow {
+    const uint8_t* p = nullptr;
+    bool a16 = true;
+};
+
 template <KvFmt F>
-__device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ cache, size_t rb, bool aligned16,
-                                                    int32_t k_idx0, int32_t k_idx1, int part, int e_off,
-                                                    KvTail tail = {}) {
-    auto row_at = [&](int32_t k) -> const uint8_t* {
-        if (tail.tags) {
-            if (const uint8_t* hit = tail_row_ptr(tail, k, kv_row_bytes(F))) return hit;
-        }
-        return cache + (size_t) k * rb;
-    };
+__device__ __forceinline__ RawTile<F> load_raw_part(ResolvedRow row0, ResolvedRow row1, int part, int e_off) {
     RawTile<F> r{};
     if constexpr (F == KvFmt::Bf16) {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off) * 2;
-        if (k_idx0 >= 0) {
-            const uint8_t* p = row_at(k_idx0) + boff;
-            r.a0 = load_u4_checked(p, aligned16);
-            r.a0b = load_u4_checked(p + 16, aligned16);
+        if (row0.p) {
+            const uint8_t* p = row0.p + boff;
+            r.a0 = load_u4_checked(p, row0.a16);
+            r.a0b = load_u4_checked(p + 16, row0.a16);
         }
-        if (k_idx1 >= 0) {
-            const uint8_t* p = row_at(k_idx1) + boff;
-            r.a1 = load_u4_checked(p, aligned16);
-            r.a1b = load_u4_checked(p + 16, aligned16);
+        if (row1.p) {
+            const uint8_t* p = row1.p + boff;
+            r.a1 = load_u4_checked(p, row1.a16);
+            r.a1b = load_u4_checked(p + 16, row1.a16);
         }
     } else {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off);
-        if (k_idx0 >= 0) r.a0 = load_u4_checked(row_at(k_idx0) + boff, aligned16);
-        if (k_idx1 >= 0) r.a1 = load_u4_checked(row_at(k_idx1) + boff, aligned16);
+        if (row0.p) r.a0 = load_u4_checked(row0.p + boff, row0.a16);
+        if (row1.p) r.a1 = load_u4_checked(row1.p + boff, row1.a16);
     }
     return r;
 }
@@ -220,10 +217,18 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         sm.l[tid] = 0.f;
     }
 
+    auto resolve_row = [&](int32_t k) -> ResolvedRow {
+        if (k < 0) return {};
+        if (tail.tags) {
+            if (const uint8_t* hit = tail_row_ptr(tail, k, kv_row_bytes(F))) return {hit, true};
+        }
+        return {cache + (size_t) k * rb, aligned16};
+    };
+
     int nt = min(kAttnKeys, k1 - k0);
-    int32_t k_idx0 = kk0 < nt ? key_at(k0, kk0) : -1;
-    int32_t k_idx1 = kk1 < nt ? key_at(k0, kk1) : -1;
-    RawTile<F> rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off, tail);
+    ResolvedRow rr0 = resolve_row(kk0 < nt ? key_at(k0, kk0) : -1);
+    ResolvedRow rr1 = resolve_row(kk1 < nt ? key_at(k0, kk1) : -1);
+    RawTile<F> rk = load_raw_part<F>(rr0, rr1, 0, e_off);
     float4 sc_reg = load_scales(k0, nt);
 
     constexpr int kORegs = (MAX_H == 8) ? 2 : 4;
@@ -238,8 +243,8 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         }
         __syncthreads();
 
-        // Issue V global loads into registers so memory latency overlaps with QK^T MMA.
-        const RawTile<F> rv = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 1, e_off, tail);
+        // Issue V global loads into registers reusing rr0/rr1 so memory latency overlaps with QK^T MMA.
+        const RawTile<F> rv = load_raw_part<F>(rr0, rr1, 1, e_off);
 
         {
             float acc[4] = {};
@@ -305,9 +310,9 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         const bool has_next = t_next < k1;
         if (has_next) {
             nt = min(kAttnKeys, k1 - t_next);
-            k_idx0 = kk0 < nt ? key_at(t_next, kk0) : -1;
-            k_idx1 = kk1 < nt ? key_at(t_next, kk1) : -1;
-            rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off, tail);
+            rr0 = resolve_row(kk0 < nt ? key_at(t_next, kk0) : -1);
+            rr1 = resolve_row(kk1 < nt ? key_at(t_next, kk1) : -1);
+            rk = load_raw_part<F>(rr0, rr1, 0, e_off);
             sc_reg = load_scales(t_next, nt);
         }
 

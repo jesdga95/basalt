@@ -251,6 +251,9 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (uint8_t**) a((size_t) (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    const size_t tail_ptrs = (size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
+    b.row_tail_data = (const uint8_t**) a(tail_ptrs);
+    b.row_tail_tags = (int32_t**) a(tail_ptrs);
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.seg_of = (uint8_t*) a((size_t) kBatchCap);
     b.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
@@ -316,6 +319,8 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_tail_data_h) cudaFreeHost(row_tail_data_h);
+    if (row_tail_tags_h) cudaFreeHost(row_tail_tags_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (seg_of_h) cudaFreeHost(seg_of_h);
     if (tap_row_h) cudaFreeHost(tap_row_h);
@@ -362,10 +367,16 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         err = "cannot pin the batch's row destinations";
         return false;
     }
+    const size_t row_tab_bytes = (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
     if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (2 * g.sdsa_layers() + 1) * kBatchCap * sizeof(void*), cudaHostAllocDefault) !=
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_tail_data_h, row_tab_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.row_tail_tags_h, row_tab_bytes, cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the batch's row cache tables";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {

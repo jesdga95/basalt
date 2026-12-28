@@ -20,6 +20,7 @@ namespace {
 namespace bk = basalt::kernels;
 
 static_assert(kKvTailWays == 4, "tail_row_ptr and tag loads assume 4 ways per set");
+static_assert(kKvTailSets == 4096, "Fibonacci shift >> 20 assumes 4,096 sets");
 static_assert(kKvTailSets >= 4 && (kKvTailSets & (kKvTailSets - 1)) == 0, "kKvTailSets must be a power of 2 >= 4");
 static_assert(kKvTailTagInts == kKvTailSlots + kKvTailSets, "trailing state word per set");
 
@@ -29,7 +30,7 @@ struct KvTail {
 };
 
 __device__ __forceinline__ int kv_tail_set(int key) {
-    return (int) (((uint32_t) key * 2654435761u) & (uint32_t) (kKvTailSets - 1));
+    return (int) ((((uint32_t) key * 2654435761u) >> 20) & (uint32_t) (kKvTailSets - 1));
 }
 
 __device__ __forceinline__ void kv_tail_invalidate(int32_t* tail_tags, int key) {
@@ -64,31 +65,41 @@ __device__ __forceinline__ const uint8_t* tail_row_ptr(KvTail tail, int key, siz
 }
 
 __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
-    const int32_t* __restrict__ pos, const int32_t* __restrict__ sel, int rows, int top_k,
-    const uint8_t* __restrict__ kv_host, size_t kv_cs, uint8_t* __restrict__ data, int32_t* __restrict__ tags,
-    size_t rb) {
+    const int32_t* __restrict__ pos, const int32_t* __restrict__ sel, int rows, int top_k, int fill_k,
+    const uint8_t* __restrict__ kv_host, const uint8_t* const* __restrict__ row_kv, size_t kv_cs,
+    KvTail tail_arg, int r0, size_t rb) {
     bk::pdl_wait();
     const int idx = (int) (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5));
-    if (idx >= rows * top_k) return;
+    if (idx >= rows * fill_k) return;
     const int lane = threadIdx.x & 31;
-    const int r = idx / top_k, j = idx - r * top_k;
+    const int r = idx / fill_k, j = idx - r * fill_k;
+    const int rr = r0 + r;
+    const uint8_t* kv = row_kv ? row_kv[rr] : kv_host;
+    const KvTail tail =
+        row_kv ? (tail_arg.data && tail_arg.tags
+                      ? KvTail{const_cast<uint8_t*>(reinterpret_cast<const uint8_t* const*>(tail_arg.data)[rr]),
+                               reinterpret_cast<int32_t* const*>(tail_arg.tags)[rr]}
+                      : KvTail{})
+               : tail_arg;
+    if (!kv || !tail.data || !tail.tags) return;
+    if ((((uintptr_t) kv | (uintptr_t) tail.data | (uintptr_t) tail.tags) & 15u) != 0u) return;
     const int32_t n = pos[r] + 1;
-    const int32_t key = (n > top_k) ? __ldg(sel + idx) : (j < n ? j : -1);
+    const int32_t key = (n > top_k) ? __ldg(sel + (size_t) r * top_k + j) : (j < n ? j : -1);
     if (key < 0) return;
     const int set = kv_tail_set(key);
     const int base = set * kKvTailWays;
-    uint32_t* st_ptr = reinterpret_cast<uint32_t*>(tags + kKvTailSlots + set);
+    uint32_t* st_ptr = reinterpret_cast<uint32_t*>(tail.tags + kKvTailSlots + set);
     int slot = -1;
     uint32_t cur_st = 0;
     if (lane == 0) {
         // Fast path: check all 4 tags in L2 before touching the per-set state word.
-        const int4 fast = load_tags_cv(tags + base);
+        const int4 fast = load_tags_cv(tail.tags + base);
         if (fast.x != key && fast.y != key && fast.z != key && fast.w != key) {
             cur_st = *reinterpret_cast<const volatile uint32_t*>(st_ptr);
             // Non-blocking claim: if another warp holds this set, skip filling (zero-copy fallback this step).
             if ((cur_st & 1u) == 1u && atomicCAS(st_ptr, cur_st, cur_st & ~1u) == cur_st) {
                 __threadfence();
-                const int4 t = load_tags_cv(tags + base);
+                const int4 t = load_tags_cv(tail.tags + base);
                 if (t.x == key || t.y == key || t.z == key || t.w == key) {
                     atomicExch(st_ptr, cur_st | 1u);
                 } else {
@@ -99,22 +110,22 @@ __global__ void __launch_bounds__(256) kv_tail_fill_kernel(
                     else if (t.w == -1) w = 3;
                     else w = (int) ((cur_st >> 1) & 3u);
                     slot = base + w;
-                    atomicExch(tags + slot, -2);
+                    atomicExch(tail.tags + slot, -2);
                 }
             }
         }
     }
     slot = __shfl_sync(0xffffffffu, slot, 0);
     if (slot < 0) return;
-    const uint8_t* src = kv_host + (size_t) key * kv_cs;
-    uint8_t* dst = data + (size_t) slot * rb;
+    const uint8_t* src = kv + (size_t) key * kv_cs;
+    uint8_t* dst = tail.data + (size_t) slot * rb;
     const int n4 = (int) (rb >> 4);
     for (int i = lane; i < n4; i += 32)
         reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
     __threadfence();
     __syncwarp();
     if (lane == 0) {
-        atomicExch(tags + slot, key);
+        atomicExch(tail.tags + slot, key);
         __threadfence();
         atomicExch(st_ptr, (cur_st + 2u) | 1u);
     }

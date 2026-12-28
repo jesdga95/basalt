@@ -297,7 +297,11 @@ void Session::kv_trim(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
     if (m_.vram_loan()) {
-        if (positions == 0) stale_ = false;
+        if (positions == 0) {
+            if (!clear_tail_tags())
+                basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on loaned trim");
+            stale_ = false;
+        }
         return;   // keep the backing promised to this slot for the duration of the loan
     }
     if (positions >= backed_) return;

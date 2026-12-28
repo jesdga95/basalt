@@ -2,7 +2,7 @@
 // Included inside sdsa_parity.cpp's anonymous namespace.
 
 static int host_kv_tail_set(int key) {
-    return (int) (((uint32_t) key * 2654435761u) & (uint32_t) (kKvTailSets - 1));
+    return (int) ((((uint32_t) key * 2654435761u) >> 20) & (uint32_t) (kKvTailSets - 1));
 }
 
 void test_tail_cache_4way(cudaStream_t st) {
@@ -17,24 +17,33 @@ void test_tail_cache_4way(cudaStream_t st) {
     static_assert((int32_t) ((1 << 20) - 1) >= 0 && (int32_t) ((1 << 20) + kKvTailSets - 1) >= 0);
 
     constexpr int kHeads = 16, kTop = 64;
-    constexpr int kKeys = 17 + 4 * kKvTailSets + 1;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim;
 
-    // Five distinct keys that all hash to the same set (offset by multiples of kKvTailSets).
-    const int k[5] = {
-        17,
-        17 + kKvTailSets,
-        17 + 2 * kKvTailSets,
-        17 + 3 * kKvTailSets,
-        17 + 4 * kKvTailSets,
-    };
-    const int set = host_kv_tail_set(k[0]);
-    const int base = set * kKvTailWays;
-    expect(set != host_kv_tail_set(0), "tail cache: colliding set is distinct from key 0 set");
+    // Verify Fibonacci shift spreads stride-4096 keys across distinct sets, then find 5 distinct colliding keys.
+    expect(host_kv_tail_set(17) != host_kv_tail_set(17 + kKvTailSets) ||
+               host_kv_tail_set(17) != host_kv_tail_set(17 + 2 * kKvTailSets),
+           "tail cache: Fibonacci shift spreads stride-4096 keys");
+    std::vector<std::vector<int>> buckets((size_t) kKvTailSets);
+    int k[5] = {};
+    int set = -1;
+    for (int cand = 1; set < 0 && cand <= 6 * kKvTailSets; ++cand) {
+        const int s = host_kv_tail_set(cand);
+        if (s == host_kv_tail_set(0)) continue;
+        auto& b = buckets[(size_t) s];
+        b.push_back(cand);
+        if (b.size() == 5) {
+            set = s;
+            for (int i = 0; i < 5; ++i) k[i] = b[(size_t) i];
+        }
+    }
+    expect(set >= 0 && set != host_kv_tail_set(0), "tail cache: found 5 distinct colliding keys distinct from key 0");
     for (int i = 1; i < 5; ++i) expect(host_kv_tail_set(k[i]) == set, "tail cache: test keys collide on same set");
-    expect(host_kv_tail_set((1 << 20) - 1) == host_kv_tail_set((1 << 20) - 1 + kKvTailSets),
-           "tail cache: 1M+ keys preserve set mapping");
+    const int kKeys = std::max(21, k[4] + 1);
+    const int base = set * kKvTailWays;
+    expect(host_kv_tail_set((1 << 20) - 1) >= 0 && host_kv_tail_set((1 << 20) - 1) < kKvTailSets &&
+               host_kv_tail_set((1 << 20) + 4096) >= 0 && host_kv_tail_set((1 << 20) + 4096) < kKvTailSets,
+           "tail cache: 1M+ keys hash cleanly into [0, kKvTailSets)");
 
     auto q_in = rnd((size_t) 4 * ld_q, -1.0f, 1.0f, 901);
     auto k_rows = rnd(20 * kSdsaHeadDim, -2.0f, 2.0f, 902);
@@ -243,6 +252,62 @@ void test_tail_cache_4way(cudaStream_t st) {
             ck(cudaStreamSynchronize(st), "tail cache n<=top_k hit check");
             expect(host(d_out, (size_t) 4 * ld_q) == host(d_ref, (size_t) 4 * ld_q),
                    "tail cache: n <= top_k hits cached rows without reading backing KV");
+        }
+
+        // 6. Batched row_kv + per-row tail tables: mixed long (n > top_k), short (n <= top_k), and null-tail row.
+        {
+            uint8_t* d_kv_b = zeros<uint8_t>((size_t) 24 * rb);
+            uint8_t* d_td_b = zeros<uint8_t>((size_t) kKvTailSlots * rb);
+            int32_t* d_tt_b = zeros<int32_t>((size_t) kKvTailTagInts);
+            reset_tags(c.tail_tags);
+            reset_tags(d_tt_b);
+            SdsaCache cb{};
+            cb.kv = d_kv_b;
+            cb.fmt = fmt;
+            cb.cs = (int64_t) rb;
+            cb.tail_data = d_td_b;
+            cb.tail_tags = d_tt_b;
+            kv_store(d_k, d_v, kSdsaHeadDim, d_pos_all, 5, c, st);
+            kv_store(d_k, d_v, kSdsaHeadDim, d_pos_seq, 20, cb, st);
+
+            // Rows 0..1 use session A (long, n > top_k), row 2 uses session B (short, n <= top_k), row 3 uses session B with null tail.
+            int32_t* d_pos_mix = dev(std::vector<int32_t>{kKeys - 1, kKeys - 1, 19, 19});
+            std::vector<int32_t> sel_mix((size_t) 4 * kTop, -999);
+            for (int r = 0; r < 2; ++r) {
+                sel_mix[(size_t) r * kTop + 0] = k[0];
+                sel_mix[(size_t) r * kTop + 1] = k[1];
+                sel_mix[(size_t) r * kTop + 2] = k[2];
+                sel_mix[(size_t) r * kTop + 3] = k[3];
+                for (int j = 4; j < kTop; ++j) sel_mix[(size_t) r * kTop + j] = k[0];
+            }
+            int32_t* d_sel_mix = dev(sel_mix);
+            const uint8_t* h_rkv[4] = {d_kv, d_kv, d_kv_b, d_kv_b};
+            const uint8_t* h_rtd[4] = {c.tail_data, c.tail_data, d_td_b, nullptr};
+            int32_t* h_rtt[4] = {c.tail_tags, c.tail_tags, d_tt_b, nullptr};
+            const uint8_t** d_rkv = dev(std::vector<const uint8_t*>(h_rkv, h_rkv + 4));
+            const uint8_t** d_rtd = dev(std::vector<const uint8_t*>(h_rtd, h_rtd + 4));
+            int32_t** d_rtt = dev(std::vector<int32_t*>(h_rtt, h_rtt + 4));
+
+            sdsa_attend(d_q, ld_q, d_pos_mix, d_sel_mix, 4, kHeads, kTop, scale, ref_c, kKeys, d_scr, d_ref, st, d_rkv);
+            for (int pass = 0; pass < 4; ++pass)
+                sdsa_attend(d_q, ld_q, d_pos_mix, d_sel_mix, 4, kHeads, kTop, scale, c, kKeys, d_scr, d_out, st, d_rkv,
+                            d_rtd, d_rtt);
+            ck(cudaStreamSynchronize(st), "tail cache batched fill");
+            expect(host(d_out, (size_t) 4 * ld_q) == host(d_ref, (size_t) 4 * ld_q),
+                   "tail cache: batched mixed row_kv + row_tail matches uncached reference bit-for-bit");
+
+            // Corrupt backing rows of session A (k[0..3]) and verify rows 0..1 still hit via session A's cache.
+            for (int i = 0; i < 4; ++i)
+                ck(cudaMemsetAsync(d_kv + (size_t) k[i] * rb, 0x55, rb, st), "corrupt session A kv");
+            sdsa_attend(d_q, ld_q, d_pos_mix, d_sel_mix, 4, kHeads, kTop, scale, c, kKeys, d_scr, d_out, st, d_rkv,
+                        d_rtd, d_rtt);
+            ck(cudaStreamSynchronize(st), "tail cache batched hit check");
+            expect(host(d_out, (size_t) 4 * ld_q) == host(d_ref, (size_t) 4 * ld_q),
+                   "tail cache: batched rows hit per-row caches without reading corrupted backing KV");
+
+            for (void* p : {(void*) d_kv_b, (void*) d_td_b, (void*) d_tt_b, (void*) d_pos_mix, (void*) d_sel_mix,
+                            (void*) d_rkv, (void*) d_rtd, (void*) d_rtt})
+                cudaFree(p);
         }
 
         cudaFree(c.tail_data);
