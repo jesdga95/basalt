@@ -184,7 +184,6 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
-    if (req.kv_floor != 0) return fail("--kv-pool N|full is not supported with mistral5");
     if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (g.n_vocab % 256) != 0 ||
         (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0)
         return fail("pack geometry is not divisible for gpu-mode tensor");
@@ -414,10 +413,10 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                           "--kv-resident host requested, but host NUMA VMM is unavailable on both GPUs; using VRAM KV cells");
     const TpKvSizing kvs = tp_kv_sizing(local_geo_, kv_, mtp_, want, kv_host_vmm_);
     kv_host_bytes_ = kvs.host_bytes;
-    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_) * (uint64_t) slots_;
+    const uint64_t per_slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
+    const uint64_t slot_fixed = per_slot_fixed * (uint64_t) slots_;
     const uint64_t state_slack = kvs.state_slack * (uint64_t) slots_;
-    kv_pool_[0].pool.set_budget(kvs.cells + slot_fixed + state_slack + (4ull << 20));
-    kv_pool_[1].pool.set_budget(kvs.cells + slot_fixed + state_slack + (4ull << 20));
+    const uint64_t base_kv = kvs.cells + slot_fixed + state_slack + (4ull << 20);
     const bool vhead_on = vproxy_[0] && vproxy_[1];
     const uint64_t logits_r0 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
     const uint64_t logits_r1 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
@@ -428,10 +427,14 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                                             /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0) +
                                 tp_batch_aux_bytes(local_geo_, 1, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(1).rows : 0, mtp_, vhead_on);
     const uint64_t vhead_scr_b = (batch_rows_ == 0 && vhead_on) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = kvs.cells + slot_fixed + state_slack + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
-    const uint64_t need1 = kvs.cells + slot_fixed + state_slack + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t non_kv0 = logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
+    const uint64_t non_kv1 = logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
+    uint64_t need0 = 0, need1 = 0;
+    if (!init_kv_pool_tp2(req.kv_floor, want, kv_host_vmm_, base_kv, per_slot_fixed + kvs.state_slack, non_kv0, non_kv1,
+                          (uint64_t) reserve.mib * kMiB, need0, need1, err))
+        return {model::Status::Error, err};
 
-    if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
+    if (req.kv_floor == 0 && (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1)) {
         return {model::Status::Error,
                 core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need0 >> 20) +
                                       "/" + std::to_string(need1 >> 20) + " MiB on GPU " + std::to_string(device_) + "/" +
@@ -475,7 +478,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).
     uint64_t lendable = 0;
-    if (want > kDefaultContext &&
+    if (req.kv_floor == 0 && want > kDefaultContext &&
         automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram))
         lendable = kvs.vram_row * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;

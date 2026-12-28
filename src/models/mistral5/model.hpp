@@ -274,6 +274,9 @@ private:
                  std::string& err);
     bool draft_vocab_tp2(std::string& err);
     bool upload_ksplit_tp2(std::string& err);
+    bool init_kv_pool_tp2(int64_t kv_floor, int64_t want, bool kv_host_vmm, uint64_t base_kv, uint64_t slot_fixed,
+                          uint64_t non_kv0, uint64_t non_kv1, uint64_t reserve_b, uint64_t& need0, uint64_t& need1,
+                          std::string& err);
 
     Pack pack_;
     adapter::Bank bank_;
@@ -355,6 +358,36 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+
+/// One card's KV floor shape (--kv-pool full|N; core/kv_floor.hpp) for Mistral 5 (single-card or one rank of TP=2):
+/// under --kv-resident host (`kv_host_vmm`), each conversation maps only its indexer keys in VRAM while the 16K 4-way
+/// tail cache stays fixed per slot in `after`; otherwise it maps full K/V + indexer cells.
+inline core::KvFloorShape kv_floor_shape(const std::string& label, const Geometry& g, KvFmt kv, bool mtp, int slots,
+                                         int64_t context, bool kv_host_vmm, uint64_t slot_fixed, uint64_t after,
+                                         uint64_t gran) {
+    const uint64_t full_row = cell_bytes(g, kv, mtp);
+    const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
+    const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
+    core::KvFloorShape s;
+    s.label = label;
+    s.after = after;
+    s.plan.slots = std::max(1, slots);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t p) -> uint64_t {
+        if (p <= 0) return 0;
+        const uint64_t q = (uint64_t) std::min(p, context);
+        return core::kv_pages(slot_fixed, gran) + core::kv_pages(q * vram_row, gran);
+    };
+    return s;
+}
+
+/// Host-VMM KV RAM bytes scaled for `--kv-pool N|full` (returns `default_bytes` when elastic).
+inline uint64_t host_kv_pool_bytes(int64_t kv_floor, int slots, int64_t context, uint64_t host_row, uint64_t default_bytes) {
+    if (kv_floor == 0 || host_row == 0 || slots < 1 || context < 1) return default_bytes;
+    const int64_t cap = (int64_t) slots * context;
+    const int64_t tot = kv_floor == core::kKvFloorFull ? cap : std::max(context, std::min(kv_floor, cap));
+    return (uint64_t) tot * host_row;
+}
 /// The tier's budget for shared scratch for `rows` batch rows (0: none). Count scores and attention separately
 /// for placement; scratch_bytes and batch_init reuse the same storage for the two phases.
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or

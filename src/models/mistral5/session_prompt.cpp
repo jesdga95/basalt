@@ -226,6 +226,8 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
         return ok[0] && ok[1] ? ex->closed_wanted(fr[0], fr[1]) : 0;
     }
     if (tokens <= chunk_from() || prompt_->began()) return 0;
+    const auto& res = m_.kv_pool().reservoir;
+    if (idle_kv_releasable_vram(res.active(), res.owned_pages(), res.floor_pages(), res.granule()) == 0) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();

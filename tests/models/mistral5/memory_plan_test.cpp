@@ -64,6 +64,7 @@ int verify_window_rows(const model::LoadRequest& req, int) {
     return 1;
 }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 8ull << 20; }
+uint64_t slot_bytes(const Geometry&, bool, int) { return 0; }
 uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool, bool) {
     return ((uint64_t) std::max(br, vr) + 1) << 20;
 }
@@ -462,6 +463,42 @@ int main() {
         if (tp.why.find("--max-running") == std::string::npos || tp.why.find("exceeds maximum") == std::string::npos) {
             std::fprintf(stderr, "tensor --max-running %d should have been refused, got: %s\n",
                          task.req.sessions, tp.why.c_str());
+            ++failures;
+        }
+    }
+    // --kv-pool N|full shape & host-VMM RAM scaling.
+    {
+        using namespace basalt::models::mistral5;
+        Geometry g;
+        g.n_moe = 28;
+        for (int i = 0; i < 7; ++i) g.blocks.push_back(Block{i, i, basalt::models::mistral5::Kind::Sdsa, -1});
+        const uint64_t idx_row = 8ull * ((kIdxRowBytes + 15ull) & ~15ull);
+        const uint64_t full_row = cell_bytes(g, KvFmt::Fp8, true);
+        const uint64_t gran = 2ull << 20;
+        const uint64_t slot_fixed = 50ull << 20;
+        const int64_t ctx = 1048576;
+        const auto sh_host = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 3, ctx, true, slot_fixed, 1ull << 30, gran);
+        const uint64_t one_host = sh_host.plan.conv(ctx);
+        const uint64_t exp_host = basalt::core::kv_pages(slot_fixed, gran) +
+                                  basalt::core::kv_pages((uint64_t) ctx * idx_row, gran);
+        if (one_host != exp_host || sh_host.plan.bytes(basalt::core::kKvFloorFull) != 3 * one_host ||
+            sh_host.plan.bytes(2 * ctx + ctx / 2) != 2 * one_host + sh_host.plan.conv(ctx / 2)) {
+            std::fprintf(stderr, "kv_floor_shape host-VMM mismatch\n");
+            ++failures;
+        }
+        const auto sh_vram = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 2, 65536, false, slot_fixed, 1ull << 30, gran);
+        const uint64_t exp_vram = basalt::core::kv_pages(slot_fixed, gran) +
+                                  basalt::core::kv_pages(65536ull * full_row, gran);
+        if (sh_vram.plan.bytes(basalt::core::kKvFloorFull) != 2 * exp_vram) {
+            std::fprintf(stderr, "kv_floor_shape VRAM mismatch\n");
+            ++failures;
+        }
+        const uint64_t hrow = full_row - idx_row;
+        if (host_kv_pool_bytes(0, 3, ctx, hrow, 123456) != 123456 ||
+            host_kv_pool_bytes(basalt::core::kKvFloorFull, 3, ctx, hrow, 123456) != 3ull * ctx * hrow ||
+            host_kv_pool_bytes(2 * ctx, 3, ctx, hrow, 123456) != 2ull * ctx * hrow ||
+            host_kv_pool_bytes(512, 3, ctx, hrow, 123456) != (uint64_t) ctx * hrow) {
+            std::fprintf(stderr, "host_kv_pool_bytes mismatch\n");
             ++failures;
         }
     }

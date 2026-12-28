@@ -10,6 +10,7 @@ namespace {
 using basalt::models::mistral5::idle_kv_fits_after;
 using basalt::models::mistral5::idle_kv_keep_on_trim;
 using basalt::models::mistral5::idle_kv_prompt_need_vram;
+using basalt::models::mistral5::idle_kv_releasable_vram;
 using basalt::models::mistral5::idle_kv_stop_for_reservoir_floor;
 using basalt::models::mistral5::idle_kv_vram_satisfied;
 
@@ -61,6 +62,13 @@ int main() {
           "allows reclaiming when caller counts reservoir pages");
     check(!idle_kv_stop_for_reservoir_floor(false, 1, 0, 600 * kMiB, true, 16, 16),
           "allows reclaiming when caller needs KV pool budget");
+
+    // Releasable raw CUDA VRAM above a KV reservoir floor (overflow-safe).
+    check(idle_kv_releasable_vram(false, 0, 0, 0) == kMax, "inactive reservoir releases raw VRAM");
+    check(idle_kv_releasable_vram(true, 16, 16, 2 * kMiB) == 0, "at floor releases zero raw VRAM");
+    check(idle_kv_releasable_vram(true, 12, 16, 2 * kMiB) == 0, "below floor releases zero raw VRAM");
+    check(idle_kv_releasable_vram(true, 19, 16, 2 * kMiB) == 6 * kMiB, "above floor releases exact granule bytes");
+    check(idle_kv_releasable_vram(true, kMax, 0, 2 * kMiB) == kMax, "above-floor byte multiply saturates");
 
     // PromptPath subtracts lent_bytes() when asking reclaim_idle_kv for raw CUDA free bytes.
     check(idle_kv_prompt_need_vram(500 * kMiB, 200 * kMiB) == 300 * kMiB, "subtracts partial lent bytes");
