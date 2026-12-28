@@ -127,7 +127,8 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
-    bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
+    bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0,
+                        std::optional<size_t>* tier_charge = nullptr);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, uint64_t adapter, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
@@ -173,10 +174,38 @@ public:
     bool reserve_checkpoints();
     std::vector<std::pair<double, int>> pool_idle(int keep, bool solo) const;
     /// True when idle conversation `b` (a batch slot, -1: the solo session's) stayed in VRAM in its current idle spell because
-    /// neither RAM nor the disk tier keeps it (pool_park's yield, park_idle_slot): the pool's yields do not offer it again
-    /// there - their wish comes back at every window, and a capture refused once is not tried, nor RAM shed for it, at each.
-    bool park_refused(int b) const {
-        return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
+    /// neither RAM nor the disk tier keeps it (pool_park's yield, park_idle_slot): deterministic refusals hold for the whole
+    /// idle spell, while transient host-RAM admission refusals hold until kParkRetrySeconds elapses so yields do not thrash
+    /// every window yet recover VRAM once host memory frees up.
+    bool park_refused(int b, Clock::time_point now = Clock::now()) const {
+        if (b >= 0) {
+            const BSlot& sl = bs[(size_t) b];
+            return idle_park_refused_at(sl.idle_busy, sl.park_noted, sl.park_refusal, sl.park_refused_wall, now,
+                                        kParkRetrySeconds);
+        }
+        return idle_park_refused_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_wall, now,
+                                    kParkRetrySeconds);
+    }
+    bool note_park_refusal(int b, double since, ParkRefusal kind, Clock::time_point now = Clock::now()) {
+        double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
+        ParkRefusal& prev = b >= 0 ? bs[(size_t) b].park_refusal : solo_park_refusal;
+        Clock::time_point& at = b >= 0 ? bs[(size_t) b].park_refused_wall : solo_park_refused_wall;
+        const bool log = noted != since || prev != kind;
+        noted = since;
+        prev = kind;
+        at = kind == ParkRefusal::HostRam ? now : Clock::time_point{};
+        return log;
+    }
+    void clear_park_refusal(int b) {
+        if (b >= 0) {
+            bs[(size_t) b].park_noted = -1;
+            bs[(size_t) b].park_refusal = ParkRefusal::None;
+            bs[(size_t) b].park_refused_wall = {};
+        } else {
+            solo_park_noted = -1;
+            solo_park_refusal = ParkRefusal::None;
+            solo_park_refused_wall = {};
+        }
     }
     uint64_t idle_kv_bytes(int slot) const;
     bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);

@@ -512,18 +512,17 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, FileCache cache, int backing_fd) {
     close();
     if (!valid_workers(workers, err)) return false;
-    (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
-    impl_->no_buffering = true;
+    impl_->no_buffering = cache != FileCache::Use;
     impl_->writable = false;
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
-    if (impl_->fd < 0 && errno == EINVAL) {
-        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
-        // to buffered reads and report bypasses_cache() == false.
+    if (impl_->no_buffering)
+        impl_->fd = backing_fd >= 0 ? open_unbuffered(backing_fd) : ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (impl_->fd < 0 && (!impl_->no_buffering || backing_fd >= 0 || errno == EINVAL)) {
+        // A duplicate keeps buffered reads on the loaded file even if its path now resolves to another file.
         impl_->no_buffering = false;
-        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        impl_->fd = backing_fd >= 0 ? ::fcntl(backing_fd, F_DUPFD_CLOEXEC, 0) : ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     }
     if (impl_->fd < 0) {
         impl_->no_buffering = false;
@@ -606,6 +605,7 @@ void DirectFile::close() {
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
 bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
+bool DirectFile::needs_alignment() const { return true; }   // the buffered fallback keeps the contract of O_DIRECT
 uint64_t DirectFile::size() const { return impl_->size.load(std::memory_order_acquire); }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {

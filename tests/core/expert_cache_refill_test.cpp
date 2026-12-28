@@ -20,6 +20,65 @@
 #include <utility>
 #include <vector>
 
+#if defined(BASALT_TEST_REFILL_FAILURE)
+#include "basalt/platform/clock.hpp"
+
+#include <atomic>
+#include <cstring>
+#include <thread>
+
+namespace {
+struct RefillFault {
+    bool fail_wait;
+    int copies = 0;
+    int stream_waits = 0;
+    int device_waits = 0;
+};
+
+RefillFault* active_fault = nullptr;
+std::atomic<bool> release_copy{true};
+
+void CUDART_CB hold_copy(void*) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!release_copy.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+}  // namespace
+
+extern "C" cudaError_t __real_cudaMemcpyAsync(void*, const void*, size_t, cudaMemcpyKind, cudaStream_t);
+extern "C" cudaError_t __real_cudaStreamSynchronize(cudaStream_t);
+extern "C" cudaError_t __real_cudaDeviceSynchronize();
+
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t size, cudaMemcpyKind kind, cudaStream_t stream) {
+    if (active_fault != nullptr && kind == cudaMemcpyHostToDevice) {
+        const int copy = ++active_fault->copies;
+        if (copy == 1) {
+            const auto code = cudaLaunchHostFunc(stream, hold_copy, nullptr);
+            if (code != cudaSuccess) return code;
+        }
+        if (copy == 2) return cudaErrorMemoryAllocation;
+    }
+    return __real_cudaMemcpyAsync(dst, src, size, kind, stream);
+}
+
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
+    if (active_fault != nullptr) {
+        const int wait = ++active_fault->stream_waits;
+        if (active_fault->fail_wait && wait == 1) return cudaErrorInvalidValue;
+        release_copy.store(true);
+    }
+    return __real_cudaStreamSynchronize(stream);
+}
+
+extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
+    if (active_fault != nullptr) {
+        ++active_fault->device_waits;
+        release_copy.store(true);
+    }
+    return __real_cudaDeviceSynchronize();
+}
+#endif
+
 namespace {
 namespace cpu = basalt::kernels::cpu;
 constexpr int kNvfp4 = 40;
@@ -49,6 +108,51 @@ int fail(const std::string& what) {
     std::fprintf(stderr, "expert cache refill: %s\n", what.c_str());
     return 1;
 }
+
+#if defined(BASALT_TEST_REFILL_FAILURE)
+int partial_refill(basalt::core::ExpertCache& cache, size_t bytes) {
+    struct Resources {
+        uint8_t* source = nullptr;
+        cudaStream_t reuse = nullptr;
+        ~Resources() {
+            if (reuse != nullptr) cudaStreamDestroy(reuse);
+            if (source != nullptr) cudaFreeHost(source);
+        }
+    } memory;
+    if (cudaHostAlloc((void**) &memory.source, 2 * bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&memory.reuse, cudaStreamNonBlocking) != cudaSuccess)
+        return fail("could not allocate the partial-refill fixture");
+    std::memset(memory.source, 0x52, 2 * bytes);
+    FileSource src(memory.source, bytes);
+    const std::vector<std::pair<int32_t, int32_t>> fills{{0, 0}, {1, 1}};
+    const std::vector<uint8_t> reused(bytes, 0xa6);
+    const std::string expected_error = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(cudaErrorMemoryAllocation);
+    for (bool fail_wait : {false, true}) {
+        std::string err;
+        RefillFault fault{fail_wait};
+        release_copy.store(false);
+        active_fault = &fault;
+        const bool ok = cache.refill_queued(src, fills, err);
+        active_fault = nullptr;
+        const auto pending = cudaStreamQuery(nullptr);
+        const auto write = cudaMemsetAsync(cache.device_slot(0), 0xa6, bytes, memory.reuse);
+        const auto reused_done = cudaStreamSynchronize(memory.reuse);
+        release_copy.store(true);
+        const auto copy_done = cudaStreamSynchronize(nullptr);
+        if (write != cudaSuccess || reused_done != cudaSuccess || copy_done != cudaSuccess)
+            return fail("partial-refill fixture failed to settle");
+        if (ok || fault.copies != 2 || err != expected_error)
+            return fail("partial refill did not return the original copy error: " + err);
+        if (!cache.verify_slot(0, reused.data(), err, (int64_t) bytes))
+            return fail("a failed refill overwrote a reused slot: " + err);
+        if (pending != cudaSuccess || fault.stream_waits != 1 || fault.device_waits != int(fail_wait))
+            return fail("a failed refill returned without draining the accepted copy");
+        std::printf("expert cache refill: a failed copy left reused bytes intact%s\n",
+                    fail_wait ? " after the device wait" : "");
+    }
+    return 0;
+}
+#endif
 
 int run(const std::string& path) {
     std::string err;
@@ -107,7 +211,12 @@ int run(const std::string& path) {
     }
     fills.emplace_back(kBlobs, 0);
     if (cache.refill_queued(src, fills, err)) return fail("an expert without a blob was accepted");
+    if (!cache.sync_queued(err)) return fail(err);
+#if defined(BASALT_TEST_REFILL_FAILURE)
+    return partial_refill(cache, (size_t) bytes);
+#else
     return 0;
+#endif
 }
 }  // namespace
 

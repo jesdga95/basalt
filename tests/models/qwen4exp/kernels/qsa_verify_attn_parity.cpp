@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     const int MAXC = 8192, NS = 32, P = (int) s.page_size, PAGES = MAXC / P, NKV = 2, HD = 256, NH = (int) s.n_head;
     const int MAXR = k::kQsaSegMaxRows;
     const size_t ROWS = (size_t) PAGES * NKV * P, Q8ROW = (size_t) NH * HD / 32 * 36;
-    const int cap = (int) k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int cap = (int) k::qsa_selection_capacity(s);
     const size_t sf = k::qsa_decode_attn_scratch_floats(cap, s);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);

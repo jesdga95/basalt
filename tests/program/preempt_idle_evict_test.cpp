@@ -374,6 +374,23 @@ void test_non_parkable_slot_not_dropped_or_retried() {
     CHECK(h.rt->bs[1].cached);
 }
 
+void test_slot_park_charge_includes_checkpoints() {
+    constexpr size_t budget = 8192;
+    Harness h(3, budget);
+    auto& checks = h.rt->bs[1].checks;
+    checks.emplace_back();
+    checks.back().ids.push_back(1);
+    const size_t extra = checks.capacity() * sizeof(ConvCheckpoint) + checks.back().bytes();
+    std::optional<size_t> charge;
+    CHECK(h.rt->slot_park_fits(budget - extra, checks, false, 0, &charge));
+    CHECK(charge == budget);
+    CHECK(!h.rt->slot_park_fits(budget - extra + 1, checks, false, 0, &charge));
+    CHECK(charge == budget + 1);
+    h.rt->conversations.emplace(0, 0);
+    CHECK(h.rt->slot_park_fits(budget, checks, false, 0, &charge));
+    CHECK(!charge);
+}
+
 void test_no_idle_slots_no_op() {
     Harness h(3);
     h.sh->total_vram_limit = 1;
@@ -476,6 +493,108 @@ void test_deferred_bgen_admit_room_preempts_before_prefill() {
     CHECK(!h.rt->batch_running());
 }
 
+void test_host_ram_refusal_retry_policy_boundaries() {
+    CHECK(park_refusal_retryable(true, basalt::core::AdmitCheck::BelowGuard));
+    CHECK(park_refusal_retryable(true, basalt::core::AdmitCheck::Short));
+    CHECK(!park_refusal_retryable(true, basalt::core::AdmitCheck::NoTelemetry));
+    CHECK(!park_refusal_retryable(true, basalt::core::AdmitCheck::Admitted));
+    CHECK(!park_refusal_retryable(false, basalt::core::AdmitCheck::Short));
+
+    const auto t0 = Clock::time_point{} + std::chrono::seconds(100);
+    CHECK(!idle_park_refused_at(80.0, 80.0, ParkRefusal::None, t0, t0, 15.0));
+    CHECK(!idle_park_refused_at(81.0, 80.0, ParkRefusal::Permanent, t0, t0, 15.0));
+    CHECK(idle_park_refused_at(80.0, 80.0, ParkRefusal::Permanent, t0, t0 + std::chrono::hours(1), 15.0));
+    CHECK(idle_park_refused_at(80.0, 80.0, ParkRefusal::HostRam, t0, t0 + std::chrono::seconds(14), 15.0));
+    CHECK(idle_park_refused_at(80.0, 80.0, ParkRefusal::HostRam, t0,
+                               t0 + std::chrono::seconds(15) - std::chrono::milliseconds(1), 15.0));
+    CHECK(!idle_park_refused_at(80.0, 80.0, ParkRefusal::HostRam, t0, t0 + std::chrono::seconds(15), 15.0));
+    CHECK(!idle_park_refused_at(81.0, 80.0, ParkRefusal::HostRam, t0, t0 + std::chrono::seconds(1), 15.0));
+}
+
+void test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned() {
+    constexpr int64_t high_floor_mib = INT32_MAX;
+    const uint64_t M = 1ull << 20;
+
+    {
+        Harness h(3, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 80.0, 2000 * M);
+        h.opts.conversation_cache_min_free_mib = high_floor_mib;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam && h.rt->park_refused(1));
+
+        h.opts.conversation_cache_min_free_mib = 0;
+        CHECK(h.rt->pool_admit(2, 6144, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.sh->parked_slots.empty());
+
+        h.opts.conversation_cache_min_free_mib = high_floor_mib;
+        h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
+        CHECK(!h.rt->park_refused(1));
+        CHECK(h.rt->pool_admit(2, 7168, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->park_refused(1));
+
+        h.opts.conversation_cache_min_free_mib = 0;
+        h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::None);
+        CHECK((h.sh->parked_slots == std::vector<int>{1}));
+        CHECK(h.rt->conversations->size() == 1 && h.sh->kv_room_take_calls == 1);
+
+        const auto t0 = Clock::time_point{} + std::chrono::seconds(50);
+        CHECK(h.rt->note_park_refusal(1, 80.0, ParkRefusal::HostRam, t0));
+        CHECK(!h.rt->note_park_refusal(1, 80.0, ParkRefusal::HostRam, t0 + std::chrono::seconds(20)));
+        CHECK(h.rt->park_refused(1, t0 + std::chrono::seconds(30)));
+        CHECK(h.rt->note_park_refusal(1, 80.0, ParkRefusal::Permanent, t0 + std::chrono::seconds(40)));
+        CHECK(h.rt->park_refused(1, t0 + std::chrono::hours(1)));
+    }
+
+    {
+        Harness h(3, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 80.0, 2000 * M);
+        h.opts.conversation_cache_min_free_mib = high_floor_mib;
+        CHECK(!h.rt->park_idle_slot(1));
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::Permanent);
+        CHECK(h.rt->park_refused(1, Clock::now() + std::chrono::hours(1)));
+    }
+
+    {
+        Harness h(3, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 80.0, 2000 * M);
+        h.opts.conversation_cache_min_free_mib = high_floor_mib;
+        CHECK(!h.rt->park_idle_slot(1));
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::HostRam && h.rt->park_refused(1));
+        h.opts.conversation_cache_min_free_mib = 0;
+        h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(!h.rt->bs[1].cached && h.rt->conversations->size() == 1);
+    }
+
+    {
+        Harness h(3, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->live.assign(64, 7);
+        h.rt->live_ok = true;
+        h.rt->solo_idle_busy = 80.0;
+        h.rt->solo_idle_wall = Clock::now();
+        h.sessions[0]->cells = h.rt->live;
+        h.sessions[0]->state = {77ULL, 64};
+        h.sh->slot_kv_bytes[0] = 2000 * M;
+        h.opts.conversation_cache_min_free_mib = high_floor_mib;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::HostRam && h.rt->park_refused(-1));
+        h.opts.conversation_cache_min_free_mib = 0;
+        h.rt->solo_park_refused_wall -= std::chrono::seconds(16);
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::None && h.rt->conversations->size() == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -486,9 +605,12 @@ int main() {
     test_ripe_parked_before_unripe_zero_double_park();
     test_pool_yield_read_preempt_vs_ripe_own();
     test_non_parkable_slot_not_dropped_or_retried();
+    test_slot_park_charge_includes_checkpoints();
     test_no_idle_slots_no_op();
     test_bgen_admit_room_cold_vs_warm();
     test_deferred_bgen_admit_room_preempts_before_prefill();
+    test_host_ram_refusal_retry_policy_boundaries();
+    test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;

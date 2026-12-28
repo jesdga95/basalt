@@ -209,7 +209,7 @@ Err row_error(const Chunk& ch, const std::vector<float>& row) {
 
 bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
     const auto s = k::qsa_real_shapes();
-    const int64_t nq_cap = 256, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t nq_cap = 256, cap = k::qsa_selection_capacity(s);
     const Chunk ch = make_chunk(c, stride);
     Dev d = upload(ch, nq_cap, cap);
     const int64_t nq = ch.nq, last_nbid = nbid_of(ch, nq - 1), active = last_nbid + 1;
@@ -288,7 +288,7 @@ bool run(const Case& c, int64_t stride, Err& e3, Err& e1) {
 // key norms once per 8 calls (one 2,048-token chunk); FLOPs: 2 * 128 per (query, block, head), three times for 3xTF32.
 void bench_one(int64_t ctx) {
     const auto s = k::qsa_real_shapes();
-    const int64_t nq_cap = 256, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t nq_cap = 256, cap = k::qsa_selection_capacity(s);
     const Chunk ch = make_chunk({ctx, 256, kIndexer}, 65538);
     Dev d = upload(ch, nq_cap, cap);
     const int64_t last_nbid = nbid_of(ch, ch.nq - 1), active = last_nbid + 1;
@@ -338,7 +338,7 @@ int main(int argc, char** argv) {
     {   // the 3xTF32 scorer is the reference: without it there is nothing to compare
         const auto s = k::qsa_real_shapes();
         const Chunk ch = make_chunk({2100, 4, kNormal}, 0);
-        Dev d = upload(ch, 256, k::qsa_selection_width(k::kTopkMaxCells, s));
+        Dev d = upload(ch, 256, k::qsa_selection_capacity(s));
         const bool tc = k::qsa_block_scores_tc(d.pooled, (int64_t) s.idx_dim, d.dead, d.q, d.steps, ch.nq, ch.max_blocks, s, d.ref, nullptr,
                                                nbid_of(ch, ch.nq - 1) + 1);
         release(d);

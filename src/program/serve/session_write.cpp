@@ -74,7 +74,9 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     return true;
 }
 
-bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit) {
+bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit,
+                                    std::optional<size_t>* tier_charge) {
+    if (tier_charge) tier_charge->reset();
     if (!conversations->enabled()) return true;
     // Charge the checkpoints before moving them out of a still-live conversation. The solo prefix merge can
     // retain at most all its checkpoints; reserve their metadata so capture cannot exceed this bound on append.
@@ -89,6 +91,7 @@ bool SessionRuntime::slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& c
     for (const auto& c : cks) bytes += c.bytes();
     if (merge_solo)
         for (const auto& c : solo_checks()) bytes += c.bytes();
+    if (tier_charge) *tier_charge = bytes;
     return conversations->can_fit_slot(bytes, warm_credit);
 }
 
@@ -189,12 +192,18 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 /// is not begun, and RAM for it is made as for any step of the disk tier (admit_streamed).  `what` names the step
 /// in the log; `say`: whether a refusal or a failure is said (an idle conversation is asked again and again).
 /// Refused without a word while a write from a session is going on (a window beside it asks): the disk tier takes
-/// one at a time, and making room would wait for that one.  `failed` as write_from_session's.
+/// one at a time, and making room would wait for that one. Image mode leaves the queued route available.
+/// `failed` as write_from_session's.
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
                     bool say, bool* failed, bool* refused_before) {
     if (refused_before) *refused_before = false;
+    if (park_mode_route() == ParkModeRoute::Image) {
+        e = "image mode requires a queued snapshot";
+        if (refused_before) *refused_before = true;
+        return false;
+    }
     if (disk.writing_here()) {
         e = "a write from a session is going on";
         if (refused_before) *refused_before = true;

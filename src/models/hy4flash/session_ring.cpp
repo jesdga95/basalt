@@ -243,8 +243,8 @@ bool Session::file_open(std::string& err) {
             return false;
         }
     }
-    // The pack is also opened through the file cache on m_.fd() and in the expert tier (mapped_elsewhere=true).
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, /*mapped_elsewhere=*/true)) {
+    // The pack is also opened through the file cache on m_.fd() and in the expert tier.
+    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, platform::FileCache::BypassOnLinux)) {
         file_close();
         return false;
     }

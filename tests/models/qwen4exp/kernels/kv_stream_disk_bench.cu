@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
     }
 
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);   // 2051
+    const int64_t cap = k::qsa_selection_capacity(s);   // 2051
     const int64_t ring_blocks = k::kKvDiskDefaultRingBlocks;
     basalt::platform::make_dirs(dir);
 

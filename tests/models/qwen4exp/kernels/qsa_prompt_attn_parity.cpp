@@ -115,7 +115,7 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
     for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
     std::shuffle(table.begin(), table.end(), rng);
     // queries at positions ctx - nq .. ctx - 1
-    const int64_t cap = k::qsa_selection_width(ctx, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
     std::vector<float> q((size_t) (nq * NH * HD));
     for (auto& x : q) x = nd(rng) * 2.0f;

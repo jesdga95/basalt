@@ -176,9 +176,10 @@ struct Prefill::Impl {
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     basalt::kernels::KvHostPools stage;
     int32_t* ident_table = nullptr;
-    // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
+    // layer split: the device, and the hand-off to the next stage (two chunk buffers, pinned when possible)
     int device = -1;
     float* hand[2] = {};
+    bool hand_pinned[2] = {};
     int64_t hand_rows = 0;                   // the rows each hand-off buffer holds
     size_t hand_row_bytes = 0;               // ... and a row's bytes: BF16 from `init`, FP32 from `reserve_hand_off`
     // the chunk's token ids on the device, for one batched embedding gather
