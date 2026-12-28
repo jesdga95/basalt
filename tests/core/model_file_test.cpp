@@ -160,6 +160,39 @@ int main() {
         check(g.in_bounds(*t, 0), "in_bounds");
     }
 
+#if !defined(_WIN32)
+    // A converter can publish a replacement while a loader already holds the original pack.
+    for (bool registered : {false, true}) {
+        const std::string suffix = registered ? "registered" : "header";
+        const std::string active = write_model(d.path / (suffix + ".basalt"), {{"meta", meta}, {"gguf", gg}});
+        auto other_gg = gg;
+        other_gg[5] = 6;
+        auto other_meta = meta;
+        other_meta.replace(other_meta.find("512"), 3, "256");
+        const std::string incoming = write_model(d.path / (suffix + "-new.basalt"),
+                                                 {{"meta", other_meta}, {"gguf", other_gg}});
+        ModelFile original;
+        check(original.open(active, err), "open the original " + suffix + " pack");
+        if (registered)
+            check(original.load_meta(err) && original.register_gguf_view(err), "register the original before replacement");
+        fs::rename(incoming, active);
+        if (!registered)
+            check(original.load_meta(err) && original.register_gguf_view(err), "register the held pack after replacement");
+
+        const basalt::GgufFile view(active);
+        const auto* experts = view.get("qwen4exp.expert_count");
+        const auto* tensor = view.find("a.weight");
+        const auto range = original.range("gguf");
+        uint8_t byte = 0;
+        check(experts && experts->u == 512 && tensor && view.tensor_data(*tensor)[5] == 5,
+              "virtual GGUF metadata and tensors come from the original " + suffix + " pack");
+        check(read_range_at(range, 5, &byte, 1, err) && byte == 5,
+              "positional reads stay on the original " + suffix + " pack");
+        check(view.file() == range.file && view.file() != nullptr,
+              "the " + suffix + " view carries the same descriptor for bulk tensor reads");
+    }
+#endif
+
     std::printf("3. the expert layout text and the hc8 table\n");
     {
         std::vector<uint8_t> text;

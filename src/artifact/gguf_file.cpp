@@ -1,5 +1,6 @@
 // src/artifact/gguf_file.cpp - the GGUF v3 reader: type names, block geometry, the header's values, the tensor directory.
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/artifact/gguf_split.hpp"
 
 #include <algorithm>
@@ -468,7 +469,10 @@ void GgufFile::open() {
     const auto& reg = gguf_virtual_registry();
     const auto it = range_bytes_ ? reg.end() : reg.find(path_);
     const bool is_virtual = it != reg.end();
-    auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
+    const std::string& data_path = is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_;
+    if (is_virtual) file_ = it->second->file;
+    auto m = file_ ? platform::MappedFile::open_ro_fd(file_->fd(), data_path, &why)
+                   : platform::MappedFile::open_ro(data_path, &why);
     if (!m) throw std::runtime_error(why);
     map_ = std::move(*m);
     base_ = map_.data();
