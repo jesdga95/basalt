@@ -182,8 +182,7 @@ int main() {
         check(descriptor.expired(), "the virtual registry releases the pack descriptor with its last reader");
     }
 
-#if !defined(_WIN32)
-    // A converter can publish a replacement while a loader already holds the original pack.
+    // A loader can hold the original pack while its name starts referring to a replacement.
     for (bool registered : {false, true}) {
         const std::string suffix = registered ? "registered" : "header";
         const std::string active = write_model(d.path / (suffix + ".basalt"), {{"meta", meta}, {"gguf", gg}});
@@ -197,7 +196,11 @@ int main() {
         check(original.open(active, err), "open the original " + suffix + " pack");
         if (registered)
             check(original.load_meta(err) && original.register_gguf_view(err), "register the original before replacement");
-        fs::rename(incoming, active);
+        const std::string saved = (d.path / (suffix + "-original.basalt")).string();
+        const bool replaced = basalt::platform::rename_replace(active, saved) &&
+                              basalt::platform::rename_replace(incoming, active);
+        check(replaced, "replace the pathname while holding the original " + suffix + " pack");
+        if (!replaced) continue;
         if (!registered)
             check(original.load_meta(err) && original.register_gguf_view(err), "register the held pack after replacement");
 
@@ -213,7 +216,6 @@ int main() {
         check(view.file() == range.file && view.file() != nullptr,
               "the " + suffix + " view carries the same descriptor for bulk tensor reads");
     }
-#endif
 
     std::printf("3. the expert layout text and the hc8 table\n");
     {
