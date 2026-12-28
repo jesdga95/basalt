@@ -191,7 +191,7 @@ class FlintTest(unittest.TestCase):
                     np.testing.assert_array_equal(decode_blocks(x[at:at + size], rows, K),
                                                   decode_blocks(fx.raw[n + "weight"][e * size:(e + 1) * size], rows, K))
                     scales.append(np.frombuffer(fx.raw[n + "scale"], "<f4")[e])
-                np.testing.assert_array_equal(np.frombuffer(x[-16:], "<f4"), np.array(scales + [0], "<f4"))
+                np.testing.assert_array_equal(np.frombuffer(x[-16:], "<f4"), np.array([scales[0], scales[1] / 1024, scales[2] * 1024, 0], "<f4"))
 
     def test_the_embedding_is_the_checkpoints(self):
         fx = Fixture(self.d)

@@ -7,10 +7,11 @@ as any model: `basalt serve PACK`. What it supports next to the others: [models]
 
 Built from the release's NVFP4 GGUF and the token embedding of its BF16 checkpoint by
 `python3 tools/convert/checkpoint_flint.py --gguf Flint-v1.1-NVFP4.gguf --embedding FILE.safetensors --out flint-v1.1-nvfp4.basalt`.
-No value changes.
+No weight is rounded.
 
 - Projections, the dense layers' MLP, the shared experts and the head: NVFP4 planes with one FP32 scale per matrix.
-- Routed experts: the GGUF's NVFP4 blocks, one blob per expert with its three scales at the end.
+- Routed experts: the GGUF's NVFP4 blocks, one blob per expert with its three scales at the end, the up
+  scale divided by 1,024 and the down scale times 1,024 (f16 then holds the inner rows).
 - Token embedding: the checkpoint's BF16. The GGUF holds a Q8_0 copy, which is not used.
 - The pack takes 21.4 GiB.
 

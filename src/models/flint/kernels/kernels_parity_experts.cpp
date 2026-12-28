@@ -23,6 +23,7 @@ struct Blobs {
     size_t stride = (L.bytes + 255) / 256 * 256;
     std::vector<uint8_t> raw;
     std::vector<std::vector<float>> val;   // per expert: gate [F][E], up [F][E], down [E][F]
+    float inner = 1.f;
     uint8_t* on_card = nullptr;
     unsigned long long* tab = nullptr;
 };
@@ -33,12 +34,14 @@ double e2m1(int c) {
 }
 
 // Random NVFP4 rows of ggml's blocks (4 scale bytes, 32 code bytes; byte 8 s + j holds values 16 s + j and 16 s + j + 8).
-Blobs make_blobs(std::mt19937& rng) {
+// `inner` divides the inner rows: the up scale by it, the down scale times it.
+Blobs make_blobs(std::mt19937& rng, float inner = 1.f) {
     Blobs b;
+    b.inner = inner;
     b.raw.assign(b.stride * NE, 0);
     for (int e = 0; e < NE; ++e) {
         uint8_t* at = b.raw.data() + b.stride * (size_t) e;
-        const float tail[4] = {0.004f, 0.005f, 0.006f, 0.f};
+        const float tail[4] = {0.004f, 0.005f / inner, 0.006f * inner, 0.f};
         std::memcpy(at + b.L.bytes - 16, tail, 16);
         std::vector<float> v;
         const auto rows = [&](size_t off, int n, int cols, float s) {
@@ -175,9 +178,45 @@ std::vector<float> prompt(const Blobs& b, const std::vector<float>& x, const std
     return r;
 }
 
+// Inner rows that pass f16's largest value unless the expert's scales divide them.
+void large_inner_rows(std::mt19937& rng) {
+    const Blobs b = make_blobs(rng, 1024.f);
+    const int rows = 5;
+    std::vector<float> x = randv((size_t) rows * E, rng);
+    const std::vector<int32_t> ids = choices(rows, rng);
+    const auto peak = [&] {
+        double m = 0;
+        for (int p = 0; p < rows * K; ++p) {
+            const float* w = b.val[(size_t) ids[(size_t) p]].data();
+            const float* v = &x[(size_t) (p / K) * E];
+            for (int r = 0; r < F; ++r) {
+                double g = 0, u = 0;
+                for (int i = 0; i < E; ++i) g += w[(size_t) r * E + i] * v[i], u += w[(size_t) (F + r) * E + i] * v[i];
+                m = std::max(m, std::fabs(g / (1.0 + std::exp(-g)) * u * b.inner));
+            }
+        }
+        return m;
+    };
+    const float up = (float) std::sqrt(1e7 / peak());
+    for (float& v : x) v *= up;
+    const double m = peak();
+    const Decode d = decode(b, x, ids, rows);
+    Err t;
+    for (int p = 0; p < rows * K; ++p) {
+        const std::vector<double> want = reference(b, ids[(size_t) p], &x[(size_t) (p / K) * E], true);
+        for (int i = 0; i < E; ++i) t.add(d.tiles[(size_t) p * E + i], want[(size_t) i]);
+    }
+    char what[80];
+    std::snprintf(what, sizeof what, "experts, inner rows up to %.2g before their division", m);
+    expect(what, t, 3e-3);
+    failures += m < 65504.0;   // the case must pass f16's range
+    drop(b.on_card, b.tab);
+}
+
 }  // namespace
 
 void expert_checks(std::mt19937& rng, bool bench) {
+    large_inner_rows(rng);
     const Blobs b = make_blobs(rng);
     for (const int rows : {1, 5, 24, 64}) {   // the tiles' small and mid shapes
         const std::vector<float> x = randv((size_t) rows * E, rng);

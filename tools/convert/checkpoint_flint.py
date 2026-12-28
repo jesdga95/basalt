@@ -4,7 +4,7 @@
         --out flint-v1.1-nvfp4.basalt [--force]
 
   experts             per MoE layer and expert [gate rows | up rows | down rows] as the GGUF's ggml NVFP4 blocks, then the
-                        FP32 tail {s_gate, s_up, s_down, 0} from the three `ffn_*_exps.scale` tensors
+                        FP32 tail {s_gate, s_up / INNER, s_down * INNER, 0} from the three `ffn_*_exps.scale` tensors
   experts.layout      one `layer gu_type d_type offset blob_bytes` line per MoE layer (the GGUF's layer numbers)
   gguf                the other tensors: every NVFP4 matrix as NVFP4_PLANES (type 45: the same codes and UE4M3 scales,
                         regrouped) with its `<name>.scale`; the F32 tensors as stored; `--embedding`'s BF16 embed_tokens as
@@ -76,6 +76,11 @@ class Source:
         if not np.isfinite(np.frombuffer(b, "<f4")).all():
             raise S.ConvertError(f"{name} has a non-finite value")
         return b
+
+
+# The decode experts keep their inner rows in f16, and Flint's reach past its largest value. The power of two moves them
+# into its range exactly: they are linear in the up scale, and the down scale takes it back.
+INNER = 1024.0
 
 
 class Plan:
@@ -196,7 +201,7 @@ class Experts:
             (g, sg), (u, su), (d, sd) = self.matrices.pop(l)   # dropped once written, with their mapped pages
             for e in range(self.n_expert):
                 yield b"".join((g[e].tobytes(), u[e].tobytes(), d[e].tobytes(),
-                                np.array([sg[e], su[e], sd[e], 0.0], "<f4").tobytes()))
+                                np.array([sg[e], su[e] / INNER, sd[e] * INNER, 0.0], "<f4").tobytes()))
 
 
 def convert(gguf: pathlib.Path, embedding: pathlib.Path, out: pathlib.Path, force: bool = False) -> None:
@@ -238,7 +243,7 @@ def convert(gguf: pathlib.Path, embedding: pathlib.Path, out: pathlib.Path, forc
             "tensors": tensors,
             "license": {"name": LICENSE.get(lic, lic)},
             "checkpoint": {
-                "experts": "the GGUF's NVFP4 blocks and per-expert scales unchanged",
+                "experts": f"the GGUF's NVFP4 blocks; up scales / {INNER:.0f}, down scales * {INNER:.0f}",
                 "projections": "the GGUF's NVFP4 codes and scales, regrouped into planes",
                 "token_embd": "the checkpoint's BF16 embed_tokens"},
         }
