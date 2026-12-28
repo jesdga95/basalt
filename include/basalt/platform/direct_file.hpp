@@ -32,6 +32,13 @@ struct Completion {
 /// "error N: the system's text for it", for a `Completion::os_error` (or any code of the same kind).
 std::string os_error_text(uint32_t code);
 
+/// How `DirectFile::open` treats the OS file cache.
+enum class FileCache : uint8_t {
+    Bypass,          ///< around it, where the file system supports that
+    BypassOnLinux,   ///< for a file also mapped or read cached, whose unbuffered reads NTFS runs one at a time
+    Use,             ///< through it on every platform
+};
+
 class DirectFile {
 public:
     DirectFile();
@@ -42,11 +49,10 @@ public:
     /// `workers` is 0 for the platform default, or 1..256 issuing threads. On Linux, if the file system rejects
     /// `O_DIRECT` with `EINVAL` (such as `tmpfs`, `FUSE`, or some `ZFS`/`overlayfs` mounts), `open` falls back to
     /// buffered reads and `bypasses_cache()` returns false.
-    /// `mapped_elsewhere`: the process also maps the file or reads it through the file cache. Windows then reads it
-    /// through the file cache too, because NTFS runs the unbuffered reads of a file that has a mapped view or cached
-    /// reads one at a time; Linux still prefers `O_DIRECT` when the file system supports it. The alignment contract
-    /// does not change. With a `backing_fd`, open the file it already refers to and use `path` for diagnostics.
-    bool open(const std::string& path, std::string& err, int workers = 0, bool mapped_elsewhere = false, int backing_fd = -1);
+    /// The alignment contract is the same for every `cache`. With a `backing_fd`, open the file it already refers to
+    /// and use `path` for diagnostics.
+    bool open(const std::string& path, std::string& err, int workers = 0, FileCache cache = FileCache::Bypass,
+              int backing_fd = -1);
     /// Creates or truncates a read-write backing file for aligned async reads (`submit`/`wait`) and aligned
     /// synchronous positional I/O (`read_all`/`write_all`). Uses direct I/O when supported, falling back to buffered
     /// I/O (`bypasses_cache() == false`) if the filesystem rejects it.  The file is marked sparse where the platform
@@ -58,8 +64,8 @@ public:
     bool create_rw_exclusive(const std::string& path, std::string& err, int workers = 0);
     void close();
     bool is_open() const;
-    /// Whether the open file is read around the file cache. False for `mapped_elsewhere` on Windows, or when Linux
-    /// fell back to buffered reads after `O_DIRECT` returned `EINVAL`.
+    /// Whether the open file is read around the file cache: what `cache` asked for, unless Linux fell back to buffered
+    /// reads after `O_DIRECT` returned `EINVAL`.
     bool bypasses_cache() const;
     uint64_t size() const;
     static constexpr uint32_t alignment() { return 4096; }

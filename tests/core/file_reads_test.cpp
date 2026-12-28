@@ -25,6 +25,7 @@ static int g_fail = 0;
     } while (0)
 
 using basalt::core::FileReads;
+using basalt::platform::FileCache;
 
 int main() {
     const std::string path = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test.bin";
@@ -129,7 +130,7 @@ int main() {
     // the file
     {
         FileReads around;
-        CHECK(around.open(path, fd, err, /*mapped_elsewhere=*/false));
+        CHECK(around.open(path, fd, err, FileCache::Bypass));
         std::printf("file_reads_test: refills %s\n", around.unbuffered() ? "unbuffered" : "through the file cache");
         std::vector<std::vector<uint8_t>> dst;
         std::vector<FileReads::Blob> blobs;
@@ -153,18 +154,19 @@ int main() {
     const int afd = basalt::platform::open_fd_utf8(apath);
     CHECK(afd >= 0);
     // A path can name a replacement pack after the model opened its descriptor.
-    for (bool mapped_elsewhere : {false, true}) {
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
         FileReads pinned;
-        const bool opened = pinned.open(apath, fd, err, mapped_elsewhere);
+        const bool opened = pinned.open(apath, fd, err, cache);
         CHECK(opened);
         if (!opened) continue;
+        if (cache == FileCache::Use) CHECK(!pinned.unbuffered());
         std::vector<uint8_t> landed(8195);
         pinned.start({{123, landed.size(), landed.data()}});
         CHECK(pinned.wait(err));
         CHECK(std::memcmp(landed.data(), data.data() + 123, landed.size()) == 0);
     }
     FileReads areads;
-    CHECK(areads.open(apath, afd, err, /*mapped_elsewhere=*/false));   // direct on Windows too
+    CHECK(areads.open(apath, afd, err, FileCache::Bypass));   // direct on Windows too
     const uint64_t aoffs[] = {0, 4096, 1u << 20, kABytes - (2u << 20)};
     const uint64_t alens[] = {4096, (1u << 20) + 4096, 2u << 20, 2u << 20};   // multiples of 4096; the last ends at EOF
     std::vector<uint8_t*> adst;

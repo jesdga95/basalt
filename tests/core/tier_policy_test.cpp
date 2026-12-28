@@ -536,6 +536,16 @@ int main() {
         }
     }
 
+    {
+        using basalt::platform::FileCache;
+        for (const bool several_cards : {false, true}) {
+            CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
+            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+        }
+        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+    }
+
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
     // room proportionally so ram_cap stays invariant with the whole-model tier instead of doubling on every card.
     {
