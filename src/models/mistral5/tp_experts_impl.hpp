@@ -3,12 +3,10 @@
 // One authoritative placement owner[l*NE+e] in {0(R0), 1(R1), 2(CPU)} generates all tables (moe_plan, ring, masks,
 // doorbell snapshot). Dev1 CUDA calls run on TpWorker; dev0's on caller.
 #include "models/mistral5/tp_experts.hpp"
-
 #include "models/mistral5/tp_experts_async.hpp"
 #include "models/mistral5/tp_experts_homes.hpp"
 #include "models/mistral5/tp_experts_sparse.hpp"
 #include "models/mistral5/tp_worker.hpp"
-
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
@@ -22,7 +20,6 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
-
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -32,10 +29,8 @@
 #include <thread>
 #include <utility>
 #include <vector>
-
 namespace basalt::models::mistral5 {
 namespace cpu = kernels::cpu;
-
 namespace tp_ex_detail {
 // Admission constants (kAdmitUses, kVictimHalfLife, kAdmitMargin, kClaimsPerRow) are shared with ExpertTier in pack.hpp.
 constexpr int kPromoteCap = 1024;   // a window's promotion claims at most
@@ -45,9 +40,7 @@ constexpr int64_t kSegBytes = 128ll << 20;   // the caches' segments: what a pro
 constexpr uint8_t kCpu = 2;
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
-
 struct Copy { int32_t slot; int layer; const uint8_t* blob; uint64_t bytes; };   // a promotion's H2D copy
-
 inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     if (e == cudaSuccess) return true;
     (void) cudaGetLastError();
@@ -67,9 +60,7 @@ inline int snake(int rr) {
     return (kMask >> (rr & 15)) & 1;
 }
 }  // namespace tp_ex_detail
-
 using namespace tp_ex_detail;
-
 struct TpExpertStore::Impl {
     Config cfg;
     int NL = 0, NM = 0, NE = 0, k = 0, width = 0, rows_cap = 0, pairs = 0;
@@ -151,7 +142,6 @@ struct TpExpertStore::Impl {
     mutable std::mutex err_mu;
     std::string error;
     std::atomic<int64_t> hits{0}, lookups{0}, offloaded{0};
-
     ~Impl() {
         if (server.joinable()) {
             std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
@@ -184,7 +174,6 @@ struct TpExpertStore::Impl {
                 if (ram[l].data()) core::unpin_ram(ram[l].data(), pins[l]);
         lent.clear();
     }
-
     size_t tab_n() const { return (size_t) NL * NE; }
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
@@ -208,13 +197,11 @@ struct TpExpertStore::Impl {
     const uint8_t* slot_ptr(int r, int32_t s) const {
         return is_mtp_slot(r, s) ? mtp_cache[r].device_slot(s - main_slots[r]) : cache[r].device_slot(s);
     }
-
     template <class F>
     void on_rank(int r, TpWorker& worker, F&& f) {
         if (r == 0) { const core::OnDevice on(dev[0]); f(); }
         else worker.run(std::function<void()>(f));
     }
-
     void fail(const std::string& why) {
         { std::lock_guard<std::mutex> lk(err_mu); if (error.empty()) error = why; }
         basalt::log::error("basalt mistral5", "tensor-mode experts: %s", why.c_str());
@@ -223,7 +210,6 @@ struct TpExpertStore::Impl {
     uint64_t all_layers_mask() const { return NL < 64 ? ((1ull << NL) - 1ull) : ~0ull; }
     void assign(int l, int e, int r, int32_t s) { const size_t idx = (size_t) l * NE + e; owner[idx] = (uint8_t) r; slot[idx] = s; slot_exp[r][(size_t) s] = e; dirty_mask |= (1ull << l); ++gen; }
     void evict(int l, int e) { const size_t idx = (size_t) l * NE + e; if (owner[idx] == kCpu) return; slot_exp[owner[idx]][(size_t) slot[idx]] = -1; owner[idx] = kCpu; slot[idx] = -1; uses[idx] = 0; dirty_mask |= (1ull << l); ++gen; }
-
     // A failed wait is not permission to reuse a slot or rewrite an upload source.
     bool retire(TpWorker& worker, bool placing) {
         cudaError_t status[2] = {cudaSuccess, cudaSuccess};
@@ -246,7 +232,6 @@ struct TpExpertStore::Impl {
         for (int r = 0; r < 2; ++r) async[r].recycle_retired();
         return true;
     }
-
     // Incremental per-layer table rebuild (only layers in `mask`).
     bool place(TpWorker& worker, uint64_t mask, std::string& err) {
         if (!retire(worker, true)) {
@@ -277,7 +262,6 @@ struct TpExpertStore::Impl {
             basalt::log::warn("basalt mistral5", "tensor-mode experts: %d/%d MTP experts off-card (skipped during drafting)", mtp_off, NE);
         return true;
     }
-
     bool upload(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, uint64_t mask, bool bg_copy = false) {
         const int lim = bg_copy ? NM : NL;
         const size_t full_n = (size_t) lim * NE;
@@ -320,7 +304,6 @@ struct TpExpertStore::Impl {
         err = ok[0] ? e[1] : e[0];
         return false;
     }
-
     bool ready(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, bool force) {
         const uint64_t mask = force ? all_layers_mask() : (dirty_mask & all_layers_mask());
         if (mask == 0 && !wait_copy[0] && !wait_copy[1]) return true;
@@ -333,7 +316,6 @@ struct TpExpertStore::Impl {
         if (ok[0] && ok[1]) wait_copy[0] = wait_copy[1] = false; else err = ok[0] ? e[1] : e[0];
         return ok[0] && ok[1];
     }
-
     void commit_promo(int r) {
         tp_ex_async::commit_batch(
             dev[r], NE, homes_mode, async[r], promo_busy, lslots[r], slot_layer[r], slot_exp[r],
@@ -343,7 +325,6 @@ struct TpExpertStore::Impl {
             [&](int l, int e, int32_t s) { assign(l, e, r, s); },
             [&](const std::string& msg) { fail(msg); });
     }
-
     void poll_promotions(TpWorker& worker) {
         if (!async[0].busy && !async[1].busy) return;
         cudaError_t q[2] = {cudaErrorNotReady, cudaErrorNotReady}, qd[2] = {cudaSuccess, cudaSuccess};
