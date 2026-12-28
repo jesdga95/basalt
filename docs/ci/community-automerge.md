@@ -67,7 +67,7 @@ A comment that starts with `/ask`, from the same author as `/review`, runs the s
 
 ## Community snapshot sync
 
-`community-sync.yml` runs on every push to `main` that touches `docs/community/runs/**` or `docs/community/preset.json`, and by hand (`workflow_dispatch`). It runs `tools/community_sync.py`, which validates the run files and writes the whole list, `{"preset", "runs"}` ordered by date and then id, to the R2 object `basalt-community/runs.json`. The landing page's Worker serves that object as `/api/runs`. It is rebuilt from the files every time, so it never drifts from them.
+`community-sync.yml` runs on every push to `main` that touches `docs/community/runs/**`, `docs/community/preset.json` or `tools/community_sync.py`, and by hand (`workflow_dispatch`). The sync validates the run files, adds [each file's id, path and submission commit](../community.md) and writes the whole list, `{"preset", "runs"}` ordered by date and then id, to the R2 object `basalt-community/runs.json`. The landing page's Worker serves that object as `/api/runs`. The checkout needs full Git history and clean run files so the links identify the revisions being published.
 
 - Setup (once): secrets `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`, the S3 credentials of an R2 token with Object Read & Write on the `basalt-community` bucket only (a bucket-scoped token is refused by Cloudflare's REST API, so the script writes through R2's S3 API and signs the request itself), variable `CLOUDFLARE_ACCOUNT_ID`. A missing value fails the run by name; there is no fallback.
 - No half-written list: an object put replaces the old object whole, so a reader gets the old list or the new one. Invalid run files stop the run before anything is written.
