@@ -225,7 +225,7 @@ private:
     /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    Entry& place_locked(std::unique_ptr<Entry> e);
+    void stamp_entry_locked(Entry& e);
     void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);

@@ -464,7 +464,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
 
-    // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
+    // [vision] the tower's weights staged in page-locked (or pageable) RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
     // region stays free beside the caches. What staging leaves on the card (the encoder's kernels, streams and product
     // handle) comes out of the card's spare, which is there for the kernels' modules: at most half of it, so the graphs
@@ -490,10 +490,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
         const int64_t stage_cells = kv_host_vmm_ ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells, cut_.split());
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in %s RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
                           "the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                          (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable",
+                          (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
                           (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8, 0, cut_.split()) / (double) kGiB);
     }

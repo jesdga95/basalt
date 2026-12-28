@@ -361,6 +361,12 @@ void Runtime::shed_if_low() {
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }
 
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+}
+
 void Runtime::release_park_heap() {
     if (!conversations || conversations->take_freed() == 0) return;
     (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
