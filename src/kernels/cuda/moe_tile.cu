@@ -107,12 +107,15 @@ constexpr int kCompactDown = 256;
 constexpr int kWideDown = 1024;
 // Integrated GPUs up to this SM count keep the narrower compact tile schedule.
 constexpr int kCompactSmMax = 64;
+// Discrete GPUs up to this SM count take the compact discrete MXFP8 schedule.
+constexpr int kCompactDiscreteSmMax = 36;
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
 // stages from kMxMid, and 64 rows by 32 from kMxWide, where most experts have more than 16 entries. Compact discrete GPUs
-// switch out of MxNarrow at kMxCompactNarrow, move gate/up directly to MxWide at kMxMid to relieve MIO queue throttling,
-// and keep down on MxMid through kMxWide for higher occupancy over the shorter K dimension.
+// switch out of MxNarrow at kMxCompactNarrow (keeping kMxNarrow for gate/up's narrower F=256 shard so small grids still
+// fill the card), move gate/up directly to MxWide at kMxMid to relieve MIO queue throttling, and keep down on MxMid
+// through kMxWide for higher occupancy over the shorter K dimension.
 constexpr int kMxCompactNarrow = 16, kMxNarrow = 24, kMxMid = 128, kMxWide = 1024;
 template<int K> using MxNarrow = xt::Cfg<xt::kMxfp8, K, 8, 64, 3>;
 template<int K> using MxSmall = xt::Cfg<xt::kMxfp8, K, 8, 128, 3>;
@@ -183,7 +186,7 @@ bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax)
 
 bool compact_discrete_sm() {
     const cuda_launch::DeviceAttrs a = cuda_launch::device_attrs(-1);
-    return !a.integrated && a.sms > 0 && a.sms <= kCompactSmMax;
+    return !a.integrated && a.sms > 0 && a.sms <= kCompactDiscreteSmMax;
 }
 
 template<class C>
@@ -317,7 +320,8 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
                    reinterpret_cast<uint32_t*>(xh));
         if (compact_discrete_sm()) {
-            if (p.pairs < kMxCompactNarrow) mx_gate_up_one<MxNarrow<kHidden>>(e, p, xh, h, s);
+            const int narrow_cut = e.ff == kFf ? kMxCompactNarrow : kMxNarrow;
+            if (p.pairs < narrow_cut) mx_gate_up_one<MxNarrow<kHidden>>(e, p, xh, h, s);
             else if (p.pairs < kMxMid) mx_gate_up_one<MxSmall<kHidden>>(e, p, xh, h, s);
             else mx_gate_up_one<MxWide<kHidden>>(e, p, xh, h, s);
         } else if (p.pairs < kMxNarrow) {

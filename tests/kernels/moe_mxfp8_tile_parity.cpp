@@ -1,6 +1,6 @@
 // tests/kernels/moe_mxfp8_tile_parity.cpp - moe_ffn.hpp's tensor-core decode tiles on MXFP8 experts (type 46: per 128
 // values four UE8M0 scales of 32, then 128 E4M3 codes; blob [gate | up | down], no tail) at the Qwen4-35B-A3B geometry
-// (hidden 2048, expert width 512, 256 experts, 8 used), on random codes and activations.
+// (hidden 2048, expert width 512 or its 256 tensor-parallel shard, 256 experts, 8 used), on random codes and activations.
 //
 //   - gate_up_tile (W8A16): h against double precision with the activations rounded to bf16 as the kernels read them,
 //     within the bf16 rounding of h.
@@ -30,7 +30,7 @@
 namespace moe = basalt::kernels::moe;
 
 namespace {
-constexpr int H = 2048, F = 512, E = 256, K = 8;
+constexpr int H = 2048, E = 256, K = 8;
 std::mt19937 rng(23);
 int fails = 0;
 
@@ -100,7 +100,18 @@ float bf(uint16_t b) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    int F = 512;
+    if (argc == 2) {
+        F = std::atoi(argv[1]);
+        if (F != 512 && F != 256) {
+            std::printf("usage: moe_mxfp8_tile_parity [FF] (512, the default, or 256)\n");
+            return 2;
+        }
+    } else if (argc > 2) {
+        std::printf("usage: moe_mxfp8_tile_parity [FF] (512, the default, or 256)\n");
+        return 2;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
@@ -108,8 +119,9 @@ int main() {
     }
     const size_t mat_gu = (size_t) F * (H / 128) * 132, mat_d = (size_t) H * (F / 128) * 132;
     const size_t blob = 2 * mat_gu + mat_d;
+    const size_t expected_blob = F == 512 ? 3244032u : 1622016u;
     std::printf("MXFP8 expert tiles: hidden %d, expert width %d, %d experts, %d used; blob %zu bytes\n", H, F, E, K, blob);
-    if (blob != 3244032) { std::printf("blob size FAIL\n"); return 1; }
+    if (blob != expected_blob) { std::printf("blob size FAIL\n"); return 1; }
 
     std::vector<uint8_t> hexperts((size_t) E * blob, 0);
     std::vector<Mat> gate, upm, dn;
