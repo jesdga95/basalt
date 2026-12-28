@@ -270,10 +270,10 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             table += [(name, 0, off, size, sec_digest),
                       ("meta", 0, meta_off, len(new_meta), meta_digest)]
             new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
-            if replace:
-                with open(os.path.join(undo_dir, "replacement-header.bin"), "xb") as u:
-                    u.write(new_head)
-                    _sync(u)
+            record = "replacement-header.bin" if replace else "appended-header.bin"
+            with open(os.path.join(undo_dir, record), "xb") as u:
+                u.write(new_head)
+                _sync(u)
             header_touched = True
             f.seek(0)
             f.write(new_head)
@@ -328,12 +328,25 @@ def undo_append(path: str, undo_dir: str) -> None:
         if sec_off + sec_size > file_bytes or not _verify_range(path, sec_off, sec_size, sec_digest):
             raise ValueError(f"{path}: does not match {undo_dir} (section {replaced})")
     else:
-        cur = ModelFile(path)
+        cur = ModelFile(path, one_file=True)
+        try:
+            appended = _read_head(os.path.join(undo_dir, "appended-header.bin"))
+        except FileNotFoundError:
+            appended = None
+        if appended is not None and _read_head(path) not in (head, appended):
+            raise ValueError(f"{path}: does not match {undo_dir}")
         for k, v in old_sections.items():
             if k != "meta" and cur.sections.get(k) != v:
                 raise ValueError(f"{path}: does not match {undo_dir} (section {k})")
         if cur.sections != old_sections:
-            if len(cur.sections) != len(old_sections) + 1 or "meta" not in cur.sections or cur.section("meta")[0] < file_bytes:
+            # Older undo directories lack the committed header. A later replacement still
+            # has one extra section, but it no longer starts at the original append offset.
+            added = cur.sections.keys() - old_sections.keys()
+            if len(added) != 1 or "meta" not in cur.sections:
+                raise ValueError(f"{path}: does not match {undo_dir}")
+            off, size = cur.section(added.pop())
+            meta_off, meta_size = cur.section("meta")
+            if off != _align(file_bytes) or meta_off != _align(off + size) or cur.total_bytes != meta_off + meta_size:
                 raise ValueError(f"{path}: does not match {undo_dir}")
     with open(path, "r+b") as f:
         f.seek(old_off)

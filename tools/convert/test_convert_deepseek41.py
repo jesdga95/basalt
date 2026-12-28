@@ -408,6 +408,46 @@ class DeepSeek41Test(unittest.TestCase):
             convert.add_dspark(self.into_args(roll_back=True))
         self.assertEqual(pack.read_bytes(), corrupted)
 
+    def test_attach_then_replace_dspark_rolls_back_in_order(self):
+        self._attach_then_replace(legacy=False)
+
+    def test_legacy_attach_then_replace_dspark_rolls_back_in_order(self):
+        self._attach_then_replace(legacy=True)
+
+    def _attach_then_replace(self, *, legacy):
+        first = self.drafter()
+        second = self.drafter(name="second.gguf", fill=b"\x13")
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        original = pack.read_bytes()
+        undo_a, undo_b = (str(self.t / name) for name in ("undo-a", "undo-b"))
+        convert.add_dspark(self.into_args(dspark=str(first), undo_dir=undo_a))
+        if legacy:
+            (Path(undo_a) / "appended-header.bin").unlink()
+        once = pack.read_bytes()
+        convert.add_dspark(self.into_args(dspark=str(second), undo_dir=undo_b, replace_dspark=True))
+        twice = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), twice)
+        convert.add_dspark(self.into_args(undo_dir=undo_b, roll_back=True))
+        self.assertEqual(pack.read_bytes(), once)
+        convert.add_dspark(self.into_args(undo_dir=undo_a, roll_back=True))
+        self.assertEqual(pack.read_bytes(), original)
+
+    def test_attach_undo_rejects_another_attachment_with_the_same_layout(self):
+        convert.convert(self.args())
+        pack = self.t / "out.basalt"
+        first = self.drafter()
+        convert.add_dspark(self.into_args(dspark=str(first)))
+        convert.add_dspark(self.into_args(roll_back=True))
+        other = self.drafter(fill=b"\x13")
+        convert.add_dspark(self.into_args(dspark=str(other), undo_dir=str(self.t / "another")))
+        current = pack.read_bytes()
+        with self.assertRaises(SystemExit):
+            convert.add_dspark(self.into_args(roll_back=True))
+        self.assertEqual(pack.read_bytes(), current)
+
     def test_replace_dspark_rolls_back_in_order(self):
         first = self.drafter()
         second = self.drafter(name="second.gguf", fill=b"\x13")
