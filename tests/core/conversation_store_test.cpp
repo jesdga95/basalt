@@ -539,6 +539,8 @@ int main() {
     }
     kv_left_in_files(dir + "-kv", id);
     written_from_source(dir + "-source", id);
+    rewritten_kv_not_stale(dir + "-rewrite", id);
+    write_ahead_limits_and_release(dir + "-ahead", id);
     the_writers_are_told_apart(dir + "-tellers", id);
     cleared_store(dir + "-cleared", id);
     failed_write_keeps_stored(dir + "-failed", id);

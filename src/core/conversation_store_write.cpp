@@ -170,6 +170,35 @@ bool ConversationStore::may_take(uint64_t bytes) const {
     return bytes <= budget_ && fits(bytes, std::numeric_limits<uint64_t>::max());
 }
 
+void ConversationStore::hold_ahead_locked(const std::string& name, uint64_t lease) {
+    ++behind_held_[name][lease];
+}
+
+// A published snapshot takes one reference of every part it names; drop the matching write-ahead hold, if any.
+void ConversationStore::consume_held_locked(const std::vector<std::string>& names) {
+    for (const std::string& name : names) {
+        auto bit = behind_held_.find(name);
+        if (bit == behind_held_.end() || bit->second.empty()) continue;
+        if (auto pit = parts_.find(name); pit != parts_.end() && pit->second.refs > 0) --pit->second.refs;
+        auto lit = bit->second.begin();
+        if (--lit->second <= 0) bit->second.erase(lit);
+        if (bit->second.empty()) behind_held_.erase(bit);
+    }
+}
+
+void ConversationStore::release_ahead_locked(uint64_t lease) {
+    for (auto it = behind_held_.begin(); it != behind_held_.end();) {
+        auto lit = it->second.find(lease);
+        if (lit != it->second.end()) {
+            if (auto pit = parts_.find(it->first); pit != parts_.end())
+                pit->second.refs = std::max(0, pit->second.refs - lit->second);
+            it->second.erase(lit);
+        }
+        if (it->second.empty()) it = behind_held_.erase(it);
+        else ++it;
+    }
+}
+
 namespace {
 thread_local const ConversationStore* t_writing = nullptr;   // the store whose write() runs on this thread
 }
@@ -333,13 +362,8 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         why = "cannot replace " + job.name;
     }
     if (ok) {
-        // the snapshot's references now own the block files; the write-ahead holds can go
-        for (const std::string& name : job.held) {
-            auto bit = behind_held_.find(name);
-            if (bit == behind_held_.end()) continue;
-            if (auto pit = parts_.find(name); pit != parts_.end() && pit->second.refs > 0) --pit->second.refs;
-            if (--bit->second <= 0) behind_held_.erase(bit);
-        }
+        // the snapshot's references now own the parts; the write-ahead holds they replace can go
+        consume_held_locked(job.held);
         fresh->refs = std::move(job.held);
         Entry& e = place_locked(std::move(fresh));
         const uint64_t entry_id = e.id;
@@ -364,7 +388,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     return false;
 }
 
-bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error) try {
+bool ConversationStore::write_block(const ConversationSource& img, int64_t block, std::string& error, uint64_t lease) try {
     if (!open_ || !img.ids || !img.imgs) { error = "conversation store: nothing to write"; return false; }
     if (img.kv.empty() || block < 0) { error = "conversation store: no such block"; return false; }
     const std::vector<int32_t>& ids = *img.ids;
@@ -394,19 +418,6 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     Xxh64Stream prefix_stream(adapter_seed(img.adapter));
     prefix_stream.update(ids.data(), (size_t) (c0 + kBlockCells) * sizeof(int32_t));
     const uint64_t prefix_key = key_from_ids_hash(prefix_stream.digest(), (size_t) (c0 + kBlockCells), imgs);
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        auto kb = known_blocks_.find(prefix_key);
-        if (kb != known_blocks_.end()) {
-            const std::string name = part_name(identity_, 'b', kb->second.key);
-            auto pit = parts_.find(name);
-            if (pit != parts_.end()) {
-                ++pit->second.refs;
-                ++behind_held_[name];
-                return true;
-            }
-        }
-    }
     Srcs srcs;
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKvSource& kv = img.kv[i];
@@ -453,8 +464,7 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         auto pit = parts_.find(name);
         if (pit != parts_.end()) {
             ++pit->second.refs;
-            ++behind_held_[name];
-            known_blocks_[prefix_key] = {key, pit->second.bytes};
+            hold_ahead_locked(name, lease);
             basalt::platform::unlock_file(taken);
             return true;
         }
@@ -465,7 +475,30 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
     h.layer_lo = img.layer_lo;
     h.layer_hi = img.layer_hi;
     const std::string path = dir_ + "/" + name, tmp = temp_path(path);
-    if (!(write_container(tmp, h, srcs, &hashes, stage, file_bytes, error) && place(tmp, path, error))) {
+    if (!write_container(tmp, h, srcs, &hashes, stage, file_bytes, error)) {
+        basalt::platform::unlock_file(taken);
+        return false;
+    }
+    // Check the store and volume limits before publishing the block: a speculative block must not push the store
+    // over its budget or the volume below its floor, and a refusal must leave nothing behind.
+    bool room = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t counted = counted_bytes_locked();
+        if (file_bytes > budget_ || counted > budget_ - file_bytes) {
+            room = false;
+            error = "conversation store: the disk budget has no room for the block";
+        } else if (basalt::platform::disk_free_bytes(dir_) < kSpaceFloor) {
+            room = false;
+            error = "conversation store: the volume has no room for the block";
+        }
+    }
+    if (!room) {
+        basalt::platform::remove_file(tmp);
+        basalt::platform::unlock_file(taken);
+        return false;
+    }
+    if (!place(tmp, path, error)) {
         basalt::platform::unlock_file(taken);
         return false;
     }
@@ -475,14 +508,26 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
         pf.bytes = file_bytes;
         ++pf.refs;
         pf.mtime = basalt::platform::file_time_now();
-        ++behind_held_[name];
-        known_blocks_[prefix_key] = {key, file_bytes};
+        hold_ahead_locked(name, lease);
     }
     basalt::platform::unlock_file(taken);
     return true;
 } catch (const std::bad_alloc&) {
     error = "conversation store: allocation failed";
     return false;
+}
+
+void ConversationStore::release_ahead(uint64_t lease) {
+    if (!open_) return;
+    DirLock dl(*this);
+    if (!dl.held()) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    release_ahead_locked(lease);
+    try {
+        if (queue_.empty()) gc_locked(0);
+        unlink_unread_locked();
+    } catch (const std::bad_alloc&) {
+    }
 }
 
 void ConversationStore::writer() {
@@ -552,6 +597,7 @@ void ConversationStore::writer() {
                     mine->bytes = file_bytes;
                     mine->blocks = std::move(job->blocks);
                     mine->check_keys = std::move(job->check_keys);
+                    consume_held_locked(job->held);
                     mine->refs = std::move(job->held);
                     mine->job.reset();
                     ++stats_.written;
@@ -714,7 +760,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
             if (it != parts_.end()) {   // there (or being written by this job): one more reference
                 ++it->second.refs;
                 whole += it->second.bytes;
-                if (kind == 'b') known_blocks_[h.prefix_key] = {key, it->second.bytes};
                 return true;
             }
             PartFile& p = parts_[name];
@@ -748,7 +793,6 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
         parts_[name].bytes = file_bytes;
-        if (kind == 'b') known_blocks_[h.prefix_key] = {key, file_bytes};
         return true;
     };
     // the K/V blocks below the tail
@@ -776,20 +820,7 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
         h.block_cells = kBlockCells;
         h.position = b;
         uint64_t key = 0;
-        bool reused = false;
-        if (auto kb = known_blocks_.find(h.prefix_key); kb != known_blocks_.end()) {
-            const std::string name = part_name(identity_, 'b', kb->second.key);
-            std::lock_guard<std::mutex> lk(mu_);
-            auto pit = parts_.find(name);
-            if (pit != parts_.end()) {   // written ahead (or by an earlier snapshot): no read or hash needed
-                ++pit->second.refs;
-                job.held.push_back(name);
-                whole += pit->second.bytes;
-                key = kb->second.key;
-                reused = true;
-            }
-        }
-        if (!reused && !part('b', srcs, h, key)) return false;
+        if (!part('b', srcs, h, key)) return false;
         job.blocks.push_back(key);
     }
     // the checkpoints' states

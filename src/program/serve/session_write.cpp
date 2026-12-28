@@ -141,7 +141,7 @@ bool SessionRuntime::write_behind_block(int b, const std::vector<int32_t>& ids, 
     src.ids = &ids;
     src.imgs = &imgs;
     src.kv = std::move(kv);
-    return disk.write_block(src, block_end / 4096 - 1, e);
+    return disk.write_block(src, block_end / 4096 - 1, e, ahead_lease_for(b));
 }
 
 /// Whether the batch slots can decode beside a write of the active session's `src`: some run, none of them is that
@@ -247,6 +247,11 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
 // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
 bool SessionRuntime::park_current(size_t held, int64_t kept) {
+    struct AheadGuard {
+        SessionRuntime* rt;
+        int slot;
+        ~AheadGuard() { rt->release_ahead_lease(slot); }
+    } ahead_guard{this, active_slot()};
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;

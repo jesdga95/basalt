@@ -18,7 +18,12 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         }
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);
-    const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter) {
+    const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter, int slot) {
+        struct AheadGuard {
+            SessionRuntime* rt;
+            int slot;
+            ~AheadGuard() { rt->release_ahead_lease(slot); }
+        } ahead_guard{this, slot};
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
         const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
@@ -75,13 +80,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
     if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, adapter_cached)) {
         set_active(0);
-        spill(live, live_imgs, checks, adapter_cached);
+        spill(live, live_imgs, checks, adapter_cached, 0);
     }
     for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
         BSlot& sl = bs[(size_t) b];
         if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.adapter)) continue;
         set_active(b);
-        spill(sl.ids, sl.imgs, sl.checks, sl.adapter);
+        spill(sl.ids, sl.imgs, sl.checks, sl.adapter, b);
     }
     set_active(active);
     if (at_exit) disk.flush();
@@ -122,6 +127,11 @@ double SessionRuntime::next_park_due() const {
 }
 // Move an idle elastic-KV session's conversation out of VRAM (to RAM, or disk if already stored) and trim its KV to base.
 bool SessionRuntime::park_idle_slot(int b) {
+    struct AheadGuard {
+        SessionRuntime* rt;
+        int slot;
+        ~AheadGuard() { rt->release_ahead_lease(slot); }
+    } ahead_guard{this, b};
     ckd_finish();
     const int idx = b >= 0 ? b : 0;
     const int prev_active = active_;

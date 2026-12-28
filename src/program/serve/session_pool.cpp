@@ -164,6 +164,11 @@ uint64_t SessionRuntime::idle_kv_bytes(int slot) const {
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
 bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
+    struct AheadGuard {
+        SessionRuntime* rt;
+        int slot;
+        ~AheadGuard() { rt->release_ahead_lease(slot); }
+    } ahead_guard{this, b};
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;

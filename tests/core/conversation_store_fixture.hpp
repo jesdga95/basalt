@@ -37,6 +37,12 @@ struct ConversationStoreFixture {
     static std::unique_lock<std::timed_mutex> hold_writer(ConversationStore& st) {
         return std::unique_lock<std::timed_mutex>(st.write_mu_);
     }
+    static size_t ahead_holds(const ConversationStore& st) {
+        size_t n = 0;
+        for (const auto& [name, leases] : st.behind_held_)
+            for (const auto& [lease, count] : leases) n += (size_t) count;
+        return n;
+    }
 };
 }  // namespace basalt::core
 
@@ -360,6 +366,8 @@ inline std::map<std::string, std::vector<uint8_t>> dir_files(const std::string& 
 
 void the_writers_are_told_apart(const std::string& dir, uint64_t id);
 void written_from_source(const std::string& dir, uint64_t id);
+void rewritten_kv_not_stale(const std::string& dir, uint64_t id);
+void write_ahead_limits_and_release(const std::string& dir, uint64_t id);
 void cleared_store(const std::string& dir, uint64_t id);
 void failed_write_keeps_stored(const std::string& dir, uint64_t id);
 void put_failure_keeps_stored(const std::string& dir, uint64_t id);

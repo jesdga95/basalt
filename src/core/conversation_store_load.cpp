@@ -534,22 +534,6 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
         at.state_e = img.live.state_e;
         img.checkpoints.push_back(std::move(at));
     }
-    {
-        // Remember the block files of this snapshot by prefix key: writing it again after an extension reuses them
-        // without reading or hashing their K/V bytes once more.
-        const int64_t nb = (int64_t) all_ids.size() / kBlockCells;
-        if (nb > 0 && (int64_t) blocks.size() >= nb) {
-            std::lock_guard<std::mutex> lk(mu_);
-            Xxh64Stream ps(adapter_seed((uint64_t) head.position));
-            for (int64_t b = 0; b < nb; ++b) {
-                ps.update(all_ids.data() + b * kBlockCells, (size_t) kBlockCells * sizeof(int32_t));
-                const uint64_t pk = key_from_ids_hash(ps.digest(), (size_t) ((b + 1) * kBlockCells), all_imgs);
-                const std::string pname = part_name(identity_, 'b', blocks[(size_t) b]);
-                if (auto it = parts_.find(pname); it != parts_.end())
-                    known_blocks_[pk] = {blocks[(size_t) b], it->second.bytes};
-            }
-        }
-    }
     out = std::move(img);
     if (kv_read) {
         *kv_read = std::make_unique<KvFileRead>(*this, name, entry_id, std::move(opened), std::move(kv_parts),
