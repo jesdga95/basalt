@@ -54,9 +54,23 @@ void test_peer_ops() {
     peer_scatter_active(d_pout, d_ppos, d_pcnt, cap, L, d_e_loc, nullptr);
     latent_combine_exact_or_add(d_e_loc, d_loc, d_wr, d_part, d_pcnt, cap, R, K, L, d_nm, eps, d_lex, nullptr);
     auto got_lex = host(d_lex, lc.size()), got_ref = host(d_lc_ref, lc.size());
-    float max_exact_diff = 0.f;
-    for (size_t i = 0; i < lc.size(); ++i) max_exact_diff = std::max(max_exact_diff, std::fabs(got_lex[i] - got_ref[i]));
-    expect(max_exact_diff == 0.f, "latent_combine_exact_or_add bitwise exact");
+    const auto same = [](const std::vector<float>& a, const std::vector<float>& b) {
+        const auto finite = [](float v) { return std::isfinite(v); };
+        return a.size() == b.size() && std::all_of(a.begin(), a.end(), finite) &&
+               std::all_of(b.begin(), b.end(), finite) && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    expect(same(got_lex, got_ref), "latent_combine_exact_or_add bitwise exact");
+    // Overflow must use the peer subtotal, not stale scattered slots or the in-place normalization above.
+    constexpr int small = 1;
+    latent_peer_sum(d_e, d_wr, d_pr, R, K, L, d_part, nullptr);
+    cudaMemcpy(d_e_loc, h_e_loc.data(), h_e_loc.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(d_pcnt, 0, sizeof(int32_t));
+    cudaMemset(d_lex, 0xff, lc.size() * sizeof(float));
+    peer_pack_active(d_e, d_pr, 0, R, K, L, d_pout, d_ppos, d_pcnt, small, nullptr);
+    expect(host(d_pcnt, 1).front() > small, "peer pack exceeds capacity");
+    peer_scatter_active(d_pout, d_ppos, d_pcnt, small, L, d_e_loc, nullptr);
+    latent_combine_exact_or_add(d_e_loc, d_loc, d_wr, d_part, d_pcnt, small, R, K, L, d_nm, eps, d_lex, nullptr);
+    expect(same(host(d_lex, lc.size()), host(d_lca, lc.size())), "latent_combine_exact_or_add overflow vs add");
     for (void* p : {(void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_ids, (void*) d_loc, (void*) d_pr,
                     (void*) d_mask, (void*) d_part, (void*) d_lca, (void*) d_loc_sum, (void*) d_lsn,
                     (void*) d_pout, (void*) d_e_loc, (void*) d_lex, (void*) d_lc_ref, (void*) d_ppos, (void*) d_pcnt})
