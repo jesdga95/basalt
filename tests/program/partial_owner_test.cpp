@@ -240,9 +240,22 @@ void test_a_prompt_over_the_pool_is_refused() {
     CHECK(h.pool.backed[0] == 0);
 }
 
+void test_write_ahead_lease_survives_slot_reset() {
+    Harness h;
+    auto& slot = h.rt->bs[0];
+    const auto lease = h.rt->ahead_lease_for(0);
+    CHECK(lease != 0);
+    slot.reset_request();
+    CHECK(!slot.partial && !slot.cached && slot.ids.empty());
+    CHECK(slot.ahead_lease == lease);
+    h.rt->release_ahead_lease(0);
+    CHECK(slot.ahead_lease == 0);
+}
+
 }  // namespace
 
 int main() {
+    test_write_ahead_lease_survives_slot_reset();
     test_a_request_takes_the_cells_a_read_has_not_reached();
     test_a_read_keeps_its_cells_while_the_pool_has_room();
     test_a_part_read_leaves_when_nothing_runs();

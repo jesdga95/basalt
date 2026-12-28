@@ -209,9 +209,7 @@ Flow Request::complete() {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
             BSlot& sl = runtime_.bs[(size_t) runtime_.admit_slot];
-            auto sfx = std::move(sl.sfx);
-            sl = BSlot{};
-            sl.sfx = std::move(sfx);
+            sl.reset_request();
             sl.active = true;
             sl.pen_n = req_sp.penalty_last_n;
             slot_init(sl);
@@ -289,11 +287,7 @@ Flow Request::complete() {
         slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
-            auto sfx = std::move(sb.sfx);
-            const uint64_t ahead_lease = sb.ahead_lease;
-            sb = BSlot{};
-            sb.sfx = std::move(sfx);
-            sb.ahead_lease = ahead_lease;
+            sb.reset_request();
             sb.ids = runtime_.live;
             sb.adapter = runtime_.adapter_cached;
             sb.imgs = runtime_.live_imgs;

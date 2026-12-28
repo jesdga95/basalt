@@ -844,9 +844,7 @@ bool SessionRequest::yield_admission() {
     }
     runtime_.ckd_finish();
     BSlot& sb = runtime_.bs[(size_t) b];
-    auto sfx = std::move(sb.sfx);
-    sb = BSlot{};
-    sb.sfx = std::move(sfx);
+    sb.reset_request();
     sb.ids.assign(ids32.begin(), ids32.begin() + at);
     sb.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
     sb.adapter = runtime_.adapter_cached;

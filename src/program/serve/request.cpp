@@ -9,7 +9,8 @@ Request::~Request() {
         return_incoming();
         if (behind_next_block >= 0 && slot_b >= 0 && (size_t) slot_b < runtime_.bs.size()) {
             const BSlot& sl = runtime_.bs[(size_t) slot_b];
-            if (cancelled || !sl.cached) runtime_.release_ahead_lease(slot_b);
+            // An admitted slot owns the blocks until its batch windows finish.
+            if (cancelled || (!sl.active && !sl.cached)) runtime_.release_ahead_lease(slot_b);
         }
     } catch (const std::bad_alloc&) {
         // Returning a cache loan is best effort while unwinding a failed request.

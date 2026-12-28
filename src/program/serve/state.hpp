@@ -549,6 +549,13 @@ public:
         int n_dr = 0;
         int n_dr_neural = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+        // The suffix drafter and prefilled disk blocks follow the slot through admission and yield.
+        void reset_request() {
+            BSlot fresh{};
+            fresh.sfx = std::move(sfx);
+            fresh.ahead_lease = ahead_lease;
+            *this = std::move(fresh);
+        }
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         basalt::spec::WideCopy wide_copy;   // how wide the request's copies go while it samples or a grammar holds it
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
@@ -567,7 +574,7 @@ public:
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         bool pend_limit = false;    ///< keep folded shared-prefix tail groups within round_rows(1)
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
-        // `sl = BSlot{}`, which resets these: the first window after admission is never judged
+        // `sl.reset_request()`, which resets these: the first window after admission is never judged
         bool gap_armed = false;
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;

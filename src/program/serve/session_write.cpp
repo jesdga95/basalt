@@ -221,6 +221,18 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
         return false;
     }
     const size_t least = least_written((int64_t) ids.size());
+    // Admission charges a whole snapshot before the writer discovers reusable blocks. Give up speculative
+    // holds first if counting both would crowd out the snapshot. The live sessions still own all the cells.
+    if (next_ahead_lease_ != 0) {
+        const uint64_t snapshot = least + ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
+                                  park_checkpoint_bytes(cks, false).image;
+        if (snapshot <= disk.budget() && disk.stats().counted > disk.budget() - snapshot) {
+            release_ahead_lease(active_slot());
+            for (int b = 0; b < (int) bs.size(); ++b)
+                if (bs[(size_t) b].ahead_lease && disk.stats().counted > disk.budget() - snapshot)
+                    release_ahead_lease(b);
+        }
+    }
     if (!disk.may_take(least)) {
         if (say)
             basalt::log::info("basalt serve", "conversation cache: %zu tokens not written to disk (%zu MiB do not fit "
