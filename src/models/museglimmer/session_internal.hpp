@@ -275,6 +275,7 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
+    int64_t text_turn_cut(int64_t pos) const override { return prompt_turn_cut(pos, m_.flags().prompt_cache_every); }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two

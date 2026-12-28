@@ -159,6 +159,11 @@ Flow Request::read_prompt() {
     const bool inline_user_at =
         user_at > at && user_at < n - 1 && ppl == nullptr && runtime_.req_imgs.empty() &&
         (ses.inline_checkpoint_grid() > 0 || (lag > 0 && n - 1 - user_at <= lag));
+    if (!inline_user_at && user_at > at && !ppl && runtime_.req_imgs.empty()) {
+        // A forced cut can turn the beginning of a prompt chunk into decode rows.
+        const int64_t cut = ses.text_turn_cut(user_at);
+        if (cut != user_at) user_at = cut > std::max(at, root_at) && cut != document_at ? cut : -1;
+    }
     std::vector<int64_t> stops{root_at, document_at, inline_user_at ? -1 : user_at, media_prefix_at, media_at, turn_at, n - 1};
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());

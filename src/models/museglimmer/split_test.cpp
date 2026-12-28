@@ -462,6 +462,11 @@ int main() {
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
     check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
     check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
+    check(prompt_turn_cut(4096, 0) == 4096 && prompt_turn_cut(4097, 0) == 4096 &&
+              prompt_turn_cut(4112, 0) == 4096 && prompt_turn_cut(4113, 0) == 4113,
+          "a forced turn cut avoids a decode-sized piece, not the first longer piece");
+    check(prompt_turn_cut(2057, 2048) == 2048 && prompt_turn_cut(2057, 0) == 2057 && prompt_turn_cut(9, 0) == 0,
+          "a turn cut uses the active prompt grid and can leave no reusable prefix");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
