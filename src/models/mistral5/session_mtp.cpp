@@ -229,12 +229,23 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             }
             cudaMemcpyAsync(br.dr.io, br.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, st);
             const int L = g_.sdsa_layers() + 1;
-            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
-            for (const Seg& sg : segs_)
-                h[(size_t) (L - 1) * kBatchCap + sg.row0] =
-                    (rank == 0 ? sg.s->mtp_cache_.kv : sg.s->r1_.mtp_cache.kv);
-            cudaMemcpyAsync(br.row_kv + (size_t) (L - 1) * kBatchCap, h + (size_t) (L - 1) * kBatchCap,
-                            (size_t) kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+            const bool tail = m_.kv_host_vmm();
+            const size_t slot_off = (size_t) slot * L * kBatchCap;
+            const size_t mtp_off = (size_t) (L - 1) * kBatchCap;
+            const uint8_t** h = br.row_kv_h + slot_off;
+            const uint8_t** td_h = tail ? br.row_tail_data_h + slot_off : nullptr;
+            int32_t** tt_h = tail ? br.row_tail_tags_h + slot_off : nullptr;
+            for (const Seg& sg : segs_) {
+                const SdsaCache& mc = rank == 0 ? sg.s->mtp_cache_ : sg.s->r1_.mtp_cache;
+                h[mtp_off + sg.row0] = mc.kv;
+                if (tail) { td_h[mtp_off + sg.row0] = mc.tail_data; tt_h[mtp_off + sg.row0] = mc.tail_tags; }
+            }
+            cudaMemcpyAsync(br.row_kv + mtp_off, h + mtp_off, (size_t) kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+            if (tail) {
+                const size_t bytes = (size_t) kBatchCap * sizeof(void*);
+                cudaMemcpyAsync(br.row_tail_data + mtp_off, td_h + mtp_off, bytes, cudaMemcpyHostToDevice, st);
+                cudaMemcpyAsync(br.row_tail_tags + mtp_off, tt_h + mtp_off, bytes, cudaMemcpyHostToDevice, st);
+            }
             cudaEventRecord(br.stage_ev[slot], st);
             if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch drafter gate aborted"; return false; }
             try {

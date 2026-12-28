@@ -382,24 +382,6 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
     return true;
 }
 
-<<<<<<< HEAD
-void Session::kv_trim_tp2(int64_t positions) {
-    positions = std::max<int64_t>(positions, 0);
-    cells_valid_ = std::min(cells_valid_, positions);
-    if (positions >= backed_) return;
-    // Synchronize both ranks before either trims, so Rank 1 cannot read shared host-VMM KV while Rank 0 unmaps it.
-    m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); },
-                            [&] { cudaStreamSynchronize(r1_.stream); });
-    m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
-                            [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
-    if (!clear_tail_tags())
-        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on tensor-mode trim");
-    backed_ = positions;
-    div_win_ = div_ready_ = false, mtp_exact_ = -1;
-    if (positions == 0) stale_ = false;
-}
-=======
->>>>>>> 59b3e0683 (mistral5/tp2: add multi-slot continuous batching (--max-running N))
 
 void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;

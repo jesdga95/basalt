@@ -83,7 +83,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false, &sync);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, 1, pos, keys, w.upd, false, -1, &sync);
         cudaStreamWaitEvent(st, join_ev, 0);
 
         // Single-CTA fused all-reduce for sdsa.out (3072) and moe_latent (768).
@@ -153,7 +153,7 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, pos, keys, w.upd, false, kMtpState);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, pos, keys, w.upd, false, kMtpState, &sync);
         cudaStreamWaitEvent(st, join_ev, 0);
 
         tp_mtp_sdsa_moe_ar(b.dr.x, w.upd, b.dr.res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E,
@@ -213,7 +213,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     }
     cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
-    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, &sync);
+    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, -1, &sync);
     cudaStreamWaitEvent(st, join_ev, 0);
     tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
                        mt.moe.lat_norm, eps, w.latn, sync, st, rows);
@@ -407,10 +407,15 @@ void Session::destroy_tp2() {
 
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
+    cells_valid_ = std::min(cells_valid_, positions);
     if (positions >= backed_) return;
-    m_.tp_worker().run_pair(
-        [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); },
-        [&] { cudaStreamSynchronize(r1_.stream); r1_.pk.trim(positions, m_.kv_pool(1)); });
+    // Synchronize both ranks before either trims, so Rank 1 cannot read shared host-VMM KV while Rank 0 unmaps it.
+    m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); },
+                            [&] { cudaStreamSynchronize(r1_.stream); });
+    m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
+                            [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
+    if (!clear_tail_tags())
+        basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on tensor-mode trim");
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
     if (positions == 0) { stale_ = false; batch_logits_ = nullptr; }
