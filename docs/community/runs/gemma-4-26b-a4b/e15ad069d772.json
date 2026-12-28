@@ -1,0 +1,39 @@
+{
+  "submitter": "xuekaiyou3-web",
+  "date": "2026-12-28",
+  "commit": "39a0600ebc",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Gemma-4-26B-A4B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 114,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2670,
+      "mem_mhz": 11001
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 9955HX3D, 16 cores",
+  "ram_gbps": 59.6,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 4974.7,
+  "prefill_64k_tps": 3077.7,
+  "decode_tps": 222.1,
+  "decode_conv_tps": 148.0,
+  "decode_struct_tps": 262.4,
+  "decode_prose_tps": 134.1,
+  "accept_conv_pct": 65.3,
+  "accept_struct_pct": 97.5,
+  "accept_prose_pct": 62.8,
+  "draft_len_conv": 3.2,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 1.9,
+  "engine_args": "--gpu 0 --max-context 65361",
+  "notes": "Windows 11, 32GB DDR5"
+}
