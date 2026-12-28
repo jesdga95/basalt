@@ -9,8 +9,8 @@ namespace basalt::models::mistral5 {
 
 inline constexpr int kSelectiveRows = 10240;
 
-// A first kernel load can wait on the copy stream. With peer experts queue just
-// layer zero at the first router, then let each layer launch before copying the next.
+// A first kernel load can wait on the copy stream. When starting at the router,
+// queue only layer zero, then launch each layer before copying the next.
 // The physical bank count still determines the addresses and reuse events.
 struct PromptTransfers {
     int ahead;
@@ -18,8 +18,8 @@ struct PromptTransfers {
 };
 
 constexpr PromptTransfers prompt_transfers(int banks, bool peer, int solo_ram_rows) {
-    if (peer) return {1, true};
-    return {banks, solo_ram_rows > kSelectiveRows};
+    if (peer || solo_ram_rows > kSelectiveRows) return {1, true};
+    return {banks, false};
 }
 
 // A single chunk can overlap the initial transfers with the dense blocks. Beyond 8192 rows

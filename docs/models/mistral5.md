@@ -146,8 +146,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   use the file cache directly.
 - **Prompt staging** normally copies off-card experts two layers ahead. With peer GPUs, the first router
   queues only layer zero. Each layer launches its expert products before queuing the next transfer.
-  For a single text chunk above 10,240 rows on one slot without draft refill, the first router queues
-  the opening RAM transfers. Eligible shorter chunks can reuse complete layers from decode and transfer only
+  A single text chunk above 10,240 rows on one slot uses the same schedule when the remaining experts
+  are in RAM and the pass has no draft refill. A long read that starts with a packed SDSA router can
+  load its kernel before the dense blocks so the first transfer can overlap their work.
+  Eligible shorter chunks can reuse complete layers from decode and transfer only
   the missing experts they need. Eight warps group routes by expert in stable pair order. Two small
   offset tables track ready and late experts. With enough independent transfers, a pool with AVX-512, VNNI and
   VBMI can compute small groups using the device's quantized inputs.

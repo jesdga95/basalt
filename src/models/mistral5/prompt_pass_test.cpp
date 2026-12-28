@@ -21,15 +21,17 @@ static_assert(prompt_bulk_rows(piece + 1025, piece, kPromptChunkFromPeer) == pie
 static_assert(prompt_bulk_rows(piece + 321, piece, kPromptChunkFrom) == piece + 321);
 static_assert(prompt_lookahead(piece + 81, piece, true) == piece + 81);
 
-// A peer pass still uses both banks when available, but never queues layer one
-// ahead of the first expert products. An external loan leaves only one bank.
+// A peer pass or long RAM read still uses both banks when available, but never queues
+// layer one ahead of the first expert products. An external loan leaves only one bank.
 constexpr bool check_transfers() {
     for (int banks : {1, 2}) {
-        for (int rows : {0, 10240, 10241, 14856}) {
+        for (int rows : {0, 10240, 10241, 14855, 14856, 16384}) {
             const auto peer = prompt_transfers(banks, true, rows);
             if (peer.ahead != 1 || !peer.at_router) return false;
             const auto ram = prompt_transfers(banks, false, rows);
-            if (ram.ahead != banks || ram.at_router != (rows > 10240)) return false;
+            if (rows > 10240) {
+                if (ram.ahead != 1 || !ram.at_router) return false;
+            } else if (ram.ahead != banks || ram.at_router) return false;
         }
     }
     return true;
