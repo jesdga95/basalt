@@ -23,6 +23,7 @@
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::FileCache;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -186,11 +187,12 @@ static void test_mapped_elsewhere() {
     check(cached.fd >= 0, "cannot open a cached descriptor");
     char head[64];
     check(pread_all(cached.fd, head, sizeof head, page + 5) && head[0] == 'B', "the cached read failed");
-    for (bool mapped : {false, true}) {
+    for (const FileCache cache : {FileCache::Bypass, FileCache::BypassOnLinux, FileCache::Use}) {
         DirectFile f;
         std::string error;
-        call_ok(f.open(fx.name, error, 2, mapped), error, "open beside a mapping");
+        call_ok(f.open(fx.name, error, 2, cache), error, "open beside a mapping");
         check(f.size() == file_bytes, "size mismatch beside a mapping");
+        if (cache == FileCache::Use) check(!f.bypasses_cache(), "a cached open bypasses the cache");
         const unsigned reads = pages + 1 + past_end;   // the short last page, whole pages, then past the end
         std::memset(fx.memory, 0, (size_t) reads * page);
         for (unsigned i = 0; i < reads; ++i) {
@@ -237,7 +239,7 @@ static void test_buffered_waiters() {
     Fixture fx(count, 'w');
     DirectFile f;
     std::string error;
-    call_ok(f.open(fx.name, error, 4, true), error, "open for buffered waiters");
+    call_ok(f.open(fx.name, error, 4, FileCache::Use), error, "open for buffered waiters");
     check(!f.bypasses_cache(), "expected buffered reads");
     std::atomic<unsigned> ready{0};
     Completion results[count]{};

@@ -374,6 +374,23 @@ void test_non_parkable_slot_not_dropped_or_retried() {
     CHECK(h.rt->bs[1].cached);
 }
 
+void test_slot_park_charge_includes_checkpoints() {
+    constexpr size_t budget = 8192;
+    Harness h(3, budget);
+    auto& checks = h.rt->bs[1].checks;
+    checks.emplace_back();
+    checks.back().ids.push_back(1);
+    const size_t extra = checks.capacity() * sizeof(ConvCheckpoint) + checks.back().bytes();
+    std::optional<size_t> charge;
+    CHECK(h.rt->slot_park_fits(budget - extra, checks, false, 0, &charge));
+    CHECK(charge == budget);
+    CHECK(!h.rt->slot_park_fits(budget - extra + 1, checks, false, 0, &charge));
+    CHECK(charge == budget + 1);
+    h.rt->conversations.emplace(0, 0);
+    CHECK(h.rt->slot_park_fits(budget, checks, false, 0, &charge));
+    CHECK(!charge);
+}
+
 void test_no_idle_slots_no_op() {
     Harness h(3);
     h.sh->total_vram_limit = 1;
@@ -486,6 +503,7 @@ int main() {
     test_ripe_parked_before_unripe_zero_double_park();
     test_pool_yield_read_preempt_vs_ripe_own();
     test_non_parkable_slot_not_dropped_or_retried();
+    test_slot_park_charge_includes_checkpoints();
     test_no_idle_slots_no_op();
     test_bgen_admit_room_cold_vs_warm();
     test_deferred_bgen_admit_room_preempts_before_prefill();
