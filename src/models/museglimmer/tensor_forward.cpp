@@ -7,11 +7,11 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/tp_rows10.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>

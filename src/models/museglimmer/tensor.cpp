@@ -35,8 +35,6 @@ namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kCardSlack = 256 * kMiB;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeNvfp4Planes = 45;
 
 uint64_t main_reserve(const model::LoadRequest& req) {
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;

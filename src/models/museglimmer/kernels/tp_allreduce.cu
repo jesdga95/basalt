@@ -5,13 +5,12 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_rows10.cuh"
+#include "basalt/throw.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -24,7 +23,7 @@ constexpr uint64_t kSpinTimeoutCycles = 15000000000ULL;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("museglimmer ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("museglimmer %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ void st_release_sys_u64(uint64_t* ptr, uint64_t v) {
@@ -485,16 +484,16 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
 
 void check_dims(const char* what, int width, const TpLink& link) {
     if (width % 8 != 0 || width > kTpHeld4 * kTpThreads * 4)
-        throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported width");
-    if (link.tile_rows < 1) throw std::invalid_argument(std::string("museglimmer ") + what + ": empty link");
+        basalt::throw_invalid("museglimmer %s: unsupported width", what);
+    if (link.tile_rows < 1) basalt::throw_invalid("museglimmer %s: empty link", what);
 }
 
 void sum_rows(const char* what, const RowSum& f, int rows, int width, const TpLink& link, void* stream) {
     if (rows <= 0) return;
     check_dims(what, width, link);
-    if (width % 256 != 0 || width > kRowWidth) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported packed width");
+    if (width % 256 != 0 || width > kRowWidth) basalt::throw_invalid("museglimmer %s: unsupported packed width", what);
     if (f.early.ready && (f.early.values % 256 != 0 || f.early.values >= width || rows > link.tile_rows))
-        throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported early values");
+        basalt::throw_invalid("museglimmer %s: unsupported early values", what);
     const dim3 grid((unsigned) std::min(rows, link.tile_rows)), block(kTpThreads);
     if (f.next_w) bk::launch_pdl(tp_sum_rows_kernel<true>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
     else bk::launch_pdl(tp_sum_rows_kernel<false>, grid, block, 0, (cudaStream_t) stream, f, rows, width, link);
@@ -523,7 +522,7 @@ void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& l
 
 void check_partial(const char* what, int rows, int width, const TpLink& link) {
     check_dims(what, width, link);
-    if (width % 256 != 0 || rows > link.tile_rows) throw std::invalid_argument(std::string("museglimmer ") + what + ": unsupported rows");
+    if (width % 256 != 0 || rows > link.tile_rows) basalt::throw_invalid("museglimmer %s: unsupported rows", what);
 }
 
 void tp_partial_send(const float* y, int rows, int width, const TpLink& link, void* stream) {
@@ -548,7 +547,7 @@ void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, 
 
 void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % 256 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_sum_add_norm: unsupported width");
+    if (width % 256 != 0 || width > kTpHeld4 * kTpThreads * 4) basalt::throw_invalid("museglimmer tp_sum_add_norm: unsupported width");
     bk::launch_pdl(tp_sum_add_norm_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, x, y0, y1, w, eps, width);
     check("tp_sum_add_norm");
 }
