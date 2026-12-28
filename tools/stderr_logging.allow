@@ -2,4 +2,4 @@
 1 src/program/bench_options.cpp
 1 src/program/cli/flag_help.inc
 2 src/platform/system.cpp
-9 src/models/hy4flash/dfly_real.cpp
+8 src/models/hy4flash/dfly_real.cpp

@@ -79,9 +79,15 @@ float bf(uint16_t b) {
 static int check_pack(const std::string& pack_path, const std::string& dfly_path) {
     basalt::models::hy4flash::Pack pack;
     std::string err;
-    if (!basalt::models::hy4flash::open_pack(pack_path, pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     DflyPack dp;
-    if (!read_dfly_pack(pack, dp, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    if (!open_pack(pack_path, pack, err) || !read_dfly_pack(pack, dp, err)) {
+        basalt::log::error("hy4flash_dfly_real", "%s", err.c_str());
+        return 1;
+    }
+    if (!dp.present) {
+        basalt::log::error("hy4flash_dfly_real", "the pack has no drafter");
+        return 1;
+    }
     cudaFree(nullptr);
     basalt::core::LoadPlan plan;
     const int fd = basalt::platform::open_fd_utf8(pack_path);
@@ -132,7 +138,7 @@ static int check_pack(const std::string& pack_path, const std::string& dfly_path
 int main(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr, "usage: %s DIR DFLY.safetensors HEAD.safetensors [EMBED.safetensors] [stream]\n"
-                             "       %s --pack PACK DFLY.safetensors\n", argv[0], argv[0]);
+                             "       %s --pack PACK DFLY.safetensors|DFLY.gguf\n", argv[0], argv[0]);
         return 2;
     }
     if (std::string(argv[1]) == "--pack") return check_pack(argv[2], argv[3]);
