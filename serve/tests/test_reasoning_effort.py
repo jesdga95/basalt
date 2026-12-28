@@ -14,6 +14,7 @@ from serve.frontend import EFFORT_TIERS, ChatTemplate, anthropic_to_messages, ef
 from serve.handler import serve
 from serve.models.deepseek41 import DeepSeek41, DeepseekTemplate
 from serve.models.ernie55 import Ernie55
+from serve.models.flint import Flint
 from serve.models.mistral5 import Mistral5
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
@@ -140,6 +141,7 @@ def dialect_services(effort=None):
         ("hy4flash", Hy4Flash(), fixture("hy4_flash_chat_template.jinja")), ("hy41flash", Hy4Flash(), hy41_template()),
         ("inkling2", Inkling2(), fixture("inkling2_chat_template.jinja")),
         ("gemma4", Gemma4(), fixture("gemma4_chat_template.jinja")),
+        ("flint", Flint(), fixture("flint_chat_template.jinja")),
         ("museglimmer", MuseGlimmer(), fixture("museglimmer_chat_template.jinja")))]
 
 

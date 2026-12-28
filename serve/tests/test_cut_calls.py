@@ -6,6 +6,7 @@ import unittest
 
 from serve.models.deepseek41 import CALLS_END, CALLS_START, INVOKE_END, INVOKE_START, PARAM_END, PARAM_START, DeepSeek41
 from serve.models.ernie55 import Ernie55
+from serve.models.flint import Flint
 from serve.models.gemma4 import Gemma4
 from serve.models.glm5next import Glm5Next
 from serve.models.hy4flash import OFFICIAL_SUFFIX, Hy4Flash, Tags
@@ -42,6 +43,7 @@ def whole_calls():
         (hy4flash, t.calls + t.call + "write" + params(t.key + "{k}" + t.key_end + t.value + "{v}" + t.value_end)
                    + t.call_end + t.calls_end),
         (Glm5Next(), "<tool_call>write" + params("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>") + "</tool_call>"),
+        (Flint(), "<tool_call>write" + params("<arg_key>{k}</arg_key><arg_value>{v}</arg_value>") + "</tool_call>"),
         (Gemma4(), '<|tool_call>call:write{path:<|"|>a.txt<|"|>,text:<|"|>one "two"\nthree<|"|>,mode:420,'
                    'tags:[<|"|>x<|"|>,{y:null}]}<tool_call|>'),
         (Ernie55(), '<ernie:tool_call>\n<invoke name="write">\n' + params('<parameter name="{k}">{v}</parameter>\n')
