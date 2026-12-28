@@ -3,6 +3,7 @@
 
 #include "iq_kernels_dequant.cuh"
 #include "iq_kernels_multi.cuh"
+#include "iq_kernels_mma.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
@@ -13,17 +14,65 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
 
+// Opt-in IQ3_S MMA for callers that do not request the 16-column path explicitly.
+bool g_mmvq_mma = false;
+// the fewest columns that take it
+int g_mmvq_mma_min_t = 4;
+std::atomic<long> g_mmvq_mma_launches{0};
+// The current device's SM count if it runs mmvq_mma_kernel (int8 MMA with device code for it in this build),
+// else 0; per device
+int mmvq_mma_sms() {
+    static std::atomic<int> known[64];   // 0 unknown, -1 no, else the SM count
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return 0; }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, sms = 0;
+        cudaFuncAttributes f1{}, f2{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f1, mmvq_mma_kernel<21, 1, 1>) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f2, mmvq_mma_kernel<21, 2, 1>) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = q && major >= 8 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && sms > 0
+                ? sms : -1;
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0 ? v : 0;
+}
+
 // The codebook tables stay in constant memory here (blocks of 128 threads, one per 4 rows): staging their 2-8 KB per block
 // cost more than it saved, while the grouped expert kernels gain from it (bitwise the same either way).
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s) {
+                 cudaStream_t s, bool prefer_mma = false) {
+    if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21) {
+        const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
+        if ((prefer_mma || (TY == 21 && g_mmvq_mma)) && !iq_old_kernels() && ncols >= min_cols &&
+            ncols <= (prefer_mma ? 16 : kGmCols) && n_in % 512 == 0) {
+            if (const int sms = mmvq_mma_sms()) {
+                auto launch = [&](auto kernel, int tile) {
+                    launch_pdl(kernel, dim3((unsigned) ((n_out + tile - 1) / tile)), dim3(256), 0, s,
+                               W, rb, X, y, n_in, n_out, ncols);
+                };
+                if (ncols > kGmCols) launch(mmvq_mma_kernel<TY, 1, 2>, 16);
+                else if constexpr (TY == 21) {
+                    if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 1>, 32);
+                    else launch(mmvq_mma_kernel<TY, 1, 1>, 16);
+                } else launch(mmvq_mma_kernel<TY, 1, 1>, 16);
+                g_mmvq_mma_launches.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
     auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols); };
     if constexpr (!kSplit<TY>) go(mmvq_kernel<TY>);
@@ -49,14 +98,15 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 
 }  // namespace
 
-void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream,
+             bool prefer_mma) {
     iq_files::load_modules();
     const size_t rb = iq_row_bytes(t, n_in);
     cudaStream_t s = (cudaStream_t) stream;
     const auto* W = (const uint8_t*) w;
     const auto* X = (const block_q8_1*) x_q8_1;
     switch (t) {
-#define MMVQ_CASE(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s); break;
+#define MMVQ_CASE(T) case T: launch_mmvq<T>(W, rb, X, y, n_in, n_out, ncols, s, prefer_mma); break;
         MMVQ_FMTS(MMVQ_CASE)
 #undef MMVQ_CASE
         default: basalt::log::error("basalt", "iq_mmvq: type %d is not supported", t); std::exit(1);
@@ -103,5 +153,8 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
 }
 
 void iq_files::load_mmvq() { cuda_launch::load_module<embed_rows_kernel>(); }
+
+void iq_set_mmvq_mma(bool on) { g_mmvq_mma = on; g_mmvq_mma_min_t = 1; }   // tests: every column count
+long iq_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_relaxed); }
 
 }  // namespace basalt::kernels
