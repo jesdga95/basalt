@@ -553,7 +553,7 @@ bool Session::tensor_window(int rows, int head, float* logits, uint64_t shape, s
 // its last product reads, a sixth of a partial sum's bytes, and both cards run that product over all the heads; the MLP's
 // partial sums cross packed. The chunk before it on the other lane has written and read a layer's cells before this one writes
 // them (PromptLane::read), so two chunks can be in flight.
-void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k) {
+void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, int k, bool drafted, bool kv_only) {
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) throw std::runtime_error("tensor-parallel peer synchronization timed out");
     PromptLane& a = ts.lanes[k];
@@ -594,13 +594,15 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
     constexpr int kTile = 256;   // tokens of a product's tile
     const int part = (n + PromptLane::kParts * kTile - 1) / (PromptLane::kParts * kTile) * kTile;
     const size_t row = bk::tp_row10_bytes(E);
-    const bool drafted = ds_ != nullptr;   // a picture's rows are the drafter's context too
+    drafted = drafted && ds_;   // a picture's rows are the drafter's context too
     for (int l = 0; l < g_.n_layers; ++l) {
+        const bool ends = kv_only && l + 1 == g_.n_layers && !(drafted && tap_after(l));   // the layer's rows have no reader
         for (int r = 0; r < kTensorCards; ++r) {
             const core::OnDevice on(ts.devs[r]);
             a.path[r]->tensor_attn(l, r, n, pos0, pos[r], (r == 0 ? caches_ : tensor_caches_)[(size_t) l], before.read[r][(size_t) l],
-                                   a.read[r][(size_t) l], a.stream[r]);
+                                   a.read[r][(size_t) l], ends, a.stream[r]);
         }
+        if (ends) break;
         cross(true, 0, 0, a.path[0]->outbox_bytes(true, n));
         ts.arrive(a, 0);
         each([&](int r, PromptPath& p, cudaStream_t st) { p.tensor_attn_sum(l, r, n, st); });
@@ -642,6 +644,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     };
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
     const bool two = !r.beside && !r.between;
+    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
     const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     int rows[2] = {}, done = t0, k = 0;
     for (int t = t0; t < r.n_tokens;) {
@@ -650,7 +653,9 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
         if ((at + n - 1) % grid < kRows) break;   // decode windows read it
         finish(k, rows[k], done);
         if (t > t0 && r.stop && r.stop()) break;
-        tensor_prompt(r.tokens + t, nullptr, n, at, k);
+        const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+        tensor_prompt(r.tokens + t, nullptr, n, at, k, drafted, at + n < end);
+        if (ds_ && !drafted) note_skip(*ds_, at, n);
         rows[k] = n;
         t += n;
         if (two) k ^= 1;

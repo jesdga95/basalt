@@ -103,8 +103,9 @@ public:
     /// Layer l's attention up to its heads' rows as the output product takes them (NVFP4 codes, then the token scales), in
     /// outbox(true). The keys and values go to their cells after `before` (the chunk before has read the layer's cells);
     /// `read` is recorded once this chunk has.
+    /// `kv_only`: the layer ends at its keys and values.
     void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                     cudaEvent_t read, cudaStream_t st);
+                     cudaEvent_t read, bool kv_only, cudaStream_t st);
     /// Its MLP up to this card's partial sum, packed into outbox(false): of `rows` rows from row r0 on (a row's result does
     /// not depend on the others').
     void tensor_mlp(int l, int rank, int r0, int rows, cudaStream_t st);

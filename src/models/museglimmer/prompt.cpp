@@ -700,7 +700,7 @@ size_t PromptPath::outbox_bytes(bool attn, int rows) const {
 }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
-                             cudaEvent_t read, cudaStream_t st) {
+                             cudaEvent_t read, bool kv_only, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
     const LayerWeights& w = m.layer(l, rank);
@@ -715,6 +715,10 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     p.q_out = qp_;
     p.kv.c[0] = cache;
     attn_prep(p, rows, st);
+    if (kv_only) {
+        cudaEventRecord(read, st);
+        return;
+    }
     AttnPrompt a;
     a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = cache;
     a.out = att_;
