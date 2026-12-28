@@ -2,9 +2,12 @@
 keeps that date after the server reloads, so its prompt prefix (and the cached KV behind it) still matches."""
 from __future__ import annotations
 
+import io
 import json
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from serve.session_dates import SessionDates
 
@@ -56,6 +59,20 @@ class SessionDatesPersistence(unittest.TestCase):
         store.seed("s1", "2026-12-26")
         self.assertEqual(store.lookup("s1"), "2026-12-26")
         self.assertIsNone(SessionDates(4).lookup("s1"))
+
+    def test_failed_write_warns_once_and_retries_on_unchanged_seed(self):
+        store = SessionDates(4, self.path)
+        output = io.StringIO()
+        with mock.patch("serve.session_dates.os.replace", side_effect=OSError("read-only")):
+            with redirect_stdout(output):
+                store.seed("s1", "2026-12-26")
+                store.seed("s1", "2026-12-26")
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertIn("[server] warning:", output.getvalue())
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+        store.seed("s1", "2026-12-26")
+        self.assertEqual(SessionDates(4, self.path).lookup("s1"), "2026-12-26")
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["session-dates.json"])
 
     def test_evicted_pin_stays_absent_after_the_deferred_commit(self):
         # issue #4993 review boundary: a request resolves the session's pinned date and holds the commit

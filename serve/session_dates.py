@@ -10,6 +10,7 @@ import collections
 import hashlib
 import json
 import os
+import tempfile
 import threading
 from datetime import date
 from pathlib import Path
@@ -26,9 +27,10 @@ class SessionDates:
     """Session id -> `YYYY-MM-DD`, keyed by a fixed-size hash so a client's string length bounds nothing.
 
     Thread-safe and LRU-bounded: `seed` refreshes recency, `lookup` does not touch the order. With `path`,
-    pins load from and are written to that JSON file (atomically, and only when a pin actually changes), so
-    a restart keeps the date a session first rendered with; a missing, corrupt or unwritable file falls
-    back to memory alone.
+    pins load from and are written to that JSON file (atomically, and only when a pin changes or a previous
+    write failed), so a restart keeps the date a session first rendered with; a missing, corrupt or unwritable
+    file falls back to memory alone. The store is intended for one writer; concurrent processes sharing a path
+    are not coordinated.
     """
 
     def __init__(self, limit: int = 1024, path: str | Path | None = None):
@@ -36,6 +38,8 @@ class SessionDates:
         self.path = Path(path) if path else None
         self._lock = threading.Lock()
         self._dates: collections.OrderedDict[bytes, str] = collections.OrderedDict()
+        self._write_pending = False
+        self._write_warning_emitted = False
         self._load()
 
     def _load(self) -> None:
@@ -68,12 +72,26 @@ class SessionDates:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(json.dumps({key.hex(): value for key, value in self._dates.items()}),
-                           encoding="utf-8")
-            os.replace(tmp, self.path)
+            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({key.hex(): value for key, value in self._dates.items()}, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
         except OSError:
-            pass
+            self._write_pending = True
+            if not self._write_warning_emitted:
+                print("[server] warning: could not save session date pins; continuing in memory", flush=True)
+                self._write_warning_emitted = True
+        else:
+            self._write_pending = False
 
     @staticmethod
     def _key(session: str) -> bytes:
@@ -88,6 +106,8 @@ class SessionDates:
                 return
             if self._dates.get(key) == date:
                 self._dates.move_to_end(key)
+                if self._write_pending:
+                    self._persist_locked()
                 return
             self._dates[key] = date
             self._dates.move_to_end(key)
