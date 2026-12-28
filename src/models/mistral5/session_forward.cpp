@@ -587,7 +587,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // experts from the tier's table. Those off the card are rung through the doorbell (merged by moe_finish); without `ring` (the
 // drafter's: a draft only has to be likely, and the window verifies it) those in RAM add nothing and a second card's still come
 // (its doorbell visit costs no CPU pool).
-const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer_send) {
+const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -606,13 +606,6 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
         bf16(w, mw.lat_down.w, LT, E, x, rows, w.lat, LT);
     }
     adapt(w, {{At::LatDown, w.lat}}, LT, x, rows, w.ad_zr);
-    if (!defer_send) decode_send(w, mw, rows, ring, ids);
-    return ids;
-}
-
-void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, const int32_t* ids) {
-    const int LT = g_.n_latent, k = g_.n_used;
-    TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
@@ -620,6 +613,7 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, co
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, ids, stream_);
     }
+    return ids;
 }
 
 void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids) {
@@ -767,11 +761,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 step(route, mix, 2);
             }
             if (fork) {
-                // With every expert on the card, run the whole routed branch beside the mixer.
-                // Otherwise route early. A solo CPU hand-off can still ring on the side stream.
+                // Ring before the fork so the mixer cannot fill the device ahead of the CPU hand-off.
+                // With every expert on the card the whole routed branch can run beside the mixer.
                 const bool route_first = !m_.experts()->all_on_card();
-                const bool defer_send = route_first && m_.slots() == 1 && m_.experts()->off_card() && !m_.experts()->peer();
-                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true, defer_send) : nullptr;
+                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true) : nullptr;
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 {
@@ -781,19 +774,14 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     } restore{stream_, side_};
                     std::swap(stream_, side_);
                     const bk::PdlScope pdl(true, true);
-                    if (route_first) {
-                        if (defer_send) decode_send(w, b.moe, rows, true, ids);
-                        decode_own(w, b.moe, rows, ids);
-                    } else {
-                        moe_start(w, b.moe, w.xr, rows, true);
-                    }
+                    if (route_first) decode_own(w, b.moe, rows, ids);
+                    else moe_start(w, b.moe, w.xr, rows, true);
                     // Finish the routed branch on its own stream before joining the shared expert.
                     const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
                     const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
                     moe_finish(w, b.moe, rows, true, w.routed, warm);
                 }
                 cudaEventRecord(join_ev_, side_);
-                if (defer_send) bk::pdl_state().plain = 1;
             } else {
                 if (!window && packed && b.b.kind == Kind::Gdp &&
                     b.gdp.in.rows == g_.gdp.conv_cols() + g_.gdp.out_cols())

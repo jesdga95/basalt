@@ -424,8 +424,7 @@ private:
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer = false);
     void prompt_products(Work& w, const MoeWeights& mw, int rows, float* dest, cudaStream_t st);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer_send = false);
-    void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, const int32_t* ids);
+    const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
