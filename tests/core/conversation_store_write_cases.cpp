@@ -832,8 +832,15 @@ void write_ahead_limits_and_release(const std::string& dir, uint64_t id) {
         CHECK(st.write_block(source(src), 0, err, 7));
         CHECK(files_of(dir + "-abort", 'b').size() == 1 && ConversationStoreFixture::ahead_holds(st) == 1);
         CHECK(st.stats().counted > 0);
-        // an aborted prefill drops its hold: the block goes and the budget is clear for the next request
+        // A failed directory lock defers file removal, but the caller will never release this lease again.
+        const std::string lock = dir + "-abort/.shared/lock";
+        CHECK(basalt::platform::remove_file(lock));
+        CHECK(basalt::platform::make_dirs(lock));
         st.release_ahead(7);
+        CHECK(ConversationStoreFixture::ahead_holds(st) == 0);
+        CHECK(files_of(dir + "-abort", 'b').size() == 1 && st.stats().counted > 0);
+        CHECK(basalt::platform::remove_file(lock));
+        st.release_ahead(8);   // the next cleanup collects the unreferenced block
         CHECK(files_of(dir + "-abort", 'b').empty());
         CHECK(ConversationStoreFixture::ahead_holds(st) == 0 && st.stats().counted == 0);
         CHECK(st.write(source(src), err) && st.stats().files == 1);

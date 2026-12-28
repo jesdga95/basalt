@@ -515,9 +515,9 @@ bool ConversationStore::write_block(const ConversationSource& img, int64_t block
 void ConversationStore::release_ahead(uint64_t lease) {
     if (!open_) return;
     DirLock dl(*this);
-    if (!dl.held()) return;
     std::lock_guard<std::mutex> lk(mu_);
     release_ahead_locked(lease);
+    if (!dl.held()) return;   // the local hold is gone, but only a locked cleanup may remove files
     try {
         if (queue_.empty()) gc_locked(0);
         unlink_unread_locked();
