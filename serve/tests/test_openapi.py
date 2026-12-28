@@ -250,6 +250,31 @@ class OverHttp(unittest.TestCase):
             e.close()
             self.assertEqual(e.code, 401)
 
+    def test_responses_tool_declarations_and_replay_match_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        check = Draft202012Validator({**schema, "components": spec["components"]})
+        user = {"role": "user", "content": "Read the file."}
+        namespace = {"type": "namespace", "name": "files", "tools": [{"name": "read"}]}
+        search = {"type": "tool_search", "execution": "client"}
+        call = {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "read"}}
+        found = {"type": "tool_search_output", "call_id": "s", "execution": "client", "tools": [namespace]}
+        read = {"type": "function_call", "namespace": "files", "name": "read", "call_id": "r", "arguments": {}}
+        result = {"type": "function_call_output", "call_id": "r", "output": "done"}
+        for request in (
+                {"tools": [namespace], "input": [user, read, result]},
+                {"tools": [search], "input": [user, call, found]},
+                {"input": [{"type": "additional_tools", "tools": [namespace]}, user]}):
+            with self.subTest(request=request):
+                body = {"model": "mock", **request}
+                check.validate(body)
+                self.assertEqual(self.post(path, body)[0], 200)
+        for tool in ({"type": "function"}, {"type": "custom"}, {**namespace, "tools": [search]},
+                     {**search, "name": "other"}):
+            with self.subTest(tool=tool):
+                self.assertFalse(check.is_valid({"input": "hi", "tools": [tool]}))
+
     def test_documented_payloads_succeed_against_server(self):
         status, body = self.post("/v1/chat/completions", {
             "messages": [
