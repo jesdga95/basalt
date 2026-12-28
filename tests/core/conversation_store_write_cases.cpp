@@ -259,6 +259,23 @@ void index_before_name(const std::string& dir, uint64_t id) {
     holds(st, x);
     CHECK(st.write(source(y), err));
     holds(st, y);
+    // A queued replacement must still belong to the caller if preparing its index entry fails.
+    auto retry = x;
+    fail_new_of = ids.size() * sizeof(int32_t);
+    bool failed = false;
+    try {
+        st.put(std::move(retry), 1ull << 30);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_new_of = 0;
+    CHECK(failed && st.queued_bytes() == 0 && retry.live.ids == ids);
+    holds(st, y);
+    if (failed && retry.live.ids == ids) {
+        CHECK(st.put(std::move(retry), 1ull << 30));
+        st.flush();
+        holds(st, x);
+    }
     remove_dir(dir);
 }
 
