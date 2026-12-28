@@ -42,17 +42,10 @@
 namespace basalt::models::mistral5 {
 namespace {
 
-constexpr uint64_t kGiB = 1ull << 30;
-constexpr uint64_t kMiB = 1ull << 20;
 // What the start takes after the plan beside the KV pool and the shared scratch (the experts' hand-off, the kernel modules
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
-constexpr int kTypeF32 = 0;
-constexpr int kTypeBF16 = 30;
-constexpr int kTypeMxfp8 = 46;
-
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 bool automatic_placement(const model::LoadRequest& req) {
     return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&

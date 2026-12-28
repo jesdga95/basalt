@@ -512,7 +512,7 @@ bool Prefill::Run::execute_grouped(bool& handled) {
         }
     }
     const int64_t max_tap_rows = owner.dflash2_tap_rows(m.T);
-    const uint64_t tap_slot_bytes = (uint64_t) max_tap_rows * (uint64_t) N * sizeof(float);
+    const uint64_t tap_slot_bytes = (uint64_t) max_tap_rows * (uint64_t) N * sizeof(uint16_t);
     const uint64_t tap_bytes_per_chunk = (uint64_t) earlier_taps * tap_slot_bytes;
     const uint64_t rb_row_bytes = (uint64_t) D * sizeof(uint16_t);
 
@@ -580,12 +580,12 @@ bool Prefill::Run::execute_grouped(bool& handled) {
     // Destruction order: ping_pong joins before prefaulter and before host_rb/host_taps/temp_slab are freed.
     uint16_t* const rb_base = reinterpret_cast<uint16_t*>(m.R);
     uint16_t* const rb_upper = rb_base + (size_t) m.T * (size_t) D;
-    float* const orig_df_taps = owner.df_taps_;
+    uint16_t* const orig_df_taps = owner.df_taps_;
     struct PtrRestore {
         uint16_t*& rb_ref;
         uint16_t* rb_orig;
-        float*& df_ref;
-        float* df_orig;
+        uint16_t*& df_ref;
+        uint16_t* df_orig;
         ~PtrRestore() {
             rb_ref = rb_orig;
             df_ref = df_orig;
@@ -802,8 +802,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                         const int64_t nt = owner.dflash2_tap_rows(chunk.T);
                         if (nt > 0) {
                             const size_t col = parity == 0 ? async_tap_t : async_tap_alt;
-                            const size_t row_bytes = (size_t) N * sizeof(float);
-                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                            const size_t row_bytes = (size_t) N * sizeof(uint16_t);
+                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(uint16_t);
                             uint8_t* dst = host_taps.data + (k * (size_t) earlier_taps + (size_t) tap_slot_idx[async_tap_t]) *
                                                                 (size_t) tap_slot_bytes;
                             j.save_taps.push_back(RbPingPong::TapCopy{
@@ -820,8 +820,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                       cudaGetErrorString(cudaGetLastError());
                                 return false;
                             }
-                            const size_t row_bytes = (size_t) N * sizeof(float);
-                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                            const size_t row_bytes = (size_t) N * sizeof(uint16_t);
+                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(uint16_t);
                             for (size_t t : taps_in_grp) {
                                 uint8_t* dst = host_taps.data + (k * (size_t) earlier_taps + (size_t) tap_slot_idx[t]) *
                                                                     (size_t) tap_slot_bytes;
@@ -840,8 +840,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                     if (any_tap_in_grp) {
                         const int64_t nt = owner.dflash2_tap_rows(chunk.T);
                         if (nt > 0) {
-                            const size_t row_bytes = (size_t) N * sizeof(float);
-                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                            const size_t row_bytes = (size_t) N * sizeof(uint16_t);
+                            const size_t src_pitch = (size_t) owner.df_ld_ * sizeof(uint16_t);
                             for (size_t t : taps_in_grp) {
                                 uint8_t* dst = host_taps.data + (k * (size_t) earlier_taps + (size_t) tap_slot_idx[t]) *
                                                                     (size_t) tap_slot_bytes;
@@ -863,8 +863,8 @@ bool Prefill::Run::execute_grouped(bool& handled) {
                                       cudaGetErrorString(cudaGetLastError());
                                 return false;
                             }
-                            const size_t row_bytes = (size_t) N * sizeof(float);
-                            const size_t dst_pitch = (size_t) owner.df_ld_ * sizeof(float);
+                            const size_t row_bytes = (size_t) N * sizeof(uint16_t);
+                            const size_t dst_pitch = (size_t) owner.df_ld_ * sizeof(uint16_t);
                             for (size_t t = 0; t < tap_group.size(); ++t) {
                                 if (tap_slot_idx[t] < 0) continue;
                                 const uint8_t* src = host_taps.data +

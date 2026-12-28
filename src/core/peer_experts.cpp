@@ -6,6 +6,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -19,7 +20,6 @@
 #include <atomic>
 #include <cstddef>
 #include <limits>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>

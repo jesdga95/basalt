@@ -9,8 +9,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <future>
 
 namespace basalt::prefill {

@@ -337,18 +337,18 @@ bool overlaps(Span a, Span b) {
 void validate(Span span) {
     const auto p = reinterpret_cast<uintptr_t>(span.p);
     if (!p || p % span.alignment || p > std::numeric_limits<uintptr_t>::max() - span.bytes)
-        throw std::invalid_argument("native PLE postops require nonnull aligned bounded spans");
+        basalt::throw_invalid("native PLE postops require nonnull aligned bounded spans");
 }
 void launch_check() {
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(std::string("native PLE postops launch: ") + cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("native PLE postops launch: %s", cudaGetErrorString(error));
 }
 } // namespace
 
 void native_ple_postops(const float* projected_key, const float* hidden,
                         const float* value, const float* history,
                         const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
-    if (!stream) throw std::invalid_argument("native PLE postops require an explicit stream");
+    if (!stream) basalt::throw_invalid("native PLE postops require an explicit stream");
     const Span inputs[] = {{projected_key,D*4,4}, {hidden,D*4,4}, {value,N*4,4},
         {history,HISTORY*D*4,4}, {w.norm_key,D*4,4}, {w.norm_query,D*4,4},
         {w.norm_conv,D*4,4}, {w.conv1d_f16,4*D*2,2}};
@@ -359,10 +359,10 @@ void native_ple_postops(const float* projected_key, const float* hidden,
     for (size_t i = 0; i < 7; ++i) {
         for (size_t j = 0; j < 8; ++j)
             if (!(i == 6 && j == 1 && b.result == hidden) && overlaps(outputs[i], inputs[j]))
-                throw std::invalid_argument("native PLE postops output overlaps an input or weight");
+                basalt::throw_invalid("native PLE postops output overlaps an input or weight");
         for (size_t j = i + 1; j < 7; ++j)
             if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
-                throw std::invalid_argument("native PLE postops writable spans overlap");
+                basalt::throw_invalid("native PLE postops writable spans overlap");
     }
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
@@ -378,7 +378,7 @@ void native_ple_postops(const float* projected_key, const float* hidden,
 void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream) {
     if (!stream || a.T <= 0 || !a.R || !a.block_out || !a.inject || !a.key || !a.value || !a.history || !a.hist_snap ||
         !a.scratch || !w.norm_key || !w.norm_query || !w.norm_conv || !w.conv1d_f16)
-        throw std::invalid_argument("native PLE window: null input or empty window");
+        basalt::throw_invalid("native PLE window: null input or empty window");
     auto st = static_cast<cudaStream_t>(stream);
     PleWinRows r;
     r.R = a.R; r.bo = a.block_out; r.inject = a.inject; r.key = a.key; r.value = a.value;
@@ -397,7 +397,7 @@ void native_ple_window(const PleWindowArgs& a, const PleWeights& w, void* stream
 void native_ple_postops_batch(const float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                               float* query_norm, float* gate, int T, void* stream) {
     if (!stream || T <= 0 || !key || !hidden || !value || !history || !query_norm || !gate)
-        throw std::invalid_argument("native PLE postops batch: null input or empty batch");
+        basalt::throw_invalid("native PLE postops batch: null input or empty batch");
     auto st = static_cast<cudaStream_t>(stream);
     const unsigned rows = unsigned(T) * H;
     const unsigned blocks = unsigned((size_t(T) * D + 255) / 256);

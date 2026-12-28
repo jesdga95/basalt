@@ -73,7 +73,7 @@ enum Pass { Pilot, Stream, Replay };
 struct Data {
     const float *key, *q;
     const int* step;
-    float *scores, *small;
+    float *scores, *pilot;
     uint2* pairs;
     State* state;
     int rows, pitch;
@@ -227,7 +227,7 @@ __global__ __launch_bounds__(256, 2) void score(Data d) {
             const int h = j / 2, r = qr[h], b = pos + 8 * (g % 4) + 2 * l + (j & 1);
             if (b < nb[h]) {
                 if constexpr (P == Replay) d.scores[(int64_t) r * d.pitch + b] = sum;
-                if constexpr (P == Pilot) d.small[(int64_t) r * d.pilot_cap + b] = sum;
+                if constexpr (P == Pilot) d.pilot[(int64_t) r * d.pilot_cap + b] = sum;
                 if constexpr (P == Stream) {
                     const unsigned x = bits(sum);
                     if (x >= gate[h]) {
@@ -300,7 +300,7 @@ __global__ __launch_bounds__(256) void gate_rows(Data d) {
     __shared__ Work w;
     const int r = blockIdx.x, t = threadIdx.x;
     const int pn = sampled(d.step[4 * r + 2], d);
-    const float* sm = d.small + (int64_t) r * d.pilot_cap;
+    const float* sm = d.pilot + (int64_t) r * d.pilot_cap;
     for (int i = t; i < Bins; i += T) w.hist[i] = 0;
     __syncthreads();
     for (int i = t; i < pn; i += T) {

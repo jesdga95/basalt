@@ -330,6 +330,38 @@ int main(int argc, char** argv) {
               "stq launches: a full launch closes, a hot expert runs alone");
 
         constexpr int64_t kFused = 24;
+        // Walk each slice through the token launch limit, including a hot expert in the large tail.
+        const auto slices = [&](size_t n, size_t small, const std::vector<size_t>& ends) {
+            std::vector<Exp> list(n);
+            for (size_t i = 0; i < n; ++i) list[i].ne = i < small ? kFused : (i == small ? kRows + 1 : 900);
+            std::vector<int> visits(n);
+            size_t u0 = 0;
+            for (size_t b = 0; b < ends.size(); ++b) {
+                const size_t cut = stq_interleave_other_end(u0, n, small, b, ends.size(), kBatch);
+                const size_t end = stq_finish_staged_group(list, u0, cut, small, kBatch, kRows, kFused);
+                if (end != ends[b] || end < u0 || end > n || (end < small && end % kBatch)) return false;
+                while (u0 < end) {
+                    const auto ln = next_stq_launch(list, u0, end, kRows);
+                    if (ln.end <= u0 || ln.end > end) return false;
+                    while (u0 < ln.end) ++visits[u0++];
+                }
+            }
+            return u0 == n && std::all_of(visits.begin(), visits.end(), [](int v) { return v == 1; });
+        };
+        check(stq_interleave_other_end(0, 35, 19, 0, 0, kBatch) == 35 && slices(35, 19, {35}),
+              "stq interleave: no reads or one read takes the full list");
+        check(slices(0, 0, {0, 0, 0}) && slices(3, 0, {1, 1, 2, 2, 3, 3}),
+              "stq interleave: empty slices when reads outnumber experts");
+        check(slices(240, 160, {48, 96, 144, 192, 240}) && slices(50, 19, {19, 34, 50}),
+              "stq interleave: mixed slices keep groups and visit each expert once");
+        check(slices(35, 0, {7, 14, 21, 28, 35}) && slices(35, 35, {16, 16, 32, 32, 35}),
+              "stq interleave: all large or all small, including the partial group");
+        std::vector<Exp> tight(32);
+        for (Exp& x : tight) x.ne = 20;
+        const size_t cut = stq_interleave_other_end(0, tight.size(), tight.size(), 0, 2, kBatch);
+        check(cut == 16 && stq_finish_staged_group(tight, 0, cut, tight.size(), kBatch, 64, kFused) == 18,
+              "stq interleave: a scratch-limited group spans the planned cut");
+
         rest = make("rpvprr", 20);
         const auto run = next_stq_staged_small(rest, 0, rest.size(), kBatch, kRows, kFused);
         const auto through_limit = next_stq_staged_small(rest, 3, rest.size(), kBatch, kRows, kFused);

@@ -2,6 +2,11 @@
 // The dequantizers themselves are header-only in include/basalt/artifact/dequant.hpp.
 #include "basalt/artifact/dequant.hpp"
 
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
 #ifdef DEQUANT_SELFTEST
 int main(int argc, char** argv) {
     if (argc < 2) {

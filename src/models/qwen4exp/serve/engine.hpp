@@ -2,6 +2,7 @@
 #pragma once
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/clock.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
 #include "basalt/adapter/apply.hpp"
@@ -71,10 +72,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <algorithm>
-#include <iostream>
-#include <future>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
@@ -90,12 +88,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
-#include <filesystem>
 #include <functional>
-#include <fstream>
 #include <iterator>
-#include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -278,9 +272,9 @@ private:
     basalt::core::Verifier ver_b{};   // pipelined windows: the second chain over the same sessions (stage 0)
     std::vector<float*> hand_hosts{};
     float* hb_host{};
-    std::vector<float*> df_tap_hosts{};
-    float* df_tap_dev[2]{};
-    std::vector<float*> df_pf_tap_dev{};
+    std::vector<uint16_t*> df_tap_hosts{};
+    uint16_t* df_tap_dev[2]{};
+    std::vector<uint16_t*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
     bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump

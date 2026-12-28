@@ -1,6 +1,7 @@
 // src/core/expert_tier_places.cpp - the places of a layer's RAM experts: where each one is, and the free ones that the homes
 // leaving a card go to.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>

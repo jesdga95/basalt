@@ -2,20 +2,19 @@
 // the window rings, the rows' positions, the experts' remap and combine.
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 // One 16-byte piece of one position's cell (its key or value rows of every head): x = position, y = (value).
@@ -311,7 +310,7 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
 
 void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_down, int rows, int rank, float* hid, void* stream) {
     if (rows <= 0) return;
-    if (rank <= 0 || rank % 16 != 0) throw std::runtime_error("inkling2 ctrl_down_prompt: rank");
+    if (rank <= 0 || rank % 16 != 0) basalt::throw_runtime("inkling2 ctrl_down_prompt: rank");
     const dim3 grid((unsigned) ((rows + kCdT - 1) / kCdT), (unsigned) ((rank + kCdN - 1) / kCdN));
     ctrl_down_prompt_kernel<<<grid, 32 * kCdW, 0, (cudaStream_t) stream>>>(dest, msg, w_down, hid, rows, rank);
     check("ctrl_down_prompt");
@@ -320,7 +319,7 @@ void ctrl_down_prompt(const float* dest, const float* msg, const uint16_t* w_dow
 void ctrl_up_blend_prompt(const float* dest, const float* msg, const float* hid, const uint16_t* w_gf, int rows, int rank,
                           float* out, void* stream) {
     if (rows <= 0) return;
-    if (rank <= 0 || rank % 8 != 0) throw std::runtime_error("inkling2 ctrl_up_blend_prompt: rank");
+    if (rank <= 0 || rank % 8 != 0) basalt::throw_runtime("inkling2 ctrl_up_blend_prompt: rank");
     const dim3 grid((unsigned) ((rows + kCuT - 1) / kCuT), (unsigned) (kWidth / kCuC));
     ctrl_up_blend_prompt_kernel<<<grid, 32 * kCuW, 0, (cudaStream_t) stream>>>(dest, msg, hid, w_gf, out, rows, rank);
     check("ctrl_up_blend_prompt");
@@ -461,7 +460,7 @@ __global__ void __launch_bounds__(kCombF16Threads)
 
 void moe_combine_f16(const uint16_t* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids) {
     if (rows <= 0) return;
-    if (k <= 0 || k > 32) throw std::runtime_error("inkling2 moe_combine_f16: k");
+    if (k <= 0 || k > 32) basalt::throw_runtime("inkling2 moe_combine_f16: k");
     moe_combine_f16_kernel<<<(unsigned) rows, kCombF16Threads, 0, (cudaStream_t) stream>>>(out, w, k, y, ids);
     check("moe_combine_f16");
 }
