@@ -264,12 +264,20 @@ class OverHttp(unittest.TestCase):
         result = {"type": "function_call_output", "call_id": "r", "output": "done"}
         for request in (
                 {"tools": [namespace], "input": [user, read, result]},
+                {"tools": [{"type": "custom", "name": "read_label"}], "input": [user]},
                 {"tools": [search], "input": [user, call, found]},
                 {"input": [{"type": "additional_tools", "tools": [namespace]}, user]}):
             with self.subTest(request=request):
                 body = {"model": "mock", **request}
                 check.validate(body)
                 self.assertEqual(self.post(path, body)[0], 200)
+        empty = {"model": "mock", "input": "hi", "tools": [{**namespace, "tools": [{"name": ""}]}]}
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.post(path, empty)
+        with caught.exception as error:
+            self.assertEqual(error.code, 400)
+            self.assertEqual(json.load(error)["error"]["param"], "tools[0].tools[0].name")
+        self.assertFalse(check.is_valid(empty))
         for tool in ({"type": "function"}, {"type": "custom"}, {**namespace, "tools": [search]},
                      {**search, "name": "other"}):
             with self.subTest(tool=tool):

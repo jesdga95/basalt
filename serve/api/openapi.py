@@ -51,7 +51,7 @@ def _schemas() -> dict:
     # A namespace member or a flat Chat tool can omit the type. Top-level Responses tools must name it.
     flat_tool = {"type": "object", "properties": {
         "type": {"type": "string", "enum": ["function", "custom"]},
-        "name": {"type": "string"}, "description": {"type": "string"},
+        "name": {"type": "string", "minLength": 1}, "description": {"type": "string"},
         "parameters": {"type": "object"}, "strict": {"type": "boolean"},
         "format": {"type": "object"}}, "required": ["name"]}
     response_tools = {"type": "array", "items": _ref("ResponsesTool")}
