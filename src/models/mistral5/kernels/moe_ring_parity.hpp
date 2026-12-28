@@ -45,6 +45,9 @@ inline bool test_moe_ring() {
         std::fill_n(h->x, r * W, -2.f);
         std::fill_n(h->ids, r * K, -1);
         publish(r, v, off);
+        // Submit the launch before polling mapped memory, including on drivers that batch launches.
+        const auto status = cudaStreamQuery(nullptr);
+        if (status != cudaSuccess && status != cudaErrorNotReady) throw std::runtime_error(cudaGetErrorString(status));
         const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (!ring.load(std::memory_order_acquire))
             if (std::chrono::steady_clock::now() > end) throw std::runtime_error("moe_ring timed out");
