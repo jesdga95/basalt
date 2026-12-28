@@ -153,4 +153,23 @@ inline uint64_t prompt_room_shortfall(uint64_t own_bytes, uint64_t staging_bytes
     return shortfall;
 }
 
+/// Whether prompt or vision staging may borrow or shrink slots from an expert tier.
+/// A frozen tier (--diag-tier-frozen) keeps its initial placement intact and never lends or shrinks.
+inline bool tier_can_lend_for_prompt(bool frozen) { return !frozen; }
+
+struct PromptBorrowable {
+    uint64_t ext_bytes = 0;
+    uint64_t arena_bytes = 0;
+};
+
+/// Bytes the prompt path may borrow from the expert tier for work buffers and staging.
+/// A frozen tier (--diag-tier-frozen) never lends or shrinks, so both buckets are zero.
+inline PromptBorrowable prompt_borrowable_bytes(bool frozen, bool copies_only, bool partial_lend,
+                                                int64_t mapped_ext, int64_t mapped_base) {
+    if (frozen) return {};
+    const uint64_t ext_b = (uint64_t) std::max<int64_t>(0, mapped_ext);
+    const uint64_t base_b = (uint64_t) std::max<int64_t>(0, mapped_base);
+    return {copies_only && partial_lend ? 0 : ext_b, copies_only && partial_lend ? base_b : 0};
+}
+
 }  // namespace basalt::models::mistral5

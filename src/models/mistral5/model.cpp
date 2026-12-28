@@ -2,6 +2,7 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/idle_kv_recycle.hpp"
@@ -48,8 +49,7 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 
 bool automatic_placement(const model::LoadRequest& req) {
-    return req.expert_cache <= 0 && !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 &&
-           req.diag_tier_ram < 0;
+    return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
 }
 
 bool automatic_copies(const model::LoadRequest& req) {
@@ -476,8 +476,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    fd_ = platform::open_fd_utf8(path);
-    if (fd_ < 0) return fail("cannot open " + path);
+    fd_ = platform::duplicate_fd(pack_.file.file()->fd());
+    if (fd_ < 0) return fail("cannot duplicate the descriptor for " + path);
     const int file = reads.file_fd(fd_);
     if (tensor) return plan_tp2(req, reads, file);
     const int64_t E = g.n_embd, V = g.n_vocab;

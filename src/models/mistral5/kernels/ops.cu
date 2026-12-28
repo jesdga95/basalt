@@ -448,6 +448,7 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
 #pragma unroll
         for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
     bk::pdl_wait();
+    if constexpr (!MX) bk::pdl_launch_dependents();   // a window's output projection may launch while the norm runs
     if (h >= heads) return;
     const float* xr = x + ((size_t) r * heads + h) * kGdpV;
     const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;

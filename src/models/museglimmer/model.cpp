@@ -412,8 +412,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         placement =
             kv_auto ? plan_auto_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense)
                     : plan_single_card_placement(pack_, req, want, kv_, (uint64_t) free_b0, mem_err == cudaSuccess, host_pinnable, adapter_cost.dense);
-        // With device KV, leave a resident input table until the other allocations reveal the actual remaining VRAM.
-        defer_embd = !req.kv_host_vmm && mem_err == cudaSuccess && !placement.map_embd_host;
+        // With device KV, `auto` included, leave a resident input table until the other allocations reveal the actual remaining VRAM.
+        defer_embd = (kv_auto || !req.kv_host_vmm) && mem_err == cudaSuccess && !placement.map_embd_host;
     }
 
     // Keep the input first in the file reads even when its allocation comes last.
@@ -634,6 +634,17 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         const core::KvFloorShape dev = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
         const uint64_t workspace = shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows(), false, 0);
         const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        if (defer_embd) {   // the table leaves the card before any global layer does
+            const TensorRef* t = pack_.find("token_embd.weight");
+            const uint64_t table = t ? core::cuda_malloc_bytes(t->bytes) + kAutoTableSlack : 0;
+            if (t && !device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b > table ? free_b - table : 0)) {
+                if (const auto pins = platform::known_pinnable_memory()) host_pinnable = pins;
+                placement.try_map_embedding(*t, host_pinnable);
+            }
+            if (!load_embd()) return fail(err);
+            if (auto r = measure(); !r.ok()) return r;
+            defer_embd = false;
+        }
         if (!device_kv_fits(dev, kv_floor_, workspace, spare + vision_extra, conv, free_b)) {
             // host staging widens the prompt path's planes, which then lend the image encoder more of its region
             kv_host_vmm_ = true;

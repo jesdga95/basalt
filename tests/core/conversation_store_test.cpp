@@ -27,11 +27,15 @@ void xxh64_and_parallel_hash_parity();
 // does not pair with a new it sees.
 namespace {
 constexpr size_t kFailSlack = 64;
+thread_local unsigned picture_allocations_until_failure = 0;
 void free_new(void* p) { std::free(p); }
 void (*volatile release)(void*) = free_new;
 }  // namespace
 
 void* operator new(std::size_t n) {
+    if (n == sizeof(ConversationImageKey) && picture_allocations_until_failure > 0 &&
+        --picture_allocations_until_failure == 0)
+        throw std::bad_alloc();
     size_t want = fail_new_of.load();
     if (want != 0 && n >= want && n < want + kFailSlack && fail_new_of.compare_exchange_strong(want, 0))
         throw std::bad_alloc();
@@ -206,6 +210,56 @@ void full_while_another_writes(const std::string& dir, uint64_t id) {
         CHECK(ok);
         std::this_thread::sleep_for(std::chrono::milliseconds(1100));
         CHECK(loads_whole(a, whole));
+    }
+    remove_dir(dir);
+}
+
+// A failed picture-key allocation must leave the live reply ready to trim again.
+void retry_after_picture_trim_failure(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    SavedConversation original = shaped({307, {204}, 0}, ids);
+    original.live.imgs = {{10, 1}, {260, 2}};
+    original.checkpoints.front().imgs = {{10, 1}};
+    const auto& checkpoint = original.checkpoints.front();
+    auto retry = original;
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        bool failed = false;
+        {
+            auto held = ConversationStoreFixture::hold_writer(st);
+            picture_allocations_until_failure = 2;   // validation filters the same keys before the trim does
+            try {
+                st.put(std::move(retry), 1ull << 30);
+            } catch (const std::bad_alloc&) {
+                failed = true;
+            }
+            CHECK(failed && picture_allocations_until_failure == 0);
+            picture_allocations_until_failure = 0;
+            CHECK(st.queued_bytes() == 0 && st.stats().files == 0);
+            CHECK(retry.live.ids == ids && retry.live.imgs == original.live.imgs &&
+                  same_state(retry.live, original.live) && same_kv(retry.kv, original.kv));
+            CHECK(retry.checkpoints.size() == 1 && retry.checkpoints.front().ids == checkpoint.ids &&
+                  retry.checkpoints.front().imgs == checkpoint.imgs && same_state(retry.checkpoints.front(), checkpoint));
+        }
+        CHECK(st.put(std::move(retry), 1ull << 30));
+        st.flush();
+        CHECK(st.stats().written == 1 && st.holds(checkpoint.ids, checkpoint.imgs, original.adapter));
+    }
+    {
+        Store st;
+        CHECK(st.open(dir, id, 1ull << 30, err));
+        const auto p = prompt_at(ids, ids.size());
+        const auto m = st.best(p.data(), p.size(), original.live.imgs, original.adapter);
+        CHECK(st.holds(checkpoint.ids, checkpoint.imgs, original.adapter));
+        SavedConversation got;
+        CHECK(m.tokens == 204 && st.load(m, got, err));
+        CHECK(got.live.ids == checkpoint.ids && got.live.imgs == checkpoint.imgs && same_state(got.live, checkpoint));
+        CHECK(got.kv.size() == original.kv.size());
+        for (size_t i = 0; i < got.kv.size() && i < original.kv.size(); ++i) {
+            CHECK(prefix_of(got.kv[i].k, original.kv[i].k) && prefix_of(got.kv[i].v, original.kv[i].v));
+        }
     }
     remove_dir(dir);
 }
@@ -547,6 +601,7 @@ int main() {
     permanent_blockers_after_open(dir + "-blockers", id);
     index_leaves_the_loads_buffers(dir + "-index-buffers", id);
     index_before_name(dir + "-index", id);
+    retry_after_picture_trim_failure(dir + "-picture-trim", id);
     failed_allocation_in_load(dir + "-allocload", id);
     failed_allocation_in_writer(dir + "-allocwrite", id);
     stale_match(dir + "-stale", id);
