@@ -1,5 +1,6 @@
 // tests/platform/system_test.cpp - the host-system questions in basalt/platform/system.hpp, the DynLib loader and the
 // memory-accounting paths. CPU only. Each answer is checked for being usable; none depends on a particular machine.
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -18,7 +19,6 @@
 #else
 #include <sys/prctl.h>   // the default timer slack set back for the comparison below
 #include <algorithm>
-#include <chrono>
 #include <thread>
 #include <vector>
 #endif

@@ -24,11 +24,11 @@
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cstdint>
 
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::core::send_stats {
 

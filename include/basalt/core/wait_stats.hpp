@@ -18,7 +18,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -26,6 +25,7 @@
 
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::core::wait_stats {
 

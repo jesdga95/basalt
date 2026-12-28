@@ -44,12 +44,12 @@
 #pragma once
 
 #include <cuda_runtime.h>
-#include <chrono>
 #include <cstdint>
 #include <thread>
 
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/core/wait_stats.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/system.hpp"
 

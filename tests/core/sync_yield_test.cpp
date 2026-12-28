@@ -4,9 +4,9 @@
 // no stream, no device.
 #include "basalt/core/sync_yield.hpp"
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <thread>
 
