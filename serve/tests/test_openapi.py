@@ -275,6 +275,14 @@ class OverHttp(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertFalse(check.is_valid({"input": "hi", "tools": [tool]}))
 
+    def test_incomplete_response_matches_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        status, reply = self.post(path, {"model": "mock", "input": "Hi", "max_output_tokens": 1})
+        self.assertEqual((status, reply["status"]), (200, "incomplete"))
+        Draft202012Validator({**schema, "components": spec["components"]}).validate(reply)
+
     def test_documented_payloads_succeed_against_server(self):
         status, body = self.post("/v1/chat/completions", {
             "messages": [
