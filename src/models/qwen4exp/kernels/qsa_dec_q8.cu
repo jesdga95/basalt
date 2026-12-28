@@ -236,10 +236,12 @@ __global__ void __launch_bounds__(WARPS * 32, 2) q8_sample_eval_solo_kernel(
     __shared__ int s_mode[NQ], s_q8_safe[NQ], s_qbad[NQ], s_shared_meta[3];
     __shared__ unsigned s_bad_mask;
     const int rq0 = (int) blockIdx.y * NQ;
-    if (rq0 < nq)
-        sample_eval_group_run<NQ, WARPS>(q8, q8_stride, synced_dev, q_idx, steps, rq0, min(NQ, nq - rq0), max_blocks,
+    if (rq0 < nq) {
+        const int rlen = (nq - rq0 < NQ) ? (nq - rq0) : NQ;
+        sample_eval_group_run<NQ, WARPS>(q8, q8_stride, synced_dev, q_idx, steps, rq0, rlen, max_blocks,
                                          min_active_blocks, scratch, (int) blockIdx.x, (int) gridDim.x, s_ring,
                                          s_qn, s_mode, s_q8_safe, s_qbad, s_shared_meta, &s_bad_mask);
+    }
 }
 
 __global__ void __launch_bounds__(4 * 32, 2) q8_sample_eval_seg_kernel(
@@ -324,55 +326,6 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_sample_select_kernel(const
 
 // ============================= Stage 2: High-BW INT8-g16 Scan (3-shuffle fast-reject) =============================
 
-template <int NQ, int WARPS, bool WRITE_MODE0, typename PushFn>
-__device__ __forceinline__ void scan_fp32_range(int64_t b, int64_t lim, int64_t wstride, int64_t top_all,
-                                                int64_t low_all, const float* pooled, int64_t ps, const float* dead,
-                                                const float4 (&qr)[NQ][IDX_HEADS], const int32_t* steps, int rq0,
-                                                int rlen, int64_t max_blocks, int lane, int mine, bool writer,
-                                                int my_mode, int my_nbid, int my_w_tail, float my_F, QueryMeta* my_meta,
-                                                float* scores, int& local_ge_F, PushFn&& push_cand) {
-    constexpr int V = NQ * IDX_HEADS, STEP = 32 / V;
-    if (b > lim) return;
-    float4 nxt_key = (b < top_all) ? *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4)
-                                   : *reinterpret_cast<const float4*>(dead + lane * 4);
-    for (; b <= lim; b += wstride) {
-        const float4 key = nxt_key;
-        if (b + wstride <= lim) {
-            const int64_t bn = b + wstride;
-            nxt_key = (bn < top_all) ? *reinterpret_cast<const float4*>(pooled + bn * ps + lane * 4)
-                                     : *reinterpret_cast<const float4*>(dead + lane * 4);
-        }
-        float x[V];
-        const bool need_tail = (b >= low_all && b < top_all);
-#pragma unroll
-        for (int qi = 0; qi < NQ; ++qi) {
-            float4 k4 = key;
-            if (need_tail && qi < rlen && b == steps[(size_t) (rq0 + qi) * kStepCount + kStepNBid])
-                k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float4 q4 = qr[qi][h];
-                x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-            }
-        }
-        XorTreeQ8<V, 16>::run(x, lane);
-        float sc = shfl_sum4<STEP, 0>(x[0] > 0.0f ? x[0] : 0.0f);
-        if (writer && b <= my_nbid) {
-            if (b == my_nbid && my_w_tail != 0) sc += 1e9f;
-            if constexpr (WRITE_MODE0) {
-                if (my_mode == 0) { scores[(size_t) (rq0 + mine) * max_blocks + b] = sc; continue; }
-            }
-            if (my_mode == 1) {
-                const int w = (b < my_nbid) ? R : my_w_tail;
-                if (w > 0) {
-                    if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
-                    else if (sc >= my_F) { local_ge_F += w; push_cand((int32_t) b, sc, sc); }
-                }
-            }
-        }
-    }
-}
-
 template <int NQ, int WARPS>
 __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, const uint8_t* q8, int64_t q8_stride,
                                                const float* dead, const float* q_idx, const int32_t* steps, int rq0,
@@ -438,9 +391,9 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
     const int64_t lim = top_all < (max_blocks - 1) ? top_all : (max_blocks - 1);
     const int64_t wstride = (int64_t) local_gx * WARPS;
     int64_t b = (int64_t) local_bx * WARPS + warp;
-    int local_ge_F = 0;
 
     if (any_q8 && !any_fp32) {
+        int local_ge_F = 0;
         const int64_t q8_lim = q8_lo < (lim + 1) ? q8_lo : (lim + 1);
         if (b < q8_lim) {
             auto issue_q8 = [&](int sl, int64_t kb) {
@@ -480,13 +433,77 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
             }
             cp_async_wait_q8<0>();
         }
-        scan_fp32_range<NQ, WARPS, false>(b, lim, wstride, top_all, low_all, pooled, ps, dead, qr, steps, rq0, rlen,
-                                          max_blocks, lane, mine, writer, my_mode, my_nbid, my_w_tail, my_F, my_meta,
-                                          scores, local_ge_F, push_cand);
-    } else {
-        scan_fp32_range<NQ, WARPS, true>(b, lim, wstride, top_all, low_all, pooled, ps, dead, qr, steps, rq0, rlen,
-                                         max_blocks, lane, mine, writer, my_mode, my_nbid, my_w_tail, my_F, my_meta,
-                                         scores, local_ge_F, push_cand);
+        // Un-synced / speculative tail blocks [q8_lim, lim] scored directly in exact FP32.
+        for (; b <= lim; b += wstride) {
+            const float4 key = (b < top_all) ? *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4)
+                                             : *reinterpret_cast<const float4*>(dead + lane * 4);
+            float x[V];
+#pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float4 k4 = key;
+                if (qi < rlen && b == steps[(size_t) (rq0 + qi) * kStepCount + kStepNBid])
+                    k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float4 q4 = qr[qi][h];
+                    x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                }
+            }
+            XorTreeQ8<V, 16>::run(x, lane);
+            float sc = shfl_sum4<STEP, 0>(x[0] > 0.0f ? x[0] : 0.0f);
+            if (writer && my_mode == 1 && b <= my_nbid) {
+                const int w = (b < my_nbid) ? R : my_w_tail;
+                if (w > 0) {
+                    if (b == my_nbid) sc += 1e9f;
+                    if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
+                    else if (sc >= my_F) { local_ge_F += w; push_cand((int32_t) b, sc, sc); }
+                }
+            }
+        }
+        flush_buf();
+        if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_cells_ge_F, local_ge_F);
+        return;
+    }
+
+    // Short-context or mixed FP32 path (exact block_scores_rg / block_scores_seg arithmetic with prefetch).
+    int local_ge_F = 0;
+    if (b <= lim) {
+        float4 nxt_key = (b < top_all) ? *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4)
+                                       : *reinterpret_cast<const float4*>(dead + lane * 4);
+        for (; b <= lim; b += wstride) {
+            const float4 key = nxt_key;
+            if (b + wstride <= lim) {
+                const int64_t bn = b + wstride;
+                nxt_key = (bn < top_all) ? *reinterpret_cast<const float4*>(pooled + bn * ps + lane * 4)
+                                         : *reinterpret_cast<const float4*>(dead + lane * 4);
+            }
+            float x[V];
+            const bool need_tail = (b >= low_all && b < top_all);
+#pragma unroll
+            for (int qi = 0; qi < NQ; ++qi) {
+                float4 k4 = key;
+                if (need_tail && qi < rlen && b == steps[(size_t) (rq0 + qi) * kStepCount + kStepNBid])
+                    k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float4 q4 = qr[qi][h];
+                    x[qi * IDX_HEADS + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                }
+            }
+            XorTreeQ8<V, 16>::run(x, lane);
+            float sc = shfl_sum4<STEP, 0>(x[0] > 0.0f ? x[0] : 0.0f);
+            if (writer && b <= my_nbid) {
+                if (b == my_nbid && my_w_tail != 0) sc += 1e9f;
+                if (my_mode == 0) scores[(size_t) (rq0 + mine) * max_blocks + b] = sc;
+                else if (my_mode == 1) {
+                    const int w = (b < my_nbid) ? R : my_w_tail;
+                    if (w > 0) {
+                        if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
+                        else if (sc >= my_F) { local_ge_F += w; push_cand((int32_t) b, sc, sc); }
+                    }
+                }
+            }
+        }
     }
     flush_buf();
     if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_cells_ge_F, local_ge_F);
@@ -503,9 +520,11 @@ __global__ void __launch_bounds__(WARPS * 32, 2) q8_scan_solo_kernel(const float
     __shared__ int32_t s_cblk[WARPS * NQ * kCandBuf];
     __shared__ float s_cL[WARPS * NQ * kCandBuf], s_cU[WARPS * NQ * kCandBuf];
     const int rq0 = (int) blockIdx.y * NQ;
-    if (rq0 < nq)
-        scan_group_run<NQ, WARPS>(pooled, ps, q8, q8_stride, dead, q_idx, steps, rq0, min(NQ, nq - rq0), max_blocks,
+    if (rq0 < nq) {
+        const int rlen = (nq - rq0 < NQ) ? (nq - rq0) : NQ;
+        scan_group_run<NQ, WARPS>(pooled, ps, q8, q8_stride, dead, q_idx, steps, rq0, rlen, max_blocks,
                                   scores, scratch, (int) blockIdx.x, (int) gridDim.x, s_ring, s_cblk, s_cL, s_cU);
+    }
 }
 
 __global__ void __launch_bounds__(4 * 32, 2) q8_scan_seg_kernel(QsaSegTable tab, const float* q_idx,
