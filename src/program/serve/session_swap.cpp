@@ -326,8 +326,10 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
     bool windows_ok = true;
     auto part = Clock::now();
     const auto windows = [&] {
+        const bool ran = read_window_ready();
         windows_ok = prompt_decode_windows(part, [&] { return read_window_ready(); }, [&] { return next_batch_window(); }) &&
                      drain_split_pipeline();
+        if (ran) basalt::core::progress_at("encode");   // the windows named their own stage
         part = Clock::now();
         return windows_ok;
     };
@@ -384,7 +386,10 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             const auto put = [&](const std::vector<float>& rows, int n) {
                 if (n > 0 && !write_record(fo, rows, n, {0, 0})) fail = "short write to " + opath;
                 if (!fail.empty()) return VideoNext::Stop;
-                groups_done += n > 0;
+                if (n > 0) {   // a call without rows only asks: it is no progress
+                    basalt::core::progress_beat();
+                    ++groups_done;
+                }
                 yielded = gives_way();
                 return yielded ? VideoNext::Pause : VideoNext::Go;
             };
@@ -411,6 +416,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                 const int we = errno;                       // the code from the failed open, taken at the failing call
                 if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+                    basalt::core::progress_beat();
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
                     if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
@@ -451,6 +457,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
             return !bytes.empty();
         };
         const auto finish_image = [&](size_t i, basalt::model::ImageEncoding image, Clock::time_point start) {
+            basalt::core::progress_beat();   // pictures encoded together come back one by one
             // A serial image uses its original start. A concurrent image already carries its own encode time.
             const auto elapsed = [&] { return ms_since(start) + std::max(0, image.encoder_ms); };
             if (basalt::core::diagnostics().decode_timing)
@@ -479,6 +486,7 @@ bool SessionRuntime::enc_command(const std::string& cmd) {
                               (handle.empty() ? "" : " media=" + handle));
         };
         for (size_t i = 0; i + 1 < words.size() && fail.empty() && !(yielded = i > 0 && gives_way()) && before_picture();) {
+            basalt::core::progress_beat();
             std::vector<uint8_t> first_bytes;
             if (!read_image(i, first_bytes)) { fail = "cannot read the image " + words[i]; break; }
             if (i + 3 < words.size() && session().batches_images()) {

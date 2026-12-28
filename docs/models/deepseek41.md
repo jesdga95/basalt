@@ -180,8 +180,9 @@ modes it runs.
   the read-ahead threshold a layer's reads all start as soon as its routing is known.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
-- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
-  tokens were kept.
+- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
+  request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
+  the `done` line shows how many tokens were kept.
 
 ## Tool calls
 

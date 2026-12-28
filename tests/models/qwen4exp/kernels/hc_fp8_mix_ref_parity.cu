@@ -607,8 +607,10 @@ int main_(int argc, char** argv) {
     for (int i = 0; i < sets; ++i) {
         DevWeights s{upload(w.dc), upload(w.uc), upload(w.ds), upload(w.us), i == 0 ? d.wn : upload(in.wn),
                      i == 0 ? d.winj : upload(in.winj)};
-        hc_fp8_mix_register(s.dc, s.dc, s.ds);
-        hc_fp8_mix_register(s.uc, s.uc, s.us);
+        if (!hc_fp8_mix_register(s.dc, s.dc, s.ds) || !hc_fp8_mix_register(s.uc, s.uc, s.us)) {
+            std::printf("hc_fp8_mix_ref_parity: registration FAILED\n");
+            return 1;
+        }
         d.sets.push_back(s);
     }
 

@@ -32,6 +32,8 @@ bool ExpertTier::open_direct_base(std::vector<int64_t>& sizes, bool segmented, s
     overflow_slots_ = 0;
     logical_owner_.clear();
     logical_res_.clear();
+    prompt_hits_.clear();
+    prompt_until_.clear();
     slot_prefix_.clear();
     if (shared_base() && !segmented && !base_cap_.empty() && vmm::host_granularity()) {
         auto padded = sizes;
@@ -412,6 +414,8 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
     direct_pending_.clear();
     int started = 0;
     const size_t base = (size_t) layer * (size_t) n_expert_;
+    const uint8_t* hits = retained && !prompt_until_.empty() && token_ <= prompt_until_[layer]
+        ? prompt_hits_.data() + base : nullptr;
     for (int idx = 0; idx < n_ord; ++idx) {
         const int i = order[idx];
         const int e = lk.experts[i];
@@ -454,7 +458,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             continue;
         }
         uint64_t best = ~0ull;
-        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
+        const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes, 0, nullptr, hits);
         const bool no_slot = vslot < 0 || best == tick_;
         if (no_slot && !gpu[i]) continue;
         const int ss = stage_head_;
@@ -600,6 +604,11 @@ std::vector<uint8_t*> ExpertTier::retain_prompt(int layer, const std::vector<int
         logical_res_ = res_;
     }
     const size_t base = (size_t) layer * n_expert_;
+    if (prompt_hits_.empty()) {
+        prompt_hits_.resize(res_.size());
+        prompt_until_.resize(n_layers_);
+    }
+    prompt_until_[layer] = policy::mark_prompt_hits(rows, s_.top_k, token_, prompt_hits_.data() + base);
     std::vector<int> candidates;
     for (int e = 0; e < n_expert_; ++e)
         if (rows[e] > 1 && res_[base + e] < 0) candidates.push_back(e);

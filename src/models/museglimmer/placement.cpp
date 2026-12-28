@@ -253,7 +253,7 @@ static uint64_t auto_attach_margin(int slots) { return slots > 1 ? kAutoUncounte
 // embedding and spill layers.
 SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t free_vram,
                                         bool vram_known, std::optional<uint64_t> host_pinnable, uint64_t adapter_bytes) {
-    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + 80 * kMiB;
+    const uint64_t past = kSessionGraphs + auto_attach_margin(req.sessions) + kAutoTableSlack;
     model::LoadRequest device = req;
     device.kv_host_vmm = device.kv_host_vmm_auto = false;
     return plan_single_card_placement(pack, device, want, kv, free_vram > past ? free_vram - past : 0, vram_known, host_pinnable,

@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from serve.engine.media_file import read_cached_raw, rkey_of, trim_raw_keys
+from serve.engine.media_file import image_keys, image_memo, note_image_keys, read_cached_raw, trim_raw_keys
 from serve.engine.vision import Vision
 from serve.models.mistral5 import Mistral5, Mistral5Template
 from serve.prompt_prefix_cache import (
@@ -256,10 +256,11 @@ class TestPromptPrefixCache(unittest.TestCase):
         self.assertIs(w1, w2)
         self.assertEqual(wh1, wh2)
         self.assertEqual(d1[:8], b"\x89PNG\r\n\x1a\n")
-        # Per-request rkey_of memo returns exact same hash
         dv._hash_local = threading.local()
-        dv._hash_local.memo = {id(w1): (w1, wh1)}
-        self.assertEqual(rkey_of(dv, w1), wh1)
+        with image_memo(dv):
+            note_image_keys(dv, w1, wh1, "converted")
+            self.assertEqual(image_keys(dv, w1), (wh1, "converted"))
+        self.assertEqual(image_keys(dv, w1), (wh1, None))
 
     def test_shorter_cut_aligned_prefix_does_not_leak_suffix(self):
         tok = _CountingTokenizer()

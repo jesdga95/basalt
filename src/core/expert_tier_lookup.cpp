@@ -176,6 +176,8 @@ void ExpertTier::begin_token(int n_tokens) {
 }
 
 void ExpertTier::forget_use() {
+    prompt_hits_.clear();
+    prompt_until_.clear();
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
