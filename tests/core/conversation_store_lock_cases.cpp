@@ -3,6 +3,8 @@
 #include "conversation_store_fixture.hpp"
 #include "../../src/core/conversation_store_format.hpp"
 
+#include <filesystem>
+
 using namespace basalt::core;
 
 namespace conversation_store_test {

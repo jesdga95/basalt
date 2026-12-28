@@ -7,10 +7,8 @@
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
-#include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
-#include <cstdio>
 #include <cstring>
 
 namespace basalt::models::qwen4exp {
@@ -80,7 +78,7 @@ bool DenseI8::place(const basalt::core::ModelFile& mf, basalt::core::WeightTable
         err = "dense_i8: the pack has no " + section_ + " section";
         return false;
     }
-    const int file = reads.file(r.path);
+    const int file = reads.file(r);
     for (const Placed& p : place_plan(lb, le, outside)) {
         const Tensor& t = *p.t;
         const basalt::core::WeightRef* ref = wt.find(t.name);
@@ -137,12 +135,7 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
         err = "dense_i8 (tp2): the pack has no " + section_ + " section";
         return false;
     }
-    const int file = reads.file(r.path);
-    FILE* fp = basalt::platform::open_file_utf8(r.path, "rb");
-    if (fp == nullptr) {
-        err = "dense_i8 (tp2): cannot open " + r.path;
-        return false;
-    }
+    const int file = reads.file(r);
     std::vector<uint8_t> raw, col0, col1;
     uint64_t at = 0;
     const basalt::core::GdnHeadSlice sl0{(int) g_full.ssm_k_heads, (int) g_full.ssm_v_heads,
@@ -164,7 +157,6 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
         uint64_t in_sub = 0, out_sub = 0;
         sharded_dims(t, kind, in_sub, out_sub);
         if (in_sub % 128 != 0 || out_sub % 128 != 0 || (in_sub * out_sub) % kAlign != 0) {
-            std::fclose(fp);
             err = "dense_i8 (tp2): " + t.name + " sharded shape " + std::to_string(out_sub) + " x " +
                   std::to_string(in_sub) + " is not aligned";
             return false;
@@ -175,12 +167,10 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
         for (int rank = 0; rank < 2; ++rank) {
             const basalt::core::WeightRef* ref = wts[rank]->find(t.name);
             if (ref == nullptr) {
-                std::fclose(fp);
                 err = "dense_i8 (tp2): " + t.name + " is missing from rank " + std::to_string(rank) + " weight table";
                 return false;
             }
             if (ref->ne0 != (int64_t) t.in || ref->ne1 != (int64_t) t.out) {
-                std::fclose(fp);
                 err = "dense_i8 (tp2): " + t.name + " shape mismatch";
                 return false;
             }
@@ -193,9 +183,7 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
             raw.resize(full_bytes);
             col0.resize(sub_bytes);
             col1.resize(sub_bytes);
-            if (basalt::platform::fseek64(fp, (int64_t) (r.offset + t.offset), SEEK_SET) != 0 ||
-                std::fread(raw.data(), 1, full_bytes, fp) != full_bytes) {
-                std::fclose(fp);
+            if (!basalt::core::read_range_at(r, t.offset, raw.data(), full_bytes, err)) {
                 err = "dense_i8 (tp2): failed reading column-sliced tensor " + t.name;
                 return false;
             }
@@ -218,7 +206,6 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
                 cudaSetDevice(rank);
                 if (cudaMemcpy(codes, hbufs[rank], sub_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
                     cudaSetDevice(0);
-                    std::fclose(fp);
                     err = "dense_i8 (tp2): cudaMemcpy failed for " + t.name;
                     return false;
                 }
@@ -292,7 +279,6 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
             wts[rank]->set_i8(t.name, codes, scales);
             if (q8s[rank] != nullptr && basalt::core::NativeDense::projection_name(t.name) &&
                 !wts[rank]->set_native(t.name, codes, basalt::kernels::kNativeI8Row, q8s[rank])) {
-                std::fclose(fp);
                 err = "dense_i8 (tp2): " + t.name + " also has GGUF blocks loaded";
                 return false;
             }
@@ -300,7 +286,6 @@ bool DenseI8::place_tp2_pair(const basalt::core::ModelFile& mf, basalt::core::We
         at += cb + sb;
     }
 
-    std::fclose(fp);
     return true;
 }
 

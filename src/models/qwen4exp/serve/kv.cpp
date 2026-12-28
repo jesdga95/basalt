@@ -296,6 +296,7 @@ bool Engine::kv_drain(std::string& e) {
         return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
+    if (!vis_loan_return(e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -865,7 +866,14 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
     const auto t0 = Clock::now();
     const int64_t before = xc.slots();
     const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    const int64_t keep = cut >= 0 ? cut : std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+    int64_t keep = cut;
+    if (keep < 0) {
+        // shrink() keeps every segment with start < keep: snap down to a mapped segment start so a cut
+        // inside a multi-granule segment (--vram-elastic or head segment) still releases at least `add - room`.
+        const int64_t raw_keep = std::max<int64_t>(0, (xc.mapped_bytes() - (add - room)) / gran * gran);
+        const int64_t snapped = raw_keep > 0 ? xc.seg_start_below(raw_keep + 1) : 0;
+        keep = snapped >= 0 ? snapped : 0;
+    }
     if (xc.slots_after_shrink(keep) < cache_floor_slots_side(sd)) {
         e = std::string(what) + " would take the expert cache" + card + " below the slots the next prompt chunk needs";
         kv_short = true;
@@ -887,7 +895,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         res_upload();
         relend();
     }
-    if (sd.idx == 0 && !peer_take(off, e)) return false;
+    if (sd.idx == 0 && !peer_take(off, e)) { regrow_due_ = true; return false; }
     basalt::log::info("basalt serve", "%s: +%.0f MiB, the expert cache %lld -> %lld slots, in %.1f ms", what,
                       (double) add / 1048576.0, (long long) before, (long long) xc.slots(),
                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
@@ -895,11 +903,13 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
         if (const cudaError_t me = read_live_free(free_b); me != cudaSuccess) {
             (void) cudaGetLastError();
             e = std::string(what) + ": the free VRAM recheck failed (" + cudaGetErrorString(me) + ")";
+            regrow_due_ = true;
             return false;
         }
         if (add > kv_vram_room(sd.idx, (int64_t) free_b, reserve)) {
             e = std::string(what) + ": the cache cut did not leave enough VRAM above the reserve";
             kv_short = true;
+            regrow_due_ = true;
             return false;
         }
     }

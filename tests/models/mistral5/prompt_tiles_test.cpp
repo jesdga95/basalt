@@ -43,6 +43,29 @@ int main() {
     const auto request = [&](int length, int off, uint64_t available, auto borrow) {
         return tiles::plan(length, rows, 512, 16, off, slot, available, work, extra, borrow);
     };
+    // A successful mock loan would hide a violation of frozen placement.
+    struct Tier {
+        bool fixed = true, partial = true, failed = false;
+        int calls = 0;
+        bool frozen() const { return fixed; }
+        bool partial_lend() const { return partial; }
+        bool tier_failed() const { return failed; }
+        bool lend(uint64_t, bool scratch) { ++calls; return scratch; }
+    } tier;
+    const auto borrow = [&](uint64_t bytes) { return tiles::borrow(tier, bytes); };
+    check(!tiles::can_borrow(tier), "frozen slots excluded from whole-layer budget");
+    check(!request(rows, 512, 0, borrow).experts && !tier.calls, "frozen tier cannot lend");
+    const uint64_t fit = work(rows) + basalt::core::cuda_malloc_bytes(2ull * 9 * slot + 4096);
+    const auto frozen = request(rows, 512, fit, borrow);
+    check(frozen.experts == 8 && frozen.chunks == 1 && !tier.calls, "free memory still usable");
+    tier.fixed = false;
+    tier.partial = false;
+    check(!request(rows, 512, 0, borrow).experts && !tier.calls, "no partial lending");
+    tier.partial = true;
+    tier.failed = true;
+    check(!request(rows, 512, 0, borrow).experts && !tier.calls, "failed tier cannot lend");
+    tier.failed = false;
+    check(request(rows, 512, 0, borrow).experts == 16 && tier.calls == 1, "ordinary scratch loan");
     check(!request(rows, 512, 0, refuse).experts, "no room and no loan");
     check(!request(rows, 0, 4ull << 30, refuse).experts, "all experts resident");
     for (int width : {8, 16, 32, 64}) {

@@ -26,6 +26,7 @@
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>

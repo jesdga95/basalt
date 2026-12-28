@@ -1,6 +1,7 @@
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
@@ -25,7 +26,11 @@ const uint8_t* ExpertTier::blob_of(int layer, int e) const {
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
     const int64_t nb = base_slots();
-    if (slot < nb) return cache_.device_slot(phys_.empty() ? slot : phys_[(size_t) slot]);
+    if (slot < nb) {
+        const auto place = phys_.empty() ? slot : phys_[(size_t) slot];
+        auto* p = cache_.device_slot(place);
+        return p && !slot_prefix_.empty() ? p + slot_prefix_[place] : p;
+    }
     const int32_t es = (int32_t) (slot - nb);
     const auto& ep = !ext_phys_.empty() ? ext_phys_ : direct_phys_;
     return ext_.device_slot(ep.empty() ? es : ep[(size_t) es]);
@@ -39,7 +44,7 @@ void ExpertTier::apply(const Pending& p) {
     if (p.stage >= 0) free_stage_.push_back(p.stage);
     if (p.out >= 0) {   // the home that left has its RAM place, and the one that came gives its own up
         ram_idx_[(size_t) p.layer * n_expert_ + p.out] = p.place;
-        free_places_[(size_t) p.layer].push_back(ram_idx_[in]);
+        if (ram_idx_[in] >= 0) free_places_[(size_t) p.layer].push_back(ram_idx_[in]);
         ram_idx_[in] = -1;
     }
 }
@@ -50,7 +55,7 @@ void ExpertTier::apply(const PeerMove& m) {
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     ram_idx_[base + m.out] = m.place;
-    free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
+    if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
     ram_idx_[base + m.in] = -1;
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
@@ -142,7 +147,7 @@ void ExpertTier::land_all() {
     peer_moves_.clear();
 }
 
-void ExpertTier::settle() {
+void ExpertTier::settle(bool drain_restore) {
     // Only a peer signaling completion on the primary card can defer its finish.
     // A host worker owns the other shares and must collect their rows itself.
     for (const auto& p : peers_) {
@@ -156,12 +161,14 @@ void ExpertTier::settle() {
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     wait_stage_all();
     land_all();
+    if (drain_restore) finish_deferred_restore(/*cancel_queued=*/false);
 }
 
 void ExpertTier::begin_token(int n_tokens) {
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
-    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) s_.victim_half_life))
+    const int half_life = core::policy::look_half_life(s_.victim_half_life, homes_, frozen());
+    if (!looks_.empty() && core::policy::crosses(token_, (uint64_t) n_tokens, (uint64_t) half_life))
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
@@ -170,6 +177,8 @@ void ExpertTier::begin_token(int n_tokens) {
 }
 
 void ExpertTier::forget_use() {
+    prompt_hits_.clear();
+    prompt_until_.clear();
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
@@ -178,6 +187,10 @@ void ExpertTier::forget_use() {
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     drain_direct_pending();
+    if (k < 0 || k > kMaxK || (!logical_res_.empty() && k > kStageSlots + overflow_slots_)) {
+        err = s_.name + ": lookup exceeds the reserved routing window";
+        return false;
+    }
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     const uint64_t now = ++tick_;
@@ -315,7 +328,7 @@ const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
 
 bool ExpertTier::all_on_main() const {
     if (tier_failed_ || n_layers_ <= 0 || n_expert_ <= 0 || !pending_.empty() || !queue_.empty() || !bulk_pending_.empty() ||
-        ext_zero_pending_)
+        ext_zero_pending_ || has_deferred_restore())
         return false;
     const size_t total = (size_t) n_layers_ * (size_t) n_expert_;
     if (slots() < (int64_t) total || res_.size() < total) return false;
@@ -485,9 +498,32 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         return false;
     }
     if (!finish_reads(err)) return false;
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const uint16_t* looks = ram_looks(base);
+    const uint64_t recent_span = core::policy::recent_look_span(n_layers_);
+    // With size classes: a place that holds the blob, from a failed read, from the free ones past the spare the homes
+    // leave to, from a fitting victim, or the spare itself. -1: the CPU reads the blob from the mapped file.
+    const auto class_place = [&](int e) -> int32_t {
+        const uint64_t need = blob_bytes_at(layer, e);
+        const auto cap_of = [&](int32_t s) { return place_cap(layer, s); };
+        const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+            const size_t i = core::policy::pick_tightest_place(places, need, cap_of);
+            if (i == places.size()) return -1;
+            const int32_t s = places[i];
+            places.erase(places.begin() + (ptrdiff_t) i);
+            return s;
+        };
+        std::vector<int32_t>& free = free_places_[(size_t) layer];
+        int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
+        if (s < 0 && free.size() > 1) s = take(free);
+        if (s >= 0) return s;
+        const int v = looks
+            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                       tick_, recent_span, need, cap_of)
+            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
+    };
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -503,11 +539,16 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             continue;
         }
         int32_t slot;
-        if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+        if (tiered_ram(layer)) {
+            slot = class_place(e);
+            if (slot < 0) continue;
+        } else if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            const int v = looks
+                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
@@ -516,8 +557,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         const auto read = (int) blobs_.size();
         read_index_[i] = read;
         read_experts_[read] = e;
-        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
-                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e), place_ptr(layer, slot), &read_states_[read]});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -542,7 +582,9 @@ int ExpertTier::next_landed(bool* reading, bool* landed, int k, std::string& err
 }
 
 bool ExpertTier::finish_reads(std::string& err) {
-    if (reads_.wait(err)) return true;
+    const bool success = reads_.wait(err);
+    if (direct_vram_ssd_ && direct_pending_.empty()) finish_dispatch(success);
+    if (success) return true;
     if (direct_vram_ssd_) return false;   // staging slots have no RAM-tier mapping to invalidate
     // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
     if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);

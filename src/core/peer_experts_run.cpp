@@ -5,6 +5,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -20,7 +21,6 @@
 #include <atomic>
 #include <cstddef>
 #include <limits>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -295,10 +295,6 @@ bool PeerExperts::preload_kernels(std::string& err) {
             basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s, lead_fm_);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
                                                    d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_grouped_set_mma_hint(true);   // and the tensor-core gate/up image, where it applies
-            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
-                                                   d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_grouped_set_mma_hint(false);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 160, d_q8_,
                                                    d_scratch_, d_out_, s, 1);   // and the stream-wide images (160 = kStreamWide in iq_kernels.cu)
         }
@@ -688,12 +684,10 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         if (!add_adapters(L, true, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     } else {
         basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
-        basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
-        basalt::kernels::native_grouped_set_mma_hint(false);
         if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)

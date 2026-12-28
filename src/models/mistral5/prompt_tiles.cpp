@@ -32,7 +32,8 @@ bool PromptPath::can_tile(int most, uint64_t available) const {
     const uint64_t slot = m_.stage_slot();
     const uint64_t full = work_bytes(kMinChunk) + 2ull * most * slot;
     const auto& ram = tier->ram_table();
-    return full > available + tier->slots() * slot && !ram.empty() &&
+    const uint64_t replaceable = tiles::can_borrow(*tier) ? tier->slots() * slot : 0;
+    return tiles::constrained(full, available, replaceable) && !ram.empty() &&
            std::all_of(ram.begin(), ram.end(), [](int32_t idx) { return idx >= 0; });
 }
 
@@ -40,9 +41,7 @@ bool PromptPath::plan_tiles(int rows, int most, uint64_t available, int& pass, s
     const Geometry& g = m_.geo();
     auto* tier = m_.tier();
     const auto work = [&](int width) { return work_bytes(width) + kMargin; };
-    const auto borrow = [&](uint64_t bytes) {
-        return !tier->tier_failed() && tier->partial_lend() && tier->lend(bytes, true);
-    };
+    const auto borrow = [&](uint64_t bytes) { return tiles::borrow(*tier, bytes); };
     const auto added = [&](int n, int width) {
         return tiles::extra_bytes(n, width, (uint64_t) kStreams * g.n_embd, g.n_used, g.n_latent,
                                   g.n_expert, latent_q8_bytes(width, g.n_latent), kPassChunks);

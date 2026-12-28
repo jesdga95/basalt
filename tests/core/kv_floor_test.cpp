@@ -124,9 +124,10 @@ int main() {
         const uint64_t room = p.bytes(kKvFloorFull) - 100 * kMiB;
         const int64_t n = p.fit(room);
         check(n > 32768 && n < 4 * 32768 && p.bytes(n) <= room && p.bytes(n + 1) > room, "the count that fits, and one more does not");
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", p, room}});
+        const std::vector<KvFloorCard> cards{{"m", p, room}};
+        const std::string e = kv_floor_refusal(kKvFloorFull, cards);
         check(has(e, "m: --kv-pool full (4x32768) needs ") && has(e, "limit is --kv-pool " + std::to_string((long long) n)), "the refusal names it");
-        check(kv_floor_refusal(n, {{"m", p, room}}).empty() && !kv_floor_refusal(n + 1, {{"m", p, room}}).empty(),
+        check(kv_floor_refusal(n, cards).empty() && !kv_floor_refusal(n + 1, cards).empty(),
               "the count named starts, one more is refused");
         check(p.fit(first(1) - 1) == 0 && p.fit(p.bytes(kKvFloorFull)) == 4 * 32768, "the ends: nothing fits, everything fits");
         check(kv_pool_context_refusal("m", p, first(32768)).empty() && !kv_pool_context_refusal("m", p, first(32768) - 1).empty(),

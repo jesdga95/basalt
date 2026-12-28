@@ -264,8 +264,11 @@ separate routing maps and share two alternating banks of 8, 16, 32 or 64 experts
 only the experts its chunks use. The DeltaProduct scan order and batched reductions differ from decode
 windows. Even with frozen placement, greedy output can change.
 
-The comparison used 417 conversations and 491,059 assistant positions with frozen expert placement
-and the same FP8 cache on both paths. Errors are one standard error from 2,000 conversation bootstrap samples.
+The comparison below tested `6efad6bda6` against `5da0162342` on 417 conversations and 491,059 assistant
+positions with the same initial expert placement, `--diag-tier-frozen` and FP8 cache. These builds predate
+the change that prevents prompt staging from borrowing frozen slots. With the new rule, tiles must fit
+in free memory. The results apply only to the measured revisions.
+Errors are one standard error from 2,000 conversation bootstrap samples.
 
 | Path | Mean KLD | Top-1 agreement | PPL ratio |
 |---|---:|---:|---:|

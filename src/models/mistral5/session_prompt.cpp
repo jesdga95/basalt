@@ -190,7 +190,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err, bool defer_peer) {
+    return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err, defer_peer);
+}
 
 int Session::prefill_alone_rows() const {
     return m_.slots() > 1 && !m_.tp2() ? prompt_->pass_rows() : prefill_window_rows();   // (the tensor pair has a path of its own)
@@ -238,14 +240,11 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
     const uint64_t lent_b = tier->lent_bytes();
     const uint64_t free_total = free_bytes + lent_b;
     const uint64_t free_above = free_total > floor ? free_total - floor : 0;
-    const auto card_slots = tier->slots_by_card();
-    const uint64_t base_b = (uint64_t) std::max<int64_t>(0, tier->mapped_base());
-    const uint64_t main_b = card_slots.empty() ? 0 : card_slots[0].bytes + lent_b;
-    const uint64_t ext_bytes = main_b > base_b ? main_b - base_b : 0;
-    const uint64_t arena_bytes = tier->partial_lend() ? base_b : 0;
+    const auto borrowable = prompt_borrowable_bytes(tier->frozen(), tier->main_card_homes() == 0, tier->partial_lend(),
+                                                    tier->mapped_ext(), tier->mapped_base());
     const bool direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
-    return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, ext_bytes, arena_bytes, kv_grow_bytes,
-                                 direct, direct ? layout_savings(want) : 0);
+    return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, borrowable.ext_bytes, borrowable.arena_bytes,
+                                 kv_grow_bytes, direct, direct ? layout_savings(want) : 0);
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in
@@ -370,6 +369,11 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
         const auto st = core::gpu_mem_info(&free_b, &total_b);
         if (st != cudaSuccess) (void) cudaGetLastError();
         grid = {};
+        if (!tier_can_lend_for_prompt(ex->frozen())) {
+            if (!enc.encode(pic, brk.data(), end.data(), rows, n_rows, grid.w, grid.h, err))
+                return {model::Status::Error, "mistral5: " + err};
+            return {};
+        }
         std::string rerr;
         const int rc = tp_vision_encode_with_borrow(
             st == cudaSuccess, free_b, floor_b, room,
@@ -390,7 +394,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const uint64_t required = tier ? room + (boundary >= 0 ? 0 : tier->free_floor()) : 0;
-    bool borrow = tier && (boundary >= 0 || free_b < required);
+    bool borrow = tier && tier_can_lend_for_prompt(tier->frozen()) && (boundary >= 0 || free_b < required);
     if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -427,6 +431,8 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
                 if (free_b >= required || !lent) break;
                 if (tier->mapped_base() >= mapped && tier->slots() >= slots) break;
             }
+            if (tier_ok && boundary < 0 && free_b < required && tier->main_card_homes() > 0 && tier->mapped_ext() > 0)
+                tier->shrink();
         } else if (tier->main_card_homes() > 0) {
             tier->shrink();
         } else {
@@ -580,8 +586,10 @@ uint8_t* PromptPath::stage_kv_begin(int layer, const uint8_t* src, int64_t chunk
 
 void PromptPath::stage_kv_wait(cudaStream_t st) {
     if (!kv_copy_pending_) return;
-    (void) cudaStreamWaitEvent(st, kv_copied_, 0);
     kv_copy_pending_ = false;
+    const cudaError_t e = cudaStreamWaitEvent(st, kv_copied_, 0);
+    if (e != cudaSuccess)
+        throw std::runtime_error("mistral5: host-KV stage wait failed: " + core::cuda_error_text(e));
 }
 
 }  // namespace basalt::models::mistral5

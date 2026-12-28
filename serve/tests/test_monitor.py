@@ -262,6 +262,41 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(resp.count(b"HTTP/1."), 1, resp)   # the bug sent a second 401 after the first
         self.assertIn(b"401", resp)
 
+    def test_http_detail_escapes_lone_surrogates_and_keeps_the_record(self):
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        request = {"model": "basalt", "messages": [
+            {"role": "user", "content": "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"}
+        ]}
+        record = svc.monitor.begin("/v1/chat/completions", request)
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/monitor?id={record['id']}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                body = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_content_type(), "application/json")
+                self.assertEqual(int(response.headers["Content-Length"]), len(body))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn(b"high \\ud83d,", body)
+        self.assertIn(b"low \\udfff,", body)
+        self.assertIn("café 🚀".encode("utf-8"), body)
+        detail = json.loads(body.decode("utf-8"))
+        self.assertEqual(detail["input"], record["input"])
+        self.assertEqual(json.loads(detail["input"]), request)
+
     def test_clear_endpoint_needs_the_key(self):
         from pathlib import Path
 
