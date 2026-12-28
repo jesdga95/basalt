@@ -85,6 +85,13 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
     return remaining > 0 && missing * cold <= pos * remaining;
 }
 
+/// Whether a split session and pack allow sharing a global attention group across the two cards (PeerHeads::init):
+/// single-session INT8 KV in VRAM on an NVFP4 trunk (with or without an STQ drafter) over two distinct cards.
+inline bool peer_heads_eligible(const Pack& pack, const CardCut& cut, int sessions, bool kv_host_vmm, KvType kv) {
+    return sessions == 1 && !kv_host_vmm && kv == KvType::I8 && !pack.stq_trunk() && !pack.mx8 &&
+           cut.cards() == 2 && cut.device_of(0) != cut.device_of(1);
+}
+
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
 // the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
