@@ -5,7 +5,9 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <cuda_runtime.h>
 #include "basalt/core/vmm.hpp"
@@ -654,16 +656,34 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     return true;
 }
 
+[[noreturn]] static void end_failed_refill(const std::string& err, cudaError_t stream_error, cudaError_t device_error) {
+    // Arm the deadline before logging, and leave without unwinding if an exit hook throws.
+    platform::arm_hard_exit_deadline(1, kEndEngineDeadlineMs);
+    try {
+        log::error("basalt", "expert cache refill failed (%s) and queued copies could not be drained (stream: %s, device: %s)",
+                   err.c_str(), cudaGetErrorString(stream_error), cudaGetErrorString(device_error));
+    } catch (...) {
+        // Logging is best effort during retirement.
+    }
+    try {
+        end_engine(1);
+    } catch (...) {
+        platform::hard_exit(1);
+    }
+}
+
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
-                                std::string& err) {
+                               std::string& err) {
     // An interrupted refill must not keep writing into slots that still belong to the borrower.
     const auto failed = [&](size_t issued) {
         if (issued != 0) {
-            std::string drain_error;
-            if (!sync_queued(drain_error)) {
-                if (cudaDeviceSynchronize() == cudaSuccess) bounce_used_ = 0;
-                else err += ". " + drain_error;
+            const cudaError_t stream_error = cudaStreamSynchronize(nullptr);
+            if (stream_error != cudaSuccess) {
+                const cudaError_t device_error = cudaDeviceSynchronize();
+                if (device_error != cudaSuccess) end_failed_refill(err, stream_error, device_error);
             }
+            bounce_used_ = 0;
+            if (stream_error == cudaSuccess) progress_beat();
         }
         return false;
     };
