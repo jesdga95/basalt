@@ -128,7 +128,7 @@ struct LoadRequest {
     bool kv_host_vmm_auto = false;    ///< --kv-resident auto: keep as many global KV layers in VRAM as fit, spill overflow to host VMM
     bool mmap_experts = false;        ///< --mmap-experts: keep VRAM homes pinned, back off-card experts via mmap
     std::string kv;                   ///< --kv: the KV storage as the model names it, checked by its flags (empty: default)
-    std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct" or "ram")
+    std::string ple_io = "direct";    ///< --ple-io: n-gram table read mode ("direct", "buffered" or "ram")
     int64_t ple_row_cache = 1048576;  ///< --ple-row-cache: fetched n-gram rows (0: off)
     RopeFlags rope;                   ///< the rope scaling flags, for a model that takes them (rope_flags.hpp)
     RouteFlags route;                 ///< the lossy routing flags, for a model that takes them (route_flags.hpp)

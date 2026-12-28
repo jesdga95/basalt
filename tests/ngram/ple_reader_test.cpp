@@ -89,11 +89,12 @@ int selftest(const std::string& dir, uint32_t rb) {
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
+    for (bool buffered : {false, true}) {
     for (uint64_t cache : {0ull, 4096ull}) {
         for (uint32_t inflight : {1u, 8u, 64u}) {
             ng::PleReader rd;
             std::string err;
-            CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb), "open: %s", err.c_str());
+            CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb, buffered), "open: %s", err.c_str());
             // decode-shaped tickets: 16 random rows
             for (int t = 0; t < 200; ++t) {
                 std::vector<uint32_t> rows(16);
@@ -137,7 +138,7 @@ int selftest(const std::string& dir, uint32_t rb) {
         CHECK(backing != nullptr, "open the table descriptor");
         ng::PleReader rd;
         std::string err;
-        CHECK(backing && rd.open(path + ".missing", HEADER, N, 8, 0, err, rb, backing->fd()),
+        CHECK(backing && rd.open(path + ".missing", HEADER, N, 8, 0, err, rb, false, backing->fd()),
               "read descriptor-backed PLE with a missing path: %s", err.c_str());
         if (rd.is_open()) check_rows(rd, {0, 5, N - 1}, N, rb, "descriptor-backed data");
     }

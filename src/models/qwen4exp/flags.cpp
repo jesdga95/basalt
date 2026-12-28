@@ -124,6 +124,14 @@ const model::KvFormats& kv_formats() {
 }
 
 std::optional<int> finish_flags(Options& o) {
+    if (o.ple_io != "direct" && o.ple_io != "buffered" && o.ple_io != "ram") {
+        basalt::log::error("basalt qwen4exp", "--ple-io %s: direct (the default), buffered or ram", o.ple_io.c_str());
+        return 2;
+    }
+    if (o.ple_row_cache < 0 || o.ple_row_cache > UINT32_MAX) {
+        basalt::log::error("basalt qwen4exp", "--ple-row-cache must fit an unsigned 32-bit row count");
+        return 2;
+    }
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
     if (o.diag_gpu_check) {

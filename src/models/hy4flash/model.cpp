@@ -428,6 +428,13 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         return {model::Status::Error, "hy4flash: --ple-io " + req.ple_io + ": direct, buffered or ram"};
     if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
         return {model::Status::Error, "hy4flash: --ple-row-cache must fit an unsigned 32-bit row count"};
+    if (req.ple_io != "ram") {
+        const uint32_t cache_rows = (uint32_t) req.ple_row_cache;
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+        if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget)
+            return {model::Status::Error, "hy4flash: not enough RAM for --ple-row-cache"};
+    }
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "hy4flash: " + err};
