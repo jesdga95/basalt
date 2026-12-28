@@ -116,16 +116,21 @@ inline constexpr double kWakeQuantileUp   = 0.01;
 /// overshoot (noticed late - the tail this targets), waking too late burns the core spinning.  Minimizing
 /// E[overshoot_latency] + lambda * E[caught_burn] over the drain ring has the closed-form optimum: wake at the
 /// ring's lambda/(1+lambda) quantile - E[cost] is convex in the spin-start with the cap held fixed, so the
-/// optimum is the quantile where F(S)(1+lambda) = lambda.  lambda=0.05 wakes at the ~1/21 quantile.  This
+/// optimum is the quantile where F(S)(1+lambda) = lambda.  lambda=0.025 wakes at the ~1/41 quantile.  This
 /// replaces the gradient-adapted q_wake as the wake target; the q_wake gradient is bypassed
 /// (predict_q_wake is still seeded, adapted and snapshotted - for reversibility and comparison - but no longer
 /// steers the wake).  The q_cap gradient (catch_spin_cap_ns) is unchanged.
 ///
-/// 0.05, not 0.1: the burn:latency trade was shifted toward latency on 2026-12-27.  The validated sim
-/// (scratch/predictor_regime_sim.py) puts lat_p99 at 581us for lambda=0.05 vs 977us at 0.1, and the caught
-/// burn stays below the main-spin's 6566us at every lambda.  The earlier wake lengthens the sliver-paced
-/// tail, whose core duty stays a fraction of wall (the tail sliver-paces with the sleep phase's dispatch).
-inline constexpr double kWakeCostLambda   = 0.05;
+/// 0.025, not 0.05: the burn:latency trade was shifted one more step toward latency on 2026-12-27 (the 0.1 ->
+/// 0.05 move halved overshoot; this halves it again).  A faithful port of the shipped rule
+/// (scratch/lambda_ship_sweep.py - closed-form unclamped quantile, censored dur/2 feed, exploration, clip) on a
+/// live-calibrated workload (the 2026-12-27 slice's 24 window buckets, per-bucket means/mix) puts overshoot at
+/// 2.3% vs 4.4% and win lat mean/p99 at 18/619us vs 34/1062us, catching 96.4% vs 94.3%.  The caught burn stays
+/// below the main-spin anchor at every sim cell (gpu=1 hinted 5596 vs 6566us, bimodal 8823 vs 10051us), and the
+/// wake-target trace is stable first-to-second half - no censored-feed self-reinforcement.  The earlier wake
+/// lengthens the sliver-paced tail, whose core duty stays a fraction of wall (the tail sliver-paces with the
+/// sleep phase's dispatch).
+inline constexpr double kWakeCostLambda   = 0.025;
 inline constexpr double kWakeCostQuantile = kWakeCostLambda / (1.0 + kWakeCostLambda);
 
 /// The censored-overshoot feed divisor: an overshooting wait cannot observe the drain it beat (it landed during
