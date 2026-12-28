@@ -361,6 +361,11 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
     return (more && reopen_plan > 0) ? std::max(reopen_plan, n_tokens) : n_tokens;
 }
 
+/// The chunk grid of a slot's prompt read while no other slot runs: an upper bound, as `plan_chunk` still fits the
+/// workspaces to the free memory. Every chunk reads the experts only the file holds again, so with any there (`spills`)
+/// the grid is the widest chunk; with none, the narrower one lets a read give way to a shorter request sooner.
+constexpr int alone_chunk(bool spills) { return spills ? kMaxChunk : kHomeChunk; }
+
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
 struct StqPeerItem {
     int64_t rows = 0;

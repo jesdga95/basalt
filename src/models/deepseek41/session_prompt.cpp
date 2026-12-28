@@ -95,6 +95,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
+int Session::prefill_alone_rows() const {
+    bool spills = false;
+    for (const core::ExpertTier* t : tiers()) spills = spills || (t && t->spill().experts > 0);
+    return prefillp::alone_chunk(spills);
+}
+
 model::Result Session::prepare() {
     std::string e;
     // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.

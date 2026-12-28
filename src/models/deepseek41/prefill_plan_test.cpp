@@ -543,6 +543,24 @@ int main() {
         CHECK(plan_chunk_tokens(1000, 0, 4096, true) == 4096);
     }
 
+    // The alone grid: the widest chunk once the file holds experts, whole canonical chunks either way.
+    {
+        CHECK(alone_chunk(false) == kHomeChunk && alone_chunk(true) == kMaxChunk);
+        CHECK(alone_chunk(false) % kGridChunk == 0 && alone_chunk(true) % kGridChunk == 0);
+        // The first chunk plans its workspaces for the whole read, so the wider grid asks for no larger ones.
+        for (const int total : {kGridChunk, kHomeChunk, kHomeChunk + 1, kMaxChunk, 4 * kMaxChunk}) {
+            const auto planned = [total](bool spills) {
+                const int n = std::min(total, alone_chunk(spills));
+                return plan_chunk_tokens(0, total, n, n < total);
+            };
+            CHECK(planned(true) == total && planned(false) == total);
+        }
+        // Memory for the narrower chunk alone: a part of the wider grid is read in chunks that fit.
+        const uint64_t home = chunk_bytes(d, kHomeChunk, alone_chunk(true)) + kMargin;
+        CHECK(plan_chunk(d, home, kMargin, alone_chunk(true)).chunk == kHomeChunk);
+        CHECK(plan_chunk(d, home - 1, kMargin, alone_chunk(true)).chunk == kGridChunk);
+    }
+
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
     // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.
     {
