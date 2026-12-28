@@ -42,6 +42,15 @@ inline cudaError_t device_copy(void* dst, const void* src, size_t count, cudaMem
         return e;
     return cudaStreamSynchronize(nullptr);   // the default stream: the staged bytes have reached the device
 }
+/// cudaMemcpy2D whose host-to-device copy has landed when this returns (the same landing contract as `device_copy`:
+/// a staged 2-D copy of strided pages can lag its return on an integrated GPU exactly like a staged 1-D copy).
+inline cudaError_t device_copy_2d(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height,
+                                  cudaMemcpyKind kind) {
+    const cudaError_t e = cudaMemcpy2D(dst, dpitch, src, spitch, width, height, kind);
+    if (e != cudaSuccess || kind == cudaMemcpyDeviceToHost || kind == cudaMemcpyDeviceToDevice || !any_integrated_device())
+        return e;
+    return cudaStreamSynchronize(nullptr);
+}
 
 /// Drains the latched CUDA error and reports it under `what`: true when the latch was empty.  The latch holds
 /// the first error since the last drain, so the checkpoints bound the interval an error belongs to.
