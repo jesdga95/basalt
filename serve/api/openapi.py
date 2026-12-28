@@ -218,11 +218,11 @@ def _schemas() -> dict:
                                                                     {"type": "array", "items": _ref("ResponsesContentPart")}]}}},
             {"type": "object", "required": ["type"], "properties": {"type": {"const": "reasoning"}, "summary": {"type": "array"},
                                               "content": {"type": "array"}}},
-            {"type": "object", "required": ["type"], "properties": {
-                "type": {"const": "function_call"}, "call_id": {"type": "string"}, "name": {"type": "string"},
+            {"type": "object", "required": ["type", "name"], "properties": {
+                "type": {"const": "function_call"}, "call_id": {"type": "string"}, "name": {"type": "string", "minLength": 1},
                 "namespace": {"type": ["string", "null"]}, "arguments": {"type": ["string", "object"]}}},
             {"type": "object", "required": ["type", "name"], "properties": {
-                "type": {"const": "custom_tool_call"}, "call_id": {"type": "string"}, "name": {"type": "string"},
+                "type": {"const": "custom_tool_call"}, "call_id": {"type": "string"}, "name": {"type": "string", "minLength": 1},
                 "namespace": {"type": ["string", "null"]}, "input": {"type": "string"}}},
             {"type": "object", "required": ["type"], "properties": {
                 "type": {"const": "tool_search_call"}, "call_id": {"type": "string"}, "execution": {"const": "client"},
