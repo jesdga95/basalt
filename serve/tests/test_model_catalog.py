@@ -507,6 +507,89 @@ class Api(unittest.TestCase):
         status, body = self._post("/api/model-catalog/delete", {"path": str(Path(self.tmp.name) / "No-Such-Pack.basalt")})
         self.assertEqual(status, 404, body)
 
+    def test_the_pack_routes_follow_a_config_edit_the_page_made(self):
+        # the console's editor moved the entry to another folder after the start: the row's Delete acts on the file
+        # the live config names, not on the startup snapshot's folders
+        dir_a, dir_b = Path(self.tmp.name) / "folder-a", Path(self.tmp.name) / "folder-b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        keep, moved = dir_a / "Edit-Keep.basalt", dir_b / "Edit-Moved.basalt"
+        keep.write_bytes(b"k" * 10)
+        moved.write_bytes(b"m" * 10)
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "edit-keep"},
+                                                 {"model": str(dir_a / "Edit-Old.basalt"), "alias": "edit-old"}])
+        config.write_text(json.dumps({"version": 2, "models": [{"model": str(keep), "alias": "edit-keep"},
+                                                               {"model": str(moved), "alias": "edit-moved"}]}) + "\n",
+                          encoding="utf-8")   # a console edit the startup snapshot never saw
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"path": str(moved)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(moved.exists())
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual(saved, [{"model": str(keep), "alias": "edit-keep"}])
+        finally:
+            self._restore_config(shared, old)
+
+    def test_a_failed_deletion_leaves_the_config_alone_and_a_retry_completes_it(self):
+        from unittest import mock
+        from serve import model_catalog
+        pack = Path(self.tmp.name) / "Unlink-Retry.basalt"
+        junk = Path(self.tmp.name) / "Unlink-Retry-dir"
+        pack.write_bytes(b"x" * 10)
+        junk.mkdir()
+        keep = Path(self.tmp.name) / "Unlink-Keep.basalt"
+        keep.write_bytes(b"k" * 10)
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "unlink-keep"},
+                                                 {"model": str(pack), "alias": "unlink-retry"}])
+        try:
+            with mock.patch.object(model_catalog, "pack_files", return_value=[pack, junk]):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 500, body)
+            self.assertFalse(pack.exists())
+            saved = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual(saved, [{"model": str(keep), "alias": "unlink-keep"},
+                                     {"model": str(pack), "alias": "unlink-retry"}],
+                             "the file's failure leaves the config naming the pack")
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["models"],
+                             [{"model": str(keep), "alias": "unlink-keep"}], "the retry takes the entry out")
+        finally:
+            self._restore_config(shared, old)
+
+    def test_the_delete_guard_knows_a_pack_served_under_a_bare_file_name(self):
+        # the served model's file is recorded as a bare name, which resolves against the process's working directory
+        # and never equals the pack's path: the guard matches the file's own name, so the loaded pack stays protected
+        from serve.config_edit import ConfigEditor
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        pack = Path(self.tmp.name) / "Ghost-Served.basalt"
+        keep = Path(self.tmp.name) / "Ghost-Keep.basalt"
+        pack.write_bytes(b"x" * 10)
+        keep.write_bytes(b"k" * 10)
+        config = Path(self.tmp.name) / "config-ghost.json"
+        config.write_text(json.dumps({"version": 2, "models": [{"model": str(keep), "alias": "ghost-keep"}]}) + "\n",
+                          encoding="utf-8")
+        old = (getattr(shared, "config_editor", None), getattr(shared, "config_entries", None),
+               getattr(shared, "config_dir", None), front.model)
+        shared.config_editor = ConfigEditor(str(config), ["--mock-engine", "--config", str(config)], None,
+                                            lambda: [("ghost", "Ghost-Served.basalt")])
+        shared.config_entries = [{"model": str(keep), "alias": "ghost-keep"}]
+        shared.config_dir = self.tmp.name
+        front.model = "ghost"
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 409, body)
+            self.assertIn("ghost is loaded: unload it first", body["error"]["message"])
+            self.assertTrue(pack.exists())
+        finally:
+            front.model = old[3]
+            for name, value in zip(("config_editor", "config_entries", "config_dir"), old[:3]):
+                if value is None:
+                    shared.__dict__.pop(name, None)
+                else:
+                    setattr(shared, name, value)
+
     def test_the_folder_route_changes_the_folder_and_scans_it(self):
         folder = Path(self.tmp.name) / "chosen"
         status, body = self._post("/api/model-catalog/dir", {"dir": str(folder)})

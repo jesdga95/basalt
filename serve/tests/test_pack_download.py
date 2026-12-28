@@ -153,6 +153,9 @@ class FakeHandler(BaseHTTPRequestHandler):
             return self._json([{"type": "file", "path": "NoSize-Model.basalt"}])
         if url.startswith("/api/models/x/Redirect-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Redirect-Model.basalt", "size": 2}])
+        if url.startswith("/api/models/q/Quant-Basalt/tree/main"):
+            return self._json([{"type": "file", "path": "Qwen4-35B-A3B-NVFP4.basalt", "size": 100},
+                               {"type": "file", "path": "Qwen4-35B-A3B-MXFP8.basalt", "size": 200}])
         if url.startswith("/api/models/z/Parts-Basalt/tree/main"):
             return self._json([{"type": "file", "path": "Parts-Model-01.basalt", "size": 64},
                                {"type": "file", "path": "Parts-Model-02.basalt", "size": 32},
@@ -258,6 +261,11 @@ class FakeOrigin(unittest.TestCase):
     def test_pick_pack_prefers_the_closest_name(self):
         self.assertEqual(pick_pack("y/Multi-Basalt", "Multi-7B"), [("Multi-7B-MXFP4.basalt", 200)])
 
+    def test_pick_pack_follows_the_documented_pack_order_not_the_largest_file(self):
+        # Qwen4-35B-A3B's documented packs list NVFP4 first (the page's default, smallest first); the repository's
+        # larger MXFP8 file must not win just by being larger
+        self.assertEqual(pick_pack("q/Quant-Basalt", "Qwen4-35B-A3B"), [("Qwen4-35B-A3B-NVFP4.basalt", 100)])
+
     def test_pick_pack_lists_the_parts_of_a_pack_in_order(self):
         # a pack in parts is its -01 and the parts after it without a gap: a stray 04 with no 03 is not a pack
         self.assertEqual(pick_pack("z/Parts-Basalt", "Parts-Model"),
@@ -300,6 +308,40 @@ class FakeOrigin(unittest.TestCase):
             rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
             self.assertEqual(rec["state"], "done", rec)
             self.assertEqual((rec["done"], rec["total"]), (96, 96))
+            self.assertEqual((Path(tmp) / "Parts-Model-01.basalt").read_bytes(), b"1" * 64)
+            self.assertEqual((Path(tmp) / "Parts-Model-02.basalt").read_bytes(), b"2" * 32)
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                             ["Parts-Model-01.basalt", "Parts-Model-02.basalt"])
+
+    def test_a_pack_in_parts_promotes_its_first_part_last(self):
+        # the catalog names a pack by its -01: the promotion renames it last, so a crash mid-promotion never leaves
+        # the page a first part whose rest is still a .part
+        from unittest import mock
+        real, order = os.replace, []
+
+        def spy(src, dst, *args):
+            if str(dst).endswith(".basalt"):
+                order.append(Path(dst).name)
+            return real(src, dst, *args)
+
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("os.replace", spy):
+                mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+                rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done", rec)
+            self.assertEqual(order, ["Parts-Model-02.basalt", "Parts-Model-01.basalt"])
+
+    def test_an_interrupted_promotion_resumes_into_a_whole_pack(self):
+        # a run stopped after renaming -02 and before -01: the next run promotes only what is still a .part and
+        # finishes without a failed-retry loop
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "Parts-Model-02.basalt").write_bytes(b"2" * 32)
+            self._seed_part(tmp, "Parts-Model-01.basalt", "z/Parts-Basalt", b"1" * 64)
+            mgr.start("Parts-Model", "z/Parts-Basalt", tmp)
+            rec = wait_state(mgr, "Parts-Model", ("done", "failed"))
+            self.assertEqual(rec["state"], "done", rec)
             self.assertEqual((Path(tmp) / "Parts-Model-01.basalt").read_bytes(), b"1" * 64)
             self.assertEqual((Path(tmp) / "Parts-Model-02.basalt").read_bytes(), b"2" * 32)
             self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),

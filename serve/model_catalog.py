@@ -2,8 +2,9 @@
 
 The list is docs/models/models.json, the same file the model index is built from. A local pack belongs to a model
 when the file name's letters and digits start with the model id's ("Qwen4-35B-A3B" takes "Qwen4-35B-A3B-NVFP4"), with
-one alias for a pack whose name abbreviates its model ("Qwen3.8-FN-..." is Qwen3.8-Flash-Next). A pack is "registered"
-when a model entry of the --config file names it: only registered packs are loaded. A pack the config does not name is
+one alias for a pack whose name abbreviates its model ("Qwen3.8-FN-..." is Qwen3.8-Flash-Next). The downloader
+promotes a pack in parts with its first part last, so a NAME-01.basalt on disk means the pack is whole. A pack is
+"registered" when a model entry of the --config file names it: only registered packs are loaded. A pack the config does not name is
 still listed when it sits in the directory the configured packs live in, as registered: false.
 
 The folder downloads go to is the page's own setting, kept in serve-settings.json beside the --config file (or under
@@ -266,6 +267,21 @@ def checked_dir(value) -> Path:
     if not os.access(path, os.W_OK | os.X_OK):
         raise ValueError(f"dir: {path} is not writable")
     return path
+
+
+def documented_packs(model_id, docs: Path | None = None) -> list:
+    """The pack names the docs list for model_id, in the docs' order (smallest first): the order the models page offers
+    them in. Empty for a model the docs name no packs for."""
+    try:
+        with open(docs or DOCS, "r", encoding="utf-8") as f:
+            models = json.load(f)["models"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    for model in models:
+        if isinstance(model, dict) and str(model.get("id")) == str(model_id):
+            packs = model.get("packs")
+            return [str(p) for p in packs if isinstance(p, str) and p] if isinstance(packs, list) else []
+    return []
 
 
 def catalog(entries=None, base=None, docs: Path = DOCS, model_dir=None) -> dict:

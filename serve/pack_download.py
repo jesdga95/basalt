@@ -3,7 +3,8 @@
 The pack's file name is not written down anywhere: the Hugging Face API lists the repository's .basalt files and the
 model's own name picks the one that belongs to it (serve.model_catalog.belongs) — one file, or the parts NAME-01.basalt,
 NAME-02.basalt, ... of a pack in parts. The bytes stream into FILE.part beside the other packs, and every part is
-renamed into place together when all of them are whole, so a half download never looks like a pack. A
+renamed into place together when all of them are whole — the first part last, so a crash mid-promotion never leaves a
+first part whose rest is missing — and a half download never looks like a pack. A
 download can be paused: its bytes stay in FILE.part beside FILE.part.json, a small record of the source validator
 (ETag or Last-Modified) that produced them. A resume asks the origin for the rest with a Range request guarded by
 If-Range; when the validator no longer matches, or a part has none, its bytes are dropped and the pack is read from
@@ -175,8 +176,13 @@ def pick_pack(repo: str, model_id: str, timeout: float = 30.0) -> list[tuple[str
     if not mine:
         names = ", ".join(Path(str(f["path"])).name for f in files)
         raise DownloadError(f"{repo} has no pack for {model_id}: {names}", 404)
+    from serve.model_catalog import documented_packs
+    for name in documented_packs(model_id):      # the docs' own order picks among a model's published quantizations,
+        for pack in mine:                        # smallest first, so the default is never a bigger variant's accident
+            if pack[0][0] == name:
+                return pack
     mine.sort(key=lambda pack: (-_common_prefix(model_id, pack[0][0]), -sum(size or 0 for _, size in pack)))
-    return mine[0]
+    return mine[0]                               # the closest, largest name: for packs the docs do not list
 
 
 def _size_text(n: int | None) -> str:
@@ -411,8 +417,13 @@ class Manager:
                 done += self._fetch_part(model_id, repo, name, target, size, done, total, len(parts) == 1)
                 promote.append(name)
             self._check_stop(model_id)
-            for name in promote:
+            ordered = [name for name in promote if name != parts[0][0]]
+            if parts[0][0] in promote:
+                ordered.append(parts[0][0])       # the first part lands last, so a crash mid-promotion never leaves
+            for name in ordered:                  # the catalog a first part whose rest is still a .part
                 part = (folder / name).with_name(name + ".part")
+                if not part.exists():
+                    continue                      # renamed before an interrupted run stopped here
                 os.replace(part, folder / name)
                 _drop_meta(part)
             self._update(model_id, state="done", done=done, total=total or done, speed=0, validator=None)

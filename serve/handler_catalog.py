@@ -98,7 +98,7 @@ def catalog_routes(router, shared):
             from serve import model_catalog
             from serve.pack_download import DownloadError, manager_for, repo_path
             model_id = self._model_param(req)
-            entries = getattr(shared, "config_entries", None) or []
+            entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
             model_dir = getattr(shared, "model_dir", None)
             row = next((m for m in model_catalog.catalog(entries, base, model_dir=model_dir)["models"]
@@ -179,7 +179,7 @@ def catalog_routes(router, shared):
             editor = getattr(shared, "config_editor", None)
             if editor is None:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
-            entries = getattr(shared, "config_entries", None) or []
+            entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
             path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
             if path is None:
@@ -209,9 +209,11 @@ def catalog_routes(router, shared):
                   f"{done['backup']} (used at the next start)", flush=True)
             self._json(200, self._catalog_body())
 
-        def _unname_pack(self, path, entries, base):
-            """Take the --config file's entries that name the pack out through the config editor, as its file goes: None
-            when none names it any more, else (status, message) of the refusal."""
+        def _unname_pack(self, path, entries, base, commit: bool = True):
+            """Take the --config file's entries that name the pack out through the config editor: None when none names
+            it any more, else (status, message) of the refusal. With `commit` False the removal is only proved — the
+            editor's own checks run, nothing is saved — so the caller can give the pack's files up only once the editor
+            has agreed the entries can go."""
             from serve import model_catalog
             from serve.config_edit import Conflict
             editor = getattr(shared, "config_editor", None)
@@ -230,6 +232,8 @@ def catalog_routes(router, shared):
                     return 400, str(e)
                 if "revision" not in proposal:
                     return 409, "the config file can't be written here: it is read-only"
+                if not commit:
+                    return None
                 try:
                     editor.save(target, None, proposal["revision"], remove=True)
                 except Conflict as e:
@@ -245,8 +249,11 @@ def catalog_routes(router, shared):
             names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
             editor = getattr(shared, "config_editor", None)
             if editor is not None and callable(getattr(editor, "served", None)):
+                # the served file may be recorded as a bare name resolved against the process's working directory,
+                # which is no pack's folder: match the file's own name too, so the guard errs toward protecting
                 names += [name for name, file in editor.served() or []
-                          if file and os.path.abspath(str(file)) == want and name not in names]
+                          if file and (os.path.abspath(str(file)) == want or Path(str(file)).name == path.name)
+                          and name not in names]
             rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
             for name in names:
                 state = ((rows.get(name) or {}).get("status") or {}).get("value")
@@ -257,13 +264,16 @@ def catalog_routes(router, shared):
         def _catalog_delete(self, req) -> None:
             """POST /api/model-catalog/delete {"path": ABS}: delete a pack on disk, and the --config file's entries that
             name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
-            serves now is refused: it is unloaded first."""
+            serves now is refused: it is unloaded first. The editor proves the entries can go before a file is given up,
+            and the entries only leave once every file is gone, so neither side is ever left half-applied."""
             from serve import model_catalog
             from serve.config import read_config
             pack = self._pack_param(req)
-            entries = getattr(shared, "config_entries", None) or []
+            entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
             path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
+            if path is None and model_catalog.naming_entries(entries, base, pack):
+                path = pack                     # an earlier attempt's files are already gone: the entries' removal stays
             if path is None:
                 return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
             served = self._pack_served(path, entries, base)
@@ -271,21 +281,26 @@ def catalog_routes(router, shared):
                 state, alias = served
                 why = "is loaded: unload it first" if state == "loaded" else "is loading: try again in a moment"
                 return self._json(409, {"error": {"message": f"{alias} {why}"}})
-            refused = self._unname_pack(path, entries, base)
+            refused = self._unname_pack(path, entries, base, commit=False)
             if refused:
                 status, message = refused
                 return self._json(status, {"error": {"message": message}})
+            try:
+                for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
+                    part.unlink(missing_ok=True)
+            except OSError as e:
+                return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: {e.strerror or e}"}})
+            refused = self._unname_pack(path, entries, base)
+            if refused:
+                status, message = refused
+                return self._json(status, {"error": {"message": f"{pack.name} is gone, but its config entries are not: "
+                                                                 f"{message}"}})
             editor = getattr(shared, "config_editor", None)
             if editor is not None and editor.path:
                 try:
                     shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
                 except (OSError, ValueError):
                     pass
-            try:
-                for part in model_catalog.pack_files(path):          # a pack in parts goes part by part
-                    part.unlink()
-            except OSError as e:
-                return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: {e.strerror or e}"}})
             print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
             self._json(200, self._catalog_body())
 
