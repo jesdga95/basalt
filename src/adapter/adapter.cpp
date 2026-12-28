@@ -1,6 +1,7 @@
 // src/adapter/adapter.cpp - the files of one adapter, checked against the model's places and summed at each.
 #include "steps.hpp"
 
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/adapter.hpp"
@@ -479,6 +480,38 @@ bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std:
     if (!named.empty() && !places.list.empty())
         out.dense += core::cuda_malloc_bytes((uint64_t) named.size() * (uint64_t) places.list.size() * sizeof(kernels::adapter::Factors));
     if (experts_slab > 0) out.experts = core::cuda_malloc_bytes(experts_slab);
+    return true;
+}
+
+bool cost_for_cuts(const Places& places, const std::vector<Named>& named, const std::vector<CardRange>& cuts,
+                   std::vector<uint64_t>& out, std::string& err) {
+    out.assign(cuts.size(), 0);
+    if (named.empty()) return true;
+    std::vector<uint64_t> dense(cuts.size(), 0), experts(cuts.size(), 0);
+    for (const Named& n : named) {
+        if (!detail::with_files(n.files, places, err, [&](const std::map<int, detail::Sum>& sums) {
+                for (const auto& [at, m] : sums) {
+                    const Place& p = places.list[(size_t) at];
+                    for (size_t c = 0; c < cuts.size(); ++c) {
+                        if (p.experts > 0) {
+                            if (p.layer >= cuts[c].first && p.layer < cuts[c].last) experts[c] += m.slab;
+                        } else if (place_on_card(p, (int) c, (int) cuts.size(), cuts[c].first, cuts[c].last)) {
+                            dense[c] += m.slab;
+                        }
+                    }
+                }
+            }))
+            return false;
+    }
+    const uint64_t table = !places.list.empty()
+                               ? core::cuda_malloc_bytes((uint64_t) named.size() * (uint64_t) places.list.size() *
+                                                         sizeof(kernels::adapter::Factors))
+                               : 0;
+    for (size_t c = 0; c < cuts.size(); ++c) {
+        if (dense[c] > 0) out[c] += core::cuda_malloc_bytes(dense[c]);
+        if (experts[c] > 0) out[c] += core::cuda_malloc_bytes(experts[c]);
+        out[c] += table;
+    }
     return true;
 }
 

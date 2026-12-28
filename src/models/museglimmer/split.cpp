@@ -2,7 +2,10 @@
 #include "models/museglimmer/split.hpp"
 
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/places.hpp"
 
+#include "basalt/adapter/adapter.hpp"
+#include "basalt/adapter/cuts.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
@@ -250,6 +253,31 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         return;
     }
     model::plan_split(cards, ask.cards, spec, sk, p);
+    // Adapter factors live on the card that runs their place, so their bytes move the cut they depend on: re-cut
+    // with each card's factor bytes in its fixed until the cut is stable (the ad_z scratch is already in `fixed`
+    // through adapter_rank; this adds the factors themselves, per card from its actual layer range).
+    if (!ask.req.adapters.empty()) {
+        const model::SplitSpec base = split_space(pack, ask.req, want, kv, cards, rows);
+        for (int pass = 0; pass < 3; ++pass) {
+            const model::SplitCut cut = model::split_cut(cards, spec);
+            if (!cut.error.empty()) break;
+            std::vector<adapter::CardRange> ranges;
+            for (size_t i = 0; i < cut.first.size(); ++i)
+                ranges.push_back({cards.cards[i].device, cut.first[i], i + 1 < cut.first.size() ? cut.first[i + 1] : g.n_layers});
+            std::vector<uint64_t> per_card;
+            std::string err;
+            if (!adapter::cost_for_cuts(adapter_places(g), ask.req.adapters, ranges, per_card, err)) {
+                p.why = "--adapter: " + err;
+                p.cards.clear();
+                return;
+            }
+            for (size_t i = 0; i < per_card.size() && i < spec.fixed.size(); ++i) spec.fixed[i] = base.fixed[i] + per_card[i];
+            p.cards.clear();
+            p.why.clear();
+            const model::SplitCut next = model::plan_split(cards, ask.cards, spec, sk, p);
+            if (next.error.empty() && next.first == cut.first) break;
+        }
+    }
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells, true) : kSplitMargin;
