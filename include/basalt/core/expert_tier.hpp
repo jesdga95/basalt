@@ -603,7 +603,7 @@ private:
     /// beside exact-size RAM places only homes of `need_bytes`: each swap then frees a place of the size it took.
     /// A nonzero recent_span protects slots used within that many layer lookups.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
-                        const int32_t* logical = nullptr) const;
+                        const int32_t* logical = nullptr, const uint8_t* prompt_hits = nullptr) const;
     /// Byte capacity of a main-card slot (exact multi-class size when base_cap_ is active, else layer max blob_bytes).
     uint64_t slot_cap(int layer, int32_t slot) const;
     /// Computes per-layer base slot counts (weighted by layer_weights when copies-only + weighted, else uniform per_layer).
@@ -868,6 +868,8 @@ private:
     std::vector<RetainedSlot> retained_;
     std::vector<DispatchChange> dispatch_changes_;
     std::vector<int32_t> logical_owner_, logical_res_;
+    std::vector<uint8_t> prompt_hits_;       ///< latest prompt chunk, for cold physical ties only
+    std::vector<uint64_t> prompt_until_;     ///< last eligible verification row per layer
     std::vector<int> mapped_reads_;
     uint8_t* overflow_host_ = nullptr;
     const uint8_t* overflow_dev_ = nullptr;

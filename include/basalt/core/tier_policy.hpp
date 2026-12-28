@@ -45,6 +45,16 @@ inline uint16_t look_score(uint16_t looks, uint64_t stamp, uint64_t now, uint64_
     return stamp && recent_span && now - stamp <= recent_span ? (uint16_t) (looks + 2) : looks;
 }
 
+/// Use the latest chunk for as many verification rows as it read. Each prompt row made top_k picks.
+inline uint64_t mark_prompt_hits(const std::vector<int>& rows, int top_k, uint64_t now, uint8_t* hits) {
+    uint64_t picks = 0;
+    for (size_t e = 0; e < rows.size(); ++e) {
+        hits[e] = rows[e] > 0;
+        if (hits[e]) picks += (uint64_t) rows[e];
+    }
+    return top_k > 0 ? now + picks / (uint64_t) top_k : now;
+}
+
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way
 /// before one with `looks_b` and `stamp_b`. Fewer lookups first; the one used longest ago among equals.
 inline bool yields_before(uint16_t looks_a, uint64_t stamp_a, uint16_t looks_b, uint64_t stamp_b) {
