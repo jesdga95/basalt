@@ -346,6 +346,7 @@ private:
     size_t gdp_tc_bytes_ = 0;
     uint64_t gdp_tc_calls_ = 0, gdp_tc_fallbacks_ = 0;
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    void pageable_copy_failed(cudaError_t e, const std::vector<char>& on_card);
     // ---- a routed read (routed_pays())
     /// Why no read of this start can be a routed one; null when one can.
     const char* routed_unfit() const;

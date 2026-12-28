@@ -734,8 +734,8 @@ void PromptPath::issue(int l, cudaStream_t st) {
             batch_dst_.push_back(to);
             batch_src_.push_back(x.host);
             batch_len_.push_back(x.bytes);
-        } else {
-            require_stage(cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_));
+        } else if (const cudaError_t e = cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_); e != cudaSuccess) {
+            pageable_copy_failed(e, on_card);
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // overlap RAM copies with the peers' outgoing transfers

@@ -3,8 +3,11 @@
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 #include "models/mistral5/prompt_peer_ping.hpp"
+#include "models/mistral5/queued_copy.hpp"
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -31,6 +34,39 @@ struct CudaPeerPingOps {
 };
 
 }  // namespace
+
+// Called only on a refused copy. Do not submit the pending batch or unwind a live peer transfer.
+void PromptPath::pageable_copy_failed(cudaError_t e, const std::vector<char>& on_card) {
+    (void) cudaGetLastError();
+    batch_dst_.clear();
+    batch_src_.clear();
+    batch_len_.clear();
+    // A bounced peer's outgoing copies are not yet ordered behind the main device's copy stream.
+    const auto join = [](cudaStream_t stream) {
+        if (cudaStreamSynchronize(stream) == cudaSuccess) return true;
+        (void) cudaGetLastError();
+        return cudaDeviceSynchronize() == cudaSuccess;
+    };
+    const core::OnDevice on_main(m_.device());
+    bool drained = on_main.ok() && join(copy_);
+    for (size_t card = 0; drained && card < on_card.size(); ++card) {
+        if (!on_card[card] || (!direct_.empty() && direct_[card])) continue;
+        const core::OnDevice there(m_.tier()->peers()[card]->device());
+        drained = there.ok() && join(bounce_.st[card]);
+    }
+    if (!drained) {
+        // Cleanup cannot release staging or lender homes while a copy may still use them.
+        platform::arm_hard_exit_deadline(1, core::kEndEngineDeadlineMs);
+        try {
+            basalt::log::error("basalt mistral5", "cannot drain prompt transfers after a pageable expert copy failed: %s",
+                               core::cuda_error_text(e).c_str());
+            core::end_engine(1);
+        } catch (...) {
+            platform::hard_exit(1);
+        }
+    }
+    require_queued(e, "pageable expert weights");
+}
 
 bool PromptPath::open_bounce(std::string& err) {
     core::ExpertTier* tier = m_.tier();
