@@ -433,6 +433,31 @@ int main() {
         CHECK_EQ(ws::read().predict_overshoot_win_hint[7], 0);
     }
 
+    // Late wakes are counted, never adapted: the sleep returned materially past its intended point, so the wait's
+    // first probe is not evidence about the drain.  The counter moves and nothing else does - no gradient step,
+    // and no ring feed behind the counter (the wait loop is what excludes late wakes from the ring).  Split by
+    // bucket like the misses; generic waits and unusable-hint window waits never split.
+    {
+        const double qw0 = ws::read().predict_q_wake[1];
+        const double qc0 = ws::read().predict_q_cap[1];
+        ws::set_window_hints(21, 0);   // a bucket untouched elsewhere
+        ws::note_predict_latewake(ws::WaitKind::kWindowTerminal);
+        ws::Snapshot c2 = ws::read();
+        CHECK_EQ(c2.predict_latewake[1], 1);
+        CHECK_EQ(c2.predict_latewake_win_hint[21], 1);
+        CHECK_NEAR(c2.predict_q_wake[1], qw0, 1e-12);   // counted only: no gradient step ...
+        CHECK_NEAR(c2.predict_q_cap[1], qc0, 1e-12);    // ... and no ring feed behind the counter
+        // A generic late wake counts per-kind only, even with a hint set.
+        ws::note_predict_latewake(ws::WaitKind::kGeneric);
+        CHECK_EQ(ws::read().predict_latewake[0], 1);
+        CHECK_EQ(ws::read().predict_latewake_win_hint[21], 1);
+        // A window late wake with no usable hint counts per-kind only.
+        ws::clear_window_hints();
+        ws::note_predict_latewake(ws::WaitKind::kWindowTerminal);
+        CHECK_EQ(ws::read().predict_latewake[1], 2);
+        CHECK_EQ(ws::read().predict_latewake_win_hint[21], 1);
+    }
+
     // ring_quantile (the O(n) partial-selection read the hot path uses) must match quantile_sorted (the O(n log n)
     // reference) exactly - including on duplicate-heavy fills (production rings repeat values) and at the bounds.
     {
@@ -454,6 +479,36 @@ int main() {
                 }
             }
         }
+    }
+
+    // The ring dump's summary: min/mean/max and the fixed grid's quantiles over the ring's live contents, in us,
+    // matching quantile_sorted on the same samples; an empty ring summarizes to zeros.
+    {
+        ws::detail::PredictRing r{};
+        int64_t fills[] = {1000000, 3000000, 2000000, 4000000};
+        for (int64_t v : fills) ws::detail::ring_push(r, v);
+        double q[ws::kRingDumpNQ];
+        double mn = 0.0, mean = 0.0, mx = 0.0;
+        ws::ring_dump(r, q, mn, mean, mx);
+        CHECK_NEAR(mn, 1000.0, 1e-9);
+        CHECK_NEAR(mean, 2500.0, 1e-9);
+        CHECK_NEAR(mx, 4000.0, 1e-9);
+        std::sort(fills, fills + 4);
+        for (int i = 0; i < ws::kRingDumpNQ; ++i) {
+            CHECK_NEAR(q[i], ws::detail::quantile_sorted(fills, 4, ws::kRingDumpQuants[i]) / 1e3, 1e-9);
+        }
+        // The appended line: named, counted, one value per grid point.
+        std::string out;
+        ws::append_ring_summary(out, "h3", r);
+        CHECK(out.compare(0, 6, "h3 n=4") == 0);
+        CHECK_EQ(static_cast<int>(std::count(out.begin(), out.end(), ',')), ws::kRingDumpNQ - 1);
+        // An empty ring: zeros, no crash.
+        ws::detail::PredictRing empty{};
+        ws::ring_dump(empty, q, mn, mean, mx);
+        CHECK_NEAR(mn, 0.0, 1e-12);
+        CHECK_NEAR(mean, 0.0, 1e-12);
+        CHECK_NEAR(mx, 0.0, 1e-12);
+        for (int i = 0; i < ws::kRingDumpNQ; ++i) CHECK_NEAR(q[i], 0.0, 1e-12);
     }
 
     if (g_fail) return 1;

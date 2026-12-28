@@ -251,7 +251,7 @@ inline cudaError_t stream_sync(cudaStream_t s, wait_stats::WaitKind kind = wait_
                 } else {
                     if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
                     else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(kind); predictive_handled = true; }
-                    else if (outcome == detail::PredictResult::LateWake) { predictive_late_wake = true; predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::LateWake) { wait_stats::note_predict_latewake(kind); predictive_late_wake = true; predictive_handled = true; }
                     if (outcome != detail::PredictResult::Mispredicted) continue;   // Caught, Overshot, or LateWake: drain landed
                     mispredicted = true;
                     wait_stats::note_predict_mispredict(kind);
@@ -326,7 +326,7 @@ inline cudaError_t event_sync(cudaEvent_t e) {
                 } else {
                     if (outcome == detail::PredictResult::Overshot) { predictive_overshot = true; predictive_handled = true; }
                     else if (outcome == detail::PredictResult::Caught) { wait_stats::note_predict_caught(wait_stats::WaitKind::kGeneric); predictive_handled = true; }
-                    else if (outcome == detail::PredictResult::LateWake) { predictive_late_wake = true; predictive_handled = true; }
+                    else if (outcome == detail::PredictResult::LateWake) { wait_stats::note_predict_latewake(wait_stats::WaitKind::kGeneric); predictive_late_wake = true; predictive_handled = true; }
                     if (outcome != detail::PredictResult::Mispredicted) continue;
                     mispredicted = true;
                     wait_stats::note_predict_mispredict(wait_stats::WaitKind::kGeneric);

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 
 #include "basalt/core/diag.hpp"
@@ -340,6 +341,13 @@ inline thread_local int64_t predict_mispredict[kNumPredictKinds] = {};
 inline thread_local int64_t predict_caught_win_hint[kMaxHint] = {};
 inline thread_local int64_t predict_overshoot_win_hint[kMaxHint] = {};
 inline thread_local int64_t predict_mispredict_win_hint[kMaxHint] = {};
+// Late wakes: the predictive sleep returned materially past its intended point, so the wait's first probe is not
+// evidence about the drain - it may have landed during the late wake.  Counted only: no gradient step (the
+// wake-margin monitor is the side that adapts to wake lateness) and no ring feed (a late wake's wait duration is
+// inflated by the lateness, so the wait loop excludes it - see sync_yield.hpp).  Split by window-size class like
+// the overshoot/mispredict counters above.
+inline thread_local int64_t predict_latewake[kNumPredictKinds] = {};
+inline thread_local int64_t predict_latewake_win_hint[kMaxHint] = {};
 // Catch-spin burn: how long the predictive wait spun after waking before the drain landed (or the cap expired).
 // Accumulated across kinds - it measures the core time the wake-before-the-drain strategy spends spinning.
 inline thread_local int64_t predict_spin_sum_ns = 0;
@@ -522,6 +530,17 @@ inline void note_predict_mispredict(WaitKind kind) {
     detail::predict_q_cap[k] = std::min(kCapQuantileMax, detail::predict_q_cap[k] + kCapQuantileUp);
 }
 
+/// Note one predictive sleep's late wake: the sleep returned materially past its intended point, so the wait's
+/// first probe is not evidence about the drain.  Counted only - no gradient step (the wake-margin monitor is the
+/// side that adapts to wake lateness) and no ring feed (the wait loop excludes late wakes from observe_drain: a
+/// late wake's wait duration is inflated by the lateness, not a drain observation).
+inline void note_predict_latewake(WaitKind kind) {
+    const int k = static_cast<int>(kind);
+    ++detail::predict_latewake[k];
+    const int h = detail::outcome_hint_bucket(kind);
+    if (h >= 0) ++detail::predict_latewake_win_hint[h];
+}
+
 // ==================== Exploration: unbiased win-drain sampling ====================
 // The predictive path cannot measure a fast drain's true duration: an overshooting wait returns at the wake, so
 // its drain lands during the sleep and observe_overshoot can only feed a censored estimate (dur/2, the uniform
@@ -594,9 +613,11 @@ struct Snapshot {
     double predict_q_cap[detail::kNumPredictKinds];
     int64_t predict_caught[detail::kNumPredictKinds], predict_overshoot[detail::kNumPredictKinds];
     int64_t predict_mispredict[detail::kNumPredictKinds];
+    int64_t predict_latewake[detail::kNumPredictKinds];
     // The window-terminal outcomes split by row-count class (index 0..kMaxHint-1; the catch-all bucket has none).
     int64_t predict_caught_win_hint[kMaxHint], predict_overshoot_win_hint[kMaxHint];
     int64_t predict_mispredict_win_hint[kMaxHint];
+    int64_t predict_latewake_win_hint[kMaxHint];
     int64_t wall_s;
 };
 
@@ -640,15 +661,75 @@ inline Snapshot read() {
         s.predict_caught[i] = predict_caught[i];
         s.predict_overshoot[i] = predict_overshoot[i];
         s.predict_mispredict[i] = predict_mispredict[i];
+        s.predict_latewake[i] = predict_latewake[i];
     }
     for (int i = 0; i < kMaxHint; ++i) {
         s.predict_caught_win_hint[i] = predict_caught_win_hint[i];
         s.predict_overshoot_win_hint[i] = predict_overshoot_win_hint[i];
         s.predict_mispredict_win_hint[i] = predict_mispredict_win_hint[i];
+        s.predict_latewake_win_hint[i] = predict_latewake_win_hint[i];
     }
     s.wall_s = wall_seconds();
     return s;
 }
+
+// ==================== Ring dump (collector-gated, dump cadence) ====================
+// The rings are the wait's inputs: the wake target reads one fixed quantile of the reference ring, the catch cap
+// another.  The dump publishes each ring's live contents as a distribution - min/mean/max plus a fixed quantile
+// grid - so a consumer can scan candidate wake quantiles (and the targets they would give) against the drain
+// durations the predictor actually saw, per size class, instead of reading only the medians the summary lines
+// carry.  The censored overshoot feeds (dur / kCensoredFeedDiv) and clipped outliers are part of what the
+// predictor saw; the consumer reads the rings as-is.
+
+/// The dump's quantile grid: dense at both ends - the fast tail the wake target's fixed read (kWakeCostQuantile)
+/// sits in, and the slow tail the catch cap (q_cap) reads - coarser through the middle.  Fixed, so successive dump
+/// lines compare; the consumer interpolates between grid points.
+inline constexpr double kRingDumpQuants[] = {
+    0.01, 0.05, 0.10, 0.15, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95, 0.99, 0.995, 0.999,
+};
+inline constexpr int kRingDumpNQ = static_cast<int>(sizeof(kRingDumpQuants) / sizeof(kRingDumpQuants[0]));
+
+/// One ring's dump summary in microseconds: min/mean/max and the kRingDumpQuants grid's quantiles.  Dump-path
+/// only: one stack sort serves every grid read, and the reads go through quantile_sorted's linear interpolation,
+/// so the values match the hot path's ring_quantile on the same samples.  An empty ring summarizes to zeros.
+inline void ring_dump(const detail::PredictRing& r, double* q_us,
+                      double& min_us, double& mean_us, double& max_us) {
+    const int64_t n = r.count;
+    if (n <= 0) {
+        min_us = mean_us = max_us = 0.0;
+        for (int i = 0; i < kRingDumpNQ; ++i) q_us[i] = 0.0;
+        return;
+    }
+    int64_t sorted[kPredictRingN];
+    for (int64_t i = 0; i < n; ++i) sorted[i] = r.vals[i];
+    std::sort(sorted, sorted + n);
+    double sum = 0.0;
+    for (int64_t i = 0; i < n; ++i) sum += static_cast<double>(sorted[i]);
+    min_us = static_cast<double>(sorted[0]) / 1e3;
+    mean_us = sum / static_cast<double>(n) / 1e3;
+    max_us = static_cast<double>(sorted[n - 1]) / 1e3;
+    for (int i = 0; i < kRingDumpNQ; ++i) q_us[i] = detail::quantile_sorted(sorted, n, kRingDumpQuants[i]) / 1e3;
+}
+
+/// Append one ring's dump summary to `out`, named: n, min/mean/max, then the grid's quantiles in us.
+inline void append_ring_summary(std::string& out, const char* name, const detail::PredictRing& r) {
+    double q[kRingDumpNQ];
+    double mn = 0.0, mean = 0.0, mx = 0.0;
+    ring_dump(r, q, mn, mean, mx);
+    char head[160];
+    std::snprintf(head, sizeof(head), "%s n=%lld min_us=%.1f mean_us=%.1f max_us=%.1f q=[",
+                  name, static_cast<long long>(r.count), mn, mean, mx);
+    if (!out.empty()) out += ' ';
+    out += head;
+    for (int i = 0; i < kRingDumpNQ; ++i) {
+        if (i) out += ',';
+        char v[32];
+        std::snprintf(v, sizeof(v), "%.1f", q[i]);
+        out += v;
+    }
+    out += ']';
+}
+// ==================== end ring dump ====================
 
 /// Accumulate one completed guarded wait.  dur_ns is the whole wait; spin_queries is the count of spin-phase driver
 /// queries; sleep_checks is the count of sleep-phase checks (0 when the wait never left the spin phase).  kind tags
@@ -739,15 +820,16 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                          + " mean_us=" + std::to_string(static_cast<double>(win_hint_dur_sum_ns[i]) / static_cast<double>(win_hint_n[i]) / 1e3)
                          + " min_us=" + std::to_string(static_cast<double>(win_hint_dur_min_ns[i]) / 1e3)
                          + " max_us=" + std::to_string(static_cast<double>(win_hint_dur_max_ns[i]) / 1e3);
-                // The predictor's view of this bucket: its ring, plus its all-time predictive misses (ov =
-                // overshoots, mp = mispredicts; the catches and late wakes stay in the per-kind totals).  A
-                // spike in one bucket with a quiet rest is a size-class problem; spikes everywhere are a load
-                // problem.
+                // The predictor's view of this bucket: its ring, plus its all-time predictive outcomes (ov =
+                // overshoots, mp = mispredicts, lw = late wakes - the wake itself ran late, not a miss; the
+                // catches stay in the per-kind totals).  A spike in one bucket with a quiet rest is a size-class
+                // problem; spikes everywhere are a load problem.
                 if (i < kMaxHint) {   // the catch-all bucket kMaxHint has neither ring nor split
                     by_hint += " ring_n=" + std::to_string(static_cast<long long>(drain_ring_win_hint[i].count))
                              + " ring_med_us=" + std::to_string(ring_quantile(drain_ring_win_hint[i], 0.5) / 1e3)
                              + " ov=" + std::to_string(static_cast<long long>(predict_overshoot_win_hint[i]))
-                             + " mp=" + std::to_string(static_cast<long long>(predict_mispredict_win_hint[i]));
+                             + " mp=" + std::to_string(static_cast<long long>(predict_mispredict_win_hint[i]))
+                             + " lw=" + std::to_string(static_cast<long long>(predict_latewake_win_hint[i]));
                 }
             }
             log::info("basalt wait-stats-hint", "wall=%lld %s",
@@ -780,15 +862,17 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
         // this is what the wakes are built from), the wake quantile (q_wake - the fixed cost-model optimum
         // lambda/(1+lambda), the same for both kinds; the gradient-adapted q_wake is bypassed), the catch-window
         // quantile (q_cap - still gradient-adapted, the lock-breaker), how many drains folded in (samples), and how
-        // the predictive sleeps ended (caught / overshoot / mispredict).  A healthy predictor holds ring_med_us near
-        // the mean drain with overshoot and mispredict both modest; a high overshoot count means the wakes keep
-        // landing after fast drains, and q_cap pinned at its ceiling with a high mispredict count means the drains
-        // keep outrunning the window - which stretches, never collapses (the lock is gone).
+        // the predictive sleeps ended (caught / overshoot / late wake / mispredict - the late wake is the sleep
+        // returning materially past its intended point, a wake-cost artifact rather than a drain miss).  A healthy
+        // predictor holds ring_med_us near the mean drain with overshoot and mispredict both modest; a high
+        // overshoot count means the wakes keep landing after fast drains, and q_cap pinned at its ceiling with a
+        // high mispredict count means the drains keep outrunning the window - which stretches, never collapses
+        // (the lock is gone).
         log::info("basalt wait-stats-predict",
                   "wall=%lld gen_ring_n=%lld gen_ring_med_us=%.1f gen_q_wake=%.3f gen_q_cap=%.3f "
-                  "gen_samples=%lld gen_caught=%lld gen_overshoot=%lld gen_mispredict=%lld "
+                  "gen_samples=%lld gen_caught=%lld gen_overshoot=%lld gen_latewake=%lld gen_mispredict=%lld "
                   "win_ring_n=%lld win_ring_med_us=%.1f win_q_wake=%.3f win_q_cap=%.3f "
-                  "win_samples=%lld win_caught=%lld win_overshoot=%lld win_mispredict=%lld "
+                  "win_samples=%lld win_caught=%lld win_overshoot=%lld win_latewake=%lld win_mispredict=%lld "
                   "spin_us mean=%.1f max=%.1f n=%lld",
                   static_cast<long long>(wall_seconds()),
                   static_cast<long long>(drain_ring[0].count),
@@ -796,18 +880,38 @@ inline void record(int64_t dur_ns, int64_t spin_queries, int64_t sleep_checks,
                   kWakeCostQuantile, predict_q_cap[0],
                   static_cast<long long>(predict_samples[0]),
                   static_cast<long long>(predict_caught[0]), static_cast<long long>(predict_overshoot[0]),
+                  static_cast<long long>(predict_latewake[0]),
                   static_cast<long long>(predict_mispredict[0]),
                   static_cast<long long>(drain_ring[1].count),
                   ring_quantile(drain_ring[1], 0.5) / 1e3,
                   kWakeCostQuantile, predict_q_cap[1],
                   static_cast<long long>(predict_samples[1]),
                   static_cast<long long>(predict_caught[1]), static_cast<long long>(predict_overshoot[1]),
+                  static_cast<long long>(predict_latewake[1]),
                   static_cast<long long>(predict_mispredict[1]),
                   predict_spin_count > 0
                       ? static_cast<double>(predict_spin_sum_ns) / static_cast<double>(predict_spin_count) / 1e3
                       : 0.0,
                   static_cast<double>(predict_spin_max_ns) / 1e3,
                   static_cast<long long>(predict_spin_count));
+        // The rings as distributions, not just medians: each ring's live contents at the fixed grid, so the wake
+        // targets' inputs read per size class and can be scanned against candidate wake quantiles.  Buckets whose
+        // ring is empty are skipped; the wake ring rides along with the two drain rings (its mean is the wake
+        // margin, its spread half the regime check).
+        {
+            std::string rings;
+            append_ring_summary(rings, "gen", drain_ring[0]);
+            append_ring_summary(rings, "win", drain_ring[1]);
+            append_ring_summary(rings, "wake", wake_ring);
+            char hname[8];
+            for (int i = 0; i < kMaxHint; ++i) {
+                if (drain_ring_win_hint[i].count == 0) continue;
+                std::snprintf(hname, sizeof(hname), "h%d", i);
+                append_ring_summary(rings, hname, drain_ring_win_hint[i]);
+            }
+            log::info("basalt wait-stats-rings", "wall=%lld %s",
+                      static_cast<long long>(wall_seconds()), rings.c_str());
+        }
     }
 }
 
