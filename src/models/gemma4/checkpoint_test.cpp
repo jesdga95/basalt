@@ -1,6 +1,8 @@
 // src/models/gemma4/checkpoint_test.cpp - a checkpoint saved behind the end of a prompt read (checkpoint_lag_rows) has
 // the bytes of one saved at a cut there: a few rows behind, as the server's turn checkpoint lies, and as far behind as
-// the session allows. Needs a Gemma 4 pack (argument or BASALT_GEMMA4_PACK) and a GPU; exits 77 without either.
+// the session allows. A read cut inside a chunk, as a conversation resumed at its turn checkpoint reads the reply
+// header, leaves the bytes of the read in one call. Needs a Gemma 4 pack (argument or BASALT_GEMMA4_PACK) and a GPU;
+// exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/model/adapter.hpp"
 
@@ -33,9 +35,9 @@ void need(const model::Result& r, const char* what) {
     std::exit(1);
 }
 
-void read(model::ModelSession& s, const std::vector<int32_t>& text, int64_t end) {
+void read(model::ModelSession& s, const std::vector<int32_t>& text, int64_t end, int64_t from = 0) {
     model::PrefillRequest r;
-    r.tokens = text.data(), r.n_tokens = (int) end, r.pos = 0;
+    r.tokens = text.data() + from, r.n_tokens = (int) (end - from), r.pos = from;
     need(s.prefill_chunk(r), "prefill");
 }
 
@@ -87,6 +89,16 @@ int main(int argc, char** argv) {
         read(s, text, pos + lag + 1);
         core::RunningState st;
         check(!s.running_state(pos, true, st).ok(), "one row further is refused");
+    }
+    // the rows after a cut inside a chunk take the prompt path, as they do in one call: a row, a decode window of them
+    for (const int64_t tail : {(int64_t) 1, (int64_t) 7, (int64_t) 16}) {
+        const int64_t end = 5000 + tail;
+        read(s, text, end);
+        const std::vector<uint8_t> whole = saved(s, end);
+        read(s, text, 5000);
+        read(s, text, end, 5000);
+        check(!whole.empty() && saved(s, end) == whole,
+              "a read cut " + std::to_string(tail) + " rows before its end has the bytes of one call");
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
