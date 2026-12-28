@@ -613,7 +613,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
     if (argc > 1 && std::string(argv[1]) == "--muse") {
-        for (int t : {12, 13, 18, 21}) {
+        for (int t : {12, 13, 18, 21, 23}) {
             check_muse_mma(t, 6656, 19968, s, rng, true);
             check_muse_mma(t, 19968, 6656, s, rng, true);
             check_muse_mma(t, 4096, 6656, s, rng, true);
@@ -623,7 +623,7 @@ int main(int argc, char** argv) {
         cudaStreamDestroy(s);
         return g_fail ? 1 : 0;
     }
-    for (int t : {12, 13, 18, 21}) {
+    for (int t : {12, 13, 18, 21, 23}) {
         check_muse_mma(t, 67, 1024, s, rng, false);        // (67+31)/32 = 3 < sms: MT=1, NT=2
         check_muse_mma(t, 2560, 1024, s, rng, false);      // aligned tile 32: MT=2, NT=2, FAST_CP16=true
         check_muse_mma(t, 2565, 1024, s, rng, false);      // n_out tail: MT=2, NT=2, FAST_CP16=false fallback
