@@ -24,7 +24,11 @@
 #include <utility>
 #include <vector>
 
+namespace basalt::platform { class OpenedFile; }
+
 namespace basalt::core {
+
+struct FileRange;
 
 /// What the loader does to a range between the file and its destination.  The elements are little-endian.
 enum class Conv : uint8_t {
@@ -101,11 +105,14 @@ public:
     struct File {
         std::string path;
         int fd = -1;
+        std::shared_ptr<const platform::OpenedFile> owner{};
     };
-    /// The index of `path` in this plan, added when new.
-    int file(const std::string& path);
+    /// The index of `path` in this plan, using the checked pack descriptor when supplied.
+    int file(const std::string& path, const std::shared_ptr<const platform::OpenedFile>& owner = {});
+    /// The index of the range's file, retaining its checked pack descriptor when it has one.
+    int file(const FileRange& range);
     /// The index of the open descriptor `fd`, added when new.
-    int file_fd(int fd);
+    int file_fd(int fd, std::shared_ptr<const platform::OpenedFile> owner = {});
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
     /// part and completion group, extends it.
     void add(LoadItem item);
