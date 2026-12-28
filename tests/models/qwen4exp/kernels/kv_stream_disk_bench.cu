@@ -10,12 +10,12 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

@@ -3,9 +3,9 @@
 // One implementation per platform behind one spelling per call. The Linux half is the plain POSIX call the engine
 // made there before; the Windows half is the wide-call form of it, plus what reading a CRT descriptor needs there.
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -652,6 +652,21 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
         n -= (uint64_t) got;
     }
     return true;
+}
+
+bool file_identity(int fd, std::string& out) {
+#if defined(_WIN32)
+    (void) fd;
+    (void) out;
+    return false;  // no stable file identity on this platform yet: callers refuse what depended on it
+#else
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return false;
+    out = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+          std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+          std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
+    return true;
+#endif
 }
 
 std::string install_root() {

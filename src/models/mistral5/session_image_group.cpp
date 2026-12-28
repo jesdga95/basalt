@@ -1,4 +1,4 @@
-// src/models/mistral5/session_image_group.cpp - adjacent pictures sharing one prompt expert pass.
+// src/models/mistral5/session_image_group.cpp - pictures, optionally with one intervening text span, sharing a prompt pass.
 #include "models/mistral5/session_internal.hpp"
 
 #include "models/mistral5/experts.hpp"
@@ -19,14 +19,14 @@ bool Session::prefill_image_groups() const {
     return !m_.tp2() && m_.experts_off() && m_.tier() && !m_.tier()->peers().empty();
 }
 
-model::Result Session::prefill_image_group(const model::PrefillImageSpan* images, int n_images,
-                                           const model::PrefillCallbacks& callbacks) {
+model::Result Session::read_image_group(const model::PrefillImageSpan* images, int n_images,
+                                        const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text) {
     ImageGroupPlan plan;
     if (!prefill_image_groups() ||
         !image_group_plan(images, n_images, chunk_from(), m_.slots() == 1, m_.tp2(), m_.vram_loan(),
-                          adapter_ == adapter::Bank::kBase, plan))
-        return {model::Status::NotImplemented, "mistral5: these pictures use the ordinary prompt path"};
-    const int64_t end = images[n_images - 1].pos + images[n_images - 1].n_rows;
+                          adapter_ == adapter::Bank::kBase, plan, text))
+        return {model::Status::NotImplemented, "mistral5: these prompt spans use the ordinary prompt path"};
+    const int64_t end = images[0].pos + plan.rows_total;
     if (stale_ && images[0].pos > 0) return stale();
     if (end > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};
     if (model::Result b = ensured(end); !b.ok()) return b;
@@ -42,9 +42,15 @@ model::Result Session::prefill_image_group(const model::PrefillImageSpan* images
     prompt_->ride(0);
     prompt_->expect(0);
     bool windows = false;
-    if (!prompt_->begin(stream_, plan.rows_each, windows, err, n_images))
+    if (!prompt_->begin(stream_, plan.rows_each, windows, err, plan.streams))
         return {model::Status::Error, "mistral5: " + err};
-    if (windows || prompt_->routed() || prompt_->chunk_rows() < plan.rows_each || prompt_->pass_cap() < n_images) {
+    if (windows || prompt_->routed() || prompt_->chunk_rows() < plan.rows_each || prompt_->pass_cap() < plan.streams) {
+        if (text) {
+            if (callbacks.stop && callbacks.stop()) return {};
+            // No prompt row was fed. Keep the canonical image, text, image calls when the shared workspace narrowed.
+            stale_ = false;
+            return {model::Status::NotImplemented, "mistral5: the shared prompt workspace narrowed"};
+        }
         // No picture has been fed yet. The prefix now stands exactly at the first picture.
         stale_ = false;
         int done = 0;
@@ -67,7 +73,7 @@ model::Result Session::prefill_image_group(const model::PrefillImageSpan* images
     } stop_scope{stop_};
     stop_ = callbacks.stop ? &callbacks.stop : nullptr;
     int rows = plan.rows_total;
-    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, images, n_images))
+    if (!prefill_step(nullptr, nullptr, rows, images[0].pos, windows, err, callbacks, 0, images, plan.images, text))
         return {model::Status::Error, "mistral5: " + err};
     if (rows != plan.rows_total) {
         if (callbacks.stop && callbacks.stop()) return {};
@@ -77,7 +83,18 @@ model::Result Session::prefill_image_group(const model::PrefillImageSpan* images
     if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
         return {model::Status::Error, "mistral5: the pictures failed: " + core::cuda_error_text(e)};
     if (m_.experts()->failed(err)) return {model::Status::Error, err};
-    hist_.insert(hist_.end(), (size_t) plan.rows_total, g_.img_token);
+    if (callbacks.stop && callbacks.stop()) return {};
+    // The ordinary text read registers this span exactly once. Defer it until every shared layer has completed so a
+    // declined, stopped or failed grouped read cannot publish future dynamic-vocabulary tokens.
+    if (text) {
+        m_.draft_ctx(text->tokens, text->n_tokens, -1, stream_);
+        if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
+            return {model::Status::Error, "mistral5: the text's draft context failed: " + core::cuda_error_text(e)};
+    }
+    hist_.insert(hist_.end(), (size_t) images[0].n_rows, g_.img_token);
+    if (text) hist_.insert(hist_.end(), text->tokens, text->tokens + text->n_tokens);
+    for (int i = 1; i < plan.images; ++i)
+        hist_.insert(hist_.end(), (size_t) images[i].n_rows, g_.img_token);
     stale_ = false;
     cells_valid_ = end;
     if (callbacks.progress) callbacks.progress(plan.rows_total);

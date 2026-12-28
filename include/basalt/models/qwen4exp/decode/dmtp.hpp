@@ -84,10 +84,10 @@ public:
     const DmtpConfig& config() const { return c_; }
     int drafts() const { return c_.block - 2; }   // T1 comes from the MTP, not this drafter
 
-    /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's
+    /// The taps: [kTapRows][targets][n_embd] bf16 on the device, one set a lane: lane 0 the windows' (the serving thread's
     /// drafts), lane 1 the prompt reads'.  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
-    float* taps(int lane) const { return lane_[lane].taps; }
+    uint16_t* taps(int lane) const { return lane_[lane].taps; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
     int tap_slot(int64_t l) const;
@@ -185,7 +185,7 @@ private:
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
-        float* taps = nullptr;
+        uint16_t* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
         int32_t* pos3 = nullptr;
@@ -233,7 +233,7 @@ private:
     // the case dump (--exp dmtp_case=PATH): the context rows' taps and positions shadowed on the host while it waits
     // for the trigger round, then that round's rows beside them, written once
     std::string case_path_;
-    float* case_hist_ = nullptr;      // pinned [kCaseRows][tap_ld()]
+    uint16_t* case_hist_ = nullptr;      // pinned [kCaseRows][tap_ld()]
     std::vector<int64_t> case_pos_;
     float *case_emb_ = nullptr, *case_h_ = nullptr;   // pinned, the trigger round's block rows and h_mtp
     int32_t* case_tok_ = nullptr;    // pinned, the trigger round's tokens (T1 comes from the device)

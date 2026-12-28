@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
@@ -77,18 +78,15 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
-    if (assign)
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-    return true;
+    return p.cache->refill_queued(*rt_.srcp, p.lent, e);
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
-    p.lent.clear();
+    // the table names the slots once the copies are there: a failure leaves the loan as it was, to be tried again
+    if (!basalt::program::return_loan(p.lent, rt_.host_res, [&] { return p.cache->sync_queued(e); })) return false;
     p.lent_chunk = 0;
     return true;
 }
@@ -746,9 +744,29 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         basalt::core::progress_beat();
         return true;
     };
-    head.on_chunk = on_chunk;
-    const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
-    bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    // beside the windows the drafters' prompt lane and the progress run on the serving thread, after the chunk's stream
+    if (rt_.mail_.on()) {
+        head.on_chunk = [this, &on_chunk](const float* R_rows, int64_t T, int64_t p0, std::string& ce) {
+            bool ok = false;
+            rt_.mail_.run([&] { ok = on_chunk(R_rows, T, p0, ce); });
+            return ok;
+        };
+    } else {
+        head.on_chunk = on_chunk;
+    }
+    SplitPlan split;
+    bool ok = false;
+    rt_.mail_.run([&] {   // the loan, or the region of its own, is laid out on the serving thread
+        split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+        ok = lend(b0 - a0, e, split.chunk, split.head);
+        // the layers may start as soon as this job ends: said here, on the serving thread, so that no window it runs next
+        // shrinks the expert cache before the worker is seen to be busy
+        bool lent = false;
+        for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
+        // backing the slot's cells just before may have shrunk the cache: with an expert out, the windows wait for the layers
+        const bool home = experts_home(rt_.host_res, 0, rt_.g.n_layers * rt_.g.n_expert);
+        if (rt_.mail_.on() && ok && split.chunk <= 0 && !lent && home) rt_.beside_busy_.store(true, std::memory_order_release);
+    });
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -822,9 +840,23 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
             },
             e);
     }
+    if (rt_.mail_.on()) {
+        // beside the windows: the layers run on this thread over buffers of the read's own, with no CPU pool (the windows'
+        // own). A read that had to lend cache slots, or found an expert out of the cache, runs on the serving thread instead,
+        // the windows waiting for it.
+        if (!rt_.beside_busy_.load(std::memory_order_acquire)) {   // (set with the loan, in read)
+            bool ok = false;
+            rt_.mail_.run([&] { ok = rt_.sp.run(ids + a0, b0 - a0, a0, e); });
+            return ok;
+        }
+        const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
+        rt_.beside_busy_.store(false, std::memory_order_release);
+        return ok;
+    }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
+    rt_.sp.stage_reserve_bytes = ((uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20) + rt_.pool_headroom();
     const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
     if (lend_pool) rt_.sp.set_cpu_pool(nullptr);
     return ok;

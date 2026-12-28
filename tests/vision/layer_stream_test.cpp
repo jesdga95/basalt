@@ -1,12 +1,12 @@
 // The Qwen vision tower's resident and two-slot streamed placements on synthetic weights at the real widths.
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/encoder_cpu.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +21,18 @@ using namespace basalt::vision;
 namespace {
 
 constexpr int E = 1152, F = 4304, P = 16, H = 16, PROJ = 128;
+constexpr int DP = 80;
+constexpr size_t kArenaAlign = 256, kBlasWorkspace = 32u << 20;
+
+constexpr size_t arena_up(size_t n) { return (n + kArenaAlign - 1) / kArenaAlign * kArenaAlign; }
+
+// The input and output fit in the feed-forward product and residual buffers, respectively.
+constexpr size_t compact_qwen_work(size_t tokens) {
+    const size_t n = 4 * tokens;
+    return arena_up(n * E * 4) + arena_up(n * F * 4) + arena_up(n * F * 2) +
+           arena_up(n * 36 * 2 * 4) + 3 * arena_up((size_t) H * n * DP * 2) + kBlasWorkspace;
+}
+
 int failures = 0;
 std::mt19937 rng(117);
 
@@ -198,6 +210,9 @@ int run_case(int layers) {
     const size_t fallback_bytes = fallback.arena_bytes(max_tokens);
     failures += !(minimum_bytes < full_bytes && streamed_full_bytes == full_bytes);
     failures += fallback.weights_pinned() || fallback_bytes != full_bytes;
+    // The full resident region is exactly its weights and the compact Qwen work image: no separate patch-input or
+    // final-output block remains. This catches either alias being restored or an unrelated buffer being dropped.
+    failures += full_bytes != resident.weights_bytes() + compact_qwen_work(max_tokens);
     if (!a.allocate(full_bytes) || !b.allocate(full_bytes) || !c.allocate(fallback_bytes)) return 2;
     if (streamed.attach(b.p, minimum_bytes - 1, max_tokens, err)) ++failures;
     err.clear();
@@ -214,6 +229,16 @@ int run_case(int layers) {
         !streamed.encode(exact_input, exact, two_slot) || !fallback.encode(exact_input, exact, pageable)) return 2;
     failures += !bitwise(full, two_slot) || !bitwise(full, pageable);
     compare_cpu(two_slot, cpu_out, "still exact-max");
+    if (layers == 5) {
+        bool saw_post = false, saw_out = false;
+        std::vector<float> tapped;
+        const TapFn tap = [&](const std::string& name, const float*, size_t n) {
+            if (name == "post_ln") saw_post = n == (size_t) exact_patches * E;
+            if (name == "out") saw_out = n == (size_t) max_tokens * PROJ;
+        };
+        if (!resident.encode(exact_input, exact, tapped, tap)) return 2;
+        failures += !saw_post || !saw_out || !bitwise(full, tapped);
+    }
     const Size video_canvas{128, 64};
     const int video_patches = video_canvas.w / P * (video_canvas.h / P);
     std::vector<float> video = random_values((size_t) video_patches * 1536, 0.2f), video_full, video_streamed;
@@ -226,6 +251,11 @@ int run_case(int layers) {
     failures += !(resident_ms > 0 && streamed_ms > 0);
     std::printf("layers=%d resident=%.3f ms streamed=%.3f ms minimum=%zu resident_bytes=%zu\n",
                 layers, resident_ms, streamed_ms, minimum_bytes, full_bytes);
+    streamed.detach();
+    // The last byte of the resident region changes weight placement only.
+    if (!streamed.attach(b.p, streamed_full_bytes - 1, max_tokens, err) || !streamed.layers_streamed()) return 2;
+    std::vector<float> near_resident;
+    if (!streamed.encode(exact_input, exact, near_resident) || !bitwise(full, near_resident)) return 1;
     streamed.detach();
     if (!streamed.attach(b.p, streamed_full_bytes, max_tokens, err) || streamed.layers_streamed()) return 2;
     std::vector<float> reattached;

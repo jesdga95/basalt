@@ -33,6 +33,12 @@ Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and
 Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
 is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
 
+When `SessionRequest` reports a fatal model read, KV admission or checkpoint error directly,
+`ERR engine_exit: <message>` tells the server to retire the run before waking the caller and
+any batch slots. The server does not replay the failed request. The next request waits for
+teardown before starting a fresh child. A prompt refused for lack of room still gets an
+ordinary request error and leaves the engine available.
+
 ## Shared prompt admission
 
 An engine with several slots, at least two prompt checkpoints, and a transferable slot-copy path (either direct adapter `copies_cells()` or an enabled RAM tier via `--conversation-cache-mib`) advertises `INFO prefix_min=N`; otherwise it advertises `INFO prefix_min=0` so followers do not wait.
@@ -140,6 +146,9 @@ or rebuild the engine when updating the Python server.
 The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
+
+When the same picture appears several times in a batch, `--debug` reports the encoding time once.
+Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
 
 ### Image embedding handles
 

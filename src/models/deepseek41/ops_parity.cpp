@@ -101,6 +101,85 @@ int main() {
         v.expect(pos_ok, "stage_rows_q8_1 independent of token position");
     }
 
+    // D2H staging via cudaMemcpyAsync (used on STQ packs): bitwise identical to source across decode widths,
+    // position-independent, and identical when replayed from a captured CUDA graph on a forked non-blocking stream.
+    {
+        const std::vector<float> x_all = dstest::randn((size_t) kMaxT * kN, 23);
+        Dev<float> dx_all(x_all);
+        cudaStream_t row_st = nullptr;
+        cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+        check(cudaStreamCreateWithFlags(&row_st, cudaStreamNonBlocking), "row_st");
+        check(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming), "ev0");
+        check(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming), "ev1");
+        for (int T : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            const size_t bytes = (size_t) T * kN * sizeof(float);
+            std::fill(xh, xh + (size_t) kMaxT * kN, -1.f);
+            check(cudaEventRecord(ev0, st), "ev0 rec");
+            check(cudaStreamWaitEvent(row_st, ev0, 0), "row wait");
+            check(cudaMemcpyAsync(xh, dx_all.p, bytes, cudaMemcpyDeviceToHost, row_st), "stage d2h");
+            check(cudaEventRecord(ev1, row_st), "ev1 rec");
+            check(cudaStreamWaitEvent(st, ev1, 0), "st wait");
+            check(cudaStreamSynchronize(st), "stage d2h sync");
+            const bool same = std::memcmp(xh, x_all.data(), bytes) == 0;
+            const bool tail = std::all_of(xh + (size_t) T * kN, xh + (size_t) kMaxT * kN, [](float f) { return f == -1.f; });
+
+            std::fill(xh, xh + (size_t) kMaxT * kN, -2.f);
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            check(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "d2h cap begin");
+            check(cudaEventRecord(ev0, st), "cap ev0");
+            check(cudaStreamWaitEvent(row_st, ev0, 0), "cap row wait");
+            check(cudaMemcpyAsync(xh, dx_all.p, bytes, cudaMemcpyDeviceToHost, row_st), "cap d2h");
+            check(cudaEventRecord(ev1, row_st), "cap ev1");
+            check(cudaStreamWaitEvent(st, ev1, 0), "cap st wait");
+            check(cudaStreamEndCapture(st, &g), "d2h cap end");
+            check(cudaGraphInstantiateWithFlags(&exec, g, 0), "d2h graph inst");
+            cudaGraphDestroy(g);
+            check(cudaGraphLaunch(exec, st), "d2h graph launch");
+            check(cudaStreamSynchronize(st), "d2h graph sync");
+            cudaGraphExecDestroy(exec);
+            const bool g_same = std::memcmp(xh, x_all.data(), bytes) == 0;
+            const bool g_tail =
+                std::all_of(xh + (size_t) T * kN, xh + (size_t) kMaxT * kN, [](float f) { return f == -2.f; });
+            std::printf("stage_rows_d2h T=%d: eager %s, graph %s, tail %s\n", T, same ? "bitwise" : "DIFFER",
+                        g_same ? "bitwise" : "DIFFER", (tail && g_tail) ? "untouched" : "WRITTEN");
+            v.expect(same && tail && g_same && g_tail, "stage_rows_d2h matches source bitwise (eager and graph)");
+        }
+        std::fill(xh, xh + (size_t) kN, -1.f);
+        check(cudaMemcpyAsync(xh, dx_all.p + (size_t) 5 * kN, (size_t) kN * sizeof(float), cudaMemcpyDeviceToHost, row_st),
+              "stage d2h pos");
+        check(cudaStreamSynchronize(row_st), "stage d2h pos sync");
+        const bool pos_ok = std::memcmp(xh, x_all.data() + (size_t) 5 * kN, (size_t) kN * sizeof(float)) == 0;
+        std::printf("stage_rows_d2h position independence: %s\n", pos_ok ? "bitwise" : "DIFFER");
+        v.expect(pos_ok, "stage_rows_d2h independent of token position");
+        const std::vector<float> x_alt = dstest::randn((size_t) kMaxT * kN, 41);
+        Dev<float> dx_alt(x_alt), dx_dyn((size_t) kMaxT * kN);
+        std::fill(xh, xh + (size_t) kMaxT * kN, -3.f);
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        const size_t full_bytes = (size_t) kMaxT * kN * sizeof(float);
+        check(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "d2h order begin");
+        check(cudaMemcpyAsync(dx_dyn.p, dx_alt.p, full_bytes, cudaMemcpyDeviceToDevice, st), "d2h order write");
+        check(cudaEventRecord(ev0, st), "d2h order ev0");
+        check(cudaStreamWaitEvent(row_st, ev0, 0), "d2h order wait");
+        check(cudaMemcpyAsync(xh, dx_dyn.p, full_bytes, cudaMemcpyDeviceToHost, row_st), "d2h order read");
+        check(cudaEventRecord(ev1, row_st), "d2h order ev1");
+        check(cudaStreamWaitEvent(st, ev1, 0), "d2h order join");
+        check(cudaStreamEndCapture(st, &g), "d2h order end");
+        check(cudaGraphInstantiateWithFlags(&exec, g, 0), "d2h order inst");
+        cudaGraphDestroy(g);
+        check(cudaMemsetAsync(dx_dyn.p, 0, full_bytes, st), "d2h order clear");
+        check(cudaGraphLaunch(exec, st), "d2h order launch");
+        check(cudaStreamSynchronize(st), "d2h order sync");
+        cudaGraphExecDestroy(exec);
+        const bool order_ok = std::memcmp(xh, x_alt.data(), full_bytes) == 0;
+        std::printf("stage_rows_d2h graph fork-join order: %s\n", order_ok ? "bitwise" : "DIFFER");
+        v.expect(order_ok, "stage_rows_d2h graph fork-join orders D2H after producer write");
+        cudaEventDestroy(ev1);
+        cudaEventDestroy(ev0);
+        cudaStreamDestroy(row_st);
+    }
+
     std::mt19937 g(11);
     for (int n : {1, 3, 5, 6, 18, 30, 48}) {
         std::vector<int32_t> w((size_t) n);
@@ -227,11 +306,17 @@ int main() {
 
     Dev<float> dx((size_t) kMaxT * kN);
     Dev<uint8_t> dq8((size_t) kMaxT * (kN / 32) * 36);
-    for (int T : {1, 3}) {
+    for (int T : {1, 4, 6, 8}) {
+        const double bytes = (double) T * kN * 4.0;
         char name[64];
         std::snprintf(name, sizeof name, "copy_rows T=%d to host", T);
-        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { copy_rows(dx.p, dxh, T * kN, s); }),
-                           (double) T * kN * 4);
+        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) { copy_rows(dx.p, dxh, T * kN, s); }), bytes);
+        std::snprintf(name, sizeof name, "stage_rows_d2h T=%d to host", T);
+        dstest::bench_line(name, dstest::bench_stream_us([&](void* s) {
+                               cudaMemcpyAsync(xh, dx.p, (size_t) T * kN * sizeof(float), cudaMemcpyDeviceToHost,
+                                               (cudaStream_t) s);
+                           }),
+                           bytes);
     }
     for (int T : {1, 4, 6, 8}) {
         const double bytes = (double) T * kN * 8.0 + (double) T * (kN / 32) * 36.0;

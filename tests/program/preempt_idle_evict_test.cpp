@@ -4,7 +4,8 @@
 // or retrying, and verifies end-to-end BGEN admit_room cold-vs-warm prompt accounting.
 #include "session_runtime.hpp"
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdio>
 #include <cstring>
 #include <memory>

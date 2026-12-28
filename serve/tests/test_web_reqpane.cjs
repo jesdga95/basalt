@@ -125,6 +125,7 @@ ctx.navigator = { language: "en" };
 ctx.localStorage = { getItem() {}, setItem() {} };
 ctx.document.documentElement = {};
 ctx.document.querySelectorAll = sel => sel === "[data-i18n]" ? headings.filter(h => h.key) : [];
+ctx.window.BASALT_LOCALE_FILES = { en: { name: "English", src: "web/i18n-en.js" }, es: { name: "Español", src: "web/i18n-es.js" } };
 vm.runInContext(web("i18n.js"), ctx);
 ctx.window.BTI18N.setLang("es");
 assert.deepEqual(headings.map(h => h.textContent), ["Cola", "Peticiones recientes"]);

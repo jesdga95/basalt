@@ -23,11 +23,11 @@
 #include "basalt/kernels/mhc.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::kernels {
 namespace {
@@ -564,11 +564,12 @@ __global__ void hc_pre_kernel(const float* x, const float* pre, int pre_stride, 
 }
 
 // Stage: one float4 column of one token, all four destination streams.
-__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* __restrict__ x,
+__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* x,
                                             const float* __restrict__ coef, int n_embd, int i,
-                                            float* __restrict__ out) {
+                                            float* out) {
     const int n4 = n_embd >> 2;
     const float4 fv = reinterpret_cast<const float4*>(f)[i];
+    // Each thread owns all four streams of a column. Read them before any in-place writes.
     float4 xs[kHcMult];
 #pragma unroll
     for (int s = 0; s < kHcMult; ++s) xs[s] = reinterpret_cast<const float4*>(x)[(size_t) s * n4 + i];
@@ -587,8 +588,8 @@ __device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const f
 }
 
 template <bool Pdl>
-__global__ void hc_post_kernel(const float* f, const float* x,
-                               const float* coef, int coef_stride, int n_embd, float* __restrict__ out) {
+__global__ void hc_post_kernel(const float* __restrict__ f, const float* x,
+                               const float* __restrict__ coef, int coef_stride, int n_embd, float* out) {
     if constexpr (Pdl) {
         pdl_wait();
         pdl_launch_dependents();
@@ -623,7 +624,7 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
               const HcArgs& a, float* workspace, float* coef, void* stream) {
     if (n_tokens <= 0) return;
     const int flat = kHcMult * a.n_embd;
-    if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes: geometry");
+    if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) basalt::throw_invalid("hc_mixes: geometry");
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tokens >= kHcTokMin && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail
@@ -676,7 +677,7 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
                      const HcArgs& a, float* workspace, float* coef, void* stream) {
     if (n_tokens <= 0) return;
     const int flat = kHcMult * a.n_embd;
-    if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) throw std::invalid_argument("hc_mixes_prompt: geometry");
+    if (flat % (kHcSplits * 4) || a.sinkhorn_iters < 1) basalt::throw_invalid("hc_mixes_prompt: geometry");
     if (n_tokens < 128 || flat % (kHcSplits * 32) != 0 || (((uintptr_t) x | (uintptr_t) hc_fn) & 15) != 0) {
         hc_mixes(x, hc_fn, hc_scale, hc_base, n_tokens, a, workspace, coef, stream);
         return;

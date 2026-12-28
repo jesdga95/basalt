@@ -13,6 +13,7 @@ from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, eff
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.prompt_prefix_cache import PromptPrefixCache
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.media_file import image_memo
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
@@ -54,7 +55,7 @@ class ServicePrompt:
     def chat_tools(self, choice, tools, raw_tools=None):
         """Resolve tool choice once for prompt rendering, reply parsing and the forced opening."""
         def opening(name):
-            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools)):
+            if name and not (self.grammar_engine and tool_grammar_enabled(self.grammar, raw_tools, tools)):
                 return self.dialect.unguarded_opening(name, tools)
             return self.dialect.forced_opening(name)
 
@@ -637,10 +638,7 @@ class ServicePrompt:
 
     def _encode_items(self, media, images, videos, image_access):
         # before the fifo: a slow source must not hold the turn
-        hlocal = getattr(self.vision, "_hash_local", None)
-        if hlocal is not None:
-            hlocal.memo = {}
-        try:
+        with image_memo(self.vision):
             read = iter(self.vision.read(images, image_access)) if images else iter(())
             datas, video_bytes = [], 0
             for item in media:
@@ -675,6 +673,3 @@ class ServicePrompt:
                 with self.images_lock:
                     self.images_waiting -= held
             return results, ms
-        finally:
-            if hlocal is not None:
-                hlocal.memo = None

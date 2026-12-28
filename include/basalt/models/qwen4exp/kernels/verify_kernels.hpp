@@ -232,5 +232,10 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
+/// `n` bytes of mapped host memory into device memory.
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
+/// A draft block's `n` ids and chances into mapped host memory, then *seq_src to `done` once they are visible to the host.
+void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
+                         const uint32_t* seq_src, void* stream);
 
 }  // namespace basalt::kernels

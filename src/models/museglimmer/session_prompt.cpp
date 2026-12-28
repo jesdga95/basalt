@@ -3,11 +3,11 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
 #include "models/museglimmer/image_pair_plan.hpp"
 
-#include <chrono>
 #include <cstdlib>
 #include <future>
 #include <limits>
@@ -40,7 +40,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
+    // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
+    // else where the second card has room to hold them
+    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
+    const bool taps_wait = pipeline && split_ahead(m_.pack(), m_.cut(), true);
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
@@ -64,8 +67,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             const bool kv_only = at + n < end;
             try {
