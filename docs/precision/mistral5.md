@@ -35,10 +35,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a proven bound: `mx_vhead_parity` finds no row of the true top 64 left out. With pinned experts, one card gave the whole
   head's tokens in eight requests of 250 (greedy, seeded with four `top_k` settings, a JSON schema). Log probabilities,
   grammar redraws, copied logits and one-card batch windows read the whole head, so the scores below do too.
-  On one card a `min_p` list with no `top_k` and no `top_p` reads the two stages as well: the rows within 7 logits of the best,
-  which hold every token a `min_p` of 0.001 keeps, are scored exactly with a margin of 12: on
-  synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
-  tokens gave the whole head's tokens.
+  On one card, when `min_p` alone limits the list, a token must be within `-log(min_p)` of the best logit before temperature
+  scaling. For `min_p >= 0.005` the head rounds that limit up to a fixed band of 5.375 logits. Smaller floors down to
+  `exp(-7)` use a band of 7. Each band has its own captured graph. Both keep the top-64 rule and the extra margin of
+  12 logits for the proxy. On synthetic rows the largest observed combined error of a row and the best row was 9.3 logits.
+  The earlier 7-logit path matched the whole head on five seeded requests of 600 tokens.
 - **Prompt chunks** run the MXFP8 projections (W8A8) and grouped MXFP4 experts (W4A8) on the FP8 block-scaled tensor
   cores. Both round activations to E4M3 per 32 values. The fused squared-ReLU MXFP8 epilogue uses
   `tanh.approx.f32`, within one E4M3 ulp of FP32 `tanhf` followed by `quantize_tokens`.

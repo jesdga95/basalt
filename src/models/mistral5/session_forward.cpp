@@ -829,7 +829,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
     bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
-                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
+                 nullptr, 0, vhead_depth(vhead));
 }
 
 bool Session::ensure_exact_logits(std::string& err) {

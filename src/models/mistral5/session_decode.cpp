@@ -10,6 +10,7 @@
 #include "basalt/kernels/mx_vhead.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -104,9 +105,8 @@ model::Result Session::decode_window(const model::DecodeRequest& original) {
             (r.history == nullptr || r.history_len == 0) &&
             (r.sampling == nullptr ||
              ((r.sampling->greedy || r.sampling->temperature <= 0.0f) && r.sampling->think_temperature <= 0.0f));
-        // mx_vhead guarantees exact logits only on rows within Delta of the global top-64; require exact full-vocab
-        // MMVQ whenever logits are returned, modifiers/masks/penalties apply, or top_k is unbounded.
-        // (request_prefill sets draw_drafts on every unseeded request; greedy and top_k <= 64 remain exact.)
+        // Plain greedy and narrow top_k picks use the same two stages. A solo min_p list
+        // also needs an exact band below the best, selected after the tensor-pair path.
         const bool vhead_safe =
             want_greedy_only ||
             (want && !(last && r.logits) && no_modifiers && r.sampling != nullptr &&
@@ -188,7 +188,11 @@ model::Result Session::decode_window(const model::DecodeRequest& original) {
                               (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
-        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
+        int vhead = 0;
+        if (m_.vproxy() && bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head)) {
+            if (vhead_safe) vhead = 1;
+            else if (to_depth) vhead = min_p_vhead(r.sampling->min_p);
+        }
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
