@@ -57,7 +57,7 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 ## Prompt path
 
-Outside the STQ/EXL3 path, GPU prompt products use `moe_iq` with per-32 INT8 activations and fp32 accumulation on supported uniform IQ/`Q2_K` layers, or MMQ with `q8_1` activations. The differences from decode are:
+Outside the STQ/EXL3 path, routed GPU experts in prompt chunks use `moe_iq` with per-32 INT8 activations and fp32 accumulation on supported uniform IQ/`Q2_K` layers, or MMQ with `q8_1` activations. The differences from decode are:
 
 | Part | Change |
 |---|---|
@@ -212,7 +212,7 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 ### 1214 prompt planner
 
 On two 16 GiB cards at 360 W each, the planner's cost estimates and offer order can move RAM experts between `moe_iq` on the
-main card and MMQ on the second. Two builds ran UD-IQ1_M (`--kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the
+main card and MMQ on the second. Two builds ran UD-IQ1_M (`--gpu-mode peer --kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the
 released FP4/FP8 weights of `DeepSeek-V4.1-Flash-1214`, run with DeepSeek's own inference code. The text is 20 WikiText-2
 validation windows without overlap. Each has 8,192 prefilled tokens and 511 rows scored over the full vocabulary, 10,220 in all:
 
@@ -222,10 +222,10 @@ validation windows without overlap. Each has 8,192 prefilled tokens and 511 rows
 | Top-1 | 84.305% | 84.354% | +0.049 points | 0.213 | -0.362 to +0.450 |
 | PPL | 3.98964 | 3.99591 | 1.00157 (ratio) | | 0.99802 to 1.00520 |
 
-The intervals are paired bootstraps over windows. The builds picked different top tokens in 382 rows (3.74%), and 13,667 expert
-assignments changed between `moe_iq` and MMQ over 780 prefill layer steps. `caa9dbd29` gives `631b1ef87`'s peer-mode plan for
-identical inputs. The comparison measures the planner's relative effect on these prompts. It does not show parity with BF16,
-cover generated assistant turns or replace a full [quality suite](quality-suite.md) run.
+The intervals resample paired windows 10,000 times. The KLD upper bound is 0.002961 nats below the +0.003 limit. The builds
+picked different top tokens in 382 rows (3.74%). Across 780 prefill layer steps, 13,667 assignments changed between `moe_iq` and
+MMQ. `caa9dbd29` preserves `631b1ef87`'s peer-mode plan for identical inputs. These results neither establish BF16 parity nor
+cover generated assistant turns. They do not replace a full [quality suite](quality-suite.md) run.
 [Per-row scores, reference checksums and scripts](https://github.com/woodsonl/basalt/releases/download/evidence-5012/raw5012-final.tar.gz).
 
 ### 1214 STQ packs
