@@ -68,7 +68,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return true;
     };
 
-    // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, CPU experts balance to 256/256.
+    const double ms0 = ex->h2d_ms_per_blob(0), ms1 = ex->h2d_ms_per_blob(1);
+    // Disjoint staging count per rank (bandwidth-balanced on asymmetric links; 50/50 total when symmetric).
     auto most_off_pair = [&](int& m0, int& m1) {
         m0 = m1 = 0;
         for (int l = 0; l < NL; ++l) {
@@ -77,11 +78,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 if (ex->resident_dev(0, l, e)) ++c0;
                 else if (ex->resident_dev(1, l, e)) ++c1;
             }
-            for (int e = 0; e < NE; ++e) {
-                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-                if (c0 <= c1) { ++c0; ++st0; }
-                else          { ++c1; ++st1; }
-            }
+            tp_cold_split(c0, c1, NE, ms0, ms1, st0, st1);
             m0 = std::max(m0, st0);
             m1 = std::max(m1, st1);
         }
@@ -255,12 +252,13 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 dn[1][(size_t) l * NE + e] = d1 + L.down_off;
             }
         }
-        // Pass 2: balance remaining RAM experts across R0 and R1 (exact 256/256 total when both <= 256 resident).
+        // Pass 2: split remaining RAM experts by measured per-card H2D DMA rate (50/50 total when symmetric).
+        int tgt0 = 0, tgt1 = 0;
+        tp_cold_split(c0, c1, NE, ms0, ms1, tgt0, tgt1);
         for (int e = 0; e < NE; ++e) {
             if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-            const int r = (c0 <= c1) ? 0 : 1;
+            const int r = (k0 < tgt0 && (k1 >= tgt1 || (int64_t) k0 * tgt1 <= (int64_t) k1 * tgt0)) ? 0 : 1;
             int& kr = (r == 0) ? k0 : k1;
-            if (r == 0) ++c0; else ++c1;
             const uint8_t* hb = ex->host_blob(l, e);
             if (!hb) {
                 free_both();

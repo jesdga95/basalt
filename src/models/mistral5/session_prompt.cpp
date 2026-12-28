@@ -189,9 +189,18 @@ int Session::prefill_alone_rows() const {
 
 int Session::prefill_alone_min_rows() const { return prefill_alone_rows() > kGridRows ? PromptPath::kTailRides + 1 : 0; }
 
-// Keep the prompt path stable across placement changes. Chunks and windows round differently.
+// Keep the prompt path stable across placement changes on one card; on TP2 with experts off the card, switch only
+// past the H2D-sweep vs decode-window breakeven.
 int Session::chunk_from() const {
-    return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
+    if (m_.tp2()) {
+        if (!m_.experts_off()) return 2 * kRows;
+        const TpExpertStore* ex = m_.tp_experts();
+        const int64_t mtp_half = m_.mtp(0) ? g_.n_expert / 2 : 0;
+        const int c0 = (int) std::clamp<int64_t>((ex->gpu_slots(0) - mtp_half) / std::max(g_.n_moe, 1), 0, g_.n_expert);
+        const int c1 = (int) std::clamp<int64_t>((ex->gpu_slots(1) - mtp_half) / std::max(g_.n_moe, 1), 0, g_.n_expert);
+        return tp_chunk_from(g_.n_moe, g_.n_expert, c0, c1, ex->h2d_ms_per_blob(0), ex->h2d_ms_per_blob(1), kRows);
+    }
+    return prompt_chunk_from(false, m_.prompt_peer_windows(), kRows);
 }
 
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work

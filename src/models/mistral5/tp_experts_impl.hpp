@@ -98,6 +98,7 @@ struct TpExpertStore::Impl {
     std::vector<std::pair<int, int>> promo_cand;
     std::vector<int> learn_uniq;
     std::vector<uint8_t> learn_seen;
+    double h2d_ms_per_blob[2] = {0.0, 0.0};
     // device tables (each rank's on its card; the ring table on dev0) and their pinned staging
     unsigned long long *d_tab[2] = {}, *h_tab[2] = {}, *d_ring = nullptr, *h_ring = nullptr;
     uint8_t *d_mask[2] = {}, *h_mask[2] = {};
@@ -794,10 +795,17 @@ struct TpExpertStore::Impl {
                 }
             }
             if (!dsts.empty()) {
+                const auto fill_t0 = std::chrono::steady_clock::now();
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
                 if (ok[r]) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
+                if (ok[r] && dsts.size() >= 16 && batched_main + batched_mtp == (int64_t) dsts.size() && dsts.size() == slots[r].size()) {
+                    if (const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fill_t0).count(); ms > 0.0) {
+                        h2d_ms_per_blob[r] = ms / (double) dsts.size();
+                        if (async[r].dma_ms_per_item <= 0.0) async[r].dma_ms_per_item = h2d_ms_per_blob[r];
+                    }
+                }
                 if (ok[r] && batched_main > 0) cache[r].note_filled(batched_main);
                 if (ok[r] && batched_mtp > 0) mtp_cache[r].note_filled(batched_mtp);
             }

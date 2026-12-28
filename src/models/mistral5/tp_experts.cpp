@@ -408,6 +408,11 @@ size_t TpExpertStore::down_off() const { return impl_->down_off; }
 bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
+double TpExpertStore::h2d_ms_per_blob(int rank) const {
+    const Impl& p = *impl_;
+    const int r = rank & 1;
+    return p.h2d_ms_per_blob[r] > 0.0 ? p.h2d_ms_per_blob[r] : p.async[r].dma_ms_per_item;
+}
 
 bool TpExpertStore::failed(std::string& err) const {
     std::lock_guard<std::mutex> lk(impl_->err_mu);
