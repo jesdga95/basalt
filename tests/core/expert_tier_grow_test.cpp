@@ -8,10 +8,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/vmm.hpp"
-#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "expert_tier_loan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -920,6 +920,27 @@ int main() {
                 CHECK(resident == tier.slots());
             }
             platform::close_fd(mfd);
+        }
+    }
+
+#include "expert_tier_grow_test_segmented.inc"
+
+    // 9. Mixed-home weighted elastic ext_, explicit cap uniformity, backing_epoch monotonicity, and cold-tie copy preference.
+    {
+        auto count_layer = [&](core::ExpertTier& tier, int l) {
+            int c = 0;
+            for (int e = 0; e < kExperts; ++e) c += (tier.locate(l, e).dev != nullptr);
+            return c;
+        };
+        uint64_t free_b = 0, total_b = 0;
+        std::string why;
+        CHECK(core::device_memory(-1, free_b, total_b, why));
+        const uint64_t home_room = 8 * one_each + one_each / 2;
+        const uint64_t total_room = 24 * one_each + one_each / 2;
+        if (free_b > total_room + (64ull << 20)) {
+#include "expert_tier_grow_test_ext.inc"
+        } else {
+            std::printf("expert_tier_grow_test: skipped case 9 (insufficient free VRAM)\n");
         }
     }
 

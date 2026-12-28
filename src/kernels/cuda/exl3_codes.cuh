@@ -34,11 +34,6 @@ __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, u
     return *(const uint32_t*) &w;
 }
 
-__device__ __forceinline__ uint32_t pair_bits(uint32_t cw, uint32_t mult, uint32_t rot, uint32_t mask0, uint32_t mask1) {
-    const uint32_t m1 = rot == 19 ? ((mask1 >> 16) | (mask1 << 16)) : mask1;
-    return pair_bits_rot3(cw, mult, mask0, m1);
-}
-
 // PAIR1_ROWS, verbatim from Sushi's src/exl3/expert_exl3.zig (one row per even rate n = 24, 26, ..., 64), with
 // n = 16, 18, 20, 22 prepended reusing the n24/n26 row.
 struct PairRow {

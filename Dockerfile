@@ -6,10 +6,9 @@
 # Build from the repository root:
 #   docker build -t basalt .
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
+# The host needs the NVIDIA container runtime and a compatible driver to run the image.
+# CMake targets Blackwell sm_120 on x86-64 and integrated sm_121 on Arm64.
+# Building needs no GPU. See docs/platforms.md for driver requirements.
 #
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/, docs/ and .venv/ under one top directory. A
@@ -42,7 +41,7 @@ ARG BASALT_MODELS=all
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git python3 \
+        ca-certificates cmake git ninja-build python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
@@ -53,7 +52,7 @@ COPY . /opt/basalt/
 # COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
 # The web-only docs are removed after the build, which stamps a checkout with missing tracked files as modified.
 RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
-    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)" \
     && rm -rf docs/img docs/community docs/assets

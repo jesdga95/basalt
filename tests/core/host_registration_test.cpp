@@ -319,6 +319,21 @@ int main() {
                 require(scoped_known == current_known &&
                             (!scoped_known || (scoped_limit == current_limit && scoped_why == current_why)),
                         "model-card budget scope must match the model's cards alone");
+                uint64_t avail_limit = 0;
+                std::string avail_why;
+                const bool avail_known =
+                    host_vmm_available_budget(avail_limit, avail_why, /*all_devices=*/false, nullptr, 0);
+                int after_avail = -1;
+                ck(cudaGetDevice(&after_avail));
+                require(after_avail == before, "available VMM budget probe changed the current card");
+                require(!avail_known || !current_known || avail_limit <= current_limit,
+                        "available VMM budget must not exceed host VMM pin budget");
+            } else {
+                uint64_t avail_limit = 99;
+                std::string avail_why = "stale";
+                const bool avail_known =
+                    host_vmm_available_budget(avail_limit, avail_why, /*all_devices=*/false, nullptr, 0);
+                require(!avail_known || avail_limit > 0, "unbounded host VMM budget probe returned zero");
             }
         }
         uint64_t mapped = 99;

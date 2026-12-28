@@ -120,6 +120,18 @@ void each_card_counts_its_own_copies() {
     CHECK(peer_pick(d, owner, 2).experts.empty());
 }
 
+// A prompt stage borrows a card's last slots: they hold its coldest copies, on every card, behind the experts it adds.
+void a_cards_last_slots_hold_its_coldest_copies() {
+    const PeerDealList d = peer_deal_list(profile(), main_holds, true);
+    const std::vector<LayerExpert> all = {{1, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}, {0, 0}, {1, 0}, {0, 1}};
+    CHECK(peer_pick(d, std::vector<int>(d.experts.size(), 0), 0).experts == all);
+
+    const PeerDealList c = peer_deal_list(profile(), [](int32_t, int32_t) { return true; }, true);   // copies only, two cards
+    const std::vector<int> owner = {0, 1, 0, 1, 0, 1, -1, -1};
+    CHECK(peer_pick(c, owner, 0).experts == std::vector<LayerExpert>({{1, 1}, {1, 2}, {1, 3}}));
+    CHECK(peer_pick(c, owner, 1).experts == std::vector<LayerExpert>({{0, 1}, {0, 2}, {0, 3}}));
+}
+
 void coverage_tracks_loans_and_duplicate_slots() {
     using basalt::core::verify_detail::peer_coverage;
     int32_t main[] = {0, 1, -1, -1};
@@ -177,6 +189,7 @@ int main() {
     own_lead_and_copies_follow_coldest_first();
     no_copies_when_exclusive();
     copies_alone_when_the_main_card_holds_every_expert();
+    a_cards_last_slots_hold_its_coldest_copies();
     copies_take_only_the_room_left();
     each_card_counts_its_own_copies();
     ranked_bytes_match_the_deal();

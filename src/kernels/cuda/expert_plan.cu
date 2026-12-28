@@ -3,20 +3,19 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_plan.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
 // One block of NT threads (256, or 512 for more experts), a thread an expert: the (row, slot) pairs counted by expert (the
@@ -218,7 +217,7 @@ void moe_plan_warm(int n_expert) {
     const size_t max_smem = (size_t) 512 * (2 * sizeof(unsigned long long) + (2 + 512 / 32) * sizeof(int32_t)) +
                             (size_t) kPlanMaxPairs * sizeof(int32_t);
     if (cuda_launch::ensure_dynamic_smem<moe_plan_kernel<512>>(max_smem) != cudaSuccess)
-        throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+        basalt::throw_runtime("moe_plan: the 512-expert plan's shared memory");
 }
 
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
@@ -226,8 +225,8 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
               unsigned long long* rec_blobs, int32_t* rec_n) {
     const int n = rows * k;
     if (n <= 0) return;
-    if (n > kPlanMaxPairs) throw std::runtime_error("moe_plan: more pairs than kPlanMaxPairs");
-    if (n_expert > 512) throw std::runtime_error("moe_plan: more than 512 experts");
+    if (n > kPlanMaxPairs) basalt::throw_runtime("moe_plan: more pairs than kPlanMaxPairs");
+    if (n_expert > 512) basalt::throw_runtime("moe_plan: more than 512 experts");
     const auto smem = [&](int nt) {
         return (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + nt / 32) * sizeof(int32_t)) + (size_t) n * sizeof(int32_t);
     };
@@ -248,7 +247,7 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
               int32_t* exp, void* stream) {
     const int pairs = rows * k;
     if (pairs <= 0) return;
-    if (n_expert > kMaxExpert) throw std::runtime_error("moe_sort: more than 512 experts");
+    if (n_expert > kMaxExpert) basalt::throw_runtime("moe_sort: more than 512 experts");
     cudaStream_t s = (cudaStream_t) stream;
     int32_t* counts = static_cast<int32_t*>(scratch);
     const int nb = sort_blocks(pairs);

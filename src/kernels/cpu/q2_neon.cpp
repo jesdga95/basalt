@@ -10,6 +10,7 @@
 
 #include "basalt/platform/compiler.hpp"
 
+#include <arm_neon.h>
 #include <cmath>
 #include <cstring>
 

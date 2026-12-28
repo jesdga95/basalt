@@ -37,6 +37,9 @@ struct Session final : basalt::model::ModelSession {
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
     std::vector<int32_t> cells;
+    static constexpr int64_t kWindow = 128;   // window width including the current row
+    bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
+    int64_t whole_from = 0;
 
     Session(const void* owner, Counts& counts, bool copying) : owner(owner), counts(counts), copying(copying) {}
     static uint64_t step(uint64_t h, int32_t token) { return h * 6364136223846793005ULL + uint32_t(token) + 1; }
@@ -52,11 +55,17 @@ struct Session final : basalt::model::ModelSession {
         }
         return {};
     }
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
+    }
     int prefill_window_rows() const override { return window_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
+        const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+        if (!can_resume(r.pos, stop)) return {Status::Error, "the read needs rows left short"};
+        if (leaves_rows) whole_from = std::max<int64_t>(stop - kWindow, 0);
         if (r.beside) {
             beside_calls.fetch_add(1, std::memory_order_relaxed);
             for (int l = 0; l < 8; l += 2) {
@@ -69,6 +78,7 @@ struct Session final : basalt::model::ModelSession {
         return result;
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
+        if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
             if (!result.ok()) return result;
@@ -87,7 +97,7 @@ struct Session final : basalt::model::ModelSession {
     }
     size_t running_bytes() const override { return sizeof(Head); }
     Result running_state(int64_t pos, bool save, basalt::core::RunningState& out) override {
-        if (save && pos != state.position) return {Status::Error, "wrong checkpoint boundary"};
+        if (save && (pos != state.position || pos < whole_from)) return {Status::Error, "wrong checkpoint boundary"};
         out = {};
         out.head.resize(sizeof(Head));
         if (save) std::memcpy(out.head.data(), &state, sizeof state);
@@ -95,6 +105,7 @@ struct Session final : basalt::model::ModelSession {
     }
     Result running_restored(int64_t pos, const uint8_t* head) override {
         std::memcpy(&state, head, sizeof state);
+        whole_from = 0;
         if (state.position != pos || cells.size() < (size_t) pos) return {Status::Error, "wrong restored boundary"};
         uint64_t hash = 0;
         for (int64_t i = 0; i < pos; ++i) hash = step(hash, cells[(size_t) i]);

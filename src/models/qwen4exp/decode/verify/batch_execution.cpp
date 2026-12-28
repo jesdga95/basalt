@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -25,7 +26,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -324,10 +324,10 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return false;
                 }
             }

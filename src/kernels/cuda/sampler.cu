@@ -16,11 +16,12 @@
 // `sampler_greedy_kernel` is the plain argmax, one block per token over the vocabulary (with thread-block clusters and without penalties,
 // `sampler_greedy_cluster_kernel`: the same token from a cluster of 8 CTAs per row).  The sampled chain has these
 // implementations, which pick the same token, bit for bit:
-//   - the SORTED SPLIT (top_k <= 32, the engine's): `sampler_sort_kernel` cuts each row into 4,096-logit blocks over
+//   - the SORTED SPLIT (the engine's): `sampler_sort_kernel` (top_k <= 32) cuts each row into 4,096-logit blocks over
 //     the whole GPU, each finds its first k with bitonic networks, and the row's last block merges the lists and runs
-//     the tail (`sampled_tail_pair`), all in one launch;
-//   - the ROUNDS SPLIT (a wider top_k): `sampler_fused_kernel`, the same blocks with k warp-argmax rounds each, also in
-//     one launch, and `sampled_tail_warp`;
+//     the tail (`sampled_tail_pair`), all in one launch; `sampler_sort64_kernel` (a wider top_k) keeps 64 a warp and
+//     runs `sampled_tail_warp`;
+//   - the ROUNDS SPLIT (the parity test's): `sampler_fused_kernel`, the same blocks with k warp-argmax rounds each, also
+//     in one launch, and `sampled_tail_warp`;
 //   - the two-launch split (the parity test's reference): `sampler_split_part_kernel` keeps each block's top_k and
 //     `sampler_split_merge_kernel` merges the lists and runs `sampled_tail_warp`;
 //   - `sampler_one_block_kernel` (the fallback when no split can run): one block per token, `top_k` block-argmax
@@ -166,8 +167,8 @@ namespace {
 
 // The sampled path's split: 0 the two launches (block lists, then one warp per row), 1 the one launch with k argmax
 // rounds per warp (`sampler_fused_kernel`), 2 the one launch with bitonic networks (`sampler_sort_kernel`, top_k <= 32;
-// a wider top_k takes 1), 3 the wide path at any length.  Every one picks the same token.  A list longer than 64
-// takes the wide path whatever the split.
+// `sampler_sort64_kernel` a wider one), 3 the wide path at any length.  Every one picks the same token.  A list longer
+// than 64 takes the wide path whatever the split.
 constexpr int kEngineSplit = 2;
 
 void ensure_dynamic_smem(const void* func, int slot, unsigned shmem) {
@@ -236,6 +237,9 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         } else if (split == 2 && k <= kSortSpan) {
             sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                                   scratch, done, out, query, n_query, qprob);
+        } else if (split == 2 && k <= kSelMax) {
+            sampler_sort64_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
+                                                                    scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
             sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                               scratch, done, out, query, n_query, qprob);
@@ -262,7 +266,7 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
     for (int t = 0; t < n_rows; ++t) {
         const SamplerParams& p = host[t];
         if (p.greedy || p.temperature <= 0.0f) continue;
-        if (sampled_k(p.top_k, n_vocab) > kSortSpan || p.n_drawn > 1) return false;
+        if (sampled_k(p.top_k, n_vocab) > kSelMax || p.n_drawn > 1) return false;
     }
     return true;
 }
@@ -305,9 +309,21 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
         basalt::log::error("basalt", "sample_rows_sorted: no scratch");
         std::exit(1);
     }
+    int max_k = 0;
+    for (int t = 0; t < n_rows; ++t) {
+        const SamplerParams& p = host_params[t];
+        if (p.greedy || p.temperature <= 0.0f) continue;
+        const int rk = sampled_k(p.top_k, n_vocab);
+        if (rk > max_k) max_k = rk;
+    }
     SamplerParams unused;
-    sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
-        logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    if (max_k <= kSortSpan) {
+        sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
+            logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    } else {
+        sampler_sort64_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
+            logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));

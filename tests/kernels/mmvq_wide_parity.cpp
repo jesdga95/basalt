@@ -226,7 +226,7 @@ bool test_graph_capture(cudaStream_t s) {
 
 bool test_width_invariance_and_control(cudaStream_t s) {
     namespace K = basalt::kernels;
-    std::printf("\n=== Position/width invariance & multi_exact=false control ===\n");
+    std::printf("\n=== Position/width invariance & a changed code as control ===\n");
     bool all_ok = true;
     const int n_in = 2048, n_out = 3072, maxT = 64;
     const std::size_t qall = K::native_q8_1_bytes(n_in, maxT);
@@ -279,11 +279,13 @@ bool test_width_invariance_and_control(cudaStream_t s) {
             for (int r = 0; r < n_out; ++r) inv_diffs += (col[r] != ref0[r]);
         }
 
-        // Negative control: with multi_exact=false at T=16, the non-exact 2-warp layout must differ from exact ncols=1
-        const bool prev_exact = K::native_mmvq_multi_exact();
-        K::native_mmvq_set_multi_exact(false);
+        // Negative control: with one activation code of column 0 off by one, column 0 of 16 must differ from the reference
+        uint8_t* const code = (uint8_t*) b.xq + 4;
+        uint8_t v = 0;
+        if (!ck(cudaMemcpy(&v, code, 1, cudaMemcpyDeviceToHost), "ctrl read code")) return false;
+        v ^= 1;
+        if (!ck(cudaMemcpy(code, &v, 1, cudaMemcpyHostToDevice), "ctrl write code")) return false;
         K::native_mmvq(fmt.type, b.w, b.xq, b.y_wide, n_in, n_out, 16, s);
-        K::native_mmvq_set_multi_exact(prev_exact);
         if (!ck(cudaStreamSynchronize(s), "ctrl sync") ||
             !ck(cudaMemcpy(col.data(), b.y_wide, std::size_t(n_out) * 4, cudaMemcpyDeviceToHost), "ctrl d2h")) {
             return false;
@@ -291,7 +293,7 @@ bool test_width_invariance_and_control(cudaStream_t s) {
         long long ctrl_diffs = 0;
         for (int r = 0; r < n_out; ++r) ctrl_diffs += (col[r] != ref0[r]);
         const bool ok = (inv_diffs == 0) && (ctrl_diffs > 0);
-        std::printf("  %-4s invariance diffs=%lld, multi_exact=false control diffs=%lld: %s\n",
+        std::printf("  %-4s invariance diffs=%lld, control diffs=%lld: %s\n",
                     fmt.name, inv_diffs, ctrl_diffs, ok ? "ok" : "FAIL");
         if (!ok) all_ok = false;
     }

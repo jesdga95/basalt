@@ -29,6 +29,11 @@ public:
     /// Byte offset reserved for the shared header so the payload keeps OS/THP alignment.
     static uint64_t header_alignment();
 
+    /// Whether a deferred rendezvous attach (create now, publish readiness later, attachers mapping the
+    /// same region meanwhile) is supported on this platform - the memfd + descriptor-passing semantics.
+    /// Callers that need those semantics refuse the feature where this is false instead of naming the OS.
+    static bool deferred_rendezvous_supported();
+
     /// Current process identifier compatible with `pid_alive`.
     static uint64_t current_pid();
 

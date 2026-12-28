@@ -2,15 +2,18 @@
 a malformed or oversized body (chunked or by Content-Length) is a 400 / 413, not an empty body."""
 from __future__ import annotations
 
+import io
 import json
 import socket
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from serve import handler
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
+from serve.handler_body import body_reading
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -24,6 +27,33 @@ def chunked(data: bytes, size: int = 7, trailers: bytes = b"") -> bytes:
         piece = data[i:i + size]
         out += b"%x;ext=1" % len(piece) + CRLF + piece + CRLF
     return out + b"0" + CRLF + trailers + CRLF
+
+
+class StreamingBodyLines(unittest.TestCase):
+    def test_fragmented_lines_keep_their_byte_boundaries(self):
+        class Fragmented(io.BytesIO):
+            def read1(self, size):
+                return self.read(min(size, self.fragment_size))
+
+        large = '{"prompt":"' + 'é' * 513 + '"}'
+        row = large.encode()
+        prefix = b"\r\n\n" + row + b"\r\n{}\r\r\n \t\n"
+        lines = [b"", b"", row, b"{}\r", b" \t"]
+        for tail in (b"", b"{}", b"{}\r"):
+            data = prefix + tail
+            expected = lines + ([tail] if tail else [])
+            wire = (
+                ({"Content-Length": str(len(data))}, data),
+                ({"Transfer-Encoding": "chunked"}, chunked(data, size=13, trailers=b"X-Trailer: 1\r\n")),
+            )
+            for headers, body in wire:
+                for fragment_size in (1, 7, len(body)):
+                    with self.subTest(headers=headers, fragment_size=fragment_size, tail=tail):
+                        reader = body_reading(SimpleNamespace(max_payload=len(data)))()
+                        reader.headers = headers
+                        reader.rfile = Fragmented(body)
+                        reader.rfile.fragment_size = fragment_size
+                        self.assertEqual(list(reader._body_lines()), expected)
 
 
 class ChunkedBody(unittest.TestCase):

@@ -1,10 +1,10 @@
 // src/core/host_range_lock.cpp - the OS page lock as a HostRangeLock, for host bytes a parked conversation owns.
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <atomic>
-#include <chrono>
 
 namespace basalt::core {
 namespace {

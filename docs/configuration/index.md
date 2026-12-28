@@ -52,16 +52,21 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), less where an eighth of the logical CPUs (at least two) would not stay free; on non-hybrid SMT CPUs, physical worker cores plus half the SMT siblings (leaving at least two logical processors beside the host thread). The first decode windows measure that count against the smaller count (half the E-cores on hybrid, physical worker cores on SMT) and keep the faster of the two (one info line names it; Inkling 2 Mini runs the smaller count unmeasured) |
 
-On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
-windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. Beside the host thread the
-second count leaves an eighth of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower (20 on 8
-P-cores and 16 E-cores), but never below the first; where the two are equal nothing is measured. It keeps the faster of
-the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement and runs that
-count. The measurement compares only those two counts and does not try a count between them. On some hybrid CPUs a count
-between the two is faster than both, so the automatic pick need not land on the fastest count for a given CPU, model and
-quantization; there it can pay to try a few values of `--pool-workers` with `basalt-bench`.
+On WSL2, a guest can expose all CPUs as one class with one thread per core. When at least 12 workers
+fit and the CPU quota does not reduce the count, the automatic pool also measures two thirds of that
+count rounded down. Setting either pool option skips this comparison. Inkling 2 Mini keeps the
+initial count on these guests because its pool does not measure decode batches.
+
+On a hybrid or non-hybrid SMT CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on
+the first decode windows: P-cores minus one plus half vs all E-cores (hybrid, where the second count leaves an eighth
+of the logical CPUs free, at least two, so on a hybrid CPU without SMT it is lower—20 on 8 P-cores and 16 E-cores—but
+never below the first), or physical worker cores vs adding half the SMT siblings (non-hybrid SMT, leaving at least two
+logical processors beside the host thread, clamped by cgroup quota); where the two are equal nothing is measured. It
+keeps the faster of the two; a result within 2% keeps the smaller count. A given `pool-workers` skips the measurement
+and runs that count. The measurement compares only those two counts and does not try a count between them; on some CPUs
+a count between the two is faster, so it can pay to try a few values of `--pool-workers` with `basalt-bench`.
 
 ## Server
 
@@ -222,8 +227,8 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
-| `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split. |
+| `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16, or 32 with the UBTree drafter). `0` or `1` turns it off. |
+| `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2`, else `mtp` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split or `gpu-mode tensor`. |
 | `draft-vocab` | entry or engine | file or `none` | Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's | The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting) |
 | `draft-experts` | entry or engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
 | `suffix-draft` | entry or engine | tokens | 3 (`0` = the drafter only) | Every model but GLM, Mistral 5 Nano and Muse Glimmer 1.5. Prompt lookup: fill a window from an earlier repeat of at least N tokens. Its index takes host RAM by `max-context`: 64 MiB per slot at 262,144 tokens. |
@@ -285,7 +290,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | `conversation-cache-disk-min-tokens` | entry or engine | tokens | the model's floor (8192 for most) | Store on disk only conversations of at least this many tokens; RAM parking is unchanged. |
 | `conversation-cache-dir` | entry or engine | directory | model cache folder | Another folder for the disk tier. |
 
-When `conversation-cache-mib` is enabled, every parked conversation counts toward that RAM budget, including idle slots' own. Idle-slot parks keep their own count limit (up to the larger of `max-running` and `conversation-cache-slots`). Retained K/V is dropped before evicting any park for space, with ordinary parks evicted before idle-slot parks. An image larger than the available RAM budget cannot enter the cache; the disk tier may take it instead. With the RAM tier disabled, idle-slot parks still use the physical RAM admission floor. When a live or idle-slot conversation spills straight to disk (between requests, on sleep, or at exit), `conversation-cache-disk-queue-mib` is the image tier's cap: in `auto`, a supported session writes from the session when the pre-capture estimate or the captured image (including vector capacities) exceeds that cap, including `0`; `image` never streams and skips a save above the queue cap. The `conversation` object of `/metrics` counts both kinds of park in `parked` and `bytes`.
+When `conversation-cache-mib` is enabled, every parked conversation counts toward that RAM budget, including idle slots' own. Idle-slot parks keep their own count limit (up to the larger of `max-running` and `conversation-cache-slots`). Retained K/V is dropped before evicting any park for space, with ordinary parks evicted before idle-slot parks. An image larger than the available RAM budget cannot enter the cache; the disk tier may take it instead. With the RAM tier disabled, idle-slot parks still use the physical RAM admission floor. When a live or idle-slot conversation spills straight to disk (between requests, on sleep, or at exit), `conversation-cache-disk-queue-mib` is the image tier's cap: in `auto`, a supported session writes from the session when the pre-capture estimate or the captured image (including vector capacities) exceeds that cap, including `0`; `image` never streams and skips a save above the queue cap. In `/metrics`, `conversation.parked` and `conversation.bytes` describe the RAM tier, and the `conversation.disk_*` fields describe the disk tier.
 
 In `/metrics`, `conversation.bytes` also includes the retained pageable reuse buffer. In the park log, "of the tier page-locked" reports the current total locked for the whole tier. Linux `Mlocked` and `VmLck` counters measure OS-locked memory and exclude CUDA-registered host buffers such as expert storage.
 

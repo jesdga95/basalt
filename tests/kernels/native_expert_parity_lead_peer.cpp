@@ -13,6 +13,8 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 
+#include <random>
+
 namespace native_expert_parity_test {
 namespace {
 

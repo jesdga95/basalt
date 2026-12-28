@@ -103,6 +103,7 @@ public:
     void free_kv_prefetch();
 
 private:
+    const int32_t* stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -119,6 +120,16 @@ private:
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
+    // Set when base_ is a reserved range backed by mapped pieces instead of one cudaMalloc block.
+    struct Piece {
+        uint64_t off = 0, bytes = 0;
+        unsigned long long handle = 0;
+    };
+    static constexpr uint64_t kPieceBytes = uint64_t(64) << 20;
+    std::vector<Piece> pieces_;
+    uint64_t range_bytes_ = 0;
+    bool map_pieces(size_t bytes);
+    void free_base();
     int32_t* io_h_ = nullptr;          // pinned: tokens [kChunk], positions [kChunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same

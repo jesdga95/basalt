@@ -121,7 +121,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         return false;
     }
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
-    if (!finish_loan_return(true, e)) return false;
+    if (!finish_loan_return(true, e) || !vis_loan_return(e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
     if (!ver.wait_commit(e)) return false;
@@ -173,7 +173,7 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             }
         res_upload();
         if (!shrunk) { release_quota_homes(); return false; }
-    } else if (mapped < xcache.full_bytes() || !vram_evicted.empty()) {
+    } else if (mapped < xcache.full_mapped_bytes() || !vram_evicted.empty()) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();

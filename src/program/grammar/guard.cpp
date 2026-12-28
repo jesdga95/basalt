@@ -220,6 +220,7 @@ std::string_view bare_recipient(std::string_view text) {
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
     on_ = false;
+    close_string_ = false;
     windows_ = misses_ = fallbacks_ = drafts_pruned_ = drafts_proposed_ = ns_ = 0;
     state_ = {};
     RequestGrammar rg = grammar_from_request(grammar_json, err);
@@ -324,6 +325,13 @@ bool Guard::opens_block(int32_t token) const {
 
 bool Guard::is_framing(int32_t token) const {
     return std::find(pv_.framing.begin(), pv_.framing.end(), token) != pv_.framing.end();
+}
+
+// JSON calls without a message header still have control tokens. Once the grammar
+// starts, keep those tokens out of strings just as for calls held from a header.
+bool Guard::guard_call_tokens(const State& s) const {
+    return hold_calls_ || (pv_.block_header < 0 && !call_names_.empty() && tool_form().json_args &&
+                           !pv_.framing.empty() && s.st.active());
 }
 
 Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) const {
@@ -483,7 +491,7 @@ bool Guard::feed_state(State& s, int32_t token) const {
         s.st.reset();
         return accept_ok();
     }
-    if (hold_calls_) {
+    if (guard_call_tokens(s)) {
         const Hold held = hold_call(s, token, b);
         if (held == Hold::refused) return false;
         if (held == Hold::started) {
@@ -649,6 +657,9 @@ int Guard::scan(const int32_t* out, int rows, int first, bool count_window) {
     int miss = -1;
     for (int t = first; t < rows; ++t)
         if (!feed(out[t])) { miss = t; break; }
+    // A control token interrupted a free-text JSON argument. Let the redraw close it if the schema allows.
+    close_string_ = miss >= 0 && !hold_calls_ && guard_call_tokens(state_) &&
+                    (is_framing(out[miss]) || is_end(out[miss])) && takes_text(state_.st);
     if (count_window) ++windows_;
     if (miss >= 0) ++misses_;
     ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -731,7 +742,7 @@ bool Guard::mask_bits(const std::vector<float>& user_bias, bool use_cache, const
         bits = mask_bits_.data();
     }
 
-    if (hold_calls_) forbid_held(n_words, bits);
+    if (guard_call_tokens(state_)) forbid_held(n_words, bits);
 
     if (unique_keys_ && has_grammar_ && !state_.thinking &&
         (!state_.blocks || (state_.phase != Phase::between && state_.phase != Phase::done))) {
@@ -776,16 +787,29 @@ Redraw Guard::redraw(const std::vector<float>& user_bias, const DrawFn& draw, co
     };
     const uint32_t* bits = nullptr;
     size_t n_words = 0;
+    const bool close_string = close_string_;
+    close_string_ = false;
     std::vector<int32_t> prefs;
     std::vector<uint32_t> fp_buf;
     auto cap_forced_prefix = [&](const uint32_t*& bits_ptr, std::vector<uint32_t>& buf) {
         // Before a reply may open its own thinking, the grammar's forced prefix is only one legal continuation.
         if (!has_grammar_ || state_.thinking || state_.can_open_think ||
             (state_.blocks && state_.phase != Phase::answer)) return;
-        const std::string fp = state_.st.forced_prefix(64);
-        if (fp.empty()) return;
-        pv_.vocab->prefix_matches(fp, prefs);
         const size_t n = pv_.vocab->size();
+        if (close_string) {
+            // Include pieces that close the object too. Keep the original mask if bias rules out every quote.
+            prefs.clear();
+            for (size_t w = 0; w < n_words; ++w) {
+                for (uint32_t m = bits_ptr[w]; m; m &= m - 1u) {
+                    const size_t id = (w << 5) | (unsigned) std::countr_zero(m);
+                    if (id < n && pv_.vocab->bytes((int32_t) id).starts_with('"')) prefs.push_back((int32_t) id);
+                }
+            }
+        } else {
+            const std::string fp = state_.st.forced_prefix(64);
+            if (fp.empty()) return;
+            pv_.vocab->prefix_matches(fp, prefs);
+        }
         const bool has_user = user_bias.size() == n;
         buf.assign(n_words, 0u);
         bool any = false;
