@@ -698,12 +698,8 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
-        // An automatically sized split stage or peer tier can use all the RAM above the reserve. Ask for refills
-        // that bypass the file cache so cache growth between requests does not trip the RAM guard.
-        // Explicit tiers keep the usual policy for a mapped pack. Whether those reads use the cache depends on
-        // the platform and file system.
-        const bool refill_around_cache = !ram_given && (split_stage() || !peers_.empty());
-        if (!reads_.open(s_.path, s_.fd, err, /*mapped_elsewhere=*/!refill_around_cache)) return false;
+        if (!reads_.open(s_.path, s_.fd, err, core::policy::refill_cache(ram_given, split_stage() || !peers_.empty())))
+            return false;
         if (!direct_vram_ssd_) uses_.assign((size_t) n_layers_ * n_expert_, 0);
         // Where RAM keeps the whole file cached (land_ram), the pool computes a file expert straight from the mapping: a visit
         // would only read it again.

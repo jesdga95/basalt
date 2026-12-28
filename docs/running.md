@@ -434,6 +434,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
 - `--resident-budget-gib` is an upper limit. Qwen4-35B-A3B caps the page-locked copy at the room above the floor.
+- With an explicit `--resident-budget-gib`, the shared expert tier reads the experts it brings back from the file through
+  the OS file cache, which other programs can reclaim: leave room for that cache when choosing the budget. An automatically
+  sized tier reads them around the cache on Linux.
 - The automatic RAM copy leaves the adaptive swaps' free places room beside the experts, so they need no setting of
   their own. An explicit `--resident-budget-gib` within the places' own size of the RAM room gives back the coldest
   experts for them: an evicted expert with nowhere to go is not evicted at all, and the tier moves nothing.
