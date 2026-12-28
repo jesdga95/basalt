@@ -234,7 +234,7 @@ struct Span { const void* p; std::size_t n; };
 void validate(Span s) {
     const auto p = reinterpret_cast<std::uintptr_t>(s.p);
     if (!p || p % 4 || s.n > UINTPTR_MAX - p)
-        throw std::invalid_argument("native QSA indexer requires aligned bounded spans");
+        basalt::throw_invalid("native QSA indexer requires aligned bounded spans");
 }
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
@@ -279,12 +279,12 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
         max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
         int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
         rope_scaling_invalid(scaling) != nullptr)
-        throw std::invalid_argument("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
+        basalt::throw_invalid("native QSA indexer requires fixed geometry, aligned position base, positive capacity/epsilon, valid frequency/scaling and explicit stream");
     const Span spans[] = {{raw,D*4},{relative_pos_device,4},{gamma,D*4},{b.tail,(R-1)*D*4},
         {b.dead,D*4},{b.pooled,(std::size_t(max_cells/R)*std::size_t(b.pooled_stride)+D)*4},{b.block_pos,4}};
     for (const auto& span : spans) validate(span);
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
-        if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+        if (overlaps(spans[i], spans[j])) basalt::throw_invalid("native QSA indexer buffers overlap");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const RopeTab rt = rope_table_for(scaling);
@@ -297,16 +297,16 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
             b.tail,b.dead,b.pooled,int(b.pooled_stride),b.block_pos,int(max_cells),theta_scale,k.freq_scale,
             k.corr_low,k.corr_high,k.ext_factor,k.attn_factor,mrope_table(),rt,rope_pos_device);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes& s, const RopeScaling& scaling,
                                       void* stream) {
     if (a.n_layers <= 0) return;
     if (!stream || a.n_layers > kQsaCommitMaxLayers || a.n_tok < 1 || s.idx_dim != D || s.idx_block != R ||
         s.n_rot != ROT || !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
-        throw std::invalid_argument("native QSA indexer commit: bad geometry, layer count or parameters");
+        basalt::throw_invalid("native QSA indexer commit: bad geometry, layer count or parameters");
     for (int l = 0; l < a.n_layers; ++l)
-        if (a.layer[l].pooled_stride < D) throw std::invalid_argument("native QSA indexer commit: a layer's pooled row stride is below the key width");
+        if (a.layer[l].pooled_stride < D) basalt::throw_invalid("native QSA indexer commit: a layer's pooled row stride is below the key width");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
@@ -318,13 +318,13 @@ void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes&
         commit_layers<false><<<(unsigned) a.n_layers, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low,
             k.corr_high, k.ext_factor, k.attn_factor, mrope_table(), rt);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void native_qsa_indexer_commit_seg(const QsaSegCommit& a, const QsaShapes& s, const RopeScaling& scaling, void* stream) {
     if (a.n_layers <= 0 || a.n_seg <= 0) return;
     if (!stream || a.n_layers > kQsaCommitMaxLayers || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT ||
         !std::isfinite(a.epsilon) || a.epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
-        throw std::invalid_argument("native QSA indexer segment commit: bad geometry, layer count or parameters");
+        basalt::throw_invalid("native QSA indexer segment commit: bad geometry, layer count or parameters");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
@@ -337,14 +337,14 @@ void native_qsa_indexer_commit_seg(const QsaSegCommit& a, const QsaShapes& s, co
         commit_seg<false><<<grid, THREADS, 0, st>>>(a, theta_scale, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor,
                                                     k.attn_factor, mrope_table(), rt);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
                                      const RopeScaling& scaling, void* stream) {
     if (n <= 0) return;
     const std::string why = batch_reject(n, p0, pos_base, epsilon, s, b.pooled_stride, max_cells, scaling, stream);
-    if (!why.empty()) throw std::invalid_argument("native QSA indexer (batch): " + why);
+    if (!why.empty()) basalt::throw_invalid("native QSA indexer (batch): %s", why.c_str());
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;
@@ -370,7 +370,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
             b.tail, b.dead, b.pooled, int(b.pooled_stride), b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, mtab, rt);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
     const auto error = cudaGetLastError();
-    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    if (error != cudaSuccess) basalt::throw_runtime("%s", cudaGetErrorString(error));
 }
 void warm() {
     cudaFuncAttributes a;

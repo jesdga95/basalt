@@ -57,7 +57,6 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
-    const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
     const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;
     auto go = [&](auto kernel, int resident) {
@@ -88,19 +87,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     }
     check("dec_moe_glue/gu");
     const DmPlan* P = a.plan;
-    const long long nh = (long long) cap * L.n_ff;
-    launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
-                     (const float*) up, (const int32_t*) P->start, (const int32_t*) P->counts, (int) L.n_ff, hq);
-    check("dec_moe_glue/swiglu");
-    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
-    const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    switch (L.d_type) {
-#define DM_DOWN(T) case T: launch_down<T>(gd, s, P->ptr, P->start, P->counts, P->dst, hq, L, out, true); break;
-        DM_D_FMTS(DM_DOWN)
-#undef DM_DOWN
-        default: basalt::log::error("basalt", "dec_moe_glue: down %d", L.d_type); std::exit(1);
-    }
-    check("dec_moe_glue/down");
+    native_expert_act_down(L, P->ptr, P->start, P->counts, P->dst, cap, gate, up, hq, out, stream);
 }
 
 void dec_moe_wait(const DmPlan* plan, const volatile uint32_t* peer_done_m, const volatile uint32_t* host_flag_m,
@@ -292,15 +279,11 @@ bool dec_moe_layer_ok(const cpu::NativeFmt& f, bool has_peer) {
     // float-row layers: engine_run's start check (exl3_expert_supported) has already required the grouped kernels to cover them;
     // CUDA0 reads them through the grouped kernels and the peer's EXL3 product reads the peer's entries (uniform layers: dm_init
     // keeps mixed-rate layers on the host-planned tail).
-    (void) has_peer;
-    return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % kDmThreads == 0;
+    return f.gu_act == cpu::kNativeActF32 && f.up_type == f.gu_type && f.n_embd % (has_peer ? 512 : kDmThreads) == 0;
 }
 
-static const void* dm_peer_fn(bool q2, bool mix = false, bool tile = false, bool exl = false) {
-    if (exl) return mix ? dm_peer_fn_x_m1() : dm_peer_fn_x_m0();
-    if (tile) return mix ? dm_peer_fn_t_m1() : dm_peer_fn_t_m0();
-    if (mix) return q2 ? dm_peer_fn_q1_m1() : dm_peer_fn_q0_m1();
-    return q2 ? dm_peer_fn_q1_m0() : dm_peer_fn_q0_m0();
+static const void* dm_peer_kernel_for(bool mix, bool tile, bool exl) {
+    return tile ? dm_peer_fn_tile(mix) : exl ? dm_peer_fn_exl3() : mix ? dm_peer_fn_mix() : dm_peer_fn_rings();
 }
 
 // the tile kernels' dynamic shared memory, set on the current device before an occupancy query or a launch
@@ -310,16 +293,16 @@ static bool dm_peer_tile_prepare(const void* fn) {
 
 bool dec_moe_peer_tile_ok() {
     cudaFuncAttributes at;
-    const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_t_m0()) == cudaSuccess;
+    const bool ok = cudaFuncGetAttributes(&at, dm_peer_fn_tile(false)) == cudaSuccess;
     cudaGetLastError();
     return ok;
 }
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
-int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
+int dec_moe_peer_blocks(bool tile, bool mix, bool exl) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    const void* fn = dm_peer_fn(q2, mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
+    const void* fn = dm_peer_kernel_for(mix, tile, exl);   // the mixer split's kernel takes fewer blocks a multiprocessor
     if (tile && !dm_peer_tile_prepare(fn)) {
         cudaGetLastError();
         return 0;
@@ -334,13 +317,13 @@ int dec_moe_peer_blocks(bool q2, bool tile, bool mix, bool exl) {
     return sms * per;
 }
 
-bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2, bool tile, bool exl) {
+bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool tile, bool exl) {
     DmPeerArgs args = a;
     args.gu2 = 1;
     void* params[] = {&args};
-    const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile, exl);
+    const void* fn = dm_peer_kernel_for(a.mixl != nullptr, tile, exl);
     if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
-        const int cap = dec_moe_peer_blocks(q2, tile, true, exl);
+        const int cap = dec_moe_peer_blocks(tile, true, exl);
         if (cap > 0) blocks = std::min(blocks, cap);
     }
     if (tile && !dm_peer_tile_prepare(fn)) {
@@ -377,6 +360,7 @@ bool dec_moe_table_put(const DmTablePut& a, void* stream) {
 }
 
 bool dec_moe_table_load(void* stream) {
+    native_expert_load();   // the glued route's SwiGLU and down launches
     DmTablePut a;
     unsigned int* p = nullptr;
     int n = 0;
@@ -404,92 +388,6 @@ bool dec_moe_zero_words(unsigned int* p, int n, void* stream) {
         return false;
     }
     return true;
-}
-
-size_t dec_moe_vram_scratch_bytes(int n_ff) {
-    return (size_t) kDmCap * n_ff * 2 * sizeof(float) + (size_t) kDmCap * (n_ff / 32) * sizeof(block_q8_1) + 256;
-}
-
-void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* xq, void* scratch, float* out,
-                  unsigned int* sync, void* stream, int kind, int cap) {
-    if (L.up_type != L.gu_type) {   // the A/B kernels below take one gate/up type
-        basalt::log::error("basalt", "dec_moe_vram: gate %d / up %d", L.gu_type, L.up_type);
-        std::exit(1);
-    }
-    float* gate = (float*) scratch;
-    float* up = gate + (size_t) kDmCap * L.n_ff;
-    int blocks = 0;
-    if (kind >= 2) {   // NR = kind - 1 rows a warp for gate/up, then native_expert_grouped's SwiGLU and down launches
-        cudaStream_t s = (cudaStream_t) stream;
-        const int NR = kind - 1;
-        const dim3 ggu((unsigned) ((2 * L.n_ff) / (GU_ROWS * NR)), (unsigned) cap);
-        const auto* X = (const block_q8_1*) xq;
-        switch (L.gu_type * 10 + NR) {
-#define DM_G(TG) \
-            case TG * 10 + 1: dm_gu_kernel<TG, 1><<<ggu, 256, 0, s>>>(plan, X, L, gate, up); break; \
-            case TG * 10 + 2: dm_gu_kernel<TG, 2><<<ggu, 256, 0, s>>>(plan, X, L, gate, up); break;
-            DM_GU_FMTS(DM_G)
-#undef DM_G
-            default: basalt::log::error("basalt", "dec_moe_vram: gate/up %d rows %d", L.gu_type, NR); std::exit(1);
-        }
-        block_q8_1* hq = (block_q8_1*) (up + (size_t) kDmCap * L.n_ff);
-        const long long nh = (long long) cap * L.n_ff;
-        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, plan->start, plan->counts,
-                                                                                (int) L.n_ff, hq);
-        const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
-        const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) cap);
-        switch (L.d_type) {
-#define DM_DOWN(T) case T: launch_down<T>(gd, s, plan->ptr, plan->start, plan->counts, plan->dst, hq, L, out); break;
-            DM_D_FMTS(DM_DOWN)
-#undef DM_DOWN
-            default: basalt::log::error("basalt", "dec_moe_vram: down %d", L.d_type); std::exit(1);
-        }
-        check("dec_moe_vram");
-        return;
-    }
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900  // the TMA path is built on sm_90+ only
-    if (kind == 1) {
-        if (cap != kDmCap && cap > kDmTmaCap) {
-            basalt::log::error("basalt", "dec_moe_vram: TMA cap %d exceeds %d", cap, kDmTmaCap);
-            std::exit(1);
-        }
-        if (L.gu_row * kTmaGuRows > (size_t) kTmaStage || L.d_row * kTmaDownRows > (size_t) kTmaStage ||
-            (L.gu_row * kTmaGuRows) % 16 != 0 || (L.d_row * kTmaDownRows) % 16 != 0 || L.down_off % 16 != 0 ||
-            L.n_embd % kTmaDownRows != 0) {
-            basalt::log::error("basalt", "dec_moe_vram: the TMA kernel does not take formats %d / %d", L.gu_type, L.d_type);
-            std::exit(1);
-        }
-        blocks = dm_vram_pair_launch(L, true, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
-        if (blocks <= 0) {
-            basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
-            std::exit(1);
-        }
-        check("dec_moe_vram");
-        return;
-    }
-#endif  // the TMA path
-    if (kind == 1) { basalt::log::error("basalt", "dec_moe_vram: the TMA path is not built for this device"); std::exit(1); }
-    blocks = dm_vram_pair_launch(L, false, plan, (const block_q8_1*) xq, gate, up, out, sync, stream);
-    if (blocks <= 0) {
-        basalt::log::error("basalt", "dec_moe_vram: formats %d / %d", L.gu_type, L.d_type);
-        std::exit(1);
-    }
-    check("dec_moe_vram");
-}
-
-void dec_moe_peer_math_test(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* start,
-                            int n_groups, const int32_t* tok, const int32_t* dst, const void* xq, void* scratch,
-                            float* out, void* stream, bool gu2) {
-    float* gate = (float*) scratch;
-    float* up = gate + (size_t) kDmCap * L.n_ff;
-    unsigned int* sync = (unsigned int*) (up + (size_t) kDmCap * L.n_ff);   // zeroed by the caller, left zeroed
-    int dev = 0, sms = 0;
-    cudaGetDevice(&dev);
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    dm_test_kernel<<<(unsigned) sms, kDmThreads, 0, (cudaStream_t) stream>>>(L, grp_ptr, start, n_groups, tok, dst,
-                                                                              (const block_q8_1*) xq, gate, up, out, sync,
-                                                                              gu2);
-    check("dec_moe_peer_math_test");
 }
 
 }  // namespace basalt::kernels

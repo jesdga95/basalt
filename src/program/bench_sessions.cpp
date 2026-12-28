@@ -4,6 +4,9 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include <fstream>
+#include <random>
+
 namespace {
 
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }

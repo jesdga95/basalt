@@ -1,14 +1,20 @@
 // src/models/hy4flash/session_moe_stq.cpp - Session STQ/EXL3 prompt MoE: Phase 1 grouped v8, Phase 2 staged fused/dequant, and parallel StqPeerPrefill.
 #include "models/hy4flash/session_internal.hpp"
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <vector>
+
 namespace basalt::models::hy4flash {
 
 // The routed experts of a prompt chunk in an EXL3 / STQ-PAIR1 layer: the pairs are sorted by expert, the second card
 // (when there is one and the chunk is 64 rows or more) takes its own resident experts plus a rate-priced share of the
 // RAM ones. Small experts run fused over compressed blobs, grouped in place or in staging. Large experts dequantize
-// to FP16 for the gate/up GEMM, the clamped SwiGLU and the down GEMM. The experts only the pack holds go last, read
-// while the others run. An expert's place in pair_rows_ is free: the weighted sum takes a row's experts in its router's
-// order through pair_map_, wherever their rows lie.
+// to FP16 for the gate/up GEMM, the clamped SwiGLU and the down GEMM. Reads from the pack overlap slices of the
+// other experts. The weighted sum takes a row's experts in router order through pair_map_, wherever their rows lie.
 bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     const int K = g_.n_used, L = g_.n_latent, F = g_.n_ff_exp, NE = g_.n_expert;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
@@ -167,10 +173,12 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
     // copying the next one's experts); a return below first waits for the batch that is out, which writes the buffers.
     std::vector<ActiveExp> file_exps = split_file_experts(other);
     const bool batch_staged = stq_batch_blobs_[0] && stq_v8_max_rows_ >= kStqFusedRows;
+    size_t other_small_n = 0;
     if (batch_staged) {
         // Fix the order before either the file reads or the row map take their positions.
         const auto is_staged_small = [](const ActiveExp& ae) { return stq_staged_small(ae, kStqFusedRows); };
-        std::stable_partition(other.begin(), other.end(), is_staged_small);
+        const auto split = std::stable_partition(other.begin(), other.end(), is_staged_small);
+        other_small_n = (size_t) (split - other.begin());
         std::stable_partition(file_exps.begin(), file_exps.end(), is_staged_small);
     }
     struct FileGuard {
@@ -498,12 +506,17 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         u0 = ln.end;
         return true;
     };
-    for (size_t u0 = 0; u0 < other.size();)
-        if (!launch(other, u0, other.size())) return false;
-    // The pack's experts: a batch lands, the next one's reads start into the other buffer (once the copies out of it have
-    // landed), and only then does the batch launch, so the drive is never idle while the host queues.
-    for (size_t b0 = 0; b0 < file_exps.size();) {
-        const size_t b1 = stq_batch_end(b0, file_exps.size(), (size_t) kStageExperts);
+    // Queue a share of the other experts during each read. Start the next read before launching the landed batch.
+    constexpr size_t cap = kStageExperts;
+    const size_t n_batches = (file_exps.size() + cap - 1) / cap;
+    size_t u0 = 0;
+    for (size_t b0 = 0, batch_idx = 0; b0 < file_exps.size(); ++batch_idx) {
+        const size_t cut = stq_interleave_other_end(u0, other.size(), other_small_n, batch_idx, n_batches, cap);
+        const size_t slice_end = stq_finish_staged_group(other, u0, cut, other_small_n, cap, v8_max_rows, kStqFusedRows);
+        while (u0 < slice_end)
+            if (!launch(other, u0, slice_end)) return false;
+
+        const size_t b1 = stq_batch_end(b0, file_exps.size(), cap);
         const int h = file_h;
         const double tf = now_ms();
         const bool landed = file_reads_.wait(err);
@@ -517,6 +530,9 @@ bool Session::moe_prompt_stq(int l, int tl, int R, std::string& err) {
         while (ok && b0 < b1) ok = launch(file_exps, b0, b1);
         if (!file_fence(file_c, h, copy_, err) || !ok) return false;   // a launch that failed may have queued copies too
     }
+    // With no reads this is the entire list. Otherwise the final slice already drained it.
+    while (u0 < other.size())
+        if (!launch(other, u0, other.size())) return false;
     if (fg.lk.owns_lock()) fg.lk.unlock();
     const double t3 = now_ms();
     t_issue_ms_ += t3 - t2;

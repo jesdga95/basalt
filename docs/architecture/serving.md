@@ -147,6 +147,9 @@ The engine looks for the longest start of the prompt it holds before anything mo
 rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
 and the server sends the request again with those rows, from its cache or encoded again.
 
+When the same picture appears several times in a batch, `--debug` reports the encoding time once.
+Later uses of those rows show `cache=hit ms=0.0` and keep the picture's token count and canvas size.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with

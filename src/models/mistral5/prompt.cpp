@@ -33,9 +33,6 @@ namespace mx = basalt::prefill::mxfp8;
 
 namespace {
 
-constexpr int kTypeMxfp4 = 39;
-constexpr uint64_t kMiB = 1ull << 20;
-
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 

@@ -27,6 +27,8 @@
 
 namespace basalt::models::museglimmer {
 
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 4096;

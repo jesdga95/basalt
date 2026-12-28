@@ -17,9 +17,7 @@
 
 #include <atomic>
 #include <cstdlib>
-#include <mutex>
 #include <utility>
-#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {
@@ -41,9 +39,8 @@ void check_err(cudaError_t e, const char* what) {
 void check(const char* what) { check_err(cudaGetLastError(), what); }
 
 // a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
-template<bool PDL>
-__global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
-    if constexpr (PDL) {
+__global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh, bool pdl) {
+    if (pdl) {
         pdl_wait();
         pdl_launch_dependents();
     }
@@ -153,30 +150,29 @@ NativeExpertLayout layout_of(const Experts& e) {
     return L;
 }
 
-// Launches a kernel in the mode matching the PDL launch state: only the PDL instantiation emits griddepcontrol.wait /
-// launch_dependents, while the plain instantiation avoids wait overhead when PDL is off.
-template<typename KT, typename KF, typename... Args>
-void launch_kernel_mode(bool pdl, KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
-    if (pdl)
-        launch_pdl(kt, grid, block, smem, s, args...);
+// Launches a tile kernel in the mode of the PDL launch state. The kernel's last argument is that mode: launched plain it
+// reaches neither the wait nor the trigger.
+template<auto Kernel, typename... Args>
+void launch_tile_sized(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    if (pdl_will_launch((const void*) Kernel))
+        launch_pdl(Kernel, grid, block, smem, s, args..., true);
     else {
         (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
-        kf<<<grid, block, smem, s>>>(args...);
+        Kernel<<<grid, block, smem, s>>>(args..., false);
     }
 }
 
-template<auto KT, auto KF, typename... Args>
+template<auto Kernel, typename... Args>
 void launch_tile(dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
-    const bool pdl = pdl_will_launch((const void*) KT);
-    check_err(pdl ? cuda_launch::ensure_dynamic_smem<KT>(smem) : cuda_launch::ensure_dynamic_smem<KF>(smem), "moe tile smem");
-    launch_kernel_mode(pdl, KT, KF, grid, block, smem, s, args...);
+    check_err(cuda_launch::ensure_dynamic_smem<Kernel>(smem), "moe tile smem");
+    launch_tile_sized<Kernel>(grid, block, smem, s, args...);
 }
 
 void launch_rows_f16(const float* x, int rows, int hidden, uint16_t* xh, cudaStream_t s) {
     const int words = rows * hidden / 2;
     if (words <= 0) return;
-    launch_tile<rows_kernel<true>, rows_kernel<false>>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x,
-                                                       words, reinterpret_cast<uint32_t*>(xh));
+    launch_tile<rows_kernel>(dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
+                             reinterpret_cast<uint32_t*>(xh));
 }
 
 bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax); }
@@ -184,23 +180,22 @@ bool compact_sm() { return cuda_launch::is_compact_integrated(-1, kCompactSmMax)
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
-    launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>>(
+    launch_tile<xt::gate_up_kernel<xt::kMxfp8, kHidden, C>>(
         dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>>(
+    launch_tile<xt::down_kernel<xt::kMxfp8, K, C, NoFinish>>(
         dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 // Persistent kernel shared-memory attribute and occupancy cache, per (kernel, device).
-template<class C, auto KT, auto KF>
-int persistent_grid(int items, bool pdl) {
+template<class C, auto Kernel>
+int persistent_grid(int items) {
     cudaError_t err = cudaSuccess;
-    const int resident = pdl ? cuda_launch::persistent_blocks<KT, C::NT, C::SMEM>(-1, &err)
-                             : cuda_launch::persistent_blocks<KF, C::NT, C::SMEM>(-1, &err);
+    const int resident = cuda_launch::persistent_blocks<Kernel, C::NT, C::SMEM>(-1, &err);
     check_err(err, "moe tile persistent");
     return items < resident ? items : resident;
 }
@@ -211,24 +206,16 @@ int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
     constexpr int K = C::KC * C::KS;   // the shape's own width
-    auto* kt = xt::gate_up_tma<K, C, true>;
-    auto* kf = xt::gate_up_tma<K, C, false>;
-    const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::gate_up_tma<K, C, true>, xt::gate_up_tma<K, C, false>>(
-        gate_up_items<C>(e, p), pdl);
-    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
-                       xh, h);
+    constexpr auto kernel = xt::gate_up_tma<K, C>;
+    const int grid = persistent_grid<C, kernel>(gate_up_items<C>(e, p));
+    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
 template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kt = xt::down_tma<K, C, true>;
-    auto* kf = xt::down_tma<K, C, false>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS);
-    const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::down_tma<K, C, true>, xt::down_tma<K, C, false>>(items, pdl);
-    launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
-                       h, y);
+    constexpr auto kernel = xt::down_tma<K, C>;
+    const int grid = persistent_grid<C, kernel>(xt::max_tiles(p.pairs, e.n_expert, C::TT) * (e.hidden / C::ROWS));
+    launch_tile_sized<kernel>(dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -361,14 +348,14 @@ template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_tile<xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>>(
+    launch_tile<xt::gate_up_kernel<TY, KH, C>>(
         dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_tile<xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>>(
+    launch_tile<xt::down_kernel<TY, KF, C, NoFinish>>(
         dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 

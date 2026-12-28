@@ -15,4 +15,3 @@
 #include "dec_moe_rows.cuh"     // the grouped rows, one work item at a time
 #include "dec_moe_experts.cuh"  // the grouped experts and the format dispatch
 #include "dec_moe_ring.cuh"     // between rings: arrivals, barrier, router, mixer rows
-#include "dec_moe_share.cuh"    // CUDA0's VRAM share

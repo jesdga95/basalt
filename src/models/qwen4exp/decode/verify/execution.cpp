@@ -1,5 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
@@ -23,7 +25,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -386,11 +387,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -414,6 +415,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone

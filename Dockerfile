@@ -41,7 +41,7 @@ ARG BASALT_MODELS=all
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git python3 \
+        ca-certificates cmake git ninja-build python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
@@ -52,7 +52,7 @@ COPY . /opt/basalt/
 # COPY preserves checkout modes. Keep the shipped sources readable by the runtime user even with umask 077.
 # The web-only docs are removed after the build, which stamps a checkout with missing tracked files as modified.
 RUN chmod -R a+rX,go-w serve tools data docs pyproject.toml uv.lock LICENSE THIRD_PARTY_LICENSES \
-    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
+    && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
        cmake --build build -j"$(nproc)" \
     && rm -rf docs/img docs/community docs/assets

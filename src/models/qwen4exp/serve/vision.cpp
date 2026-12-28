@@ -13,10 +13,10 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/clock.hpp"
 #include "image_refusal.hpp"
 #include "session.hpp"
 
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>

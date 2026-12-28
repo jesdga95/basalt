@@ -9,10 +9,10 @@
 // The reference numbers below come from transformers 5.22.2 with its pyav loader; the clip is tests/data/video/
 // synth.mp4 (96x64, 25 frames at 10 fps).
 #include "basalt/vision/ffmpeg_api.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

@@ -5,7 +5,7 @@
 // conversation waits.
 #pragma once
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 
 namespace basalt::program::serve {
 
