@@ -73,7 +73,7 @@ int64_t SessionRequest::held_tokens(int* source) {
     HeldMeet spelled;   // the one respell_prompt() will take: the longest held, the first of equals in its order
     int spelled_from = -1;
     // `respells`: respell_prompt() looks at it, so it may also spell the prompt's start in other pieces
-    const auto offer = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
+    const auto offer = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs, int copied_from, bool respells) {
         const int64_t len = (int64_t) held.size();
         if (len <= (respells ? spelled.held : most) || (copied_from >= 0 && !runtime_.slot_copy_possible(copied_from, len))) return;
         if (!respells) {
@@ -93,7 +93,7 @@ int64_t SessionRequest::held_tokens(int* source) {
     const auto chain = [&](const std::vector<ConvCheckpoint>& checks, int copied_from) {
         for (const ConvCheckpoint& c : checks) offer(c.ids, c.imgs, copied_from, copied_from < 0);
     };
-    const auto offer_parked = [&](const std::vector<int32_t>& held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
+    const auto offer_parked = [&](std::span<const int32_t> held, const std::vector<ImgKey>& imgs) { offer(held, imgs, -1, true); };
     if (runtime_.adapter_cached == adapter) {
         if (!in_own && runtime_.live_ok) offer(runtime_.live, runtime_.live_imgs, -1, true);
         if (!in_own || copies) chain(runtime_.checks, in_own ? 0 : -1);
@@ -115,6 +115,7 @@ int64_t SessionRequest::held_tokens(int* source) {
         runtime_.disk.each_live(adapter, offer_parked);
     }
     if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
+    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
     if (spelled.respelled()) {
         if (source != nullptr) *source = spelled_from;

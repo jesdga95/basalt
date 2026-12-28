@@ -46,11 +46,11 @@ the text model.
 
 ## Memory
 
-All experts spilled from the main card need page-locked physical RAM at load.
+All experts spilled from the main card need physical RAM at load.
 There is no file-backed fallback for that allocation. The GPU plan checks the
-spill against available RAM when known. CUDA may still refuse a smaller allocation
-because the driver limits pinned pages. Increasing a page file adds commit capacity
-but does not increase physical RAM. Freeing VRAM can reduce the spill.
+spill against available RAM when known. Basalt tries page-locked RAM first and
+falls back to 4 KiB-aligned pageable RAM if CUDA refuses pinning. Increasing a
+page file adds commit capacity, not physical RAM; freeing VRAM reduces the spill.
 
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
@@ -70,7 +70,7 @@ but does not increase physical RAM. Freeing VRAM can reduce the spill.
   moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
   error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into RAM (page-locked, or pageable if pinning fails), just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits

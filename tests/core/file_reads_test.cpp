@@ -152,6 +152,17 @@ int main() {
     }
     const int afd = basalt::platform::open_fd_utf8(apath);
     CHECK(afd >= 0);
+    // A path can name a replacement pack after the model opened its descriptor.
+    for (bool mapped_elsewhere : {false, true}) {
+        FileReads pinned;
+        const bool opened = pinned.open(apath, fd, err, mapped_elsewhere);
+        CHECK(opened);
+        if (!opened) continue;
+        std::vector<uint8_t> landed(8195);
+        pinned.start({{123, landed.size(), landed.data()}});
+        CHECK(pinned.wait(err));
+        CHECK(std::memcmp(landed.data(), data.data() + 123, landed.size()) == 0);
+    }
     FileReads areads;
     CHECK(areads.open(apath, afd, err, /*mapped_elsewhere=*/false));   // direct on Windows too
     const uint64_t aoffs[] = {0, 4096, 1u << 20, kABytes - (2u << 20)};
