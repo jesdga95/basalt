@@ -669,13 +669,17 @@ class UsageAndStatus(unittest.TestCase):
                         events = [json.loads(line[6:]) for line in raw.decode().splitlines()
                                   if line.startswith("data: {")]
                         for event in events[:-1]:
+                            self.assertNotIn("timings", event)
                             self.assertNotIn("timings", event.get("response", {}))
                         self.assertEqual(events[-1]["type"], f"response.{want}")
                         b = events[-1]["response"]
+                        self.assertNotIn("timings", b)
+                        t = events[-1]["timings"]
                     else:
                         b = json.loads(raw)
+                        t = b["timings"]
                     self.assertEqual(b["status"], want)
-                    u, t = b["usage"], b["timings"]
+                    u = b["usage"]
                     self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
                     self.assertEqual(t["prompt_n"] + t["cache_n"], u["input_tokens"])
                     self.assertEqual(t["predicted_n"], u["output_tokens"])
