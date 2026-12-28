@@ -47,8 +47,8 @@ def _chunks_of(lines):
     """The body's lines after the request's as StreamingInputs: blank lines skipped, each one a {"prompt":
     text} or {"prompt_tokens": [ids]} object, with its optional "sampling" overrides and "max_tokens" cap
     (0 or -1: the rest of the context). An ids chunk may also carry "multi_modal_data": {"image": "data:..."} -
-    one data-URI image, the caller's ids holding the vision wrapper with one pad. ValueError for a line that is
-    not one; the pump carries it to the session, which ends with it."""
+    one data-URI image, the caller's ids holding the vision wrapper with one pad and any dialect-required
+    closing marker. ValueError for a line that is not one; the pump carries it to the session, which ends with it."""
     for line in lines:
         line = line.strip()
         if not line:

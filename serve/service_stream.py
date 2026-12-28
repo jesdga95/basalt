@@ -192,9 +192,12 @@ class ServiceStream:
         return results
 
     def _validate_image_wrapper(self, prompt: list[int]) -> None:
-        """Check the caller's one image placeholder before doing any image I/O or encoder work."""
+        """Check the caller's one image placeholder before doing any image I/O or encoder work.
+        A dialect with an image closing marker requires it immediately after the pad run."""
         pad = self.tok.encode(self.dialect.image_pad, parse_special=True)[0]
         start = self.tok.encode(self.dialect.image_start, parse_special=True)[0] if self.dialect.image_start else None
+        end_tag = getattr(self.dialect, "image_end", "")
+        end = self.tok.encode(end_tag, parse_special=True)[0] if start is not None and end_tag else None
         count = 0
         for j, token in enumerate(prompt):
             if token != pad or (start is not None and (j == 0 or prompt[j - 1] != start)):
@@ -208,6 +211,8 @@ class ServiceStream:
                 while k < len(prompt) and prompt[k] == pad:
                     count += 1
                     k += 1
+                if end is not None and (k >= len(prompt) or prompt[k] != end):
+                    _refuse_images("the prompt and its images do not match")
         if count != 1:
             _refuse_images("the prompt and its images do not match")
 
