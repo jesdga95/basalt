@@ -76,7 +76,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
-  fp16 tensor cores. The chunk does not run the head.
+  fp16 tensor cores; a global layer sums 32 channels of a score and one tile of values in fp16 before it adds them in
+  fp32, a window layer sums in fp32 throughout. The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):

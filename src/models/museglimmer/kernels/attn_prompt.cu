@@ -9,7 +9,9 @@
 // fp16 buffer and run the direct fp16 tile path over the same tile width, giving the same bits as inline conversion.
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
-// base 2 (the hardware's ex2); a row's output is multiplied by sigmoid of its gate as it is stored.
+// base 2 (the hardware's ex2). A global layer, whose cost grows with the text, sums on the fp16 accumulators, twice as fast
+// on these cards as the fp32 ones: a score 32 channels at a time and a tile's values, each partial added in fp32; a window
+// layer sums in fp32 throughout. A row's output is multiplied by sigmoid of its gate as it is stored.
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/throw.hpp"
@@ -44,6 +46,12 @@ __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsig
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+__device__ __forceinline__ void mma_h(unsigned (&c)[2], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(c[0]), "+r"(c[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float2 halves(unsigned v) { return __half22float2(*reinterpret_cast<const __half2*>(&v)); }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -219,7 +227,8 @@ struct Cfg {
     static constexpr size_t smem() { return (size_t) kBarAt + (2 * kStages + kRawStages + 2 * kSlots) * 8; }   // then the barriers
 };
 
-template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs>
+// kHalf: a global layer (fp16 partial sums, in every path alike, so that a row has the same bits in any of them)
+template <int KF, int kKeys, int kStages, int kRawStages, bool kSlabs, bool kHalf>
 __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads, 1)
     attn_prompt_kernel(const __grid_constant__ PromptArgs a, int rows) {
     using C = Cfg<KF, kKeys, kStages, kRawStages>;
@@ -407,6 +416,29 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     }
     const auto keys_of = [&](int s) { return reinterpret_cast<const __half*>(sm + s * C::kStage); };
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
+        if constexpr (kHalf) {
+            constexpr int kPart = 32 / 16;
+#pragma unroll
+            for (int part = 0; part < KS / kPart; ++part) {
+                unsigned d[NK][2] = {};
+#pragma unroll
+                for (int ks = part * kPart; ks < (part + 1) * kPart; ++ks)
+#pragma unroll
+                    for (int kb = 0; kb < kKeys / 16; ++kb) {
+                        unsigned b0, b1, b2, b3;
+                        ldsm4(b0, b1, b2, b3,
+                              Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                        mma_h(d[2 * kb], qf[ks], b0, b1);
+                        mma_h(d[2 * kb + 1], qf[ks], b2, b3);
+                    }
+#pragma unroll
+                for (int n = 0; n < NK; ++n) {
+                    const float2 x = halves(d[n][0]), y = halves(d[n][1]);
+                    s[n][0] += x.x, s[n][1] += x.y, s[n][2] += y.x, s[n][3] += y.y;
+                }
+            }
+            return;
+        }
 #pragma unroll
         for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
@@ -425,6 +457,28 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
             mma(o[dt], pa, b0, b1);
             mma(o[dt + 1], pa, b2, b3);
+        }
+    };
+    // kHalf: a tile's P V in fp16, added to the fp32 rows as they are rescaled
+    const auto tile_values = [&](const unsigned (&pa)[kKeys / 16][4], const __half* Vt, const float (&gain)[2]) {
+#pragma unroll
+        for (int dt = 0; dt < NT; dt += 2) {
+            unsigned d0[2] = {}, d1[2] = {};
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                unsigned b0, b1, b2, b3;
+                ldsm4t(b0, b1, b2, b3, Vt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 3) & 1) * 8, dt * 8 + (lane >> 4) * 8));
+                mma_h(d0, pa[kb], b0, b1);
+                mma_h(d1, pa[kb], b2, b3);
+            }
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float2 x = halves(d0[e]), y = halves(d1[e]);
+                o[dt][2 * e] = fmaf(o[dt][2 * e], gain[e], x.x);
+                o[dt][2 * e + 1] = fmaf(o[dt][2 * e + 1], gain[e], x.y);
+                o[dt + 1][2 * e] = fmaf(o[dt + 1][2 * e], gain[e], y.x);
+                o[dt + 1][2 * e + 1] = fmaf(o[dt + 1][2 * e + 1], gain[e], y.y);
+            }
         }
     };
     const auto rescale = [&](int e, float corr) {
@@ -471,12 +525,23 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 }
             l[e] = l[e] * corr + sum;
             m[e] = mn;
-            if constexpr (kPipe) gain[e] = corr;
+            if constexpr (kPipe || kHalf) gain[e] = corr;
             else rescale(e, corr);
         }
         if constexpr (kPipe) {
             result->gain[lane] = make_float2(gain[0], gain[1]);
             if (tile == t1) result->den[lane] = make_float2(l[0], l[1]);
+        }
+        if constexpr (kHalf && !kPipe) {
+            unsigned pa[kKeys / 16][4];
+#pragma unroll
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                pa[kb][0] = h2(p[0][2 * kb][0], p[0][2 * kb][1]), pa[kb][1] = h2(p[1][2 * kb][0], p[1][2 * kb][1]);
+                pa[kb][2] = h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]);
+                pa[kb][3] = h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1]);
+            }
+            tile_values(pa, Vt, gain);
+            return;
         }
 #pragma unroll
         for (int kb = 0; kb < kKeys / 16; ++kb) {
@@ -518,18 +583,19 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 bar_wait(full + s, parity);
                 bar_wait(weighted + ix, parity);
                 const float2 gain = slot.gain[lane];
-                rescale(0, gain.x);
-                rescale(1, gain.y);
+                if constexpr (!kHalf) rescale(0, gain.x), rescale(1, gain.y);
                 if (t0 + i == t1) {
                     const float2 sums = slot.den[lane];
                     l[0] = sums.x, l[1] = sums.y;
                 }
+                unsigned pa[kKeys / 16][4];
 #pragma unroll
                 for (int kb = 0; kb < kKeys / 16; ++kb) {
                     const uint4 v = slot.weights[kb][lane];
-                    const unsigned pa[4] = {v.x, v.y, v.z, v.w};
-                    values(kb, pa, keys_of(s) + kKeys * HD);
+                    pa[kb][0] = v.x, pa[kb][1] = v.y, pa[kb][2] = v.z, pa[kb][3] = v.w;
+                    if constexpr (!kHalf) values(kb, pa[kb], keys_of(s) + kKeys * HD);
                 }
+                if constexpr (kHalf) tile_values(pa, keys_of(s) + kKeys * HD, {gain.x, gain.y});
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
                 bar_arrive(empty + s);
             }
@@ -673,7 +739,10 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
         }
     }
     const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
-    const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs>;
+    auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs, true>;
+    if constexpr (!kSlabs && !kPipe) {   // the slabs and the short read's tile serve global layers alone
+        if (a.sh.window > 0) kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages, kSlabs, false>;
+    }
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
