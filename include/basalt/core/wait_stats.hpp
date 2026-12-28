@@ -116,11 +116,16 @@ inline constexpr double kWakeQuantileUp   = 0.01;
 /// overshoot (noticed late - the tail this targets), waking too late burns the core spinning.  Minimizing
 /// E[overshoot_latency] + lambda * E[caught_burn] over the drain ring has the closed-form optimum: wake at the
 /// ring's lambda/(1+lambda) quantile - E[cost] is convex in the spin-start with the cap held fixed, so the
-/// optimum is the quantile where F(S)(1+lambda) = lambda.  lambda=0.1 wakes at the ~0.091 quantile.  This
+/// optimum is the quantile where F(S)(1+lambda) = lambda.  lambda=0.05 wakes at the ~1/21 quantile.  This
 /// replaces the gradient-adapted q_wake as the wake target; the q_wake gradient is bypassed
 /// (predict_q_wake is still seeded, adapted and snapshotted - for reversibility and comparison - but no longer
 /// steers the wake).  The q_cap gradient (catch_spin_cap_ns) is unchanged.
-inline constexpr double kWakeCostLambda   = 0.1;
+///
+/// 0.05, not 0.1: the burn:latency trade was shifted toward latency on 2026-12-27.  The validated sim
+/// (scratch/predictor_regime_sim.py) puts lat_p99 at 581us for lambda=0.05 vs 977us at 0.1, and the caught
+/// burn stays below the main-spin's 6566us at every lambda.  The earlier wake lengthens the sliver-paced
+/// tail, whose core duty stays a fraction of wall (the tail sliver-paces with the sleep phase's dispatch).
+inline constexpr double kWakeCostLambda   = 0.05;
 inline constexpr double kWakeCostQuantile = kWakeCostLambda / (1.0 + kWakeCostLambda);
 
 /// The censored-overshoot feed divisor: an overshooting wait cannot observe the drain it beat (it landed during
