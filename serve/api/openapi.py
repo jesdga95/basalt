@@ -431,7 +431,8 @@ def _paths() -> dict:
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
                                "session's context. An ids chunk may also carry \"multi_modal_data\": "
                                "{\"image\": \"data:...\"} - one data-URI image; the caller's ids hold the vision "
-                               "wrapper with one pad, which the session expands to the encoder's token count. "
+                               "wrapper with one pad. Dialects with a closing image marker (Qwen) require it "
+                               "immediately after the pad; the session expands the pad to the encoder's token count. "
                                "The body's end ends the session's input. Chunked or by Content-Length."},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "

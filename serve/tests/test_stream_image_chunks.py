@@ -20,6 +20,7 @@ from serve.engine.errors import EngineError
 from serve.engine.image_source import load_image
 from serve.engine.media_file import Media, MediaFile, ReadMedia
 from serve.engine.mock import MockEngine
+from serve.models import Dialect
 from serve.prompt import PromptText
 from serve.protocol import InputStream, StreamingInput
 from serve.tests import test_completions_stream as base
@@ -344,11 +345,15 @@ class StreamImageChunks(base.StreamSession):
         self.assertEqual(self.engine.requests, [])
 
     def test_a_wrapper_that_does_not_match_the_image_is_refused(self):
-        pad, start = self.wrap[1], self.wrap[0]
+        pad, start, end = self.wrap
         for ids in ([65, 66],                                   # no pad
                     [65, pad],                                  # a pad not after vision_start is text
-                    [65, start, pad, start, pad, self.wrap[2]],  # two wrappers, one image
-                    [65, start, pad, pad, self.wrap[2]]):         # two pads in one wrapper
+                    [65, start, pad, start, pad, end],           # two wrappers, one image
+                    [65, start, pad, pad, end],                  # two pads in one wrapper
+                    [65, start, pad],                           # missing closing marker
+                    [65, start, pad, 66],                       # missing close before text
+                    [65, start, pad, 66, end],                  # text inside the wrapper
+                    [65, start, end, pad]):                     # close before the pad
             with self.subTest(ids=ids):
                 status, _, rest = self.post(ndjson(REQUEST, self.image_chunk(ids)))
                 self.assertEqual(status, 400)
@@ -356,6 +361,13 @@ class StreamImageChunks(base.StreamSession):
         self.assertEqual(self.engine.requests, [])
         self.assertEqual(self.vision.reads, [])                    # wrapper refusal precedes image I/O
         self.assertEqual(self.vision.encodes, [])
+
+    def test_a_dialect_without_image_end_keeps_partial_wrapper_support(self):
+        self.svc.dialect = Dialect()
+        status, _, rest = self.post(ndjson(REQUEST, self.image_chunk([65, *self.wrap[:2]])))
+        self.assertEqual(status, 200)
+        self.assertTrue(self.events(rest)[2])
+        self.assertEqual(self.vision.reads, [[DATA]])
 
     def test_vision_off_is_a_clear_error(self):
         self.svc.vision = None
