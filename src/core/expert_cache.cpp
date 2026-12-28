@@ -656,6 +656,17 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
 
 bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills,
                                 std::string& err) {
+    // An interrupted refill must not keep writing into slots that still belong to the borrower.
+    const auto failed = [&](size_t issued) {
+        if (issued != 0) {
+            std::string drain_error;
+            if (!sync_queued(drain_error)) {
+                if (cudaDeviceSynchronize() == cudaSuccess) bounce_used_ = 0;
+                else err += ". " + drain_error;
+            }
+        }
+        return false;
+    };
     constexpr uint64_t kBatch = 256ull << 20;   // a batch is copied before the next pages come in and can push it out
     const auto& lay = kernels::cpu::expert_layout();
     for (size_t from = 0, to = 0; from < fills.size(); from = to) {
@@ -663,7 +674,7 @@ bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<i
         for (uint64_t bytes = 0; to < fills.size() && bytes < kBatch; ++to) {
             const int64_t layer = fills[to].first / n_expert_, expert = fills[to].first % n_expert_;
             blobs.push_back({src.blob(layer, expert), lay.blob_size(layer, expert)});
-            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return false; }
+            if (blobs.back().p == nullptr) { err = "an expert has no host copy"; return failed(from); }
             if (src.resident_blob(layer, expert) == nullptr) mapped.push_back(blobs.back());
             bytes += blobs.back().bytes;
         }
@@ -671,7 +682,7 @@ bool ExpertCache::refill_queued(ExpertSource& src, const std::vector<std::pair<i
         progress_beat();
         for (size_t k = from; k < to; ++k) {
             const platform::ViewRange& b = blobs[k - from];
-            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return false;
+            if (!fill_slot_queued(fills[k].second, (const uint8_t*) b.p, err, (int64_t) b.bytes)) return failed(k);
         }
         progress_beat();
     }
