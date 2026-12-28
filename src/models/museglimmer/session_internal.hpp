@@ -356,6 +356,7 @@ private:
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
                       bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
+    void drain_split_prompt_error(const char* reason) const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);

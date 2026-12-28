@@ -84,7 +84,7 @@ enum Pass { Pilot, Stream, Replay };
 struct Data {
     const float *key,*q;
     const int *step;
-    float *scores,*small;
+    float *scores,*pilot;
     uint2 *pairs;
     State *state;
     int rows,pitch;
@@ -166,7 +166,7 @@ template<Pass P> __global__ __launch_bounds__(256,2) void score(Data d){
             int h=j/2,r=qr[h],b=pos+8*(g%4)+2*l+j%2;
             if(b<nb[h]){
                 if constexpr(P==Replay)d.scores[r*d.pitch+physical<P>(b)]=sum;
-                if constexpr(P==Pilot)d.small[r*Sample+b]=sum;
+                if constexpr(P==Pilot)d.pilot[r*Sample+b]=sum;
                 if constexpr(P==Stream){
                     unsigned x=bits(sum);
                     if(x>=gate[h]){
@@ -227,7 +227,7 @@ __global__ void gate_rows(Data d){
     unsigned x[Sample/T];
     #pragma unroll
     for(int j=0;j<Sample/T;j++){
-        int i=t+T*j;x[j]=i<n?bits(d.small[r*Sample+i]):0;
+        int i=t+T*j;x[j]=i<n?bits(d.pilot[r*Sample+i]):0;
         int b=bucket(x[j]);if(b)atomicAdd(&w.hist[b],1);
     }
     threshold<T>(w,Target);
@@ -244,11 +244,11 @@ __global__ void gate_rows(Data d){
 __global__ void merge_rows(Data d,int* ids){
     constexpr int T=512;
     __shared__ Work w;
-    int r=blockIdx.x,t=threadIdx.x,nv=d.step[4*r+1],tail=nv%4;
-    int k=(W-tail+3)/4,take=W-tail-4*(k-1);
+    int r=blockIdx.x,t=threadIdx.x,nv=d.step[4*r+1],width=d.step[4*r+3],tail=nv%4;
+    int k=(width-tail)/4;
     int count=d.state[r].count;
     int* dst=ids+r*W;
-    int reason=nv<=W?Identity:count>Cap?RowFull:count<k?TooFew:Accepted;
+    int reason=nv<=width?Identity:count>Cap?RowFull:count<k?TooFew:Accepted;
     if(reason){
         if(!t)d.state[r].reason=reason;
         if(reason==Identity)for(int j=t;j<nv;j+=T)dst[j]=j;
@@ -276,7 +276,6 @@ __global__ void merge_rows(Data d,int* ids){
         unsigned x=w.value[t],id=w.boundary[t];int rank=0;
         for(int i=0;i<w.count;i++)rank+=w.value[i]>x||(w.value[i]==x&&w.boundary[i]<id);
         if(rank<w.needed)atomicOr(w.mask+id/32,1u<<(id%32));
-        if(rank+1==w.needed)w.last=id;
     }
     __syncthreads();
     unsigned lo=w.mask[2*t],hi=w.mask[2*t+1];
@@ -285,27 +284,25 @@ __global__ void merge_rows(Data d,int* ids){
         unsigned a=h?hi:lo;
         while(a){
             int b=64*t+32*h+__ffs(a)-1;a&=a-1;
-            int off=4*run++-(b>w.last?4-take:0);
-            for(int j=0;j<(b==w.last?take:4);j++)dst[off+j]=4*b+j;
+            int off=4*run++;
+            for(int j=0;j<4;j++)dst[off+j]=4*b+j;
         }
     }
-    if(t<tail)dst[W-tail+t]=nv-tail+t;
+    if(t<tail)dst[width-tail+t]=nv-tail+t;
 }
 template<int T,int R> __global__ __launch_bounds__(T) void recovery(const float* __restrict__ scores,
         const int* __restrict__ step,int pitch,int* __restrict__ ids,int* __restrict__ path,const State* state){
     if(state[blockIdx.x].reason==Accepted||state[blockIdx.x].reason==Identity)return;
     static_assert(R<=32 && Bins%T==0);
     __shared__ Work w;
-    int row=blockIdx.x,t=threadIdx.x,nv=step[row*4+1],n=nv/4,tail=nv%4;
+    int row=blockIdx.x,t=threadIdx.x,nv=step[row*4+1],width=step[row*4+3],n=nv/4,tail=nv%4;
     const float* sc=scores+row*pitch;int* dst=ids+row*W;
-    if(nv<=W){
+    if(nv<=width){
         for(int j=t;j<nv;j+=T)dst[j]=j;
         if(!t&&path)path[row]=-1;
         return;
     }
-    // Native part pins tail, so take ceil((width-tail)/4) complete blocks
-    // with the weakest contributing only its low cells (all four for t=3).
-    int k=(W-tail+3)/4,take=W-tail-4*(k-1);
+    int k=(width-tail)/4;
     if(!t){w.cut=0;w.count=0;w.found=0;w.needed=k;}
     for(int i=t;i<Bins;i+=T)w.hist[i]=0;
     __syncthreads();
@@ -350,18 +347,17 @@ template<int T,int R> __global__ __launch_bounds__(T) void recovery(const float*
             unsigned i=w.boundary[t],v=w.value[t];int rank=0;
             for(int j=0;j<count;j++)rank+=w.value[j]>v||(w.value[j]==v&&w.boundary[j]<i);
             if(rank<need)atomicOr(w.mask+i/32,1u<<(i%32));
-            if(rank+1==need)w.last=i;
         }
     }
     __syncthreads();
     unsigned word=t<T*R/32?w.mask[t]:0;
-    int run=before<T>(__popc(word),w),last=w.last;
+    int run=before<T>(__popc(word),w);
     while(word){
         int b=t*32+__ffs(word)-1;word&=word-1;
-        int off=4*run++-(b>last?4-take:0);
-        for(int j=0;j<(b==last?take:4);j++)dst[off+j]=4*b+j;
+        int off=4*run++;
+        for(int j=0;j<4;j++)dst[off+j]=4*b+j;
     }
-    if(t<tail)dst[W-tail+t]=4*n+t;
+    if(t<tail)dst[width-tail+t]=4*n+t;
 }
 
 struct Buffer {

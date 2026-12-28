@@ -361,6 +361,12 @@ void Runtime::shed_if_low() {
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }
 
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+}
+
 void Runtime::release_park_heap() {
     if (!conversations || conversations->take_freed() == 0) return;
     (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
@@ -750,11 +756,11 @@ int Runtime::shutdown() {
     // the conversations this process holds go to the disk tier before it ends
     if (disk.enabled()) {
         const auto t0 = Clock::now();
-        const size_t written = spill_to_disk(true, SIZE_MAX);
+        const size_t submitted = spill_to_disk(true, SIZE_MAX);
         const auto st = disk.stats();
-        basalt::log::info("basalt serve", "conversation cache: %zu conversations written to disk at exit in %.0f ms; "
+        basalt::log::info("basalt serve", "conversation cache: submitted %zu to the disk tier at exit in %.0f ms; "
                           "on disk %zu (%.2f GiB); since the start written %zu (%.2f GiB, %.2f GiB with the shared "
-                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", written,
+                          "files they reuse), read back %zu (%.2f GiB), evicted %zu, dropped %zu", submitted,
                           std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), st.files,
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
