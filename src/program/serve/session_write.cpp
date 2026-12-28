@@ -189,12 +189,18 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 /// is not begun, and RAM for it is made as for any step of the disk tier (admit_streamed).  `what` names the step
 /// in the log; `say`: whether a refusal or a failure is said (an idle conversation is asked again and again).
 /// Refused without a word while a write from a session is going on (a window beside it asks): the disk tier takes
-/// one at a time, and making room would wait for that one.  `failed` as write_from_session's.
+/// one at a time, and making room would wait for that one. Image mode leaves the queued route available.
+/// `failed` as write_from_session's.
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
                     bool say, bool* failed, bool* refused_before) {
     if (refused_before) *refused_before = false;
+    if (park_mode_route() == ParkModeRoute::Image) {
+        e = "image mode requires a queued snapshot";
+        if (refused_before) *refused_before = true;
+        return false;
+    }
     if (disk.writing_here()) {
         e = "a write from a session is going on";
         if (refused_before) *refused_before = true;

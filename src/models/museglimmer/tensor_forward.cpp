@@ -626,7 +626,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
 }
 
 // The prompt-path pieces of a read from row t0 on, two in flight unless decode windows run beside or between them. Returns the
-// rows read: fewer after a stop, which starts no further chunk.
+// rows read: fewer after a stop, which starts no further chunk. After an exception the caller drains both cards.
 int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     TensorShared& ts = *sh_->tensor;
     const auto finish = [&](int k, int& rows, int& done) {   // lane k's chunk is in
@@ -644,26 +644,20 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     const bool two = !r.beside && !r.between;
     const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
     int rows[2] = {}, done = t0, k = 0;
-    try {
-        for (int t = t0; t < r.n_tokens;) {
-            const int64_t at = r.pos + t;
-            const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / grid + 1) * grid - at);
-            if ((at + n - 1) % grid < kRows) break;   // decode windows read it
-            finish(k, rows[k], done);
-            if (t > t0 && r.stop && r.stop()) break;
-            tensor_prompt(r.tokens + t, nullptr, n, at, k);
-            rows[k] = n;
-            t += n;
-            if (two) k ^= 1;
-            else finish(k, rows[k], done);
-        }
-        finish(k, rows[k], done);   // the older one first
-        finish(k ^ 1, rows[k ^ 1], done);
-    } catch (...) {
-        cudaStreamSynchronize(stream_);
-        ts.sync();
-        throw;
+    for (int t = t0; t < r.n_tokens;) {
+        const int64_t at = r.pos + t;
+        const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / grid + 1) * grid - at);
+        if ((at + n - 1) % grid < kRows) break;   // decode windows read it
+        finish(k, rows[k], done);
+        if (t > t0 && r.stop && r.stop()) break;
+        tensor_prompt(r.tokens + t, nullptr, n, at, k);
+        rows[k] = n;
+        t += n;
+        if (two) k ^= 1;
+        else finish(k, rows[k], done);
     }
+    finish(k, rows[k], done);   // the older one first
+    finish(k ^ 1, rows[k ^ 1], done);
     return done - t0;
 }
 

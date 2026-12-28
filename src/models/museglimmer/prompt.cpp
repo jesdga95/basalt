@@ -2,8 +2,10 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
@@ -291,12 +293,43 @@ bool PromptPath::unpark(std::string& err) {
 
 int PromptPath::cap() const { return chunk_rows(m_->geo()); }
 
-const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const auto check = [&](cudaError_t status, const char* operation, bool reuse = false) {
+        if (status == cudaSuccess) return;
+        const auto retire = [&](const char* pending, cudaError_t wait) {
+            try {
+                basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
+                                   operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+            } catch (...) {
+                // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
+            }
+            core::end_engine(1);
+        };
+        (void) cudaGetLastError();
+        // The previous uploads may be on a different stream from this chunk.
+        if (reuse) {
+            if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+        }
+        // A refused copy or record can leave earlier work using the host and device buffers.
+        if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
+            (void) cudaGetLastError();
+            wait = cudaStreamSynchronize(st);
+            if (wait != cudaSuccess) retire("the prompt stream", wait);
+        }
+        throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+    };
+    check(cudaEventSynchronize(staged_), "reuse wait", true);
+    if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[cap() + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const size_t bytes = (size_t) rows * sizeof(*io_h_);
+    if (tokens) check(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), "token copy");
+    check(cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), bytes, cudaMemcpyHostToDevice, st), "position copy");
+    check(cudaEventRecord(staged_, st), "completion record");
     return io_ + cap();
+}
+
+const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
+    return stage(nullptr, rows, pos0, st);
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
@@ -311,14 +344,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
                        int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens[i];
-        io_h_[cap() + i] = (int32_t) (pos0 + i);
-    }
-    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const int32_t* pos = stage(tokens, rows, pos0, st);
     if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
         const adapter::Bank& bank = *m.adapters();
         embed_tokens(m, io_, rows, tmp_, st, false);
@@ -329,7 +355,6 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     }
     for (const PictureRows& p : pics)
         cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
-    const int32_t* pos = io_ + cap();
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
 }
 
@@ -642,17 +667,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
 const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens[i];
-        io_h_[cap() + i] = (int32_t) (pos0 + i);
-    }
-    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + cap(), io_h_ + cap(), (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const int32_t* pos = stage(tokens, rows, pos0, st);
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
-    return io_ + cap();
+    return pos;
 }
 
 const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {

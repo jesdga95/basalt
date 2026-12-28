@@ -5,6 +5,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_tp2_sp.hpp"
 #include "prompt_tp2_state.hpp"
 
@@ -121,7 +122,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
-        const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
+        const bool lent = tier_can_lend_for_prompt(ex->frozen()) && round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
         if (lent) did_lend = true;
         if (!lent && want_p > 1) {
             --want_p;
