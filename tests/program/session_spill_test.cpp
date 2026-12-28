@@ -427,7 +427,9 @@ bool configure_park_current_overflow(EngineInstance& e) {
     const uint64_t headroom = reading->available - estimate;
     CHECK(headroom > guard_floor);
     if (headroom <= guard_floor) return false;
-    const uint64_t margin = std::min<uint64_t>(1ull << 20, (headroom - guard_floor) / 4);
+    // Each admission samples available memory again. Leave room for concurrent loads between samples.
+    // Only the prefault counter changes here, so the test need not allocate the simulated bytes.
+    const uint64_t margin = (headroom - guard_floor) / 4;
     CHECK(margin != 0);
     if (margin == 0) return false;
     // The initial estimate admits with margin to spare. The later capture need is two margins larger: it refuses
