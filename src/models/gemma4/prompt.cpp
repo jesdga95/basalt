@@ -153,7 +153,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m.geo(), m.n_ff_pad(), m.mlp_nvfp4(), m.context(), m.kv_type(), m.mxfp8_experts());
-    if (h16_) cudaMemset(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2);   // the pad columns stay zero
+    if (h16_) cudaMemsetAsync(h16_, 0, (size_t) kChunk * m.geo().n_used * ((m.geo().n_ff_exp + 127) / 128 * 128) * 2, moe_);   // the pad columns stay zero
     return true;
 }
 
@@ -226,7 +226,7 @@ bool PromptPath::begin(cudaStream_t st, std::string& err) {
         stage_n_ = most;
         // zeroed bytes after the last blob: the products' last loads read past it
         const size_t bytes = 2 * (size_t) most * m.stage_slot() + 4096;
-        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemset(staging_, 0, bytes) == cudaSuccess) break;
+        if (cudaMalloc((void**) &staging_, bytes) == cudaSuccess && cudaMemsetAsync(staging_, 0, bytes, copy_) == cudaSuccess) break;
         cudaGetLastError();
         if (staging_) { cudaFree(staging_); staging_ = nullptr; }
         stage_n_ = 0;
