@@ -20,7 +20,7 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h,
-                              std::string& err, int mtp_slot) {
+                              std::string& err, int mtp_slot, int state) {
     const MtpWeights& mt = *m_.mtp(rank);
     const int E = g_.n_embd;
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
@@ -34,7 +34,7 @@ bool Session::mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, w.xf, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(w.xf, mt.attn_norm, rows, E, g_.rms_eps, w.xa, st);
-    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false);
+    sdsa_keys_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, true, false, state);
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
         err = std::string("tensor-mode mtp_history rank ") + std::to_string(rank) + ": " + cudaGetErrorString(ce);
@@ -114,7 +114,6 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
 void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
     const MtpWeights& mt = *m_.mtp(rank);
     BatchScratch& b = m_.batch(rank);
-    Drafts& ds = rank == 0 ? ds_ : r1_.ds;
     Work& w = b.w;
     const int S = m_.batch_rows();
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
@@ -224,6 +223,64 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     bk::mx_screen_top1_partial(m_.head_screen(rank), head.w, w.xq, E, head.rows, m_.draft_map(rank), ds.screen, partial,
                                st);
     tp_draft_screen_reduce(partial, out + 1, reinterpret_cast<float*>(out + 2), sync, st);
+}
+
+// Batch draft-in-verify: runs the MTP layer over all `rows` verify rows using shared BatchScratch buffers (leaving w.hn
+// untouched for scatter_batch_tp2 by writing MTP output into w.streams + 2 * w.R * E), selects each segment's accepted
+// row via tp_accept_row_segs into b.dr.hin[0..nseg-1], and screens all `nseg` draft heads in one batched call.
+void Session::div_batch_tp2(int rank, Work& w, int rows, int64_t keys) {
+    const MtpWeights& mt = *m_.mtp(rank);
+    BatchScratch& b = m_.batch(rank);
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream, side = rank == 0 ? side_ : r1_.side;
+    const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev, join_ev = rank == 0 ? join_ev_ : r1_.join_ev;
+    const SdsaCache& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
+    const bk::TpSync& sync = m_.tp_dec(rank);
+    TpExpertStore* tp_ex = m_.tp_experts();
+    const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used, nseg = (int) segs_.size();
+    const float eps = g_.rms_eps;
+    int32_t* pick = b.picks;
+    float* x = w.streams;
+    float* res = w.streams + (size_t) w.R * E;
+    float* mtp_hn = w.streams + (size_t) 2 * w.R * E;
+    const Mx8& head = m_.draft_head(rank);
+    const size_t partial_off = (bk::mx_screen_scratch_bytes_batch(head.rows, nseg) + 255) & ~(size_t) 255;
+    auto* partial = reinterpret_cast<bk::MxScreenPartial*>(static_cast<uint8_t*>(b.dr.screen) + partial_off);
+
+    tp_broadcast_i32(pick, sync, st, rows);
+    embed_rows(m_.embedding(), pick, rows, E, w.xa, st);
+    mtp_concat(w.xa, w.hn, mt.enorm, mt.hnorm, eps, rows, E, w.proj, st);
+    bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
+    bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
+    bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
+    bk::RouterArgs ra;
+    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
+                                 LT, LT, E, rows, st);
+    bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
+    cudaEventRecord(fork_ev, st);
+    cudaStreamWaitEvent(side, fork_ev, 0);
+    {
+        const bk::PdlScope pdl(true, true);
+        moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
+    }
+    cudaEventRecord(join_ev, side);
+    bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
+    sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, w.io + w.R, keys, w.upd, false, kMtpState, &sync);
+    cudaStreamWaitEvent(st, join_ev, 0);
+    tp_mtp_sdsa_moe_ar(x, w.upd, res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E, LT,
+                       mt.moe.lat_norm, eps, w.latn, sync, st, rows);
+    bk::rms_norm_rows(res, mt.ffn_norm, rows, E, eps, w.xf, st);
+    shared_expert_tp2(rank, w, mt.moe, w.xf, rows, w.upd, false);
+    const int half_lt = LT / 2;
+    bk::bf16_gemv_fp32_mmvf_multi(w.latn + rank * half_lt, LT, mt.moe.lat_up.w, w.routed, E, half_lt, E, rows, st);
+    tp_mtp_ffn_ar_norm(w.upd, w.routed, res, mt.norm, eps, rows, E, mtp_hn, nullptr, sync, st);
+
+    tp_accept_row_segs(pick, w.io, b.gseg, nseg, mtp_hn, E, b.dr.hin, b.tp_div_d, st);
+    bk::native_quantize_q8_1(b.dr.hin, w.xq, E, nseg, st);
+    bk::mx_screen_top1_partial_batch(m_.head_screen(rank), head.w, w.xq, E, head.rows, nseg, m_.draft_map(rank),
+                                     b.dr.screen, partial, st);
+    tp_draft_screen_reduce(partial, b.tp_div_d + kTpMaxSlots,
+                           rank == 0 ? reinterpret_cast<float*>(b.tp_div_d + 2 * kTpMaxSlots) : nullptr, sync, st, nseg, 1);
 }
 
 bool Session::div_fits(int rows) const {
@@ -404,6 +461,11 @@ void Session::destroy_tp2() {
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (positions == 0 && tp_prompt_ && tp_prompt_->began()) {
+        std::string perr;
+        if (!tp_prompt_->end(perr))
+            basalt::log::warn("basalt mistral5", "tensor-mode prompt close on trim failed: %s", perr.c_str());
+    }
     if (positions >= backed_) return;
     // Synchronize both ranks before either trims, so Rank 1 cannot read shared host-VMM KV while Rank 0 unmaps it.
     m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); },
@@ -423,6 +485,7 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
     const int E = g_.n_embd, r0 = (int) m_.head(0).rows, r1 = (int) m_.head(1).rows, V = g_.n_vocab, T = head_rows_;
     const bool recompute = !head_exact_, hs = r0_logits_ != nullptr;
     if (win_rows_ < T) { err = "tensor-mode logit re-gather after settle"; return false; }
+    float* dst = active_logits();
     const int row_off = win_rows_ - T;
     bool ok0 = false, ok1 = false;
     m_.tp_worker().run_pair(
@@ -431,19 +494,19 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
             if (recompute) {
                 bk::native_quantize_q8_1(tap_ + (size_t) row_off * E, w_.xq, E, T, stream_);
                 if (hs) bk::native_mxfp8_mmvq(m_.head(0).w, w_.xq, r0_logits_, E, r0, T, stream_);
-                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, logits_, E, r0, V, T, stream_);
+                else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w_.xq, dst, E, r0, V, T, stream_);
             }
             bk::tp_wait_logits(m_.tp_dec(0), stream_);
-            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in logits_
+            // striped (r0 == r1, V == 2 r0): row t's stripe b of rank k is at 256 (t r0 / 128 + b) + 128 k in dst
             const size_t sb = 128 * 4;
             if (m_.tp_link() == bk::TpLink::Host && hs)
-                cudaMemcpy2DAsync(logits_ + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
+                cudaMemcpy2DAsync(dst + 128, 2 * sb, r1_logits_dev0_, sb, sb, (size_t) T * r1 / 128,
                                   cudaMemcpyDeviceToDevice, stream_);
             else if (m_.tp_link() == bk::TpLink::Host)
-                cudaMemcpy2DAsync(logits_ + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
+                cudaMemcpy2DAsync(dst + r0, (size_t) V * 4, r1_logits_dev0_, (size_t) r1 * 4,
                                   (size_t) r1 * 4, (size_t) T, cudaMemcpyDeviceToDevice, stream_);
             if (hs)
-                cudaMemcpy2DAsync(logits_, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
+                cudaMemcpy2DAsync(dst, 2 * sb, r0_logits_, sb, sb, (size_t) T * r0 / 128, cudaMemcpyDeviceToDevice,
                                   stream_);
             ok0 = cudaStreamSynchronize(stream_) == cudaSuccess;
         },
@@ -454,7 +517,7 @@ bool Session::ensure_full_logits_tp2(std::string& err) {
                 bk::native_mxfp8_mmvq(m_.head(1).w, r1_.w.xq, r1_.logits, E, r1, T, r1_.stream);
             }
             const bool p2p = m_.tp_link() == bk::TpLink::P2P;
-            float* peer_dst = p2p ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
+            float* peer_dst = p2p ? (hs ? dst : dst + r0) : r1_logits_dev1_;
             bk::tp_push_logits_f32(r1_.logits, peer_dst, T, r1, p2p ? V : r1, m_.tp_dec(1), r1_.stream, hs && p2p);
             ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess;
         });

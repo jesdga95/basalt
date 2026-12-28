@@ -23,6 +23,7 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.tp2()) return batch_reserve_tp2(r, err);
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
@@ -40,6 +41,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) {
+    if (m_.tp2()) return batch_stage_tp2(v, err);
     m_.bump_batch_round_gen();
     for (const int32_t t : v.w.tokens)
         if (t < 0 || t >= g_.n_vocab) {
@@ -188,39 +190,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
-    if (m_.tp2()) {
-        bool ok0 = false, ok1 = false;
-        std::string e0, e1;
-        auto run_rank = [&](int rank, std::string& er) -> bool {
-            const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-            Work& w = m_.batch(rank).w;
-            if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch launch gate aborted"; return false; }
-            try {
-                const bk::PdlScope pdl(true, true);
-                embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, st);
-                body_tp2(rank, w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
-            } catch (const std::exception& e) {
-                m_.tp_abort_all();
-                er = e.what();
-                return false;
-            }
-            if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
-                m_.tp_abort_all();
-                er = std::string("CUDA: ") + cudaGetErrorString(ce);
-                return false;
-            }
-            return true;
-        };
-        m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
-        if (!ok0 || !ok1) {
-            m_.tp_recover_or_exit(2000);
-            err = !ok0 ? e0 : e1;
-            return false;
-        }
-        m_.tp_experts()->issue_copies(m_.tp_worker());
-        m_.tp_experts()->end_window_r0(v.w.rows, stream_);
-        return true;
-    }
+    if (m_.tp2()) return batch_forward_tp2(v, err);
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
@@ -235,6 +205,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 
 // Session i's rows back: its head rows' logits, its window's record (settled by its next call), its history.
 void Session::batch_take(const model::BatchView& v, int i) {
+    if (m_.tp2()) { batch_take_tp2(v, i); return; }
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     if (i == 0 && !m_.tp2()) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
@@ -265,6 +236,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
+    if (m_.tp2()) return batch_draw_tp2(v, i, err);
     return draw(v.reqs[i], 0, v.head[i], v.stream, err);
 }
 
@@ -292,7 +264,7 @@ bool Session::batch_draw_rows(const model::BatchView& v) {
     return true;
 }
 
-bool Session::batch_draw_together(const model::BatchView& v) { return v.n >= 2 && batch_draw_rows(v); }
+bool Session::batch_draw_together(const model::BatchView& v) { return !m_.tp2() && v.n >= 2 && batch_draw_rows(v); }
 
 // Every slot's picks in one sampler call over the window's contiguous head rows (each slot's logits are still copied to its own too).
 bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
@@ -380,6 +352,7 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
+    if (m_.tp2()) return batch_end_tp2(synced);
     bool ok = synced.has_value() && *synced == cudaSuccess;
     if (m_.tp2()) {
         bool s1 = false;

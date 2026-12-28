@@ -418,14 +418,16 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t state_slack = kvs.state_slack * (uint64_t) slots_;
     kv_pool_[0].pool.set_budget(kvs.cells + slot_fixed + state_slack + (4ull << 20));
     kv_pool_[1].pool.set_budget(kvs.cells + slot_fixed + state_slack + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
-    const uint64_t logits_r1 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t batch_r0_extra = (batch_rows_ > 0 && bk::tp_head_striped(V)) ? (uint64_t) batch_rows_ * (uint64_t) (V / 2) * 4 : 0;
+    const bool vhead_on = vproxy_[0] && vproxy_[1];
+    const uint64_t logits_r0 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
+    const uint64_t logits_r1 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false) + batch_r0_extra;
+                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0) +
+                                tp_batch_aux_bytes(local_geo_, 0, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(0).rows : 0, mtp_, vhead_on);
     const uint64_t scratch_b1 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
-    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() * (uint64_t) slots_ : 0;
+                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0) +
+                                tp_batch_aux_bytes(local_geo_, 1, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(1).rows : 0, mtp_, vhead_on);
+    const uint64_t vhead_scr_b = (batch_rows_ == 0 && vhead_on) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
     const uint64_t need0 = kvs.cells + slot_fixed + state_slack + logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
     const uint64_t need1 = kvs.cells + slot_fixed + state_slack + logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
 
@@ -516,20 +518,12 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
         if (!batch_init(*batch_[r], local_geo_, batch_rows_, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
-                        /*need_draft_screen=*/true, /*need_draft_logits=*/false))
+                        /*need_draft_screen=*/true, /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0))
             return false;
-        if (batch_rows_ > 0) {
-            bool bok = true;
-            batch_[r]->keep0_d = (int32_t*) core::device_take(batch_[r]->bufs, sizeof(int32_t), bok);
-            if (bok) cudaMemset(batch_[r]->keep0_d, 0, sizeof(int32_t));
-            if (r == 0 && bok && bk::tp_head_striped(pack_.geo.n_vocab))
-                batch_[0]->r0_logits = (float*) core::device_take(batch_[0]->bufs, (size_t) batch_rows_ * (size_t) head_[0].rows * 4, bok);
-            if (mtp_ && bok) {
-                const size_t scr_b = (bk::mx_screen_scratch_bytes_batch(draft_head(r).rows, std::min(slots_, kBatchCap)) + 255) & ~(size_t) 255;
-                batch_[r]->dr.screen = core::device_take(batch_[r]->bufs, scr_b + (size_t) std::min(slots_, kBatchCap) * sizeof(bk::MxScreenPartial), bok);
-            }
-            if (!bok) { er = "out of device memory for tensor-mode batch logits"; return false; }
-        }
+        if (batch_rows_ > 0 &&
+            !tp_batch_aux_init(*batch_[r], local_geo_, r, batch_rows_, verify_rows_, slots_,
+                               mtp_ ? draft_head(r).rows : 0, mtp_, vproxy_[0] && vproxy_[1], er))
+            return false;
         return true;
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });

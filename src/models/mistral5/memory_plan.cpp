@@ -171,6 +171,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
             d.moe(n);
         }
     }
+    int64_t dh_rows[2] = {0, 0};
     if (mtp) {
         for (const char* k : {"enorm", "hnorm", "norm", "attn_norm", "ffn_norm", "eh_proj"}) d.rep(std::string("mtp.") + k);
         d.sdsa("mtp.");
@@ -187,6 +188,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         } else {
             const int64_t base = (int64_t) ids.size(), n = base + kDraftCtxRows;
             const int64_t n0 = std::min((base / 32) * 32, ((n / 2 + 31) / 32) * 32), n1 = n - n0;
+            dh_rows[0] = n0, dh_rows[1] = n1;
             d.add(mx8_bytes(n0, E), mx8_bytes(n1, E));
             d.add((uint64_t) n0 * 4, (uint64_t) n1 * 4);
             d.add(0, (uint64_t) kDraftCtxRows * 4);
@@ -209,13 +211,14 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const TpKvSizing kvs = tp_kv_sizing(lg, kv, mtp, want, kv_host_vmm);
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr) * (uint64_t) slots;
     const uint64_t logits[2] = {
-        (uint64_t) slots * (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
-        (uint64_t) slots * (uint64_t) vr * (uint64_t) (V / 2) * 4};
-    const uint64_t batch_r0_extra = (br > 0 && V > 0 && (V % 256) == 0) ? (uint64_t) br * (uint64_t) (V / 2) * 4 : 0;
+        br > 0 ? 0ull : (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
+        br > 0 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t scratch[2] = {
-        batch_bytes(lg, br, vr, want, true, true, false) + batch_r0_extra,
-        batch_bytes(lg, br, vr, want, false, true, false)};
-    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() * (uint64_t) slots : 0;
+        batch_bytes(lg, br, vr, want, true, true, false, br == 0) +
+            tp_batch_aux_bytes(lg, 0, br, vr, slots, dh_rows[0], mtp, vhead),
+        batch_bytes(lg, br, vr, want, false, true, false, br == 0) +
+            tp_batch_aux_bytes(lg, 1, br, vr, slots, dh_rows[1], mtp, vhead)};
+    const uint64_t vhead_scr = (br == 0 && vhead) ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;

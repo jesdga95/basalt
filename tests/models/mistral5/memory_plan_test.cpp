@@ -64,8 +64,11 @@ int verify_window_rows(const model::LoadRequest& req, int) {
     return 1;
 }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 8ull << 20; }
-uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool) {
+uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool, bool) {
     return ((uint64_t) std::max(br, vr) + 1) << 20;
+}
+uint64_t tp_batch_aux_bytes(const Geometry&, int rank, int br, int, int, int64_t, bool, bool) {
+    return br > 0 ? (rank == 0 ? 4ull << 20 : 2ull << 20) : 0;
 }
 
 bool open_pack(const std::string& path, Pack& p, std::string&) {
@@ -444,7 +447,7 @@ int main() {
         basalt::model::MemoryPlan tp;
         basalt::models::mistral5::plan_memory(task, tp);
         if (!tp.reason.empty() || !tp.why.empty() || tp.cards.size() != 2u ||
-            tp.cards[0].kv <= prev_kv || tp.cards[0].workspace <= prev_ws0 ||
+            tp.cards[0].kv <= prev_kv || (s <= 2 ? tp.cards[0].workspace <= prev_ws0 : tp.cards[0].workspace < prev_ws0) ||
             tp.cards[0].workspace <= tp.cards[1].workspace) {
             std::fprintf(stderr, "tensor --max-running %d failed: %s %s\n", s, tp.reason.c_str(), tp.why.c_str());
             ++failures;

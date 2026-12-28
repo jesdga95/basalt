@@ -37,6 +37,7 @@
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kTpMaxSlots = 32;   // matches tp_draft_screen_reduce's ncols <= 32 cap
 constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
@@ -134,34 +135,58 @@ struct BatchScratch {
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;            // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;          // pinned [kStage][...]: its staging
+    const uint8_t** row_idx = nullptr;           // device [sparse attention layers + the MTP block][kBatchCap]: each row's indexer
+    const uint8_t** row_idx_h = nullptr;         // pinned [kStage][...]: its staging
     const uint8_t** row_tail_data = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache data
     const uint8_t** row_tail_data_h = nullptr;   // pinned [kStage][...]: its staging
     int32_t** row_tail_tags = nullptr;           // device [sparse attention layers + the MTP block][kBatchCap]: per-row VRAM cache tags
     int32_t** row_tail_tags_h = nullptr;         // pinned [kStage][...]: its staging
+    SdsaSeg* sseg = nullptr;                     // device [sparse attention layers + the MTP block][kWindowSegsMax]
+    SdsaSeg* sseg_h = nullptr;                   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
     uint8_t* seg_of_h = nullptr;          // pinned [kStage][kBatchCap]
     float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
     float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
+    int32_t* tp_head_idx = nullptr;       // TP=2 device [kBatchCap]: mixed-head row indices
+    int32_t* tp_head_idx_h = nullptr;     // TP=2 pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
-    float* r0_logits = nullptr;       // TP=2 striped rank-0 batch logits [rows, V/2]
+    float* r0_logits = nullptr;       // TP=2 striped rank-0 (or rank-1) shared head logits [head_cap, V/2]
     float* r1_logits_host = nullptr;  // TP=2 non-P2P mapped host batch logits [rows, V/2]
     float* r1_logits_dev0 = nullptr;
     float* r1_logits_dev1 = nullptr;
     int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
+    int32_t* tp_keep_d = nullptr;     // TP=2 shared batch keep_mode on device [1]
+    int32_t* tp_div_d = nullptr;      // TP=2 device [3][kTpMaxSlots]: accepted row, draft token, draft prob bits
+    int32_t* tp_div_h = nullptr;      // TP=2 pinned [3][kTpMaxSlots]
+    void* tp_vhead_scr = nullptr;     // TP=2 shared mx_vhead scratch (zeroed once per rank)
     uint64_t stage_n = 0;
+    std::set<std::vector<int64_t>> tp_warmed;   // TP=2 batch shapes whose kernels a throwaway capture already loaded
+    std::map<uint64_t, core::CapturedGraph> tp_batch_graphs;   // TP=2 shared composition-agnostic batch graphs
+    std::unordered_map<uint64_t, uint64_t> tp_batch_lru;
+    uint64_t tp_batch_use = 0;
+    std::set<uint64_t> tp_batch_nocapture;
+    std::map<uint64_t, core::CapturedGraph> tp_draft_graphs;   // TP=2 batched drafter graphs (rank-owned)
+    std::set<uint64_t> tp_draft_nocapture;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-/// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
+/// Without `need_lp` / `need_draft_screen` / `need_draft_logits` / `need_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true, bool need_logits = true);
+/// --gpu-mode tensor: bytes and initializer for shared TP=2 batch auxiliary buffers (logits, head, row tables, draft screen).
+uint64_t tp_batch_aux_bytes(const Geometry& g, int rank, int batch_rows, int verify_rows, int slots, int64_t draft_head_rows,
+                            bool mtp, bool vhead);
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int batch_rows, int verify_rows, int slots,
+                       int64_t draft_head_rows, bool mtp, bool vhead, std::string& err);
+/// --gpu-mode tensor: run an MXFP8 projection (paired or full32 when eligible).
+void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cudaStream_t st);
 
 class Session;
 struct TpPrompt;
@@ -345,6 +370,7 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
+        int head = 0, keep = 0;
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
@@ -455,7 +481,7 @@ private:
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
-                         int mtp_slot = -1);
+                         int mtp_slot = -1, int state = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                      bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
@@ -476,7 +502,20 @@ private:
     void draft_rows_tp2(int rank, int rows, int n, int64_t keys);
     // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
+    void div_batch_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
+    // session_tp2_batch.cpp: tensor-mode batch windows and composition-agnostic dual-GPU graphs
+    void head_batch_tp2(int rank, Work& w, int rows, int vhead_mode);
+    void scatter_batch_tp2(int rank, const Work& w, int vhead_mode);
+    bool batch_reserve_tp2(const model::DecodeRequest& r, std::string& err);
+    bool settle_batch_tp2(Session* const* peers, const int64_t* pos, int count, std::string& err);
+    bool batch_stage_tp2(const model::BatchView& v, std::string& err);
+    std::vector<int64_t> batch_warm_key(int rows) const;
+    bool batch_forward_tp2(const model::BatchView& v, std::string& err);
+    void batch_take_tp2(const model::BatchView& v, int i);
+    const int32_t* batch_draw_tp2(const model::BatchView& v, int i, std::string& err);
+    bool batch_end_tp2(std::optional<cudaError_t> synced);
+    model::Result decode_single_batch_tp2(const model::DecodeRequest& r);
     bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
     model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
 
@@ -579,6 +618,16 @@ private:
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    int batch_vhead_mode_ = 0;               // tensor mode: 0 exact, 1 top_k<=64/greedy, 2 min_p depth
+    int batch_heads_ = 0;                    // tensor mode: total head rows across segments
+    int batch_slot_ = 0;                     // tensor mode: leader staging slot for io_h_ / keep_h_
+    int batch_n_sseg_ = 0;                   // tensor mode: <=4-row indexer segments staged in BatchScratch::sseg
+    bool batch_any_paged_ = false;           // tensor mode: host-VMM KV active in this batch
+    bool batch_all_head_ = false;            // tensor mode: every segment has sg.head == sg.rows (H == rows)
+    bool batch_no_head_ = false;             // tensor mode: every segment has sg.head == 0 (H == 0)
+    bool batch_mix_full_fold_ = false;       // tensor mode: mixed-head batch with full kRows folded chunks
+    bool batch_div_ = false;                 // tensor mode: draft-in-verify runs inside batch_forward_tp2
+    bool batch_take_failed_ = false;         // tensor mode: batch_take_tp2 failed to queue D2H logits copy
     int scan_fork_ = -1;
     bool join_pending_ = false;
 };

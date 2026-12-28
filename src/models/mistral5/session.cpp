@@ -6,6 +6,7 @@
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
@@ -262,7 +263,7 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
-                     bool need_draft_logits) {
+                     bool need_draft_logits, bool need_logits) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -276,7 +277,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
     if (need_lp) count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
-        count((size_t) rows * g.n_vocab * 4);
+        if (need_logits) count((size_t) rows * g.n_vocab * 4);
         BatchScratch b;
         lay_batch_drafts(b, g, rows, count);
         lay_row_kv(b, g, count);
@@ -315,21 +316,27 @@ BatchScratch::~BatchScratch() {
     for (cudaEvent_t& e : stage_ev)
         if (e) cudaEventDestroy(e);
     shared.graphs.clear();
+    tp_batch_graphs.clear();
+    tp_draft_graphs.clear();
     for (void* p : bufs) cudaFree(p);
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_idx_h) cudaFreeHost(row_idx_h);
     if (row_tail_data_h) cudaFreeHost(row_tail_data_h);
     if (row_tail_tags_h) cudaFreeHost(row_tail_tags_h);
+    if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (seg_of_h) cudaFreeHost(seg_of_h);
     if (tap_row_h) cudaFreeHost(tap_row_h);
+    if (tp_head_idx_h) cudaFreeHost(tp_head_idx_h);
+    if (tp_div_h) cudaFreeHost(tp_div_h);
     if (picks_h) cudaFreeHost(picks_h);
     if (r1_logits_host) cudaFreeHost(r1_logits_host);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp, bool need_draft_screen, bool need_draft_logits) {
+                bool need_lp, bool need_draft_screen, bool need_draft_logits, bool need_logits) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
@@ -338,7 +345,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
     if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true, true);
-        b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
+        if (need_logits) b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
         if (mtp) lay_batch_drafts(b, g, rows, a);
         lay_row_kv(b, g, a);
     }
@@ -387,6 +394,71 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
     if (mtp && cudaHostAlloc((void**) &b.dr.io_h, (size_t) (2 * kMaxDrafts + 1) * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
         b.dr.io_h = nullptr;
         err = "cannot pin the batched drafter's staging";
+        return false;
+    }
+    return true;
+}
+
+template <class A>
+static void lay_tp_batch_aux(BatchScratch& b, const Geometry& g, int rank, int batch_rows, int verify_rows, int slots,
+                             int64_t draft_head_rows, bool mtp, bool vhead, A&& a) {
+    const int head_cap = std::max(batch_rows, verify_rows);
+    const size_t ptrs = (size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
+    b.row_idx = (const uint8_t**) a(ptrs);
+    b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
+    b.tp_head_idx = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
+    b.keep0_d = (int32_t*) a(sizeof(int32_t));
+    b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
+    if (rank == 0) {
+        b.logits = (float*) a((size_t) head_cap * (size_t) g.n_vocab * sizeof(float));
+        b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
+    }
+    const int64_t hrows = rank == 0 ? (g.n_vocab / 2) : (g.n_vocab - g.n_vocab / 2);
+    if (rank == 1 || bk::tp_head_striped(g.n_vocab))
+        b.r0_logits = (float*) a((size_t) head_cap * (size_t) hrows * sizeof(float));
+    if (vhead) b.tp_vhead_scr = a(bk::mx_vhead_scratch_bytes());
+    if (mtp && draft_head_rows > 0) {
+        const int ds_cols = std::min(slots, kTpMaxSlots);
+        const size_t scr_b = (bk::mx_screen_scratch_bytes_batch(draft_head_rows, ds_cols) + 255) & ~(size_t) 255;
+        b.dr.screen = a(scr_b + (size_t) ds_cols * sizeof(bk::MxScreenPartial));
+    }
+}
+
+uint64_t tp_batch_aux_bytes(const Geometry& g, int rank, int batch_rows, int verify_rows, int slots, int64_t draft_head_rows,
+                            bool mtp, bool vhead) {
+    if (batch_rows <= 0) return 0;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    BatchScratch b;
+    lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, count);
+    return sum;
+}
+
+bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int batch_rows, int verify_rows, int slots,
+                       int64_t draft_head_rows, bool mtp, bool vhead, std::string& err) {
+    if (batch_rows <= 0) return true;
+    bool ok = true;
+    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
+    lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, a);
+    if (ok) ok = cudaMemset(b.keep0_d, 0, sizeof(int32_t)) == cudaSuccess;
+    if (ok && b.tp_vhead_scr) ok = cudaMemset(b.tp_vhead_scr, 0, bk::mx_vhead_scratch_bytes()) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for tensor-mode shared batch buffers";
+        return false;
+    }
+    const size_t row_tab_bytes = (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
+    const size_t sseg_bytes = (size_t) kStage * (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg);
+    if (cudaHostAlloc((void**) &b.row_idx_h, row_tab_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.sseg_h, sseg_bytes, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.tp_head_idx_h, (size_t) kStage * kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
+        (rank == 0 && cudaHostAlloc((void**) &b.tp_div_h, (size_t) 3 * kTpMaxSlots * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)) {
+        cudaGetLastError();
+        err = "cannot pin tensor-mode batch auxiliary tables";
         return false;
     }
     return true;

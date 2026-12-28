@@ -29,6 +29,9 @@ void Session::end_prompt() {
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
+    if (m_.tp2() && m_.slots() > 1 && m_.batch_rows() > 0 && r.n_tokens <= m_.batch_rows() && r.n_tokens <= w_.R &&
+        r.tokens != nullptr)
+        return decode_single_batch_tp2(r);
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;   // a refusal leaves the state as it was
