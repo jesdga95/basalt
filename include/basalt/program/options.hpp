@@ -68,7 +68,7 @@ struct CommonOptions {
     /// --kv-resident N|host: K/V streaming (N cells in VRAM, rest in page-locked RAM; 0: all in VRAM) or host NUMA VMM
     /// backing for the models that take it
     int64_t kv_resident = 0;
-    /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
+    /// --ple-io direct|buffered|ram: how the n-gram table is read (direct = unbuffered SSD reads, buffered = through the OS file cache, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;
     int64_t engram_cache_rows = model::flag_default::ple_row_cache;

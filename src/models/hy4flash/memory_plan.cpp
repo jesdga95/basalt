@@ -84,7 +84,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (p.host.ple_mode == "ram") p.host.ple = m.pack_.engram.rows * (uint64_t) m.pack_.engram.row_bytes;
         else p.host.ple = ngram::PleReader::cache_index_bytes((uint32_t) req.ple_row_cache);
         if (p.host.ple_mode != "ram" && p.host.ple > platform::ram_budget(nullptr, /*pinned=*/false)) {
-            p.why = "hy4flash: not enough RAM for --ple-row-cache";
+            p.reason = "hy4flash: not enough RAM for --ple-row-cache";
             return;
         }
     }

@@ -90,47 +90,48 @@ int selftest(const std::string& dir, uint32_t rb) {
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
     for (bool buffered : {false, true}) {
-    for (uint64_t cache : {0ull, 4096ull}) {
-        for (uint32_t inflight : {1u, 8u, 64u}) {
-            ng::PleReader rd;
-            std::string err;
-            CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb, buffered), "open: %s", err.c_str());
-            // decode-shaped tickets: 16 random rows
-            for (int t = 0; t < 200; ++t) {
-                std::vector<uint32_t> rows(16);
-                for (auto& r : rows) r = rng() % N;
-                check_rows(rd, rows, N, rb, "decode");
+        for (uint64_t cache : {0ull, 4096ull}) {
+            for (uint32_t inflight : {1u, 8u, 64u}) {
+                ng::PleReader rd;
+                std::string err;
+                CHECK(rd.open(path, HEADER, N, inflight, cache, err, rb, buffered), "open: %s", err.c_str());
+                // decode-shaped tickets: 16 random rows
+                for (int t = 0; t < 200; ++t) {
+                    std::vector<uint32_t> rows(16);
+                    for (auto& r : rows) r = rng() % N;
+                    check_rows(rd, rows, N, rb, "decode");
+                }
+                // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
+                std::vector<uint32_t> straddle;
+                for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
+                    const uint64_t a = HEADER + (uint64_t) r * rb;
+                    if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
+                }
+                check_rows(rd, straddle, N, rb, "straddle");
+                // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
+                check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
+                // a prefill-shaped ticket much larger than the in-flight window
+                std::vector<uint32_t> bulk(20000);
+                for (auto& r : bulk) r = rng() % N;
+                check_rows(rd, bulk, N, rb, "bulk");
+                // two tickets in flight at once, collected in reverse order
+                std::vector<uint32_t> a(16), b(16);
+                for (auto& r : a) r = rng() % N;
+                for (auto& r : b) r = rng() % N;
+                std::vector<uint8_t> oa(16 * rb), ob(16 * rb);
+                const auto ta = rd.issue(a.data(), 16, oa.data());
+                const auto tb = rd.issue(b.data(), 16, ob.data());
+                CHECK(rd.collect(tb, err) && rd.collect(ta, err), "two tickets: %s", err.c_str());
+                std::vector<uint8_t> want(rb);
+                for (int i = 0; i < 16; ++i) {
+                    expected_row(a[i], rb, want.data());
+                    CHECK(!std::memcmp(want.data(), &oa[i * rb], rb), "ticket a row %d", i);
+                    expected_row(b[i], rb, want.data());
+                    CHECK(!std::memcmp(want.data(), &ob[i * rb], rb), "ticket b row %d", i);
+                }
+                if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
+                CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
             }
-            // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
-            std::vector<uint32_t> straddle;
-            for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
-                const uint64_t a = HEADER + (uint64_t) r * rb;
-                if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
-            }
-            check_rows(rd, straddle, N, rb, "straddle");
-            // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
-            check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
-            // a prefill-shaped ticket much larger than the in-flight window
-            std::vector<uint32_t> bulk(20000);
-            for (auto& r : bulk) r = rng() % N;
-            check_rows(rd, bulk, N, rb, "bulk");
-            // two tickets in flight at once, collected in reverse order
-            std::vector<uint32_t> a(16), b(16);
-            for (auto& r : a) r = rng() % N;
-            for (auto& r : b) r = rng() % N;
-            std::vector<uint8_t> oa(16 * rb), ob(16 * rb);
-            const auto ta = rd.issue(a.data(), 16, oa.data());
-            const auto tb = rd.issue(b.data(), 16, ob.data());
-            CHECK(rd.collect(tb, err) && rd.collect(ta, err), "two tickets: %s", err.c_str());
-            std::vector<uint8_t> want(rb);
-            for (int i = 0; i < 16; ++i) {
-                expected_row(a[i], rb, want.data());
-                CHECK(!std::memcmp(want.data(), &oa[i * rb], rb), "ticket a row %d", i);
-                expected_row(b[i], rb, want.data());
-                CHECK(!std::memcmp(want.data(), &ob[i * rb], rb), "ticket b row %d", i);
-            }
-            if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
-            CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
     {
