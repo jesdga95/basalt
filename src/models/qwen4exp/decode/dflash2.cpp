@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -494,11 +495,12 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
 }
 
 // the card has room for another captured graph
-bool Dflash2Drafter::graph_room() {
+Dflash2Drafter::GraphRoom Dflash2Drafter::graph_room(bool solo) {
     size_t vfree = 0, vtot = 0;
-    const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
-    return basalt::core::gpu_mem_info(&vfree, &vtot) == cudaSuccess &&
-           (min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull);
+    const int64_t min_mb = (int64_t) basalt::core::exp_flag(
+        "df_graph_min_mb", (double) graph_default_min_mib(solo, basalt::platform::gpu_memory_pages()));
+    const cudaError_t status = basalt::core::gpu_mem_info(&vfree, &vtot);
+    return graph_room_from(status, vfree, min_mb);
 }
 
 bool Dflash2Drafter::graph_position_ok(int sess, int64_t pos, int block) {
@@ -547,7 +549,7 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
             batch_warmed_ = true;
         } else if (bg != nullptr && !bg->tried) {
             bg->tried = true;
-            if (!graph_room()) {
+            if (!graph_room().ok) {
                 (void) cudaGetLastError();
             } else if (!draft_ok(cudaStreamSynchronize(s), err)) {
                 return false;

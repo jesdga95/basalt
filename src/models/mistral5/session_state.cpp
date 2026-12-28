@@ -235,7 +235,7 @@ bool Session::release_cells(int64_t first) {
     if (first >= shared_end_) return true;
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !park::preserve(*p, cells_bytes(first),
             [&](uint8_t* dst, size_t n, size_t at) {
-                return core::device_copy(dst, cells_ + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                return park::download(dst, cells_ + at, n);
             })) {
         p->valid = false;
         shared_end_ = 0;
@@ -631,7 +631,7 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
             k.head_dim = stride;
             k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
             if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
-                    return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+                    return park::download(p, ptr + at, n);
                 }))
                 return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};
             kv.push_back(std::move(k));

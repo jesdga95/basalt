@@ -39,8 +39,21 @@ int main() {
          cudaMemsetAsync(cells, 0x56, bytes, stream) == cudaSuccess &&
          park::upload(k, cells, bytes, stream, skip) && cudaStreamQuery(stream) == cudaSuccess &&
          cudaMemcpy(result.data(), cells, bytes, cudaMemcpyDeviceToHost) == cudaSuccess && result == expected;
+    // Materializing a prefix must leave both neighbouring bytes untouched.
+    core::ConversationPrefix saved;
+    saved.storage.resize(8194, 0x78);
+    saved.shared = saved.storage.size() - 1;
+    ok = ok && park::preserve(saved, 1, [&](uint8_t* p, size_t n, size_t at) {
+        return park::download(p, cells + at, n);
+    }) && saved.shared == 1 && saved.storage.visit(0, saved.storage.size(), [&](const uint8_t* p, size_t n, size_t at) {
+        for (size_t i = 0; i < n; ++i) {
+            const size_t j = at + i;
+            if (p[i] != (j == 0 || j + 1 == saved.storage.size() ? 0x78 : expected[j])) return false;
+        }
+        return true;
+    });
     cudaFree(cells);
     cudaStreamDestroy(stream);
-    if (!ok) std::fprintf(stderr, "parked branch upload or overwrite failed\n");
+    if (!ok) std::fprintf(stderr, "parked branch transfer or overwrite failed\n");
     return ok ? 0 : 1;
 }

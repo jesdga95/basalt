@@ -1,6 +1,7 @@
 // A parked branch still owns every byte. Reuse spare checkpoint memory
 // during the copy, then return it before admitting any new checkpoints.
 #pragma once
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -59,6 +60,13 @@ bool restore(const core::ConversationKv& k, Write write, size_t unchanged = 0) {
            k.k.visit(0, k.k.size(), [&](const uint8_t* p, size_t bytes, size_t at) {
                return write(p, bytes, base + at);
            });
+}
+
+// On integrated GPUs, mapping fresh RAM writes into the destination.
+// Limit it to the slice this copy will replace, even for a shared prefix.
+inline bool download(uint8_t* dst, const uint8_t* src, size_t bytes) {
+    core::map_copy_target(dst, bytes);
+    return core::device_copy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
 
 // A pageable upload may return before its last bytes land. Drain the
@@ -121,7 +129,7 @@ inline bool direct_ahead(core::ConversationBuffer& to, const uint8_t* cells, Wor
     uint8_t* prev = nullptr;
     size_t count = 0, offset = 0;
     auto copy = [&] {
-        return !count || core::device_copy(prev, cells + offset, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+        return !count || download(prev, cells + offset, count);
     };
     const bool ok = to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
         FirstTouch span{p, n};
@@ -151,7 +159,7 @@ inline bool read(core::ConversationBuffer& to, const uint8_t* cells, cudaStream_
     if (eligible && !scratch && !warm) return direct_ahead(to, cells, *workers);
     const size_t direct = scratch ? warm : bytes;
     if (direct && !to.visit(0, direct, [&](uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(p, cells + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            return download(p, cells + at, n);
         })) return false;
     if (!scratch) return true;
     // After a stream sync, the CPU can consume the previous half while
