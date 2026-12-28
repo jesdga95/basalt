@@ -174,7 +174,7 @@ struct SingleCardPlacement {
 
     /// Move only the table, charging its stored bytes to RAM and releasing its rounded device allocation.
     void try_map_embedding(const TensorRef& table, std::optional<uint64_t> host_pinnable);
-    /// Move both DFlash selector tables to mapped pinned host RAM when still tight after token_embd.
+    /// Move both DFlash selector tables to mapped pinned host RAM when still tight after attempting token_embd.
     void try_map_draft_selectors(const Pack& pack, std::optional<uint64_t> host_pinnable);
 };
 

@@ -286,7 +286,8 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
               "multi-card splits keep 256 MiB of uncounted runtime slack");
 
         // DFlash selector tables stay on device when VRAM fits (or when token_embd alone suffices), and move to mapped
-        // pinned host RAM only when VRAM is still tight after token_embd and host_pinnable covers both.
+        // pinned host RAM when VRAM is still tight after attempting token_embd (not required to fit) and remaining
+        // host_pinnable covers both selectors.
         Pack ps = p8;
         ps.geo.draft.layers = 1;
         ps.geo.draft.rank = 16;
@@ -313,6 +314,11 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                   sel_pin_short.host_draft_selectors == 0 &&
                   sel_pin_short.gpu_weights == w_ps - embd_vram,
               "DFlash selectors stay on the card when remaining pin budget is 1 byte short");
+        const auto sel_only_fit = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps + need_ps - 1, true, 2 * sel_bytes, true);
+        check(!sel_only_fit.map_embd_host && sel_only_fit.map_draft_selectors_host &&
+                  sel_only_fit.host_embedding == 0 && sel_only_fit.host_draft_selectors == 2 * sel_bytes &&
+                  sel_only_fit.gpu_weights == w_ps - sel_vram,
+              "DFlash selectors move to mapped pinned host RAM when pin budget fits selectors but not token_embd");
         const auto sel_no_draft = decide_single_card_placement(ps, w_ps, 0, 0, need_ps, w_ps - embd_vram + need_ps - 1, true, te_bytes + 2 * sel_bytes, false);
         check(!sel_no_draft.map_draft_selectors_host && sel_no_draft.host_draft_selectors == 0,
               "DFlash selectors are not offloaded when draft is disabled");
