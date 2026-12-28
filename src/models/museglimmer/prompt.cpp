@@ -290,8 +290,12 @@ const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, 
     const auto check = [&](cudaError_t status, const char* operation, bool reuse = false) {
         if (status == cudaSuccess) return;
         const auto retire = [&](const char* pending, cudaError_t wait) {
-            basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
-                               operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+            try {
+                basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
+                                   operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+            } catch (...) {
+                // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
+            }
             core::end_engine(1);
         };
         (void) cudaGetLastError();
