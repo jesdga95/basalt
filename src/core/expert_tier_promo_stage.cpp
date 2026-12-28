@@ -168,7 +168,7 @@ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
     if (published_ && res_[(size_t) layer * n_expert_ + lk.experts[i]] >= 0) return;   // lab: it has landed, only the card did not know yet
     if (!earns_card(layer, lk.experts[i])) return;
-    if (s_.admit_margin > 0 && !looks_.empty()) {   // only an expert looked up enough more than its main-card victim
+    if (s_.admit_margin > 0 && vram_by_use()) {   // only an expert looked up enough more than its main-card victim
         uint64_t best = 0;
         const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
         const int32_t vs = oldest_slot(layer, /*homes_too=*/pin_ok, best, need);

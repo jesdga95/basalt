@@ -125,8 +125,21 @@ int32_t ExpertTier::take_place(int layer, const int32_t* busy, int n_busy, bool 
     int64_t v = -1;
     if (span_ == 0 && !guests_.empty()) (void) cudaStreamSynchronize(guest_stream_);   // a copy to a guest place may still read the victim's
     if (span_ == 0) {
-        const int e = visit_reads_ ? core::policy::pick_victim(&ram_idx_[base], &visited_[base], n_expert_, busy, n_busy)   // by its last visit alone: an expert on the card gets none
-                                   : core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
+        int e = -1;
+        if (visit_reads_) {   // by its last visit alone: an expert on the card gets none
+            e = core::policy::pick_victim(&ram_idx_[base], &visited_[base], n_expert_, busy, n_busy);
+        } else if (const uint16_t* looks = ram_looks(base)) {   // one that a card holds as well first, then the least used of late
+            const auto pick = [&](bool twice) {
+                return core::policy::pick_fitting_victim_by_use(
+                    &ram_idx_[base], &stamp_[base], looks, n_expert_, tick_, core::policy::recent_look_span(n_layers_), 0,
+                    [](int32_t) { return uint64_t{0}; },
+                    [&](int x) { return (!twice || res_[base + x] >= 0) && std::find(busy, busy + n_busy, x) == busy + n_busy; });
+            };
+            if (!keep_twice) e = pick(true);
+            if (e < 0) e = pick(false);
+        } else {
+            e = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, busy, n_busy, keep_twice ? nullptr : &res_[base]);
+        }
         if (e >= 0) v = (int64_t) base + e;
     } else {
         size_t held[2 * kMaxPending + kMaxK * kMaxWindow + 64];   // sources of copies on their way to the card, and the experts in use now

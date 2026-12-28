@@ -232,7 +232,7 @@ class RawRoutes:
                     tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
-            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            body_text = prompt_text.body + full + prompt_text.tail if echo else full
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
@@ -242,8 +242,8 @@ class RawRoutes:
             return self._json(200, out)
         raw_gen = pieces()
         stream_gen = primed(raw_gen, prompt_text)
-        head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
-        tail = suffix if echo and suffix else ""
+        head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
+        tail = prompt_text.tail if echo else ""
         try:
             self._sse()
             for piece, done in stream_gen:
