@@ -616,6 +616,13 @@ int main(int argc, char** argv) {
     }
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
+    check_grouped(40, 40, 1536, 1536, s, rng);                               // GU96: exact NVFP4 shape
+    check_grouped_ref(40, 40, 1536, 1536, s, rng);
+    // GU96 rows2 edges: cap_entries=16, grid_groups=0, with m=1 and m=3 (including padding).
+    for (const auto& counts : {std::vector<int>(13, 1), std::vector<int>(4, 3)}) {
+        check_grouped(40, 40, 1536, 1536, s, rng, counts, 16, 0);
+        check_grouped_ref(40, 40, 1536, 1536, s, rng, counts, 16, 0);
+    }
     for (int gu : {16, 18}) check_grouped(gu, 39, 2560, 640, s, rng);       // MXFP4 down at the small n_ff
     check_grouped(18, 39, 1024, 512, s, rng);                               // and the generic down path
     check_grouped(18, 39, 5120, 2304, s, rng);

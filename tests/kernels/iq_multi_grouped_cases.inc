@@ -2,6 +2,7 @@
 struct Grouped {
     k::NativeExpertLayout L;
     int n_groups = 0, n_ent = 0, cap_groups = 0, cap_ent = 0, n_tok = 0;
+    int64_t grid_groups = 0;
     std::vector<int32_t> start, tok, dst;   // the plan, for a host-side reference to retrace
     std::vector<uint8_t*> blobs;
     unsigned long long* dptr = nullptr;
@@ -11,7 +12,8 @@ struct Grouped {
     float* dout = nullptr;
     size_t out_floats = 0;
 
-    Grouped(int gu, int dt, int64_t H, int64_t FF, const std::vector<int>& counts, int tokens, std::mt19937& rng) {
+    Grouped(int gu, int dt, int64_t H, int64_t FF, const std::vector<int>& counts, int tokens, std::mt19937& rng,
+            int64_t cap_entries = -1, int64_t grid_groups = 0) {
         L = k::native_expert_layout(gu, dt, H, FF);
         n_groups = (int) counts.size();
         cap_groups = n_groups + 2;              // the extra grid rows must exit
@@ -19,7 +21,8 @@ struct Grouped {
         start = std::vector<int32_t>(1, 0);
         for (int c : counts) start.push_back(start.back() + c);
         n_ent = start.back();
-        cap_ent = n_ent + 3;
+        cap_ent = cap_entries < 0 ? n_ent + 3 : cap_entries;
+        this->grid_groups = grid_groups;
         std::uniform_int_distribution<int> tk(0, tokens - 1);
         for (int e = 0; e < n_ent; ++e) tok.push_back(tk(rng));
         dst.resize(n_ent);
@@ -68,7 +71,7 @@ struct Grouped {
     void run(bool old, cudaStream_t s) {
         k::iq_set_old_kernels(old);
         k::quantize_q8_1_rows(dx, n_tok, L.n_embd, dxq, s);
-        k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s);
+        k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s, grid_groups);
         k::iq_set_old_kernels(false);
     }
     std::vector<float> result(bool old, cudaStream_t s) {
@@ -82,9 +85,11 @@ struct Grouped {
     }
 };
 
-void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
-    // 0..11 entries per group: one pass, a partial pass, two passes and three passes of GRP_NC = 4
-    Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng,
+                   const std::vector<int>& counts = std::vector<int>{1, 3, 4, 5, 0, 8, 2, 11, 1},
+                   int64_t cap_entries = -1, int64_t grid_groups = 0) {
+    // Default: 0..11 entries per group across one, partial, two and three GRP_NC = 4 passes.
+    Grouped G(gu, dt, H, FF, counts, 8, rng, cap_entries, grid_groups);
     const auto a = G.result(true, s), b = G.result(false, s);
     size_t diff = 0;
     bool finite = true;
@@ -110,9 +115,11 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
 // the old kernels it must still be bitwise equal.  The printed rel is the check_mmvq one, sum |err| /
 // sum |ref|: a per-output relative error explodes where a reference output cancels to zero, so this sum form
 // carries the 1e-2 tolerance, same as check_mmvq's (max rel is printed too, as a diagnostic).
-void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
-    // one entry, a partial and a full pass of GRP_NC, a group past one pass, and an empty group
-    Grouped G(gu, dt, H, FF, {1, 5, 0, 11}, 8, rng);
+void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng,
+                       const std::vector<int>& counts = std::vector<int>{1, 5, 0, 11}, int64_t cap_entries = -1,
+                       int64_t grid_groups = 0) {
+    // Default: one entry, partial/full passes, a group past one pass, and an empty group.
+    Grouped G(gu, dt, H, FF, counts, 8, rng, cap_entries, grid_groups);
     const auto a = G.result(true, s), b = G.result(false, s);
     size_t diff = 0;
     bool finite = true;
@@ -133,6 +140,11 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
     };
     for (int g = 0; g < G.n_groups; ++g) {
         const uint8_t* blob = G.blobs[g];
+        float tail[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+        if (gu == 40 || dt == 40) {
+            // NVFP4 stores four FP32 scales in a 16-byte tail; the kernels apply them after each dot.
+            ck(cudaMemcpy(tail, blob + G.L.bytes - sizeof tail, sizeof tail, cudaMemcpyDeviceToHost), "nvfp4 tail");
+        }
         k::iq_dequant_f32(gu, blob, FF * H, df, s);
         ck(cudaMemcpy(wg.data(), df, wg.size() * 4, cudaMemcpyDeviceToHost), "gate");
         k::iq_dequant_f32(gu, blob + G.L.up_off, FF * H, df, s);
@@ -158,6 +170,10 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
                 const float* ur = wu.data() + (size_t) j * H;
                 double gs = 0, us = 0;
                 for (int64_t i = 0; i < H; ++i) { gs += xv[i] * gr[i]; us += xv[i] * ur[i]; }
+                if (gu == 40) {
+                    gs *= tail[0];
+                    us *= tail[1];
+                }
                 const float gf = (float) gs, uf = (float) us;
                 hf[j] = (gf / (1.0f + (float) std::exp(-(double) gf))) * uf;
             }
@@ -179,6 +195,7 @@ void check_grouped_ref(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, st
                 const float* wr = wd.data() + (size_t) r * FF;
                 double acc = 0;
                 for (int64_t j = 0; j < FF; ++j) acc += hq[j] * (double) wr[j];
+                if (dt == 40) acc *= tail[2];
                 const size_t o = (size_t) G.dst[e] * H + r;
                 finite = finite && std::isfinite(b[o]);
                 const double eo = std::fabs((double) b[o] - (double) a[o]);
