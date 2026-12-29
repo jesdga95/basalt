@@ -67,7 +67,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = g_.native ? prompt_chunk(g_) : prompt_grid(m_.flags().prompt_cache_every);
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -136,6 +136,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 // ---- [vision] pictures (vision/encoder.hpp): each <|patch|> run's rows are the projector's, read in place of the tokens'
 // embeddings after their norm, at plain sequential positions and under the causal mask, as a prompt's chunks are.
+namespace {
+}  // namespace
+
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
@@ -495,7 +498,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = g_.native ? prompt_chunk(g_) : prompt_grid(m_.flags().prompt_cache_every);
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);

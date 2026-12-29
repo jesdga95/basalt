@@ -13,6 +13,10 @@ namespace basalt::kernels {
 
 bool dequant_bf16_supported(int ggml_type) noexcept;
 
+/// Expand native drafter weights to BF16 for prompt products.
+void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
+                  void* stream);
+
 /// `rows` rows of `cols` values starting at block row `row0` (so a caller can dequantize a slice of a tensor), into FP16
 /// bits (the prompt path's quantized-weight GEMMs: Q2_0 values are exact in FP16).
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,

@@ -29,13 +29,14 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
     s.qg = f(R * QG), s.qp = f(R * qd);
-    s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
+    s.act = a(std::max<size_t>(wg::act_bytes(std::max<int64_t>(E, qd)),
+                               (size_t) std::max<int64_t>(R, kRows) * std::max<int64_t>(E, qd) * 2));
     if (mx8) {
         s.mx_in = f(R * std::max<int64_t>(E, qd));
         s.mx_q = a(bk::native_q8_1_bytes((int) std::max<int64_t>({E, qd, (int64_t) g.n_ff}), (int) R));
         s.mx_gu = f(2 * R * g.n_ff);
     } else {
-        s.act_h = a(wg::act_bytes(g.n_ff));
+        s.act_h = a(std::max<size_t>(wg::act_bytes(g.n_ff), (size_t) std::max<int64_t>(R, kRows) * g.n_ff * 2));
     }
     // A lone text split keeps its prompt buffers resident and stages host KV separately.
     // Its head runs between prompts. The image encoder can park these planes, so never
@@ -43,7 +44,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     const bool reuse = text_split && sessions == 1 && R > kRows && R * g.vocab_rows() <= (int64_t) kChunk * E;
     const bool drafts = role != Shared::Role::Later && drafter && g.draft.layers > 0;
     const int64_t B = main ? (blog ? R : kRows) : 0;
-    const int64_t attn = (int64_t) attn_scratch_floats(kRows, g.n_head, g.hd);   // (attn_rows' groups)
+    const int64_t attn = std::max<int64_t>(attn_scratch_floats(kRows, g.n_head, g.hd), g.hierarchical && has_stq ? R * qd : 0);   // (attn_rows' groups)
     const int64_t hraw = main && !reuse ? R * g.vocab_rows() : 0;
     float* battn = nullptr;
     if (main && !split) {
@@ -69,13 +70,13 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
     s.ws.tickets_n *= (size_t) groups;
+    if (s.ws.partial_floats) s.ws.partial = f((int64_t) s.ws.partial_floats);
     if (s.ws.tickets_n) {
-        s.ws.partial = f((int64_t) s.ws.partial_floats);
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
     if (has_stq) {
         const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
-        const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
+        const int64_t max_out = std::max<int64_t>(E, std::max<int64_t>(g.n_ff, QG));
         void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
@@ -299,9 +300,17 @@ bool Session::init(std::string& err) {
             } else {
                 const int64_t cb = (int64_t) full[full_next];
                 c.cap = m_.context();
-                c.k = full_at[full_next++];
-                c.v = full_at[full_next++];
-                c.cs = c.vcs = full_cs ? full_cs : (m_.layer_host_vmm(l) ? cb : dev_cs);
+                if (g_.hierarchical) {
+                    const int step = zha::summary_step(g_.n_kv);
+                    auto* ks = static_cast<uint8_t*>(full_at.front()) + full_next * step * zha::chunk;
+                    const auto& a = m_.hierarchy().bind(l, ks, ks + step * zha::chunk, (int) full_cs);
+                    c.k = a.k, c.v = a.v, c.cs = c.vcs = a.stride;
+                    full_next += 2;
+                } else {
+                    c.k = full_at[full_next++];
+                    c.v = full_at[full_next++];
+                    c.cs = c.vcs = full_cs ? full_cs : (m_.layer_host_vmm(l) ? cb : dev_cs);
+                }
             }
         }
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it

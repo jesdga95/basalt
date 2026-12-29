@@ -100,7 +100,7 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
     std::vector<bool> packed((size_t) g.n_layers, false);
     for (int l = 0; l < g.n_layers; ++l) {
         LayerSlab slab;
-        if (make_layer_slab(pack, l, slab)) {
+        if (!g.native && make_layer_slab(pack, l, slab)) {
             packed[(size_t) l] = true;
             per_layer[(size_t) l] += core::cuda_malloc_bytes(slab.slab_bytes);
         }
@@ -108,12 +108,13 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
     for (const auto& [name, t] : pack.tensors) {
         const int l = parse_blk_layer(name);
         if (l < 0 || l >= g.n_layers) continue;
+        if (g.native && name.ends_with(".scale")) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
         int rate_n = 0;
         if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || stq_pair_type(t.type, rate_n)) &&
             is_layer_proj_weight(name))
             continue;
-        per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
+        per_layer[(size_t) l] += core::cuda_malloc_bytes(!g.native && t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
     }
     return per_layer;
 }
@@ -126,10 +127,11 @@ uint64_t packed_card_weight_bytes(const Pack& pack, const model::LoadRequest& re
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
         const int l = parse_blk_layer(name);
         if (l >= 0 && l < g.n_layers) continue;   // counted in packed_layer_weight_bytes
-        if (t.type == kTypeBF16) {
+        if (!g.native && t.type == kTypeBF16) {
             w += core::cuda_malloc_bytes(t.bytes * 2);
             continue;
         }
+        if (g.native && name.ends_with(".scale")) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;
         w += core::cuda_malloc_bytes(t.bytes);
     }

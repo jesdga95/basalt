@@ -10,6 +10,11 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
     return geometry(ggml_type, a, b);
 }
 
+void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
+                  void* stream) {
+    launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
+}
+
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
     if (iq_only(ggml_type)) {

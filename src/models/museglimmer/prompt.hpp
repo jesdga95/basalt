@@ -6,11 +6,13 @@
 // the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
 // window and a chunk, so the chunk's keys go straight to their cells. An 8-bit pack's products (Pack::mx8) are W8A8 on
 // the FP8 block-scaled tensor cores (prefill/moe_mxfp8.hpp, a chunk's rows as one dense matrix's): every input rounded to
-// MXFP8 per 32 values, the SwiGLU fused into the gate and up product.
+// MXFP8 per 32 values, the SwiGLU fused into the gate and up product. On compute capability 8.x an NVFP4 pack's products are
+// W8A8 on the int8 tensor cores (prompt_i8.hpp): each matrix written out as int8 rows, every input rounded to int8 per token.
 #pragma once
 
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -96,7 +98,7 @@ public:
     /// its products run in int8), not a4_rows() and gs_rows().
     bool normed_input(int l) const;
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
-    float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next layer's normed input rows (normed_input) [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
     void* stage_k() const { return base_ ? tmp_ : nullptr; }
@@ -121,6 +123,10 @@ private:
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
+    std::unique_ptr<prefill::mmq::Context> mmq_;
+    float *gate_ = nullptr, *up_ = nullptr, *hidden_ = nullptr;
+    void* q8_ = nullptr;
+    int32_t *ids_ = nullptr, *bounds_ = nullptr;
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
     size_t base_bytes_ = 0;
@@ -149,6 +155,12 @@ private:
     void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
     int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
     int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
+    // compute capability 8.x (prompt_i8.hpp): a matrix's int8 rows and their scales, a product's int8 input, the SwiGLU's int8 rows
+    // and its two BF16 halves (in buffers of the attention and of the residual that are dead during the MLP)
+    int8_t* w8_ = nullptr;
+    float* ws_ = nullptr;
+    void *x8_ = nullptr, *h8_ = nullptr;
+    uint16_t *g16_ = nullptr, *u16_ = nullptr;
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
@@ -159,7 +171,7 @@ private:
     bool defer_taps_ = false;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
-    float* zero_ = nullptr;                                     // the products' beta
+    float* zero_ = nullptr;                                     // the products' beta (0), then a native matrix's alpha (1)
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]
