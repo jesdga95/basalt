@@ -22,12 +22,12 @@ def test_strip_untrusted_removes_html_comments_and_bidi():
 
 
 def test_safe_cell_defangs_markdown_html_mentions_and_urls():
-    raw = "See @owner <script>alert(1)</script> https://evil.test www.x.y [a](b) ![i](u) | pipe\nline2"
+    raw = "See @owner <script>alert(1)</script> https://evil.test WWW.x.y www.a.b [a](b) ![i](u) | pipe\nline2"
     cell = it.safe_cell(raw, 300)
     assert "@owner" not in cell
     assert "<script>" not in cell
     assert "https://" not in cell
-    assert "www." not in cell
+    assert "www." not in cell.lower()
     assert "](" not in cell
     assert "![" not in cell
     assert "|" not in cell
@@ -64,6 +64,33 @@ def test_normalize_gql_issue_filters_bots_and_closed_prs():
     assert norm["labels"] == ["bug", "keep-open"]
     assert norm["open_prs"] == [5251]
     assert len(norm["comments"]) == 1 and norm["comments"][0]["body"] == "repro log"
+
+
+def test_only_local_pr_numbers_reach_the_report():
+    def ref(number, cross_repo):
+        return {
+            "isCrossRepository": cross_repo,
+            "source": {"__typename": "PullRequest", "number": number, "state": "OPEN"},
+        }
+
+    node = {"number": 42, "timelineItems": {"nodes": [ref(7, True), ref(8, False), ref(8, False)]}}
+    assert it.normalize_gql_issue(node)["open_prs"] == [8]
+    node["timelineItems"]["nodes"] = [ref(7, True)]
+    assert it.normalize_gql_issue(node)["open_prs"] == []
+    for query in (it.GRAPHQL_ISSUES, it.GRAPHQL_SINGLE_ISSUE):
+        assert "isCrossRepository" in query
+
+
+def test_parse_batch_reply_ignores_bool_issue_numbers():
+    reply = json.dumps({
+        "items": [
+            {"number": True, "priority": "P0", "disposition": "close-wont-do", "reason": "bool spoof"},
+            {"number": 1, "priority": "P1", "disposition": "investigate", "reason": "real issue"},
+        ]
+    })
+    parsed = it.parse_batch_reply(reply, {1})
+    assert list(parsed.keys()) == [1]
+    assert parsed[1]["priority"] == "P1" and parsed[1]["reason"] == "real issue"
 
 
 def test_parse_batch_reply_handles_trailing_braces_unexpected_ids_and_bad_enums():
