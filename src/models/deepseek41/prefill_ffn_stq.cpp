@@ -162,6 +162,60 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         nx_layer_ = -1;
     }
+    // STQ CPU expert share (kStqCpuShare): pinned-RAM active experts with few pair rows are computed by the CPU pool
+    // beside Phase 2 instead of copied, dequantized and multiplied on the card. One card, no peer/split plan.
+    CpuRows cpu;
+    bool cpu_on = false, cpu_err = false;
+    int64_t cpu_at = 0;
+    std::thread cpu_thread;
+    struct CpuJoin { std::thread* t = nullptr; ~CpuJoin() { if (t && t->joinable()) t->join(); } } cpu_guard;
+    if (tier_ && !sp && T >= 128 && m_.prompt_host().share_rows == prefillp::kCpuShareRows &&
+        prefillp::stq_cpu_share_allowed(m_.cards(), tier_->peer() != nullptr, m_.tiers().reproducible,
+                                        m_.tiers().pool_workers)) {
+        if (!wait_cpu_rows(err)) return false;
+        prefillp::CpuPrefillRates rates;
+        if (ensure_cpu_rates(il, rates)) {
+            std::vector<prefillp::StqShareExpert> active;
+            active.reserve(res_small.size() + other.size());
+            for (const std::vector<ActiveExp>* list : {&res_small, &other})
+                for (const ActiveExp& ae : *list)
+                    active.push_back({ae.e, ae.ne, ae.ebytes, ae.src.dev != nullptr, ae.src.pinned != nullptr,
+                                      ae.src.peer != nullptr});
+            const prefillp::StqSharePlan plan = prefillp::plan_stq_cpu_share(active, by, K, T);
+            if (!plan.order.empty()) {
+                const PromptHost& host = m_.prompt_host();
+                const double row_bytes = (double) n * sizeof(float);
+                const int take = prefillp::cpu_prefill_take(rates, plan.work, plan.main_rows, plan.main_bytes, plan.blob,
+                                                            row_bytes, row_bytes, host.share_rows,
+                                                            plan.order.size() == active.size(), kCpuRows);
+                if (take > 0) {
+                    std::vector<int32_t> tok_row((size_t) T, -1);
+                    std::vector<uint8_t> taken((size_t) NE, 0);
+                    for (int i = 0; i < take; ++i) {
+                        const int e = plan.order[(size_t) i];
+                        cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
+                        taken[(size_t) e] = 1;
+                    }
+                    other.erase(std::remove_if(other.begin(), other.end(),
+                                               [&](const ActiveExp& a) { return taken[(size_t) a.e] != 0; }),
+                                other.end());
+                    basalt::log::info("basalt deepseek41",
+                                      "stq cpu share layer %d T=%d: take %d/%zu pinned (%zu pairs), main_rows %lld, "
+                                      "main_bytes %.1f MiB, blob %.2f MiB",
+                                      il, T, take, plan.order.size(), cpu.pair.size(), (long long) plan.main_rows,
+                                      plan.main_bytes / 1048576.0, plan.blob / 1048576.0);
+                    const PromptHost* hp = &host;
+                    cpu_on = true;
+                    cpu_thread = std::thread([this, tl, x, n, hp, &cpu, &cpu_err] {
+                        core::OnDevice here(device_);
+                        cpu_err = !hp->read_cpu_inputs(x, (size_t) n, cpu.act_tokens, ids_st_);
+                        if (!cpu_err) cpu.run(*hp, tier_->fmt(tl), *tier_->pool(), /*parallel_quant=*/true);
+                    });
+                    cpu_guard.t = &cpu_thread;
+                }
+            }
+        }
+    }
     int32_t tok_n = 0;
     auto assign_rows = [&](std::vector<ActiveExp>& list) {
         for (ActiveExp& ae : list) {
@@ -256,6 +310,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     assign_rows(res_pair1);
     assign_rows(res_small);
     assign_rows(other);
+    if (cpu_on) {   // the CPU's rows follow every GPU row; the map_ upload below carries the mapping
+        cpu_at = tok_n;
+        for (size_t i = 0; i < cpu.pair.size(); ++i)
+            map_h[(size_t) cpu.pair[i]] = (int32_t) (cpu_at + (int64_t) i);
+    }
     int64_t peer_rows = 0;
     for (const ActiveExp& ae : peer_list) peer_rows += ae.ne;
     const bool reduce_out = (use_reduce && !peer_list.empty() && peer_rows > T);
@@ -671,6 +730,27 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         const bool ok = tier_->finish_retained(copy_, true);
         fill.tier = nullptr;
         if (!ok) { err = "deepseek41: prompt expert transfer failed"; return false; }
+    }
+    if (cpu_on) {
+        cpu_thread.join();
+        if (cpu_err) {
+            err = "deepseek41: reading CPU expert inputs failed";
+            return false;
+        }
+        const size_t rows = cpu.pair.size();
+        if (rows > 0) {
+            if (cudaMemcpyAsync(rows_ + (size_t) cpu_at * n, m_.prompt_host().hrows,
+                                rows * (size_t) n * sizeof(float), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                err = "deepseek41: copying CPU expert outputs to the GPU failed";
+                return false;
+            }
+            if (cudaEventRecord(cpu_hrows_done_ev_, st) != cudaSuccess) {
+                cudaStreamSynchronize(st);
+                err = "deepseek41: recording CPU expert output completion failed";
+                return false;
+            }
+            cpu_hrows_pending_ = true;
+        }
     }
     cudaEventRecord(h_done_[buf], st);
     if (nx_buf_ && T >= prefillp::kStqAheadFrom) stq_copy_ahead(il, st);
