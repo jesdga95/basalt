@@ -18,6 +18,9 @@
 // its keys once, as many at a time as the room holds, and runs a pass of the blocks over them (SEG): a block walks the
 // pass's part of its tiles, straight from the planes, and leaves its rows' sums to the next pass. Its tiles and their
 // order are those of one walk, so the bits are too.
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "attn_split.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -37,6 +40,15 @@ namespace basalt::models::gemma4 {
 namespace {
 
 namespace bk = basalt::kernels;
+namespace bt = basalt::backend::cuda::turing;
+
+#if defined(BASALT_TURING) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 75)
+inline constexpr bool kIsTuring = true;
+inline constexpr int kStageBufs = 1;
+#else
+inline constexpr bool kIsTuring = false;
+inline constexpr int kStageBufs = 2;
+#endif
 
 // What a launch reads: the prompt's rows at pos0.. of one conversation (pos null), or the decode rows at their own
 // positions in their segments' caches (`out` then the scratch). span_end > 0: the prompt's rows are one picture's, and a
@@ -76,10 +88,11 @@ struct Cfg {
     static constexpr int kRows = 16 * RG;            // rows a block
     static constexpr int kLd = HD + 8;               // a tile row in halves, padded: ldmatrix without bank conflicts
     static constexpr int kSLd = kKeys + 4;           // a row of exchanged scores in floats
-    // DIRECT: two stages of fp16 key and value tiles; else two stages of raw rows and one of converted tiles (and, `lo`,
-    // the derived keys' second fp16 term)
+    // DIRECT: kStageBufs stages of fp16 key and value tiles; else kStageBufs stages of raw rows (0 on Turing when
+    // F16 one=true stages V straight into Vt) and one of converted tiles (and, `lo`, the derived keys' second fp16 term)
     static size_t smem(int raw_stage, bool direct, bool lo) {
-        return (direct ? 0 : 2 * (size_t) raw_stage) + (direct ? 4 : lo ? 3 : 2) * (size_t) kKeys * kLd * 2 +
+        return (direct ? 0 : (size_t) kStageBufs * (size_t) raw_stage) +
+               (size_t) (direct ? 2 * kStageBufs : lo ? 3 : 2) * (size_t) kKeys * kLd * 2 +
                (size_t) RG * DS * 16 * kSLd * 4;
     }
 };
@@ -94,15 +107,49 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    bt::mma_m16n8k16_f32_f16_emu(c, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    if (ok) bt::sync_copy_16(dst, src);
+    else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_wait_all() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
+__device__ __forceinline__ uint4 kv4_decode8_local(uint32_t codes, uint32_t sc_code) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const __half2 k16384 = __half2half2(__ushort_as_half(0x7400u));
+    const __half sc_h = __ushort_as_half(bt::e4m3_to_f16_bits(static_cast<uint8_t>(sc_code & 0xFFu)));
+    const __half2 sc = __half2half2(sc_h);
+    uint32_t d[4];
+    bt::e2m1x8_to_f16x2_bits(codes, d);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const __half2 h = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&d[i]), k16384), sc);
+        d[i] = *reinterpret_cast<const uint32_t*>(&h);
+    }
+    return make_uint4(d[0], d[1], d[2], d[3]);
+#else
+    return bk::kv4_decode8(codes, sc_code);
+#endif
+}
 __device__ __forceinline__ void bar_sync(int id, int threads) { asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(threads)); }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -216,14 +263,15 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
     const KvType kt = a.kv_type;
     const bool one = sh.one;
     const int raw_row = kv_row_bytes(HD, kt);                 // bytes of a key's head row
-    const int raw_stage = kKeys * raw_row * (one ? 1 : 2);    // a tile's V rows, then its K rows
+    const bool v_in_vt = kIsTuring && !DIRECT && one && kt == KvType::F16;
+    const int raw_stage = v_in_vt ? 0 : kKeys * raw_row * (one ? 1 : 2);    // a tile's V rows, then its K rows
     uint8_t* raw = sm;
     // a decode row's derived keys as two fp16 terms (the rounding and what it leaves), so fp16 caches keep fp32 keys
     const bool klo = kTwo && !DIRECT && one;
-    __half* Kt = reinterpret_cast<__half*>(sm + (DIRECT ? 0 : 2 * raw_stage));   // DIRECT: [2] stages, K then V each
+    __half* Kt = reinterpret_cast<__half*>(sm + (DIRECT ? 0 : kStageBufs * raw_stage));   // DIRECT: [kStageBufs] stages
     __half* Vt = Kt + kKeys * C::kLd;
-    __half* Kl = Vt + kKeys * C::kLd;                                            // klo: the keys' second terms
-    float* Sx = reinterpret_cast<float*>(Kt + (DIRECT ? 4 : klo ? 3 : 2) * kKeys * C::kLd);   // [RG][DS][16][kSLd]
+    __half* Kl = Vt + kKeys * C::kLd;                                                     // klo: the keys' second terms
+    float* Sx = reinterpret_cast<float*>(Kt + (DIRECT ? 2 * kStageBufs : klo ? 3 : 2) * kKeys * C::kLd);   // [RG][DS][16][kSLd]
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int rg = warp / C::DS, ds = warp % C::DS;
@@ -354,6 +402,18 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
         }
     };
     const auto stage_raw = [&](int tile, int buf) {
+        if (v_in_vt) {
+            constexpr int per_row = HD / 8, n = kKeys * per_row;
+            for (int i = tid; i < n; i += C::kThreads) {
+                const int j = i / per_row, c = i - j * per_row;
+                const int key = tile * kKeys + j;
+                const bool ok = key >= kmin && key <= kmax;
+                const int64_t cell = ok ? (W > 0 ? (int64_t) (key % cap_i) : (int64_t) key) : 0;
+                const uint8_t* src = k_hbase + cell * k_stride + 16 * c;
+                cp16(Vt + j * C::kLd + 8 * c, src, ok);
+            }
+            return;
+        }
         if (kt == KvType::F4) stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 9 : 18>{});
         else if (kt == KvType::F8) stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 16 : 32>{});
         else stage_raw_pr(tile, buf, std::integral_constant<int, HD == 256 ? 32 : 64>{});
@@ -448,10 +508,17 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             for (int j = cvt_j0; j < kKeys; j += cvt_dj) {
                 const uint8_t* row = rv + j * raw_row;
                 float x[2], y[2];
-                raw_pair(row, HD, cvt_i, kt, x[0], x[1]);
-                raw_pair(row, HD, cvt_i + H, kt, y[0], y[1]);
-                *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i) = __floats2half2_rn(x[0], x[1]);
-                *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i + H) = __floats2half2_rn(y[0], y[1]);
+                if (v_in_vt) {
+                    const float2 fx = __half22float2(*reinterpret_cast<const __half2*>(Vt + j * C::kLd + cvt_i));
+                    const float2 fy = __half22float2(*reinterpret_cast<const __half2*>(Vt + j * C::kLd + cvt_i + H));
+                    x[0] = fx.x; x[1] = fx.y;
+                    y[0] = fy.x; y[1] = fy.y;
+                } else {
+                    raw_pair(row, HD, cvt_i, kt, x[0], x[1]);
+                    raw_pair(row, HD, cvt_i + H, kt, y[0], y[1]);
+                    *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i) = __floats2half2_rn(x[0], x[1]);
+                    *reinterpret_cast<__half2*>(Vt + j * C::kLd + cvt_i + H) = __floats2half2_rn(y[0], y[1]);
+                }
                 const float kx0 = x[0] * kn_x.x, ky0 = y[0] * kn_y.x;
                 const float kx1 = x[1] * kn_x.y, ky1 = y[1] * kn_y.y;
                 if (rot0) {
@@ -491,7 +558,7 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
                 if (kt == KvType::F4) {
                     const uint32_t codes = *reinterpret_cast<const uint32_t*>(row + (d >> 1));
                     const uint32_t sc = row[(HD >> 1) + (d >> 4)];
-                    *reinterpret_cast<uint4*>(dst) = bk::kv4_decode8(codes, sc);
+                    *reinterpret_cast<uint4*>(dst) = kv4_decode8_local(codes, sc);
                 } else if (kt == KvType::F8) {
                     __half2 o[4];
 #pragma unroll
@@ -530,25 +597,41 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
         }
     }
 
-    if constexpr (DIRECT) stage_tiles(t0, 0);
-    else stage_raw(t0, 0);
-    cp_commit();
+    if constexpr (kStageBufs == 2) {
+        if constexpr (DIRECT) stage_tiles(t0, 0);
+        else stage_raw(t0, 0);
+        cp_commit();
+    }
     for (int tile = t0; tile <= t1; ++tile) {
-        const int buf = (int) ((tile - t0) & 1);
-        cp_wait_all();
-        __syncthreads();   // the tile's rows are in; every warp is done with the last tile's K, V and scores
-        if constexpr (DIRECT) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
-            cp_commit();
-            Kt = reinterpret_cast<__half*>(sm) + buf * 2 * kKeys * C::kLd;
-            Vt = Kt + kKeys * C::kLd;
-        } else {
-            if (tile < t1) {
-                stage_raw(tile + 1, buf ^ 1);
-                cp_commit();
+        if constexpr (kStageBufs == 1) {
+            if constexpr (DIRECT) {
+                stage_tiles(tile, 0);
+                __syncthreads();
+                Kt = reinterpret_cast<__half*>(sm);
+                Vt = Kt + kKeys * C::kLd;
+            } else {
+                stage_raw(tile, 0);
+                __syncthreads();
+                convert(tile, 0);
+                __syncthreads();
             }
-            convert(tile, buf);
-            __syncthreads();
+        } else {
+            const int buf = (int) ((tile - t0) & 1);
+            cp_wait_all();
+            __syncthreads();   // the tile's rows are in; every warp is done with the last tile's K, V and scores
+            if constexpr (DIRECT) {
+                if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
+                cp_commit();
+                Kt = reinterpret_cast<__half*>(sm) + buf * 2 * kKeys * C::kLd;
+                Vt = Kt + kKeys * C::kLd;
+            } else {
+                if (tile < t1) {
+                    stage_raw(tile + 1, buf ^ 1);
+                    cp_commit();
+                }
+                convert(tile, buf);
+                __syncthreads();
+            }
         }
         // this slice's partial scores of the group's 16 rows against the tile's keys
         float s[2][4] = {};
@@ -624,6 +707,9 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
             mma16816(o[dt], pa, b0, b1);
             mma16816(o[dt + 1], pa, b2, b3);
         }
+        if constexpr (kStageBufs == 1) {
+            if (tile < t1) __syncthreads();   // finish reading single stage (Kt/Vt/Kl/Sx) before next tile overwrites it
+        }
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -668,12 +754,17 @@ __global__ void __launch_bounds__(Cfg<HD, RG, NS>::kThreads, MIN_BLKS) attn_mma_
 template <int HD, int RG, int NS, bool DEC, bool SEG = false>
 void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<HD, RG, NS>;
-    const int raw_stage = kKeys * kv_row_bytes(HD, a.kv_type) * (a.sh.one ? 1 : 2);
     const bool direct = a.kv_type == KvType::F16 && !a.sh.one;
+    const bool v_in_vt = kIsTuring && !direct && a.sh.one && a.kv_type == KvType::F16;
+    const int raw_stage = v_in_vt ? 0 : kKeys * kv_row_bytes(HD, a.kv_type) * (a.sh.one ? 1 : 2);
     const bool two_term = DEC && a.kv_type == KvType::F16;
     const size_t smem = C::smem(raw_stage, direct, two_term && !direct && a.sh.one);
     const auto run = [&](auto kernel) {
-        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        if (smem > 48 * 1024) {
+            if (const cudaError_t e = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+                e != cudaSuccess)
+                basalt::throw_runtime("gemma4 attn_mma smem opt-in (%zu B): %s", smem, cudaGetErrorString(e));
+        }
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
     if constexpr (SEG) {
@@ -736,6 +827,8 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
         return;
     }
     if (p.sh.hd == 256) launch<256, 8, 1, false>(a, rows, grid(Cfg<256, 8, 1>::kRows), (cudaStream_t) stream);
+    else if (kIsTuring && p.kv_type != KvType::F16 && !p.sh.one)
+        launch<512, 2, 4, false>(a, rows, grid(Cfg<512, 2, 4>::kRows), (cudaStream_t) stream);
     else launch<512, 4, 4, false>(a, rows, grid(Cfg<512, 4, 4>::kRows), (cudaStream_t) stream);
     check("attn_prompt");
 }
@@ -765,9 +858,10 @@ void attn_chunks(const Attn& d, int rows, int max_chunks, cudaStream_t st) {
         if (need_rows <= 16) go(launch<256, 1, 2, true>, 1);
         else go(launch<256, 2, 2, true>, 2);
     } else {
-        const bool f16_one = d.kv_type == KvType::F16 && d.sh.one;   // two-term Kl + two raw stages exceed dynamic shared memory limit at RG=4
+        const bool f16_one = d.kv_type == KvType::F16 && d.sh.one;   // two-term Kl + raw stages exceed dynamic shared memory limit at RG=4
+        const bool turing_cap_rg2 = kIsTuring && d.kv_type != KvType::F16 && !d.sh.one;
         if (need_rows <= 16) go(launch<512, 1, 4, true>, 1);
-        else if (need_rows <= 32 || f16_one) go(launch<512, 2, 4, true>, 2);
+        else if (need_rows <= 32 || f16_one || turing_cap_rg2) go(launch<512, 2, 4, true>, 2);
         else go(launch<512, 4, 4, true>, 4);
     }
     check("attn_chunks");

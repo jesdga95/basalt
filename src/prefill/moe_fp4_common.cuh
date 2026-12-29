@@ -35,6 +35,7 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -61,6 +62,33 @@ __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+#endif
+
+__device__ __forceinline__ unsigned f32_to_e2m1_nibble(float x) {
+    const unsigned sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    unsigned code;
+    if (a <= 0.25f) code = 0u;
+    else if (a < 0.75f) code = 1u;
+    else if (a <= 1.25f) code = 2u;
+    else if (a < 1.75f) code = 3u;
+    else if (a <= 2.5f) code = 4u;
+    else if (a < 3.5f) code = 5u;
+    else if (a <= 5.0f) code = 6u;
+    else code = 7u;
+    return sign | code;
+}
+
+__device__ __forceinline__ unsigned short cvt_e2m1x2_rn_sat(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned short c;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+        : "=h"(c) : "f"(lo), "f"(hi));
+    return c;
+#else
+    return (unsigned short) (f32_to_e2m1_nibble(lo) | (f32_to_e2m1_nibble(hi) << 4));
+#endif
+}
 
 // the byte of a 64-byte tile row holding logical byte lb of row rr: the four 16-byte chunks rotate with the row so
 // that eight rows of an ldmatrix read different banks

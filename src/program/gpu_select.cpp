@@ -363,14 +363,16 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
         c.shares = std::move(shares.fractions);
     }
     // the cards after the main one: a peer takes this build's capability, or an older architecture the build was
-    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON); split and tensor this capability only
+    // told to cover (sm_89 with -DPEER_ADA=ON, sm_86 and sm_80 with -DPEER_AMPERE=ON, sm_75 with -DPEER_TURING=ON);
+    // split and tensor this capability only
     for (size_t idx = 1; known && idx < count; ++idx) {
         const GpuCard& g = visible[(size_t) c.cards[idx]];
         const std::string who = gpu_label(visible, c.cards[idx]);
         // the build flag that would cover this card as a peer, if one would
         const std::string flag = (g.cc_major == 8 && g.cc_minor == 9) ? "-DPEER_ADA=ON"
                                : (g.cc_major == 8 && (g.cc_minor == 6 || g.cc_minor == 0)) ? "-DPEER_AMPERE=ON"
-                                                                                           : std::string();
+                               : (g.cc_major == 7 && g.cc_minor == 5) ? "-DPEER_TURING=ON"
+                                                                      : std::string();
         if (mode == GpuMode::Peer) {
             if (!gpu_peer_supported(g))
                 return refuse("gpu-mode peer: " + who + " is " + arch_name(g) +

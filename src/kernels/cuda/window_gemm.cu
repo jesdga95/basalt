@@ -297,9 +297,9 @@ Plan plan_for(const Call& c, int groups = 1) {
     else
         for (int i = 0; i < c.n; ++i) p.tiles += (int) ((c.m[i].rows + rs - 1) / rs);
     p.nchunks = (int) (c.K / p.k->ch);
-    if (c.fmt == Format::F8) {   // whole K in each block: one item a tile, no slices
+    if (c.fmt == Format::F8 || detail::kIsTuring) {   // whole K in each block: one item a tile, no slices
         p.cps = p.nchunks;
-        p.grid = p.tiles;
+        p.grid = p.tiles * groups;
         return p;
     }
     const int64_t R = resident(*p.k);

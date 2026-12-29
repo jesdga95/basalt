@@ -6,11 +6,13 @@
 // place of FP8 rows with BF16 scales: a code widens to BF16 exactly.
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/i8p.cuh"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cub/block/block_merge_sort.cuh>
 #include <cub/warp/warp_merge_sort.cuh>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -28,13 +30,43 @@ constexpr int kMergeThreads = 256, kMergeItems = 2;
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void cp_async_ca(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#else
+    *reinterpret_cast<uint4*>(dst) = bytes == 16 ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+__device__ __forceinline__ void stage_act_16(void* dst, const __nv_bfloat16* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    cp_async_ca(dst, src, bytes);
+#else
+    if (bytes == 16) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(src);
+        *reinterpret_cast<uint4*>(dst) = make_uint4(
+            mma_f16::bf2_to_h2(raw.x), mma_f16::bf2_to_h2(raw.y),
+            mma_f16::bf2_to_h2(raw.z), mma_f16::bf2_to_h2(raw.w));
+    } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#endif
 }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(smem_addr(dst)), "l"(src));
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void cp_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+}
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
@@ -45,10 +77,15 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned a
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
                                          unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    const uint32_t a[4] = {a0, a1, a2, a3};
+    mma_f16::mma16816h(c, a, b0, b1);
+#endif
 }
 
 // larger scores win, ties prefer lower ids; key 0 is below every score/id pair
@@ -69,10 +106,15 @@ __device__ __forceinline__ float score_of(uint64_t key) {
 }
 __device__ __forceinline__ int32_t id_of(uint64_t key) { return key == 0 ? -1 : (int32_t) (0xffffffffu - (uint32_t) key); }
 
-// two int8 codes as a BF16 pair (exact)
+// two int8 codes as a BF16 pair on sm_80+, or an exact FP16 pair on sm_75
 __device__ __forceinline__ unsigned i8x2_to_bf16x2(unsigned w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
     return *reinterpret_cast<const unsigned*>(&p);
+#else
+    const __half2 p = __floats2half2_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    return *reinterpret_cast<const unsigned*>(&p);
+#endif
 }
 
 struct Map {   // a chunk's column c -> its source row
@@ -158,9 +200,9 @@ __global__ __launch_bounds__(Schedule<TileColumns, kBlockK>::kThreads, 2) void t
                 const int k8 = item - column * (kBlockK / 8);
                 auto* destination = &mainloop.activations[column][swizzle_xor_64(column, k8 * 8)];
                 if (column < live_columns)
-                    cp_async_ca(destination, hidden + (int64_t) map.row(column_begin + column) * kHidden + k_begin + k8 * 8, 16);
+                    stage_act_16(destination, hidden + (int64_t) map.row(column_begin + column) * kHidden + k_begin + k8 * 8, 16);
                 else
-                    cp_async_ca(destination, hidden + k_begin + k8 * 8, 0);
+                    stage_act_16(destination, hidden + k_begin + k8 * 8, 0);
             }
         };
         // a K tile's plane bytes (i8p.cuh): gather nibbles, bits 6..7 and bits 0..1 of the tile (or half-tile) from the
@@ -416,8 +458,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 3) void topk_sliced_kernel(const
                 const int column = item / (kTileK / 8);
                 const int k8 = item - column * (kTileK / 8);
                 const int source = map.row(column < columns ? column : 0);
-                cp_async_ca(&x_shared[warp][column * kTileK + swizzle_xor_64(column, k8 * 8)],
-                            hidden + (int64_t) source * kHidden + group_k0 + warp * kTileK + k8 * 8, column < columns ? 16 : 0);
+                stage_act_16(&x_shared[warp][column * kTileK + swizzle_xor_64(column, k8 * 8)],
+                             hidden + (int64_t) source * kHidden + group_k0 + warp * kTileK + k8 * 8, column < columns ? 16 : 0);
             }
         };
         const auto decode_codes = [&]() {

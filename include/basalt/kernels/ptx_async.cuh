@@ -91,6 +91,10 @@ __device__ __forceinline__ uint64_t evict_first_policy() {
 __device__ __forceinline__ void mbarrier_init(void* bar, uint32_t count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    (void) count;
+    __trap();
 #else
     (void) bar;
     (void) count;
@@ -100,6 +104,9 @@ __device__ __forceinline__ void mbarrier_init(void* bar, uint32_t count) {
 __device__ __forceinline__ void mbarrier_arrive(void* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    __trap();
 #else
     (void) bar;
 #endif
@@ -108,6 +115,9 @@ __device__ __forceinline__ void mbarrier_arrive(void* bar) {
 __device__ __forceinline__ void cp_async_mbarrier_arrive(void* bar) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(smem_u32(bar)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    __trap();
 #else
     (void) bar;
 #endif
@@ -117,6 +127,10 @@ __device__ __forceinline__ void mbarrier_expect_tx(void* bar, uint32_t bytes) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.expect_tx.relaxed.cta.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes)
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    (void) bytes;
+    __trap();
 #else
     (void) bar;
     (void) bytes;
@@ -127,6 +141,10 @@ __device__ __forceinline__ void mbarrier_arrive_expect_tx(void* bar, uint32_t by
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes)
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    (void) bytes;
+    __trap();
 #else
     (void) bar;
     (void) bytes;
@@ -140,6 +158,10 @@ __device__ __forceinline__ void mbarrier_wait(void* bar, uint32_t phase) {
                  "@done bra end_%=;\nbra wait_%=;\nend_%=:\n}\n" ::"r"(smem_u32(bar)),
                  "r"(phase), "r"(0x989680u)
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) bar;
+    (void) phase;
+    __trap();
 #else
     (void) bar;
     (void) phase;
@@ -149,6 +171,8 @@ __device__ __forceinline__ void mbarrier_wait(void* bar, uint32_t phase) {
 __device__ __forceinline__ void fence_proxy_async_cta() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
 #endif
 }
 
@@ -158,6 +182,12 @@ __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, uint32_t by
                      smem_u32(dst)),
                  "l"(src), "r"(bytes), "r"(smem_u32(bar))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) dst;
+    (void) src;
+    (void) bytes;
+    (void) bar;
+    __trap();
 #else
     (void) dst;
     (void) src;
@@ -172,6 +202,13 @@ __device__ __forceinline__ void bulk_g2s_hint(void* dst, const void* src, uint32
                  "%4;" ::"r"(smem_u32(dst)),
                  "l"(src), "r"(bytes), "r"(smem_u32(bar)), "l"(policy)
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) dst;
+    (void) src;
+    (void) bytes;
+    (void) bar;
+    (void) policy;
+    __trap();
 #else
     (void) dst;
     (void) src;

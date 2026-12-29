@@ -1,6 +1,9 @@
 // src/vision/attention.cuh - tiled bidirectional attention for fp16 queries, keys and values.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,14 +15,31 @@ namespace basalt::vision::attention {
 constexpr int BQ = 64, BK = 64;
 
 __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    float (&cf)[4] = *reinterpret_cast<float (*)[4]>(c);
+    const uint32_t (&af)[4] = *reinterpret_cast<const uint32_t (*)[4]>(a);
+    basalt::backend::cuda::turing::mma_m16n8k16_f32_f16_emu(cf, af, b0, b1);
+#else
+    (void) c;
+    (void) a;
+    (void) b0;
+    (void) b1;
+#endif
 }
 
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void cp_wait_0() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
 }
 
 // One block-wide copy. For a short key tile use a valid source and zero fill inactive vectors.
@@ -31,10 +51,18 @@ __device__ __forceinline__ void stage_tile(__half* dst, const __half* src, int f
         const int row = i / cols, col = (i % cols) * 8;
         const bool ok = first + row < end;
         const auto* from = ok ? src + (size_t) (first + row) * Width + col : src;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const uint32_t to = (uint32_t) __cvta_generic_to_shared(dst + row * Stride + col);
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(to), "l"(from), "r"(ok ? 16 : 0) : "memory");
+#elif defined(__CUDA_ARCH__)
+        __half* d = dst + row * Stride + col;
+        if (ok) basalt::backend::cuda::turing::sync_copy_16(d, from);
+        else *reinterpret_cast<uint4*>(d) = make_uint4(0u, 0u, 0u, 0u);
+#endif
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void store_pair(__nv_bfloat16* out, float a, float b) {
@@ -84,7 +112,7 @@ __device__ __forceinline__ void run(const __half* Q, const __half* K, const __ha
     stage_tile<HDP, DS>(sK, Kh, k_begin, k_end);
     for (int k0 = k_begin; k0 < k_end; k0 += BK) {
         // Wait for K and finish reading the previous V before starting the V copy alongside Q.K.
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        cp_wait_0();
         __syncthreads();
         stage_tile<HDP, DS>(sV, Vh, k0, k_end);
         float s[8][4];
@@ -105,7 +133,7 @@ __device__ __forceinline__ void run(const __half* Q, const __half* K, const __ha
                 mma16816(s[nt + 1], qa[kk], b2, b3);
             }
         // Wait for V and finish reading K. Copy the next K during softmax and P.V.
-        asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+        cp_wait_0();
         __syncthreads();
         if (k0 + BK < k_end) stage_tile<HDP, DS>(sK, Kh, k0 + BK, k_end);
         float mx0 = -INFINITY, mx1 = -INFINITY;

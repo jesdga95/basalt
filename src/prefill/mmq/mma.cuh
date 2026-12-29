@@ -93,7 +93,8 @@ namespace ggml_cuda_mma {
             : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
             : "r"(A.x[0]), "r"(A.x[1]), "r"(B.x[0]));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        basalt::backend::cuda::turing::mma_m16n8k16_s32_s8_emu(D.x, A.x[0], A.x[1], B.x[0]);
+        basalt::backend::cuda::turing::mma_m16n8k16_s32_s8_emu(
+            D.x, (uint32_t) A.x[0], (uint32_t) A.x[1], (uint32_t) B.x[0]);
 #endif
     }
 
@@ -104,7 +105,10 @@ namespace ggml_cuda_mma {
             : "+r"(D.x[0]), "+r"(D.x[1]), "+r"(D.x[2]), "+r"(D.x[3])
             : "r"(A.x[0]), "r"(A.x[1]), "r"(A.x[2]), "r"(A.x[3]), "r"(B.x[0]), "r"(B.x[1]));
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
-        basalt::backend::cuda::turing::mma_m16n8k32_s32_s8_emu(D.x, A.x, B.x[0], B.x[1]);
+        const uint32_t a[4] = {
+            (uint32_t) A.x[0], (uint32_t) A.x[1], (uint32_t) A.x[2], (uint32_t) A.x[3]
+        };
+        basalt::backend::cuda::turing::mma_m16n8k32_s32_s8_emu(D.x, a, (uint32_t) B.x[0], (uint32_t) B.x[1]);
 #endif
     }
 }

@@ -76,9 +76,13 @@ __device__ __forceinline__ unsigned smem_addr(const void* ptr) {
 }
 
 __device__ __forceinline__ std::uint64_t l2_retained_policy() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     std::uint64_t policy;
     asm volatile("createpolicy.fractional.L2::evict_last.L2::evict_unchanged.b64 %0, 1.0;" : "=l"(policy));
     return policy;
+#else
+    return 0;
+#endif
 }
 
 // Storage and launch must select the same static/dynamic representation.
@@ -108,10 +112,15 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
 
 __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                          unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) c0; (void) c1; (void) c2; (void) c3; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    __trap();
+#endif
 }
 
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
@@ -119,6 +128,7 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
@@ -129,6 +139,10 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+#else
+    (void) c0; (void) c1; (void) c2; (void) c3; (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    __trap();
+#endif
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -136,6 +150,7 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
 template <int Bytes, Cache Policy = Cache::ca>
 __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async supports 4, 8, or 16 bytes");
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr(smem_dst)), "l"(gmem_src));
@@ -144,11 +159,17 @@ __device__ __forceinline__ void cp_async(void* smem_dst, const void* gmem_src) {
                      :
                      : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes));
     }
+#else
+    if constexpr (Bytes == 16) *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
+    else if constexpr (Bytes == 8) *reinterpret_cast<uint64_t*>(smem_dst) = *reinterpret_cast<const uint64_t*>(gmem_src);
+    else *reinterpret_cast<uint32_t*>(smem_dst) = *reinterpret_cast<const uint32_t*>(gmem_src);
+#endif
 }
 
 template <int Bytes, Cache Policy = Cache::ca>
 __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_src, int src_bytes) {
     static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async_zfill supports 4, 8, or 16 bytes");
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     if constexpr (Policy == Cache::cg) {
         static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
@@ -159,21 +180,43 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
                      :
                      : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "r"(src_bytes));
     }
+#else
+    auto* dst = static_cast<unsigned char*>(smem_dst);
+    const auto* src = static_cast<const unsigned char*>(gmem_src);
+    if (src_bytes >= Bytes) {
+        cp_async<Bytes, Policy>(smem_dst, gmem_src);
+    } else {
+#pragma unroll
+        for (int i = 0; i < Bytes; ++i) dst[i] = i < src_bytes ? src[i] : 0u;
+    }
+#endif
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
+__device__ __forceinline__ void cp_commit() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n");
+#endif
+}
 
 template <int Groups>
 __device__ __forceinline__ void cp_wait() {
     static_assert(Groups >= 0 && Groups <= 7, "cp_wait group count must fit the PTX immediate");
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" : : "n"(Groups));
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
+#else
+    (void) barrier; (void) arrivals;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     constexpr std::uint32_t kSuspendTicks = 0x989680;
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -186,37 +229,64 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
                  :
                  : "r"(smem_addr(barrier)), "r"(phase), "r"(kSuspendTicks)
                  : "memory");
+#else
+    (void) barrier; (void) phase;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+#else
+    (void) barrier;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :
                  : "r"(smem_addr(barrier)), "r"(bytes)
                  : "memory");
+#else
+    (void) barrier; (void) bytes;
+    __trap();
+#endif
 }
 
 // A consumer's generic-proxy reads of a stage, ordered before the producer's async-proxy refill of it: the empty arrive
 // alone orders them only against generic writes, so a late shared read could see the next tile.
 __device__ __forceinline__ void cta_fence_reads_before_refill() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
+#else
+    __threadfence_block();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+#else
+    __threadfence_block();
+#endif
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
+#else
+    (void) destination; (void) map; (void) c0; (void) c1; (void) barrier;
+    __trap();
+#endif
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -356,10 +426,18 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+__device__ __forceinline__ void trigger_dependents() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void wait_for_dependencies() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

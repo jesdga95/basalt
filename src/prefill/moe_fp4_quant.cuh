@@ -79,9 +79,7 @@ __device__ __forceinline__ void e2m1_block(const float* x, float inv, uint32_t* 
     w[0] = w[1] = 0;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        unsigned short c;
-        asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-            : "=h"(c) : "f"(x[j] * inv), "f"(x[j + 8] * inv));
+        const unsigned short c = cvt_e2m1x2_rn_sat(x[j] * inv, x[j + 8] * inv);
         w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
     }
 }
@@ -211,9 +209,7 @@ __global__ void quantize_kernel(const XT* __restrict__ x, const int32_t* __restr
             for (int j = 0; j < 16; ++j) v[j] *= inv;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                unsigned short c;
-                asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                    : "=h"(c) : "f"(v[j]), "f"(v[j + 8]));
+                const unsigned short c = cvt_e2m1x2_rn_sat(v[j], v[j + 8]);
                 w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
             }
         }

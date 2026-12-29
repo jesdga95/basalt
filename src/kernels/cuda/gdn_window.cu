@@ -55,8 +55,22 @@ static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block,
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
 
+static int gdn_device_major() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return 0;
+    return major;
+}
+
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     gdn_files::load_modules();
+    if (gdn_device_major() < 9) {
+        basalt::log::error(
+            "basalt",
+            "dec_gdn_rec: cluster-based GDN recurrence requires sm_90+ (use dec_gdn_rec_split + dec_gdn_rec_norm on sm_75)");
+        std::exit(1);
+    }
     if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);

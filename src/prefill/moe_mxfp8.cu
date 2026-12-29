@@ -56,6 +56,7 @@ void ck(const char* what) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -92,6 +93,7 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
+#endif
 
 // ---------------------------------------------------------------------------------------- planning & quantizer
 
@@ -291,6 +293,7 @@ __device__ __forceinline__ void cm_store(const CmRegs& r, uint8_t* bs) {
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Sectors = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
@@ -365,9 +368,11 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         cp_async16(bs + row * stride + part * 16, src_al + part * 16);
     }
 }
+#endif
 
 template <bool GATHER, bool SWIGLU, bool W4, bool CM = false, bool Sectors = false>
 __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     static_assert(!CM || (W4 && !SWIGLU), "column-major weights: MXFP4, the plain product");
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
@@ -727,6 +732,14 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
             }
         }
     }
+#else
+    (void) a;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill mxfp8: block-scaled MMA kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 }  // namespace
@@ -848,6 +861,18 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+    static std::atomic<bool> raised[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill mxfp8: unsupported on sm_%d%d (requires Blackwell sm_100+ MXFP8 block-scaled MMA)",
+                           major, minor);
+        std::exit(1);
+    }
     if (p.down_sectors && (p.colmajor_w4 || !p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act ||
                            p.w_rows != 768 || p.w_cols != 4096)) {
         basalt::log::error("basalt", "prefill mxfp8: bad resident MXFP4 down product");
@@ -858,9 +883,6 @@ void run(const Product& p, void* stream) {
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
         std::exit(1);
     }
-    static std::atomic<bool> raised[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
     if (!raised[dev].load(std::memory_order_acquire)) {
         auto opt = [](auto fn) {
             if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes) != cudaSuccess) {

@@ -5,6 +5,7 @@
 // run() returns immediately; join() orders the main stream behind the peer's row copies.
 #include "models/ernie55/stq_peer_prefill.hpp"
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -154,9 +155,12 @@ struct StqPeerPrefill::Impl {
             return false;
         }
         int peer_major = 0;
+        int peer_minor = 0;
         if (cudaDeviceGetAttribute(&peer_major, cudaDevAttrComputeCapabilityMajor, peer_device) != cudaSuccess ||
-            peer_major < 12) {
-            err = "ernie55: stq peer prefill: peer card requires sm_120+ (ernie55 ops kernels)";
+            cudaDeviceGetAttribute(&peer_minor, cudaDevAttrComputeCapabilityMinor, peer_device) != cudaSuccess ||
+            !(basalt::core::cuda_cc_is_ours(peer_major, peer_minor) || peer_major >= 12)) {
+            err = "ernie55: stq peer prefill: peer card requires " + basalt::core::cuda_cc_name() +
+                  " or sm_120+ (ernie55 ops kernels)";
             return false;
         }
         size_t free_b = 0, total_b = 0;

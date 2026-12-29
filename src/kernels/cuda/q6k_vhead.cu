@@ -4,6 +4,7 @@
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/head_proxy.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
@@ -114,9 +115,24 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 }
 
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    c[0] = c[1] = c[2] = c[3] = 0;
+    basalt::backend::cuda::turing::mma_m16n8k32_s32_s8_emu(c, a, b0, b1);
+#endif
+}
+
+__device__ __forceinline__ unsigned warp_reduce_add_u32(unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(0xffffffffu, v);
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+#endif
 }
 
 // Copy layout, per tile of 16 rows and quad q of 32-weight groups (groups 4q..4q+3): one uint4 of levels per lane of
@@ -300,7 +316,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_kernel(const u
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = warp_reduce_add_u32(v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -480,7 +496,7 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = warp_reduce_add_u32(v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
 #pragma unroll
@@ -511,14 +527,14 @@ __global__ void __launch_bounds__(v_warps(BPR) * WARP) q6k_vscore_wide_kernel(co
 // ncols <= kQ6kVheadMaxCols); whenever another scan step could overflow the list, and at the end of each slab, the
 // block's warps rescore the list, a warp per (row, column).  Every listed row is rescored whatever the count, so a
 // column's rows are the same bits at every window width.
-template <int BPR>
+template <int BPR, int SLAB_CAP = 8>
 __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* __restrict__ w,
                                                                 const Q81Block* __restrict__ x, float* __restrict__ y,
                                                                 int n_out, int ncols, const VScratch* __restrict__ vs,
                                                                 const int* __restrict__ col_from) {
     constexpr int XBLK = v_xblk(BPR);
-    const int slab_max = ncols < 8 ? ncols : 8;
-    extern __shared__ __align__(16) int2 xv[];   // up to 8 columns' q8_1 values, then the block's list
+    const int slab_max = ncols < SLAB_CAP ? ncols : SLAB_CAP;
+    extern __shared__ __align__(16) int2 xv[];   // up to SLAB_CAP columns' q8_1 values, then the block's list
     uint32_t* list = reinterpret_cast<uint32_t*>(xv + (size_t) slab_max * XBLK * 8);
     __shared__ float thr[8];
     __shared__ unsigned count;
@@ -529,8 +545,8 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
     if (cf >= ncols) return;
     const int n4 = n_out / 4;
     constexpr int step = VRESCORE;
-    for (int c0 = (cf / 8) * 8; c0 < ncols; c0 += 8) {
-        const int sc = min(8, ncols - c0);
+    for (int c0 = (cf / SLAB_CAP) * SLAB_CAP; c0 < ncols; c0 += SLAB_CAP) {
+        const int sc = min(SLAB_CAP, ncols - c0);
         const int sc_from = max(0, cf - c0);
         for (int i = tid; i < sc * XBLK * 8; i += blockDim.x) {
             const int b = c0 * XBLK + i / 8, pos = i % 8;
@@ -662,14 +678,22 @@ template <int BPR>
 void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
                     VScratch* vs, const int* col_from, cudaStream_t s) {
     static int sms[64] = {};
+    static int slab_cap[64] = {};
     static std::atomic<bool> ready[64];
     const int dev = cur_device();
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(vhead_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
             cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-            const cudaError_t ae = cudaFuncSetAttribute(
-                q6k_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) vrescore_smem<BPR>(8));
+            int max_optin = 0;
+            cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            const bool use_slab8 = max_optin <= 0 || vrescore_smem<BPR>(8) <= (size_t) max_optin;
+            slab_cap[dev] = use_slab8 ? 8 : 4;
+            const cudaError_t ae = use_slab8
+                ? cudaFuncSetAttribute(q6k_vrescore_kernel<BPR, 8>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       (int) vrescore_smem<BPR>(8))
+                : cudaFuncSetAttribute(q6k_vrescore_kernel<BPR, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       (int) vrescore_smem<BPR>(4));
             const cudaError_t we = cudaFuncSetAttribute(
                 q6k_vscore_wide_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                 (int) vscore_wide_smem<BPR>(kQ6kVheadMaxCols));
@@ -699,9 +723,15 @@ void vhead_dispatch(const void* proxy, const void* weights, const void* x_q8_1, 
         case 8: vscore_launch<BPR, 8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
         default: vscore_wide_launch<BPR>(proxy, x_q8_1, y, n_out, ncols, vs, col_from, s); break;
     }
-    const int slab_max = ncols < 8 ? ncols : 8;
-    launch_pdl(q6k_vrescore_kernel<BPR>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
-               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+    const int cap = slab_cap[dev];
+    const int slab_max = ncols < cap ? ncols : cap;
+    if (cap == 8) {
+        launch_pdl(q6k_vrescore_kernel<BPR, 8>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
+                   (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+    } else {
+        launch_pdl(q6k_vrescore_kernel<BPR, 4>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(slab_max), s,
+                   (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+    }
 }
 
 template <int BPR>

@@ -55,6 +55,7 @@ void ck(cudaError_t e, const char* what) {
 
 // ------------------------------------------------------------------------------------------------- device
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ uint32_t smem_addr(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
@@ -117,6 +118,33 @@ __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(kId), "h"(kId),
                    "r"(sfb), "h"(kId), "h"(kId));
+}
+#endif
+
+__device__ __forceinline__ unsigned f32_to_e2m1_nibble(float x) {
+    const unsigned sign = (x < 0.0f) ? 8u : 0u;
+    const float a = fabsf(x);
+    unsigned code;
+    if (a <= 0.25f) code = 0u;
+    else if (a < 0.75f) code = 1u;
+    else if (a <= 1.25f) code = 2u;
+    else if (a < 1.75f) code = 3u;
+    else if (a <= 2.5f) code = 4u;
+    else if (a < 3.5f) code = 5u;
+    else if (a <= 5.0f) code = 6u;
+    else code = 7u;
+    return sign | code;
+}
+
+__device__ __forceinline__ unsigned short cvt_e2m1x2_rn_sat(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    unsigned short c;
+    asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
+        : "=h"(c) : "f"(lo), "f"(hi));
+    return c;
+#else
+    return (unsigned short) (f32_to_e2m1_nibble(lo) | (f32_to_e2m1_nibble(hi) << 4));
+#endif
 }
 
 // A tensor map as a kernel argument: the descriptor type is aligned more strictly than the hardware needs on newer
@@ -287,9 +315,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
+            const unsigned short c = cvt_e2m1x2_rn_sat(v[2 * j] * inv, v[2 * j + 1] * inv);
             w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
@@ -363,6 +389,15 @@ void launch_tile(Params p, const void* w0, const void* w1, int64_t rows, int64_t
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "fp4 dense: unsupported on sm_%d%d (requires Blackwell sm_100+ TMA/mbarrier/NVFP4 MMA)",
+                           major, minor);
+        std::exit(1);
+    }
     if (!configured[dev].load(std::memory_order_acquire)) {
         ck(cudaFuncSetAttribute(kernel<BT, SWIGLU, ADD, BF, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem), "smem");
         configured[dev].store(true, std::memory_order_release);

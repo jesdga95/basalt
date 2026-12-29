@@ -113,6 +113,7 @@ __device__ __forceinline__ float swiglu_tail(float g, float u, float4 s) {
 
 // One pipeline stage: the block's activation tiles (runs of the tiled planes, or GATHER: each row's token codes, their
 // 16-byte chunks swizzled as quantize() places them, and its scales) and the block's weight rows
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 template <bool GATHER, bool SWIGLU, int TM = 1, int NS = stages<TM>()>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const uint8_t* a_src, size_t tile_stride,
                                            int ntiles, const uint8_t* const* a_code, const int* a_dst,
@@ -152,6 +153,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         }
     }
 }
+#endif
 
 // One block: up to two consecutive 64-token tiles of an expert x 128 weight rows; each warp owns one tile's 64 tokens
 // and 32 rows, so a weight fragment feeds four token groups.  GATHER: a row's activations are its token's (token planes,
@@ -161,6 +163,7 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
 // used for both.
 template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int TM = TWO ? 2 : 1, NS = stages<TM>();
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
@@ -314,6 +317,14 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
                 for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#else
+    (void) a;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+        printf("prefill fp4: NVFP4 block-scaled MMA kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 // 256 weight rows x 128 tokens (2 tiles), 2 activation terms, 2 pipeline stages (76 KiB smem): halves activation
@@ -332,6 +343,7 @@ template <bool SWIGLU> __device__ __forceinline__ int b_tile_row256(int warp_n, 
     return r < 4 ? warp_n * 32 + r * 8 : 128 + warp_n * 32 + (r - 4) * 8;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 template <bool GATHER, bool SWIGLU>
 __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, const uint8_t* a_src, size_t tile_stride,
                                               int ntiles, const uint8_t* const* a_code, const int* a_dst,
@@ -364,9 +376,11 @@ __device__ __forceinline__ void load_stage256(int stage, int kt, uint8_t* smem, 
         if (c < (shift + kBRowBytes + 15) / 16) cp_async16(bs + row * kBRowStride256 + 16 * c, (const void*) (src - shift + 16 * c));
     }
 }
+#endif
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     extern __shared__ __align__(1024) uint8_t smem[];
     __shared__ int32_t tok_s[kBlockTiles * kTileTokens];
     const int rb = blockIdx.x, y = blockIdx.y;
@@ -524,6 +538,14 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel_256(const GemmArgs a)
                 for (int r = 0; r < 8; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#else
+    (void) a;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+        printf("prefill fp4: NVFP4 256-row kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 __global__ void tails_kernel(GemmArgs a, size_t off, int n, float* dst) {

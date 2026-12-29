@@ -50,6 +50,7 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
     *o = v;
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
 }
@@ -94,6 +95,7 @@ template <class C>
 __device__ __forceinline__ void consumers_sync() {
     asm volatile("bar.sync 1, %0;" ::"n"(C::NT - 32) : "memory");
 }
+#endif
 
 template <int BT_, int BR_, int WT_, int WR_>
 struct PCfg {
@@ -254,7 +256,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_planes_kernel(const __grid_cons
             }
         }
 #else
-    (void) p; __trap();
+    (void) p;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("i8 gemm planes: TMA/mbarrier kernel requires sm_90 or higher (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
 #endif
 }
 
@@ -294,6 +301,15 @@ void launch_cfg(const Segment& s, int64_t w_cols, const void* act, int64_t token
     static std::atomic<bool> raised[64];
     int dev = 0; cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm planes: device %d out of range", dev); std::exit(1); }
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 9) {
+        basalt::log::error("basalt",
+                           "i8 gemm planes: unsupported on sm_%d%d (requires Hopper/Blackwell sm_90+ TMA/mbarrier)",
+                           major, minor);
+        std::exit(1);
+    }
     if (!raised[dev].load(std::memory_order_acquire)) {
         if (cudaFuncSetAttribute(gemm_planes_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
             basalt::log::error("basalt", "i8 gemm planes: shared-memory opt-in failed"); std::exit(1);

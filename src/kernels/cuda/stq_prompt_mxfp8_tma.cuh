@@ -24,6 +24,7 @@ struct TmaGemmArgs {
     MxGemmArgs g;
 };
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void mb_init(uint64_t* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
 }
@@ -200,9 +201,16 @@ __device__ __forceinline__ void stq_mxfp8_tma_stage(const TmaGemmArgs& p, uint8_
     }
 }
 
+#endif  // !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+
 __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __grid_constant__ TmaGemmArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) p;
+    __trap();
+#else
     extern __shared__ __align__(1024) uint8_t smem[];
     stq_mxfp8_tma_stage(p, smem, (int) blockIdx.x, (int) blockIdx.y);
+#endif
 }
 
 // ---- Stage 3: SwiGLU (inputs already Hadamard*svh from GEMM epilogue) + fused down Hadamard-128 + MXFP8 quant --------

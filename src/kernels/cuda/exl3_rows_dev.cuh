@@ -8,6 +8,7 @@
 
 #include "exl3_act.cuh"
 
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -54,9 +55,18 @@ __device__ __forceinline__ void rows_issue_half_ca4(uint32_t (*dst)[32], const u
 
 // d += A B on the tensor cores: A 16 x 16 fp16 (four registers of the A fragment), B 16 x 8 fp16, d 16 x 8 fp32.
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::backend::cuda::turing::mma_m16n8k16_f32_f16_emu(d, a, b0, b1);
+#else
+    (void) d;
+    (void) a;
+    (void) b0;
+    (void) b1;
+#endif
 }
 
 // One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and

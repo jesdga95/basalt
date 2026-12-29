@@ -3,6 +3,8 @@
 // Codebook constants (PAIR1_ROWS, pair1-w16-v1, digest c089b4eb) match tools/convert/stq.py and exl3_common.cuh.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "basalt/kernels/pdl.hpp"
 
 #include <cuda_bf16.h>
@@ -71,16 +73,39 @@ __device__ __forceinline__ uint32_t pair_bits_rot3(uint32_t cw, uint32_t mult, u
 }
 
 __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    basalt::backend::cuda::turing::mma_m16n8k16_f32_f16_emu(d, a, b0, b1);
+#else
+    (void) d;
+    (void) a;
+    (void) b0;
+    (void) b1;
+#endif
 }
 
 // FP16-accumulate MMA (used for per-128-K-block partial sums folded into FP32 outer accum; the higher-rate form).
 __device__ __forceinline__ void mma16816_f16(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
                  : "+r"(d[0]), "+r"(d[1])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#else
+    (void) d;
+    (void) a;
+    (void) b0;
+    (void) b1;
+#endif
 }
 
 // Fold one FP16 pair-accumulated 16x8 block into FP32 outer accumulators with identical rounding order in every
@@ -103,15 +128,28 @@ __device__ __forceinline__ void fold_f16_block(float (&rh0)[4], float (&rh1)[4],
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_16(smem_ptr, glob_ptr);
+#else
+    (void) smem_ptr;
+    (void) glob_ptr;
+#endif
 }
 
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+__device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
 
 template<int N_WAIT>
 __device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
+#endif
 }
 
 // Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64). `cw_mask` is runtime (0xFFFF for

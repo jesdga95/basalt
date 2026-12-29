@@ -39,6 +39,7 @@ constexpr int kBatchSmem = kBatchStages * (kBlockTiles * kAStage + kBStage);
 
 template <bool GATHER, bool SWIGLU>
 __global__ __launch_bounds__(kThreads, 2) void batch_gemm_kernel(const BatchGemmArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int TM = 1, NS = kBatchStages;
     const int b0 = a.blk_off[0], b_end = a.blk_off[a.n];
     const int y = b0 + (int) blockIdx.y;
@@ -171,6 +172,14 @@ __global__ __launch_bounds__(kThreads, 2) void batch_gemm_kernel(const BatchGemm
                 for (int r = 0; r < 4; ++r) *(float2*) (out + 8 * r) = make_float2(acc[mt][r][2 * h] * g, acc[mt][r][2 * h + 1] * g);
             }
         }
+#else
+    (void) a;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+        printf("prefill fp4: NVFP4 batch kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 // Single-pass BF16 -> FP4 quantizer for cols = 640 or 512 (NBL = 2 or 1): reads each row once into registers (half the traffic of FP32
@@ -247,6 +256,17 @@ __global__ void quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32
 }
 
 template <bool GATHER, bool SWIGLU> void launch_batch(const BatchGemmArgs& a, dim3 grid, cudaStream_t s) {
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "device");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill fp4: batch GEMM unsupported on sm_%d%d (requires Blackwell sm_100+ NVFP4 MMA)",
+                           major, minor);
+        core::end_engine(1);
+    }
     batch_gemm_kernel<GATHER, SWIGLU><<<grid, kThreads, kBatchSmem, s>>>(a);
     ck(cudaGetLastError(), "batch_gemm");
 }

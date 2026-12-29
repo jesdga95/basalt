@@ -121,13 +121,16 @@ __global__ void swiglu_clamped_q8_1_kernel(const float* g, const float* u, float
 // x is split into two tf32 terms (hi + lo: about fp32's precision; BF16 weights are exact in tf32), fp32 accumulation.  In each 8-value step thread c's k-slots c and
 // c + 4 take values 2c and 2c + 1, so its loads are contiguous pairs (the sum is the same dot product).
 constexpr int RD_T = 16, RD_N = 48;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned tf32_of(float f) {
     unsigned r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(f));
     return r;
 }
+#endif
 __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                            float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int lane = threadIdx.x, g = lane >> 2, c = lane & 3;
     const int64_t t0 = (int64_t) blockIdx.x * RD_T, n0 = (int64_t) blockIdx.y * RD_N;
     const int64_t ta = min(t0 + g, T - 1), tb = min(t0 + g + 8, T - 1);
@@ -160,6 +163,24 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
             const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 8 * j + 2 * c + (i & 1);
             if (t < T && n < N) y[t * N + n] = acc[j][i];
         }
+#else
+    const int lane = threadIdx.x;
+    const int64_t t0 = (int64_t) blockIdx.x * RD_T, n0 = (int64_t) blockIdx.y * RD_N;
+    for (int row = 0; row < RD_T; ++row) {
+        const int64_t t = t0 + row;
+        if (t >= T) break;
+        const float* xr = x + t * K;
+        for (int col = lane; col < RD_N; col += 32) {
+            const int64_t n = n0 + col;
+            if (n >= N) break;
+            const uint16_t* wr = w + n * K;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k)
+                acc = fmaf(xr[k], __uint_as_float((uint32_t) wr[k] << 16), acc);
+            y[t * N + n] = acc;
+        }
+    }
+#endif
 }
 
 // bf16_rows_dot for few outputs over a long K (a loop controller's down product: 64 outputs, K 4608), where the kernel above
@@ -168,10 +189,15 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 // Each output runs the kernel above's chain (the same tf32 terms and mma steps in k order), so the results are the same bits.
 constexpr int RT_W = 4, RT_KC = 128, RT_XS = RT_KC + 8, RT_WS = RT_KC + 8;
 __device__ __forceinline__ void rt_cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
 __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                                         float* __restrict__ y, int64_t T, int64_t N, int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) float xs[2][RD_T][RT_XS];
     __shared__ __align__(16) uint16_t ws[2][RT_W * 8][RT_WS];
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
@@ -229,6 +255,22 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
         const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 2 * c + (i & 1);
         if (t < T && n < N) y[t * N + n] = acc[i];
     }
+#else
+    const int64_t t0 = (int64_t) blockIdx.x * RD_T, nb = (int64_t) blockIdx.y * RT_W * 8;
+    constexpr int kTileN = RT_W * 8;
+    for (int idx = threadIdx.x; idx < RD_T * kTileN; idx += 32 * RT_W) {
+        const int row = idx / kTileN, col = idx % kTileN;
+        const int64_t t = t0 + row, n = nb + col;
+        if (t < T && n < N) {
+            const float* xr = x + t * K;
+            const uint16_t* wr = w + n * K;
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k)
+                acc = fmaf(xr[k], __uint_as_float((uint32_t) wr[k] << 16), acc);
+            y[t * N + n] = acc;
+        }
+    }
+#endif
 }
 
 // Each block computes BT rows x BN outputs, staging BK values at a time with 16-byte cp.async copies.
@@ -266,22 +308,28 @@ __device__ __forceinline__ void f32_rows_dot_cpasync_stage(const float* __restri
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     }
 
     float acc[RT][RN] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
         if (rem_after == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
         else if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
         }
 
         if constexpr (std::is_same_v<W, uint16_t>) {
@@ -427,10 +475,15 @@ constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
 constexpr int GP_S = 8, GP_TT = 64;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
-__global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
+__global__ void
+#if !defined(BASALT_TURING) || !BASALT_TURING
+__cluster_dims__(1, 1, GP_S)
+#endif
+__launch_bounds__(128)
     gdn_gating_proj_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     namespace cg = cooperative_groups;
     constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
     __shared__ __align__(16) float part[GP_TT * GP_LD];
@@ -532,6 +585,30 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
+#else
+    // Non-cluster Turing (sm_75) fallback: rank 0 computes the full K reduction directly so no cross-CTA cluster sync is needed.
+    if (blockIdx.z != 0) return;
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT;
+    for (int idx = threadIdx.x; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const In* xr = x + t * K;
+        const uint16_t* wa = w + (int64_t) h * K;
+        const uint16_t* wb = w + (int64_t) (GP_HV + h) * K;
+        float a = 0.0f, b = 0.0f;
+        for (int64_t k = 0; k < K; ++k) {
+            float xv;
+            if constexpr (sizeof(In) == 4) xv = xr[k];
+            else xv = __bfloat162float(xr[k]);
+            a = fmaf(xv, __uint_as_float((uint32_t) wa[k] << 16), a);
+            b = fmaf(xv, __uint_as_float((uint32_t) wb[k] << 16), b);
+        }
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+#endif
 }
 
 }  // namespace

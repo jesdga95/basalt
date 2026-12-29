@@ -7,9 +7,51 @@
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "t4-sm75",
+      "displayName": "Tesla T4 sm_75 (Release, Ninja)",
+      "description": "Configure Basalt-T4 for NVIDIA Tesla T4 (Turing, sm_75) with tests enabled",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-t4",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "75",
+        "BUILD_TESTING": "ON"
+      }
     }
   ],
   "buildPresets": [
-    { "name": "release", "configurePreset": "release" }
+    { "name": "release", "configurePreset": "release" },
+    {
+      "name": "t4-sm75",
+      "displayName": "Tesla T4 sm_75 (Release, Ninja)",
+      "configurePreset": "t4-sm75"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "t4-sm75",
+      "displayName": "Tesla T4 sm_75 CPU tests",
+      "description": "Run CPU-labelled tests for the t4-sm75 build (on a Tesla T4 host, also run ctest --test-dir build-t4 -L gpu)",
+      "configurePreset": "t4-sm75",
+      "filter": {
+        "include": { "label": "cpu" }
+      },
+      "output": { "outputOnFailure": true },
+      "execution": { "timeout": 300 }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "t4-sm75",
+      "displayName": "Tesla T4 sm_75 build and CPU tests",
+      "description": "Configure, build, and run CPU-labelled tests targeting NVIDIA Tesla T4 (sm_75)",
+      "steps": [
+        { "type": "configure", "name": "t4-sm75" },
+        { "type": "build", "name": "t4-sm75" },
+        { "type": "test", "name": "t4-sm75" }
+      ]
+    }
   ]
 }

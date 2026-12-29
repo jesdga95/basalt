@@ -21,7 +21,11 @@ namespace {
 // a K/V tile is read once for every head of the group.  Warp w owns rows 16 w .. 16 w + 15.  Cells stream in tiles of
 // 32.  QK^T on fp16 tensor cores with fp32 accumulation; P V on fp16 tensor cores accumulating each 32-cell tile in
 // fp16, added to the fp32 output.  Online softmax in fp32.
+#if defined(BASALT_TURING) && BASALT_TURING
+constexpr int PNW = 4, PROWS = 16 * PNW, PBN = 16;
+#else
 constexpr int PNW = 6, PROWS = 16 * PNW, PBN = 32;
+#endif
 constexpr int LDH = HD + 8;    // padded fp16 row (halves)
 
 struct PromptSmem16 {
@@ -74,7 +78,9 @@ __global__ void __launch_bounds__(PNW * 32) prompt_f16_kernel(const float* __res
             cp16(&sm.k[r][c], kv_head(fa ? (const __half*) far_kv.k : kc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
             cp16(&sm.v[r][c], kv_head(fa ? (const __half*) far_kv.v : vc, fa ? 0 : cs, cell, n_kv, kvh, HD) + c, ok);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
 
         // S = Q K^T for the warp's 16 rows and the tile's 32 cells (four 8-cell tiles)

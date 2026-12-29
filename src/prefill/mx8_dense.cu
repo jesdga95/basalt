@@ -108,6 +108,7 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
         }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 // moe_mxfp8's mma: byte `bid` of each thread's scale word scales k32 step bid
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
@@ -406,11 +407,22 @@ __device__ __forceinline__ void dense_tiles(const Args& p, int cta, int ctas, un
         }
     }
 }
+#endif
 
 template <class C, bool RELU2 = false, bool PAIRS = false>
 __global__ void __launch_bounds__(C::NT, 1) dense_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     extern __shared__ __align__(1024) unsigned char raw[];
     dense_tiles<C, RELU2, PAIRS>(p, (int) blockIdx.x, (int) gridDim.x, raw);
+#else
+    (void) p;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill mxfp8 dense: TMA/MXFP8 block-scaled MMA kernel requires sm_100+ (built for sm_%d)\n",
+               __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -530,6 +542,15 @@ void launch(const DenseOut* outs, int n, int64_t cols, const void* act, int64_t 
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) {
         basalt::log::error("basalt", "prefill mxfp8 dense: device %d out of range", dev);
+        std::exit(1);
+    }
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill mxfp8 dense: unsupported on sm_%d%d (requires Blackwell sm_100+ TMA/MXFP8 MMA)",
+                           major, minor);
         std::exit(1);
     }
     if (!raised[dev].load(std::memory_order_acquire)) {

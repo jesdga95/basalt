@@ -70,6 +70,11 @@ inline std::atomic<int>* integrated_cache() noexcept {
     return cache;
 }
 
+inline std::atomic<int>* optin_smem_cache() noexcept {
+    static std::atomic<int> cache[kMaxDevices];
+    return cache;
+}
+
 }  // namespace detail
 
 /// Cached SM count and integrated flag for device ordinal `dev` (or current_device() when dev < 0).
@@ -119,12 +124,35 @@ inline bool is_compact_integrated(cudaStream_t stream, int max_sms = 64) noexcep
     return is_compact_integrated(stream_device(stream), max_sms);
 }
 
+/// Cached max opt-in dynamic shared memory bytes per block on device `dev` (or current_device() when dev < 0).
+/// Returns 0 if the attribute query fails (clearing the sticky error without caching the failure).
+inline int max_optin_smem(int dev = -1) noexcept {
+    if (dev < 0) dev = current_device();
+    if (dev < 0 || dev >= kMaxDevices) return 0;
+    std::atomic<int>* arr = detail::optin_smem_cache();
+    int v = arr[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int bytes = 0;
+        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && bytes > 0) {
+            v = bytes;
+            arr[dev].store(v, std::memory_order_release);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    return v > 0 ? v : 0;
+}
+
 /// Ensures `Kernel` has dynamic shared memory opted in to at least `smem_bytes` on device `dev` (or current device).
-/// Lock-free on steady state; skips the CUDA call when `smem_bytes <= kDynamicSmemOptInThreshold`.
+/// Lock-free on steady state; skips the CUDA call when `smem_bytes <= kDynamicSmemOptInThreshold` and returns
+/// `cudaErrorInvalidValue` when `smem_bytes` exceeds the device's `cudaDevAttrMaxSharedMemoryPerBlockOptin` cap
+/// (e.g. 64 KiB on Turing / sm_75).
 template <auto Kernel>
 inline cudaError_t ensure_dynamic_smem(size_t smem_bytes, int dev = -1) noexcept {
     if (smem_bytes <= kDynamicSmemOptInThreshold) return cudaSuccess;
     if (dev < 0) dev = current_device();
+    const int optin = max_optin_smem(dev);
+    if (optin > 0 && smem_bytes > static_cast<size_t>(optin)) return cudaErrorInvalidValue;
     static std::atomic<size_t> configured[kMaxDevices];
     if (dev >= 0 && dev < kMaxDevices && configured[dev].load(std::memory_order_acquire) >= smem_bytes) {
         return cudaSuccess;

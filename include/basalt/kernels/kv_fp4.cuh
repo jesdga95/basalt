@@ -2,6 +2,8 @@
 // normalized 256-point Hadamard transform the keys are turned by.  Device inlines only.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -62,6 +64,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -77,6 +80,19 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         "}\n"
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
+#else
+    uint32_t t[4];
+    basalt::backend::cuda::turing::e2m1x8_to_f16x2_bits(codes, t);
+    const __half2 sv = *reinterpret_cast<const __half2*>(&sc2);
+    const __half2 h0 = __hmul2(*reinterpret_cast<const __half2*>(&t[0]), sv);
+    const __half2 h1 = __hmul2(*reinterpret_cast<const __half2*>(&t[1]), sv);
+    const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&t[2]), sv);
+    const __half2 h3 = __hmul2(*reinterpret_cast<const __half2*>(&t[3]), sv);
+    out.x = *reinterpret_cast<const uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const uint32_t*>(&h1);
+    out.z = *reinterpret_cast<const uint32_t*>(&h2);
+    out.w = *reinterpret_cast<const uint32_t*>(&h3);
+#endif
     return out;
 }
 

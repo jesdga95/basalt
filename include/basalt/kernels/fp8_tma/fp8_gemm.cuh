@@ -452,6 +452,7 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue, bool Sp
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_mma_kernel(
     const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands, Output output, Epilogue epilogue,
     RowPolicy row_policy, int token_offset, int count, Fp8TmaSplitKPlan plan, float* partials) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
     constexpr int BT = Schedule::kBlockTokens, BR = Schedule::kBlockRows;
     constexpr int BK = Schedule::kBlockK, S = Schedule::kStages;
     const int k = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
@@ -550,6 +551,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, fp8_tma_shared, accumulators,
                                               operands.x_scales, operands.scales, row_begin, token_begin, operands.rows,
                                               token_offset + count, warp, lane);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
@@ -642,6 +646,7 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
 template <class Schedule, bool FullTokens, class Epilogue, class Output, class RowPolicy>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_mma_kernel(
     Fp8A8Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy, int token_offset, int count) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
     constexpr bool PairRows = RowPolicy::kPaired;
     const auto* __restrict__ activation_codes = operands.x;
     const auto* __restrict__ activation_scales = operands.x_scales;
@@ -735,6 +740,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 
     fp8_finish_mma_tile<Schedule, FullTokens>(output, epilogue, row_policy, shared_raw, accumulators, activation_scales,
                                               weight_scales, row_begin, token_begin, operands.rows, tokens, warp, lane);
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>

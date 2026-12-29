@@ -1,5 +1,7 @@
 // src/kernels/cuda/fp8_gemm.cu - see include/basalt/kernels/fp8_gemm.hpp.  NInfer's row-scaled A8 TMA GEMM
 // (ninfer src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh; Apache-2.0).
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "basalt/log.hpp"
 #include "basalt/kernels/fp8_gemm.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
@@ -56,6 +58,100 @@ TmaMap fp8_tma_map(const std::uint8_t* pointer, int rows, int k, int block_rows,
 
 namespace {
 using namespace fp8_tma;
+namespace bt = basalt::backend::cuda::turing;
+
+#if defined(BASALT_TURING) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 75)
+inline constexpr bool kIsTuring = true;
+#else
+inline constexpr bool kIsTuring = false;
+#endif
+
+// Turing (sm_75) row-scaled E4M3 x E4M3 -> FP32 GEMM on native mma.sync.aligned.m16n8k8 FP16 Tensor Cores.
+// Uses exact E4M3FN -> IEEE 754 FP16 decode via turing_fp_cvt.cuh and 18 KiB static shared memory.
+constexpr int T_BM = 64, T_BN = 64, T_BK = 64, T_LD = T_BK + 8;
+constexpr int T_WT = 2, T_WR = 2, T_NT = T_WT * T_WR * 32;
+constexpr int T_MT = (T_BM / T_WT) / 16, T_MR = (T_BN / T_WR) / 8;
+
+__global__ void __launch_bounds__(T_NT) fp8_a8_gemm_turing_kernel(const Fp8A8Operands p, float* __restrict__ out) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ __align__(16) uint16_t a_smem[T_BM][T_LD];
+    __shared__ __align__(16) uint16_t b_smem[T_BN][T_LD];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wt = warp / T_WR, wr = warp % T_WR;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = (int) blockIdx.x * T_BM;
+    const int row0 = (int) blockIdx.y * T_BN;
+
+    float acc[T_MT][T_MR][4] = {};
+    for (int k0 = 0; k0 < p.k; k0 += T_BK) {
+#pragma unroll
+        for (int it = tid; it < T_BM * (T_BK / 4); it += T_NT) {
+            const int r = it >> 4, c4 = (it & 15) * 4;
+            const int tk = tok0 + r;
+            const uint32_t w4 = (tk < p.tokens && k0 + c4 < p.k)
+                                    ? *reinterpret_cast<const uint32_t*>(p.x + (int64_t) tk * p.k + k0 + c4)
+                                    : 0u;
+            uint32_t lo, hi;
+            bt::e4m3x4_to_f16x2_bits(w4, lo, hi);
+            *reinterpret_cast<uint2*>(&a_smem[r][c4]) = make_uint2(lo, hi);
+        }
+#pragma unroll
+        for (int it = tid; it < T_BN * (T_BK / 4); it += T_NT) {
+            const int r = it >> 4, c4 = (it & 15) * 4;
+            const int rr = row0 + r;
+            const uint32_t w4 = (rr < p.rows && k0 + c4 < p.k)
+                                    ? *reinterpret_cast<const uint32_t*>(p.codes + (int64_t) rr * p.k + k0 + c4)
+                                    : 0u;
+            uint32_t lo, hi;
+            bt::e4m3x4_to_f16x2_bits(w4, lo, hi);
+            *reinterpret_cast<uint2*>(&b_smem[r][c4]) = make_uint2(lo, hi);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < T_BK; kk += 8) {
+            uint32_t af[T_MT][2], bf[T_MR];
+#pragma unroll
+            for (int mt = 0; mt < T_MT; ++mt) {
+                const int ar = wt * (T_BM / T_WT) + mt * 16 + g;
+                af[mt][0] = *reinterpret_cast<const uint32_t*>(&a_smem[ar][kk + 2 * t]);
+                af[mt][1] = *reinterpret_cast<const uint32_t*>(&a_smem[ar + 8][kk + 2 * t]);
+            }
+#pragma unroll
+            for (int mr = 0; mr < T_MR; ++mr) {
+                const int br = wr * (T_BN / T_WR) + mr * 8 + g;
+                bf[mr] = *reinterpret_cast<const uint32_t*>(&b_smem[br][kk + 2 * t]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < T_MT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < T_MR; ++mr)
+                    bt::mma_m16n8k8_f32_f16(acc[mt][mr], af[mt][0], af[mt][1], bf[mr]);
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < T_MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wt * (T_BM / T_WT) + mt * 16 + g + h * 8;
+            if (tk >= p.tokens) continue;
+            const float xs = __ldg(p.x_scales + tk);
+#pragma unroll
+            for (int mr = 0; mr < T_MR; ++mr) {
+                const int r = row0 + wr * (T_BN / T_WR) + mr * 8 + 2 * t;
+                if (r >= p.rows) continue;
+                const float ws0 = __bfloat162float(p.scales[r]);
+                out[(int64_t) tk * p.rows + r] = acc[mt][mr][2 * h] * xs * ws0;
+                if (r + 1 < p.rows) {
+                    const float ws1 = __bfloat162float(p.scales[r + 1]);
+                    out[(int64_t) tk * p.rows + r + 1] = acc[mt][mr][2 * h + 1] * xs * ws1;
+                }
+            }
+        }
+#endif
+}
 
 struct LinearF32Output {
     float* data;
@@ -94,6 +190,12 @@ int device_sm_count() {
 
 void gemm(const Fp8A8Gemm& g, LinearF32Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+    if constexpr (kIsTuring) {
+        const dim3 grid((unsigned) ((g.tokens + T_BM - 1) / T_BM), (unsigned) ((g.rows + T_BN - 1) / T_BN));
+        fp8_a8_gemm_turing_kernel<<<grid, T_NT, 0, s>>>(p, out.data);
+        FP8_TMA_CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)

@@ -23,8 +23,17 @@ __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
     const auto best = [](float& v, int& id) {
         const int bits = __float_as_int(v);
         const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const int mx = __reduce_max_sync(0xffffffffu, key);
         const int win = __reduce_min_sync(0xffffffffu, key == mx ? id : 0x7fffffff);
+#else
+        int mx = key;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        int win = key == mx ? id : 0x7fffffff;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) win = min(win, __shfl_xor_sync(0xffffffffu, win, o));
+#endif
         const unsigned mask = __ballot_sync(0xffffffffu, key == mx && id == win);
         v = __shfl_sync(0xffffffffu, v, __ffs(mask) - 1);
         id = win;

@@ -175,6 +175,7 @@ constexpr int kMaxDevs = 64;
 struct DevInfo {
     bool base_done = false;
     bool base_ok = false;
+    bool sm75 = false;
     int sms = 0;
     bool fmt_done[kFmtCount]{};
     bool fmt_ok[kFmtCount]{};
@@ -196,7 +197,7 @@ constexpr LaunchFn kLaunch[kFmtCount] = {
 };
 
 // Lazily validates device capability and configures SMEM/occupancy only for the requested format index.
-bool ensure_fmt(int fi, int& sms_out, int& occ_gu_out, int& occ_dn_out) {
+bool ensure_fmt(int fi, bool& sm75_out, int& sms_out, int& occ_gu_out, int& occ_dn_out) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevs || fi < 0 || fi >= kFmtCount) {
         cudaGetLastError();
@@ -206,11 +207,20 @@ bool ensure_fmt(int fi, int& sms_out, int& occ_gu_out, int& occ_dn_out) {
     DevInfo& d = g_dev[dev];
     if (!d.base_done) {
         d.base_done = true;
-        int major = 0;
+        int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && major >= 8 &&
-            d.sms > 0) {
-            d.base_ok = true;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && d.sms > 0) {
+            const int cc = major * 10 + minor;
+            if (cc >= 80) {
+                d.sm75 = false;
+                d.base_ok = true;
+            } else if (cc >= 75) {
+                d.sm75 = true;
+                d.base_ok = true;
+            } else {
+                basalt::log::error("basalt", "prefill moe_iq: device %d (sm_%d) is below minimum sm_75", dev, cc);
+            }
         } else {
             cudaGetLastError();
         }
@@ -218,10 +228,15 @@ bool ensure_fmt(int fi, int& sms_out, int& occ_gu_out, int& occ_dn_out) {
     if (!d.base_ok) return false;
     if (!d.fmt_done[fi]) {
         d.fmt_done[fi] = true;
-        d.fmt_ok[fi] = kSetup[fi](d.occ_gu[fi], d.occ_dn[fi]);
-        if (!d.fmt_ok[fi]) cudaGetLastError();
+        d.fmt_ok[fi] = kSetup[fi](d.sm75, d.occ_gu[fi], d.occ_dn[fi]);
+        if (!d.fmt_ok[fi]) {
+            basalt::log::error("basalt", "prefill moe_iq: format idx=%d failed setup on device %d (sm75=%d)", fi, dev,
+                               (int) d.sm75);
+            cudaGetLastError();
+        }
     }
     if (!d.fmt_ok[fi]) return false;
+    sm75_out = d.sm75;
     sms_out = d.sms;
     occ_gu_out = d.occ_gu[fi];
     occ_dn_out = d.occ_dn[fi];
@@ -236,8 +251,9 @@ bool supported(int gu_type, int d_type, int n_embd, int n_ff, int n_expert) {
     const int gi = detail::fmt_index(gu_type);
     const int di = detail::fmt_index(d_type);
     if (gi < 0 || di < 0) return false;
+    bool sm75 = false;
     int sms = 0, og = 0, od = 0;
-    return ensure_fmt(gi, sms, og, od) && ensure_fmt(di, sms, og, od);
+    return ensure_fmt(gi, sm75, sms, og, od) && ensure_fmt(di, sm75, sms, og, od);
 }
 
 size_t act_bytes(int64_t rows, int64_t cols) {
@@ -310,8 +326,9 @@ void gate_up(const Geom& g, int n_expert, int64_t n_pairs, const void* const* bl
     if (n_pairs <= 0 || n_expert <= 0) return;
     check_experts(n_expert, "gate_up");
     const int gi = detail::fmt_index(g.gu_type);
+    bool sm75 = false;
     int sms = 0, occ_gu = 0, occ_dn = 0;
-    if (!ensure_fmt(gi, sms, occ_gu, occ_dn)) {
+    if (!ensure_fmt(gi, sm75, sms, occ_gu, occ_dn)) {
         basalt::log::error("basalt", "prefill moe_iq: unsupported gate/up format %d", g.gu_type);
         std::exit(1);
     }
@@ -323,7 +340,7 @@ void gate_up(const Geom& g, int n_expert, int64_t n_pairs, const void* const* bl
     const int64_t tiles = (n_pairs + kTileRows - 1) / kTileRows + n_expert;
     const unsigned max_gu = (unsigned) std::max(1, sms * occ_gu);
     const unsigned gr_gu = (unsigned) std::min<int64_t>(tiles * ((2 * g.n_ff) / kOutRows), max_gu);
-    kLaunch[gi](true, gr_gu, g, n_expert, blobs, tb, xa, src, ha, nullptr, nullptr, ctr, s);
+    kLaunch[gi](sm75, true, gr_gu, g, n_expert, blobs, tb, xa, src, ha, nullptr, nullptr, ctr, s);
     ck(cudaGetLastError(), "gate_up");
 }
 
@@ -332,8 +349,9 @@ void down(const Geom& g, int n_expert, int64_t n_pairs, const void* const* blobs
     if (n_pairs <= 0 || n_expert <= 0) return;
     check_experts(n_expert, "down");
     const int di = detail::fmt_index(g.d_type);
+    bool sm75 = false;
     int sms = 0, occ_gu = 0, occ_dn = 0;
-    if (!ensure_fmt(di, sms, occ_gu, occ_dn)) {
+    if (!ensure_fmt(di, sm75, sms, occ_gu, occ_dn)) {
         basalt::log::error("basalt", "prefill moe_iq: unsupported down format %d", g.d_type);
         std::exit(1);
     }
@@ -344,7 +362,7 @@ void down(const Geom& g, int n_expert, int64_t n_pairs, const void* const* blobs
     const int64_t tiles = (n_pairs + kTileRows - 1) / kTileRows + n_expert;
     const unsigned max_dn = (unsigned) std::max(1, sms * occ_dn);
     const unsigned gr_dn = (unsigned) std::min<int64_t>(tiles * (g.n_embd / kOutRows), max_dn);
-    kLaunch[di](false, gr_dn, g, n_expert, blobs, tb, ha, nullptr, nullptr, dm, base_off, ctr + 1, s);
+    kLaunch[di](sm75, false, gr_dn, g, n_expert, blobs, tb, ha, nullptr, nullptr, dm, base_off, ctr + 1, s);
     ck(cudaGetLastError(), "down");
 }
 

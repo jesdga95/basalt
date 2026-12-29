@@ -43,6 +43,8 @@ void check_cuda_mx(const char* what) {
         basalt::throw_runtime("%s: %s", what, cudaGetErrorString(e));
 }
 
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -51,7 +53,14 @@ __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, 
 }
 
 __device__ __forceinline__ void cp_async_ca_4(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(smem_u32(dst)), "l"(src));
+#elif defined(__CUDA_ARCH__)
+    basalt::backend::cuda::turing::sync_copy_4(dst, src);
+#else
+    (void) dst;
+    (void) src;
+#endif
 }
 
 __device__ __forceinline__ int sw128(int row, int byte) { return row * kMxBK + (byte ^ ((row & 7) << 4)); }
@@ -59,6 +68,7 @@ __device__ __forceinline__ int sw128(int row, int byte) { return row * kMxBK + (
 template<int KS>
 __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                           unsigned sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -66,6 +76,22 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
                    "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+#elif defined(__CUDA_ARCH__)
+    (void) c;
+    (void) a;
+    (void) b0;
+    (void) b1;
+    (void) sfa;
+    (void) sfb;
+    __trap();
+#else
+    (void) c;
+    (void) a;
+    (void) b0;
+    (void) b1;
+    (void) sfa;
+    (void) sfb;
+#endif
 }
 
 __device__ __forceinline__ void ue8m0_from_amax(float amax, uint8_t& sb, float& inv) {
@@ -487,6 +513,11 @@ void ensure_mxfp8_smem() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return;
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 10) {
+        basalt::throw_runtime(
+            "stq_prompt_mxfp8: MXFP8 block-scaled tensor-core GEMM requires sm_100+ (not supported on sm_75 / Tesla T4)");
+    }
     const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
     const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
     if (e2 != cudaSuccess) basalt::throw_runtime("stq_mxfp8 tma smem attr: %s", cudaGetErrorString(e2));

@@ -5,6 +5,7 @@
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
 #include "basalt/kernels/cuda_launch.hpp"
+#include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_mma.hpp"
@@ -22,7 +23,25 @@ namespace {
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return ptx::smem_u32(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#else
+    *reinterpret_cast<uint4*>(dst) = bytes == 16 ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+__device__ __forceinline__ void stage_act_16(void* dst, const __nv_bfloat16* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    cp_async_cg(dst, src, bytes);
+#else
+    if (bytes == 16) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(src);
+        *reinterpret_cast<uint4*>(dst) = make_uint4(
+            mma_f16::bf2_to_h2(raw.x), mma_f16::bf2_to_h2(raw.y),
+            mma_f16::bf2_to_h2(raw.z), mma_f16::bf2_to_h2(raw.w));
+    } else {
+        *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+    }
+#endif
 }
 __device__ __forceinline__ void cp_commit() { ptx::cp_async_commit(); }
 __device__ __forceinline__ void cp_wait_all() { ptx::cp_async_wait<0>(); }
@@ -35,10 +54,14 @@ __device__ __forceinline__ void ldmatrix_x2(unsigned& a, unsigned& b, unsigned a
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(a), "=r"(b) : "r"(addr));
 }
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
                  "{%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    mma_f16::mma16816h(c, a, b0, b1);
+#endif
 }
 
 struct Segs {
@@ -124,8 +147,8 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             const int nl = item / (BK / 8);
             const int k8 = item - nl * (BK / 8);
             const int nn = n0 + nl;
-            cp_async_cg(&Bs[stage][nl * BK + swizzle_xor_64(nl, k8 * 8)], &x[(int64_t) (nn < n ? nn : 0) * k + k0 + k8 * 8],
-                        nn < n ? 16 : 0);
+            stage_act_16(&Bs[stage][nl * BK + swizzle_xor_64(nl, k8 * 8)], &x[(int64_t) (nn < n ? nn : 0) * k + k0 + k8 * 8],
+                         nn < n ? 16 : 0);
         }
     };
 
@@ -167,14 +190,24 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             const uint2 packed = *reinterpret_cast<const uint2*>(&Cr[row * BK + col]);
             union alignas(16) {
                 uint4 raw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 __nv_bfloat162 pair[4];
+#else
+                __half2 pair[4];
+#endif
             } decoded;
 #pragma unroll
             for (int pair = 0; pair < 4; ++pair) {
                 const unsigned word = (pair < 2 ? packed.x : packed.y) >> ((pair & 1) * 16);
                 const int q0 = (int) (int8_t) (word & 0xffu);
                 const int q1 = (int) (int8_t) ((word >> 8) & 0xffu);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 decoded.pair[pair] = __floats2bfloat162_rn((float) q0 * scale, (float) q1 * scale);
+#else
+                const float v0 = fminf(fmaxf((float) q0 * scale, -mma_f16::kFp16Max), mma_f16::kFp16Max);
+                const float v1 = fminf(fmaxf((float) q1 * scale, -mma_f16::kFp16Max), mma_f16::kFp16Max);
+                decoded.pair[pair] = __floats2half2_rn(v0, v1);
+#endif
             }
             *reinterpret_cast<uint4*>(&As[row * BK + swizzle_xor_64(row, col)]) = decoded.raw;
         }
@@ -304,7 +337,11 @@ struct Sliced {
     static constexpr int kRowsPerLoaderWarp = KW > kRows ? 1 : kRows / KW;
     static constexpr int kScaleBytesPerRow = kBlockK / 16;
     static constexpr int kStageBytes = kRows * kBlockK + KW * Cap * kWarpK * 2 + kRows * kScaleBytesPerRow;
+#if defined(BASALT_TURING) && BASALT_TURING
+    static constexpr int kStages = 2 * kStageBytes <= 64 * 1024 ? 2 : 1;
+#else
     static constexpr int kStages = 2 * kStageBytes <= 99 * 1024 ? 2 : 1;
+#endif
 };
 
 template <class S>
@@ -320,10 +357,15 @@ struct SlicedStorage {
 };
 
 __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
+#else
+    *reinterpret_cast<uint4*>(dst) = bytes == 16 ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 template <bool Packed>
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if constexpr (!Packed) {
         const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
         return *reinterpret_cast<const unsigned*>(&p);
@@ -335,6 +377,10 @@ __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
     const __nv_bfloat162 p = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&value),
                                     *reinterpret_cast<const __nv_bfloat162*>(&bias));
     return *reinterpret_cast<const unsigned*>(&p);
+#else
+    const __half2 p = __floats2half2_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    return *reinterpret_cast<const unsigned*>(&p);
+#endif
 }
 
 template <class S, bool SharedScales>
@@ -365,8 +411,8 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             const int k8 = item - col * (kTileK / 8);
             const int kk = group_k0 + warp * kTileK + k8 * 8;
             const int src_col = col < live_columns ? col : 0;
-            cp_async_ca16(&b_shared[slot][warp][col * kTileK + swizzle_xor_64(col, k8 * 8)],
-                          &x[(int64_t) (column_offset + src_col) * k + kk], col < live_columns ? 16 : 0);
+            stage_act_16(&b_shared[slot][warp][col * kTileK + swizzle_xor_64(col, k8 * 8)],
+                         &x[(int64_t) (column_offset + src_col) * k + kk], col < live_columns ? 16 : 0);
         }
     };
     const auto stage_codes = [&](int slot, int group_k0) {
@@ -388,8 +434,13 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
                 uint8_t* dst = &shared.staging.scales[slot][row][chunk * chunk_bytes];
                 if constexpr (chunk_bytes == 16)
                     cp_async_cg(dst, src, 16);
-                else
+                else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(smem_addr(dst)), "l"(src));
+#else
+                    *reinterpret_cast<uint64_t*>(dst) = *reinterpret_cast<const uint64_t*>(src);
+#endif
+                }
             }
         }
     };
@@ -410,7 +461,9 @@ __global__ __launch_bounds__(S::kThreads) void q8_sliced_kernel(const __nv_bfloa
             stage_codes(slot ^ 1, group_k0 + kGroupK);
             stage_x(slot ^ 1, group_k0 + kGroupK);
             cp_commit();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
         } else {
             cp_wait_all();
         }

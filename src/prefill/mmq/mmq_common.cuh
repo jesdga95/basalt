@@ -24,8 +24,8 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#error "the MMQ kernels are built for compute capability 8.0 / 8.6 / 8.9 (an older peer) and 12.0 only"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+#error "the MMQ kernels require compute capability 7.5 (Turing) or higher"
 #endif
 
 #define WARP_SIZE 32

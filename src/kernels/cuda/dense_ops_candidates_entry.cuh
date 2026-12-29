@@ -238,8 +238,17 @@ __global__ void __launch_bounds__(32) candidate_tree_pairs_kernel(
     const auto best = [](float& score, int& index) {
         const int bits = __float_as_int(score);
         const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const int top_key = __reduce_max_sync(0xffffffffu, key);
         const int win = __reduce_min_sync(0xffffffffu, key == top_key && index >= 0 ? index : 64);
+#else
+        int top_key = key;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) top_key = max(top_key, __shfl_xor_sync(0xffffffffu, top_key, o));
+        int win = key == top_key && index >= 0 ? index : 64;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) win = min(win, __shfl_xor_sync(0xffffffffu, win, o));
+#endif
         score = __shfl_sync(0xffffffffu, score, win & 31);
         index = win == 64 ? -1 : win;
     };

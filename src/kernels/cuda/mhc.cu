@@ -364,7 +364,11 @@ hc_partial_decode_3mix_kernel(const float* __restrict__ x, const float* __restri
 }
 
 __device__ __forceinline__ void hc_cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#else
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
 
 // Prompt-chunk mHC partials: 3-stage cp.async 2D-tiled FP32 GEMM (BT x 24) + fused sum-of-squares per split.
@@ -405,22 +409,28 @@ hc_partial_tiled_kernel(const float* __restrict__ x, const float* __restrict__ f
     const int preload = min(ST - 1, n_stages);
     for (int stg = 0; stg < preload; ++stg) {
         issue_stage(stg, stg);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     }
 
     float acc[RT][RN] = {};
     float ss[RT] = {};
     for (int stg = 0; stg < n_stages; ++stg) {
         const int cur = stg % ST;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         const int rem_after = min(ST - 2, (n_stages - 1) - stg);
         if (rem_after == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
         else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncthreads();
 
         if (stg + (ST - 1) < n_stages) {
             const int nxt = (stg + ST - 1) % ST;
             issue_stage(nxt, stg + ST - 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
         }
 
 #pragma unroll

@@ -7,6 +7,7 @@
 // is FP32 (dst), stored from the accumulators as the plain product's is.
 template <int BT, bool SWIGLU, bool ADD, bool BF, bool F32>
 __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Params p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr int kWarpTokens = BT / 4, kMmaTokens = kWarpTokens / 16;
     constexpr int kSlabBytes = BT * kSlabRows * 2;
     constexpr int branches = SWIGLU ? 2 : 1;
@@ -374,4 +375,12 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 }
             }
     }
+#else
+    (void) p;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("fp4 dense: TMA/NVFP4 block-scaled MMA kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }

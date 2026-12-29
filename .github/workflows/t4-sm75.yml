@@ -1,0 +1,253 @@
+name: t4-sm75
+
+# Dedicated Turing / Tesla T4 (sm_75) CI workflow for Basalt-T4.
+# Matches repo toolchain conventions (CUDA 13.0.2, Ninja, GCC 13+).
+# Hosted ubuntu-24.04 runners have no GPU: only static checks, CPU-runnable tests,
+# sm_75 compilation, and cuobjdump PTX verification run there.
+# The optional self-hosted Tesla T4 hardware smoke job is strictly opt-in via
+# workflow_dispatch (run_t4_gpu=true) or repository variable BASALT_ENABLE_T4_SELF_HOSTED=true
+# on non-PR events; never fabricate GPU benchmark or inference results.
+on:
+  push:
+    branches: [main, basalt-t4]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "BASALT_MODELS value for the sm_75 build (e.g. all, qwen35)"
+        required: false
+        default: "all"
+        type: string
+      run_t4_gpu:
+        description: "Run the optional self-hosted Tesla T4 smoke job (requires [self-hosted, linux, tesla-t4])"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: t4-sm75-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CUDA_VERSION: "13.0.2"
+  CUDA_ARCH: "75"
+  BUILD_DIR: "build-t4"
+
+jobs:
+  # Fast host-only validation: runs Turing software conversion/dispatch unit tests
+  # and the raw static sm_75 compatibility scanner without waiting for CUDA packages.
+  static-and-host-tests:
+    name: static scan & turing_compat_test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Ensure g++-13 is installed
+        run: |
+          if ! command -v g++-13 >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-13 g++-13
+          fi
+          g++-13 --version | head -n 1
+
+      - name: Build and run turing_compat_test
+        run: |
+          g++-13 -std=c++20 -O2 -Wall -Wextra -Iinclude tests/cuda/turing_compat_test.cpp -o "${RUNNER_TEMP}/turing_compat_test"
+          "${RUNNER_TEMP}/turing_compat_test"
+
+      - name: Run static sm_75 compatibility summary
+        run: python3 tools/t4_compat_check.py --summary
+
+  # Cross-compile for sm_75 on a CPU-only ubuntu-24.04 runner with CUDA 13.0, Ninja, and GCC 13.
+  # Calls cmake -S/-B directly so ubuntu-24.04's CMake 3.28 works (CMakePresets.json requires 3.30+).
+  build-sm75:
+    name: build sm_75 (${{ github.event_name == 'workflow_dispatch' && inputs.models || 'all' }})
+    needs: static-and-host-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: t4-sm75
+          save: 'true'
+
+      - name: Ensure gcc-13, g++-13, and ninja are installed
+        run: |
+          missing=()
+          command -v gcc-13 >/dev/null 2>&1 || missing+=(gcc-13)
+          command -v g++-13 >/dev/null 2>&1 || missing+=(g++-13)
+          command -v ninja >/dev/null 2>&1 || missing+=(ninja-build)
+          if [ "${#missing[@]}" -gt 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${missing[@]}"
+          fi
+          nvcc --version
+          cuobjdump --version | head -n 4
+          g++-13 --version | head -n 1
+          ninja --version
+          cmake --version | head -n 1
+
+      - name: Configure sm_75
+        env:
+          MODELS: ${{ github.event_name == 'workflow_dispatch' && inputs.models || 'all' }}
+        run: >
+          cmake -S . -B "$BUILD_DIR" -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_C_COMPILER=gcc-13
+          -DCMAKE_CXX_COMPILER=g++-13
+          -DCMAKE_CUDA_HOST_COMPILER=g++-13
+          -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH"
+          -DBASALT_MODELS="$MODELS"
+          -DBASALT_PYTHON_ENV=OFF
+          -DBUILD_TESTING=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build sm_75 targets
+        run: cmake --build "$BUILD_DIR" -j "$(nproc)" -- -k 0
+
+      - name: Verify PTX via cuobjdump on produced sm_75 binaries and libraries
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          LOG="${RUNNER_TEMP}/t4-ptx-audit.log"
+          : > "$LOG"
+          if [ ! -d "$BUILD_DIR" ]; then
+            echo "No build directory '${BUILD_DIR}' produced; skipping PTX scan." | tee -a "$LOG"
+            exit 1
+          fi
+
+          BAD_PTX_RE='tcgen05\.|wgmma\.|cp\.async\.|cp\.reduce\.async\.bulk|mbarrier\.|fence\.mbarrier_init\.release\.cluster|barrier\.cluster|clusterlaunchcontrol\.|fence\.proxy\.async|griddepcontrol\.|setmaxnreg\.|elect\.sync|cvt\.rn\.(f16x2|bf16x2|satfinite)\.(e2m1|e4m3|e5m2|ue8m0)|mma\.sync\.aligned\.m16n8k16\.row\.col\.(f32|f16)\.f16|mma\.sync\.aligned\.m16n8k(8|16)\.row\.col\.f32\.bf16|mma\.sync\.aligned\.m16n8k(16|32)\.row\.col\.s32\.(s8|u8)|mma\.sync\.aligned\.[a-z0-9_.:]+\.(tf32|e4m3|e5m2|e2m1)\b'
+
+          mapfile -t ARTIFACTS < <(
+            {
+              [ -d "$BUILD_DIR/bin" ] && find "$BUILD_DIR/bin" -maxdepth 2 -type f -executable
+              find "$BUILD_DIR" -path "$BUILD_DIR/CMakeFiles" -prune -o -path "$BUILD_DIR/tmp" -prune \
+                -o -type f \( -name '*.a' -o -name '*.so' -o -name '*.so.*' \) -print
+            } | sort -u
+          )
+
+          if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
+            echo "No binaries or libraries produced under '${BUILD_DIR}' to inspect with cuobjdump." | tee -a "$LOG"
+            exit 1
+          fi
+
+          tmp_ptx="$(mktemp)"
+          trap 'rm -f "$tmp_ptx"' EXIT
+          ptx_files=0
+          bad_files=0
+          total_ptx_lines=0
+
+          for art in "${ARTIFACTS[@]}"; do
+            : > "$tmp_ptx"
+            if ! cuobjdump --dump-ptx "$art" >"$tmp_ptx" 2>/dev/null; then
+              continue
+            fi
+            if ! grep -qE '\.target[[:space:]]+sm_' "$tmp_ptx"; then
+              continue
+            fi
+            ptx_files=$((ptx_files + 1))
+            lines="$(wc -l < "$tmp_ptx")"
+            total_ptx_lines=$((total_ptx_lines + lines))
+            targets="$(grep -oE '\.target[[:space:]]+sm_[0-9]+[a-z]*' "$tmp_ptx" | sort -u | tr '\n' ' ')"
+            hits="$(grep -vE '^[[:space:]]*(//|\.file\b|\.loc\b)' "$tmp_ptx" | grep -nE "$BAD_PTX_RE" || true)"
+            if [ -n "$hits" ]; then
+              bad_files=$((bad_files + 1))
+              {
+                echo "FAIL: ${art} (targets: ${targets}) contains unsupported sm_75 PTX:"
+                printf '%s\n' "$hits" | head -n 30
+              } | tee -a "$LOG"
+            else
+              echo "OK: ${art} (targets: ${targets}, ${lines} PTX lines)" | tee -a "$LOG"
+            fi
+          done
+
+          echo "Summary: candidates=${#ARTIFACTS[@]}, with_ptx=${ptx_files}, total_ptx_lines=${total_ptx_lines}, failing=${bad_files}" | tee -a "$LOG"
+          if [ "$ptx_files" -eq 0 ]; then
+            echo "ERROR: zero artifacts contained PTX (build may have failed early or emitted SASS only)." | tee -a "$LOG"
+            exit 1
+          fi
+          if [ "$bad_files" -gt 0 ]; then
+            exit 1
+          fi
+
+      - name: CPU tests
+        run: |
+          mkdir -p "$BUILD_DIR/tmp"
+          export TEMP="$PWD/$BUILD_DIR/tmp" TMP="$PWD/$BUILD_DIR/tmp" TMPDIR="$PWD/$BUILD_DIR/tmp"
+          ctest --test-dir "$BUILD_DIR" -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
+
+      - name: Upload PTX audit and test logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: t4-sm75-logs-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/t4-ptx-audit.log
+            build-t4/Testing/Temporary/
+          if-no-files-found: ignore
+
+  # Optional/manual self-hosted hardware smoke job stub for a real NVIDIA Tesla T4 (sm_75).
+  # Gated off by default and excluded from pull_request events to protect self-hosted runners.
+  # Model inference and throughput benchmarks require provisioned model packs on the runner and
+  # must only be recorded from actual runs on physical Tesla T4 hardware.
+  gpu-t4-smoke:
+    name: tesla-t4 hardware smoke (self-hosted, optional)
+    if: >
+      (github.event_name == 'workflow_dispatch' && inputs.run_t4_gpu == true) ||
+      (github.event_name != 'pull_request' && vars.BASALT_ENABLE_T4_SELF_HOSTED == 'true')
+    runs-on: [self-hosted, linux, tesla-t4]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Verify physical Tesla T4 GPU
+        run: |
+          nvidia-smi --query-gpu=name,compute_cap,memory.total,driver_version --format=csv
+          CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:]')"
+          if [ "$CAP" != "7.5" ]; then
+            echo "ERROR: expected Tesla T4 compute capability 7.5, got '${CAP}'" >&2
+            exit 1
+          fi
+
+      - name: Build, verify PTX, and run CPU tests on Tesla T4 host
+        env:
+          MODELS: ${{ github.event_name == 'workflow_dispatch' && inputs.models || 'all' }}
+        run: ./scripts/build_t4.sh --build-dir "$BUILD_DIR" --models "$MODELS" --verify-ptx --no-python-env
+
+      - name: Engine doctor check (real Tesla T4)
+        run: '"./${BUILD_DIR}/bin/basalt" doctor'
+
+      - name: GPU unit tests (real Tesla T4)
+        run: |
+          mkdir -p "$BUILD_DIR/tmp"
+          export TEMP="$PWD/$BUILD_DIR/tmp" TMP="$PWD/$BUILD_DIR/tmp" TMPDIR="$PWD/$BUILD_DIR/tmp"
+          ctest --test-dir "$BUILD_DIR" -L gpu --output-on-failure --timeout 300

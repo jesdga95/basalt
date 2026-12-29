@@ -71,14 +71,14 @@ inline int fmt_index(int t) {
     }
 }
 
-using SetupFn = bool (*)(int& occ_gu, int& occ_dn);
-using LaunchFn = void (*)(bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,
+using SetupFn = bool (*)(bool sm75, int& occ_gu, int& occ_dn);
+using LaunchFn = void (*)(bool sm75, bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,
                           const Tables& tb, const void* act, const int32_t* src, void* out, float* dm,
                           const int32_t* base_off, int* ctr, cudaStream_t s);
 
 #define BASALT_DECLARE_IQ_FMT(name)                                                                                   \
-    bool setup_iq_##name(int& occ_gu, int& occ_dn);                                                                   \
-    void launch_iq_##name(bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,              \
+    bool setup_iq_##name(bool sm75, int& occ_gu, int& occ_dn);                                                        \
+    void launch_iq_##name(bool sm75, bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,   \
                           const Tables& tb, const void* act, const int32_t* src, void* out, float* dm,                \
                           const int32_t* base_off, int* ctr, cudaStream_t s);
 

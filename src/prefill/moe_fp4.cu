@@ -135,6 +135,15 @@ template <bool GATHER, bool SWIGLU, bool FLAT = false, bool TWO = false> void la
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill fp4: NVFP4 GEMM unsupported on sm_%d%d (requires Blackwell sm_100+)",
+                           major, minor);
+        core::end_engine(1);
+    }
     if (!configured[dev].load(std::memory_order_acquire)) {
         ck(cudaFuncSetAttribute(gemm_kernel<GATHER, SWIGLU, FLAT, TWO>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 smem_bytes<TWO ? 2 : 1>()), "smem");
@@ -148,6 +157,15 @@ template <bool GATHER, bool SWIGLU> void launch256(const GemmArgs& a, dim3 grid,
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     if (dev < 0 || dev >= 64) ck(cudaErrorInvalidDevice, "device range");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill fp4: NVFP4 256-row GEMM unsupported on sm_%d%d (requires Blackwell sm_100+)",
+                           major, minor);
+        core::end_engine(1);
+    }
     if (!configured[dev].load(std::memory_order_acquire)) {
         ck(cudaFuncSetAttribute(gemm_kernel_256<GATHER, SWIGLU>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem256), "smem");
         configured[dev].store(true, std::memory_order_release);

@@ -3,6 +3,9 @@
 
 #include "moe_iq_internal.hpp"
 
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -11,6 +14,7 @@
 #include "basalt/ggml/ggml_common.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <type_traits>
 
 namespace basalt::prefill::iq::detail {
@@ -37,28 +41,54 @@ __host__ __device__ constexpr float dsf(int t) {
     return t == T_Q2_K ? 1.0f : t == T_IQ1_S ? 0.125f : t == T_IQ3_XXS ? 0.25f : t == T_IQ3_S ? 1.0f : 0.125f;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
+#else
+    basalt::backend::cuda::turing::sync_copy_16(dst, src);
+#endif
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src));
+#else
+    basalt::backend::cuda::turing::sync_copy_4(dst, src);
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 __device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
-template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
+template <int N> __device__ __forceinline__ void cp_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
+#endif
+}
 
 __device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(MAGIC));
+#else
+    d[0] = d[1] = d[2] = d[3] = MAGIC;
+    basalt::backend::cuda::turing::mma_m16n8k32_s32_s8_emu(d, a, b0, b1);
+#endif
 }
 __device__ __forceinline__ void mma16_z(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+#if __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {0,0,0,0};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0));
+#else
+    d[0] = d[1] = d[2] = d[3] = 0;
+    basalt::backend::cuda::turing::mma_m16n8k16_s32_s8_emu(d, a0, a1, b0);
+#endif
 }
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
@@ -160,38 +190,48 @@ __device__ __forceinline__ void decode_subblock(const uint8_t* sm, uint32_t ro, 
 constexpr int kCodeStride = 144;      // 128 codes + 16 pad
 constexpr int kPrefetchDepth = 2;
 constexpr int kSmemMax = 99 * 1024;
+constexpr int kSmemMax75 = 64 * 1024;
 
-template <int WT> struct TileCfg {
+template <int WT, bool SM75 = false> struct TileCfg {
     static constexpr int RB = block_bytes(WT);
     static constexpr bool P16 = per16(WT);
-    // Use 16-byte cp.async for all formats except IQ3_S (RB=110); SLOT=64 for IQ1_S (RB=50), 96 for IQ2_S/IQ2_XS grids.
+    static constexpr int STAGES = SM75 ? 1 : 2;
+    static constexpr int SMEM_CAP = SM75 ? kSmemMax75 : kSmemMax;
+    // Use 16-byte cp.async/sync_copy for all formats except IQ3_S (RB=110); SLOT=64 for IQ1_S (RB=50), 96 for IQ2_S/IQ2_XS grids.
     static constexpr int CG = (WT == T_IQ3_S) ? 4 : 16;
     static constexpr int SLOT = (WT == T_IQ2_S || WT == T_IQ2_XS) ? 96
                               : (RB + CG - 2 <= 64 ? 64 : (RB + CG - 2 <= 80 ? 80 : 112));
     static constexpr int NP = SLOT / CG;
     static constexpr int ACT_PARTS = 12;
     static constexpr int ACT_BYTES = kTileNr * kCodeStride + 4 * kTileNr * 4;
-    static constexpr int OFF_RAW = 2 * ACT_BYTES;
+    static constexpr int OFF_RAW = STAGES * ACT_BYTES;
     static constexpr int RAWBUF = kOutRows * SLOT;
-    static constexpr int OFF_SROW = OFF_RAW + 2 * RAWBUF;
+    static constexpr int OFF_SROW = OFF_RAW + STAGES * RAWBUF;
     static constexpr int OFF_GRID = OFF_SROW + kTileNr * 4;
-    static constexpr int GSM = OFF_GRID + grid_bytes(WT) + 16 <= kSmemMax ? grid_bytes(WT) : 0;
+    static constexpr int GSM = OFF_GRID + grid_bytes(WT) + 16 <= SMEM_CAP ? grid_bytes(WT) : 0;
     static constexpr int OFF_MISC = OFF_GRID + GSM;
     static constexpr int SMEM = OFF_MISC + 16;
 
-    static_assert(SLOT >= RB + CG - 2 && SLOT % CG == 0 && SLOT % 16 == 0 && (RAWBUF % 16 == 0) && SMEM <= kSmemMax,
+    static_assert(SLOT >= RB + CG - 2 && SLOT % CG == 0 && SLOT % 16 == 0 && (RAWBUF % 16 == 0) && SMEM <= SMEM_CAP,
                   "iq smem");
     static_assert((kOutRows * NP) % kThreads == 0 && (kTileNr * ACT_PARTS) % kThreads == 0, "iq copy");
     static_assert(8 * kTileNr * 4 <= ACT_BYTES, "H scale exchange fits in unused act stage");
 };
 
-template <int WT, bool GU>
+template <int WT, bool GU, bool SM75 = false>
 __global__ void __launch_bounds__(kThreads, 1)
 moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blobs, const Tables tb,
               const uint8_t* __restrict__ act, const int32_t* __restrict__ src, uint8_t* __restrict__ out,
               float* __restrict__ dm_ptr, const int32_t* __restrict__ base_off, int* __restrict__ ctr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = TileCfg<WT>;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    if constexpr (!SM75 && (__CUDA_ARCH__ < 800)) {
+        (void) geo; (void) n_expert; (void) blobs; (void) tb; (void) act; (void) src;
+        (void) out; (void) dm_ptr; (void) base_off; (void) ctr;
+        if (blockIdx.x == 0 && threadIdx.x == 0)
+            printf("prefill moe_iq: sm_80+ double-buffered kernel variant is unsupported on sm_%d\n", __CUDA_ARCH__ / 10);
+        __trap();
+    } else {
+    using C = TileCfg<WT, SM75>;
     extern __shared__ __align__(16) uint8_t smem[];
     int* srow = (int*) (smem + C::OFF_SROW);
     int* misc = (int*) (smem + C::OFF_MISC);
@@ -250,9 +290,9 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
         __syncthreads();
 
         // Callers guarantee [round_down_16(blob), round_up_16(blob + blob_bytes)) is readable;
-        // aligning each cp.async down by mis stays inside that range for all rows and super-blocks.
+        // aligning each cp.async/sync_copy down by mis stays inside that range for all rows and super-blocks.
         auto load_raw = [&](int u) {
-            const int dst = C::OFF_RAW + (u & 1) * C::RAWBUF;
+            const int dst = C::OFF_RAW + (SM75 ? 0 : (u & 1) * C::RAWBUF);
             auto copy_part = [&](int k) {
                 const int idx = tid + k * kThreads, r = idx / C::NP, p = idx - r * C::NP;
                 const uint8_t* a = row_ptr(blob, fb, r) + u * C::RB;
@@ -271,7 +311,7 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
             }
         };
         auto load_act = [&](int c) {
-            const int so = (c & 1) * C::ACT_BYTES;
+            const int so = SM75 ? 0 : (c & 1) * C::ACT_BYTES;
 #pragma unroll
             for (int k = 0; k < kTileNr * C::ACT_PARTS / kThreads; ++k) {
                 const int idx = tid + k * kThreads, r = idx / C::ACT_PARTS, p = idx - r * C::ACT_PARTS;
@@ -286,9 +326,11 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
             }
         };
 
-        load_raw(0);
-        load_act(0);
-        cp_commit();
+        if constexpr (!SM75) {
+            load_raw(0);
+            load_act(0);
+            cp_commit();
+        }
 #pragma unroll
         for (int u = 1; u <= kPrefetchDepth; ++u)
             if (u < nu) prefetch_unit(myrow, u);
@@ -306,17 +348,27 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
         std::conditional_t<WT == T_Q2_K, uint32_t, float> dd[2][2];
 #pragma unroll 1
         for (int c = 0; c < nc; ++c) {
-            cp_wait<0>();
-            __syncthreads();
-            if (c + 1 < nc) {
-                load_act(c + 1);
-                if (((c + 1) & 1) == 0) {
-                    const int u = (c + 1) >> 1;
+            if constexpr (SM75) {
+                load_act(c);
+                if ((c & 1) == 0) {
+                    const int u = c >> 1;
                     load_raw(u);
                     if (u + kPrefetchDepth < nu) prefetch_unit(myrow, u + kPrefetchDepth);
                 }
+                __syncthreads();
+            } else {
+                cp_wait<0>();
+                __syncthreads();
+                if (c + 1 < nc) {
+                    load_act(c + 1);
+                    if (((c + 1) & 1) == 0) {
+                        const int u = (c + 1) >> 1;
+                        load_raw(u);
+                        if (u + kPrefetchDepth < nu) prefetch_unit(myrow, u + kPrefetchDepth);
+                    }
+                }
+                cp_commit();
             }
-            cp_commit();
             if (c == 1) {
                 const int wn = misc[1];
                 if (wn < nwork) {
@@ -334,8 +386,8 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
 #pragma unroll
                     for (int hh = 0; hh < 2; ++hh) {
                         const uint32_t lo4 = (lo4_pack >> (4 * (2 * i + hh))) & (C::CG - 1u);
-                        pr[i][hh] = C::OFF_RAW + (u & 1) * C::RAWBUF + (32 * warp + 16 * i + 8 * hh + g) * C::SLOT +
-                                    ((lo4 + u * C::RB) & (C::CG - 1u));
+                        pr[i][hh] = C::OFF_RAW + (SM75 ? 0 : (u & 1) * C::RAWBUF) +
+                                    (32 * warp + 16 * i + 8 * hh + g) * C::SLOT + ((lo4 + u * C::RB) & (C::CG - 1u));
                         if constexpr (WT == T_Q2_K) {
                             dd[i][hh] = lds32_2a(smem, pr[i][hh] + 80);
                         } else {
@@ -343,7 +395,7 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                         }
                     }
             }
-            const int so = (c & 1) * C::ACT_BYTES;
+            const int so = SM75 ? 0 : (c & 1) * C::ACT_BYTES;
             auto run_subblock = [&](int j) {
                 uint32_t a[2][4];
                 [[maybe_unused]] float dw[2][2], nm[2][2];
@@ -440,10 +492,11 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
                 for (int j = 0; j < 4; ++j) run_subblock(j);
             }
             if (c == 0 && tid == 0) misc[1] = nxt;
+            if constexpr (SM75) __syncthreads();
         }
 
         if constexpr (GU) {
-            float* sam = (float*) (smem + (nc & 1) * C::ACT_BYTES);
+            float* sam = (float*) (smem + (SM75 ? 0 : (nc & 1) * C::ACT_BYTES));
             const float lim = geo.clamp;
 #pragma unroll
             for (int n = 0; n < 16; ++n)
@@ -503,6 +556,7 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
         __syncthreads();
         w = misc[1];
     }
+    }
 #else
     (void) geo;
     (void) n_expert;
@@ -514,37 +568,53 @@ moe_iq_kernel(const Geom geo, int n_expert, const void* const* __restrict__ blob
     (void) dm_ptr;
     (void) base_off;
     (void) ctr;
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill moe_iq: requires sm_75 or higher\n");
+    __trap();
 #endif
 }
 
-template <int WT, bool GU>
+template <int WT, bool GU, bool SM75>
 bool setup_one_variant(int& occ_out) {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, moe_iq_kernel<WT, GU>) != cudaSuccess || fa.ptxVersion < 80) return false;
-    constexpr int sm = TileCfg<WT>::SMEM;
-    if (cudaFuncSetAttribute(moe_iq_kernel<WT, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm) != cudaSuccess)
+    if (cudaFuncGetAttributes(&fa, moe_iq_kernel<WT, GU, SM75>) != cudaSuccess ||
+        fa.ptxVersion < (SM75 ? 75 : 80))
+        return false;
+    constexpr int sm = TileCfg<WT, SM75>::SMEM;
+    if (cudaFuncSetAttribute(moe_iq_kernel<WT, GU, SM75>, cudaFuncAttributeMaxDynamicSharedMemorySize, sm) !=
+        cudaSuccess)
         return false;
     int n = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, moe_iq_kernel<WT, GU>, kThreads, sm) != cudaSuccess || n <= 0)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, moe_iq_kernel<WT, GU, SM75>, kThreads, sm) != cudaSuccess ||
+        n <= 0)
         return false;
     occ_out = n;
     return true;
 }
 
 template <int WT>
-bool setup_iq_impl(int& occ_gu, int& occ_dn) {
-    return setup_one_variant<WT, true>(occ_gu) && setup_one_variant<WT, false>(occ_dn);
+bool setup_iq_impl(bool sm75, int& occ_gu, int& occ_dn) {
+    if (sm75) return setup_one_variant<WT, true, true>(occ_gu) && setup_one_variant<WT, false, true>(occ_dn);
+    return setup_one_variant<WT, true, false>(occ_gu) && setup_one_variant<WT, false, false>(occ_dn);
 }
 
 template <int WT>
-void launch_iq_impl(bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs, const Tables& tb,
-                    const void* act, const int32_t* src, void* out, float* dm, const int32_t* base_off, int* ctr,
-                    cudaStream_t s) {
-    if (gu) {
-        moe_iq_kernel<WT, true><<<grid, kThreads, TileCfg<WT>::SMEM, s>>>(
+void launch_iq_impl(bool sm75, bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,
+                    const Tables& tb, const void* act, const int32_t* src, void* out, float* dm,
+                    const int32_t* base_off, int* ctr, cudaStream_t s) {
+    if (sm75) {
+        if (gu) {
+            moe_iq_kernel<WT, true, true><<<grid, kThreads, TileCfg<WT, true>::SMEM, s>>>(
+                g, n_expert, blobs, tb, (const uint8_t*) act, src, (uint8_t*) out, nullptr, nullptr, ctr);
+        } else {
+            moe_iq_kernel<WT, false, true><<<grid, kThreads, TileCfg<WT, true>::SMEM, s>>>(
+                g, n_expert, blobs, tb, (const uint8_t*) act, src, nullptr, dm, base_off, ctr);
+        }
+    } else if (gu) {
+        moe_iq_kernel<WT, true, false><<<grid, kThreads, TileCfg<WT, false>::SMEM, s>>>(
             g, n_expert, blobs, tb, (const uint8_t*) act, src, (uint8_t*) out, nullptr, nullptr, ctr);
     } else {
-        moe_iq_kernel<WT, false><<<grid, kThreads, TileCfg<WT>::SMEM, s>>>(
+        moe_iq_kernel<WT, false, false><<<grid, kThreads, TileCfg<WT, false>::SMEM, s>>>(
             g, n_expert, blobs, tb, (const uint8_t*) act, src, nullptr, dm, base_off, ctr);
     }
 }
@@ -553,10 +623,10 @@ void launch_iq_impl(bool gu, unsigned grid, const Geom& g, int n_expert, const v
 
 #define BASALT_DEFINE_IQ_FMT(name, WT)                                                                                \
     namespace basalt::prefill::iq::detail {                                                                           \
-    bool setup_iq_##name(int& occ_gu, int& occ_dn) { return setup_iq_impl<WT>(occ_gu, occ_dn); }                      \
-    void launch_iq_##name(bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,              \
+    bool setup_iq_##name(bool sm75, int& occ_gu, int& occ_dn) { return setup_iq_impl<WT>(sm75, occ_gu, occ_dn); }     \
+    void launch_iq_##name(bool sm75, bool gu, unsigned grid, const Geom& g, int n_expert, const void* const* blobs,   \
                           const Tables& tb, const void* act, const int32_t* src, void* out, float* dm,                \
                           const int32_t* base_off, int* ctr, cudaStream_t s) {                                        \
-        launch_iq_impl<WT>(gu, grid, g, n_expert, blobs, tb, act, src, out, dm, base_off, ctr, s);                    \
+        launch_iq_impl<WT>(sm75, gu, grid, g, n_expert, blobs, tb, act, src, out, dm, base_off, ctr, s);              \
     }                                                                                                                 \
     }

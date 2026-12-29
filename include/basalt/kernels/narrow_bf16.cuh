@@ -7,7 +7,13 @@
 // tests/kernels/narrow_bf16_parity.cu compares the two ways on every input.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
+
+#include <cstdint>
 
 #if defined(__CUDACC_VER_MAJOR__) && \
     (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
@@ -20,6 +26,7 @@ namespace basalt::kernels {
 
 /// f16x2 as bf16x2, for values bf16 holds exactly (each half through f32)
 __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     unsigned h;
     asm("{\n"
         ".reg .f16 l, u;\n"
@@ -32,19 +39,29 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
         : "=r"(h)
         : "r"(f));
     return h;
+#else
+    const float2 fv = __half22float2(*reinterpret_cast<const __half2*>(&f));
+    const __nv_bfloat162 bv = __floats2bfloat162_rn(fv.x, fv.y);
+    return *reinterpret_cast<const unsigned*>(&bv);
+#endif
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
 __device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
     unsigned f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
+#else
+    f = basalt::backend::cuda::turing::e4m3x2_to_f16x2_bits(static_cast<uint16_t>(x));
+#endif
     return f16x2_bf16x2(f);
 }
 
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 through f16x2
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         "mov.b32 {b0, b1, b2, b3}, %4;\n"
@@ -55,13 +72,16 @@ __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[
         "}\n"
         : "=r"(f[0]), "=r"(f[1]), "=r"(f[2]), "=r"(f[3])
         : "r"(w));
+#else
+    basalt::backend::cuda::turing::e2m1x8_to_f16x2_bits(w, f);
+#endif
 #pragma unroll
     for (int i = 0; i < 4; ++i) h[i] = f16x2_bf16x2(f[i]);
 }
 
 /// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 (exact)
 __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_CVT_BF16X2_NARROW && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     unsigned h;
     const unsigned short v = (unsigned short) x;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"(v));
@@ -74,7 +94,7 @@ __device__ __forceinline__ unsigned e4m3x2_bf16x2(unsigned x) {
 /// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as bf16x2 times the bf16x2 scale sc (exact:
 /// a code times a UE4M3 scale has at most five significant bits)
 __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
-#if BASALT_CVT_BF16X2_NARROW
+#if BASALT_CVT_BF16X2_NARROW && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
         ".reg .b32 t0, t1, t2, t3;\n"
@@ -93,8 +113,18 @@ __device__ __forceinline__ void e2m1x8_bf16x2_scaled(unsigned w, unsigned sc, un
 #else
     unsigned t[4];
     e2m1x8_bf16x2_via_f16(w, t);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #pragma unroll
     for (int i = 0; i < 4; ++i) asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(h[i]) : "r"(t[i]), "r"(sc));
+#else
+    const float2 sf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sc));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 tf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&t[i]));
+        const __nv_bfloat162 out = __floats2bfloat162_rn(tf.x * sf.x, tf.y * sf.y);
+        h[i] = *reinterpret_cast<const unsigned*>(&out);
+    }
+#endif
 #endif
 }
 

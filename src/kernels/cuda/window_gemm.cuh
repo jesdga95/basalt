@@ -17,6 +17,7 @@
 // see THIRD_PARTY_LICENSES): weights staged before the PDL wait, dependents started once the weights are read.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -28,6 +29,12 @@
 #include <type_traits>
 
 namespace basalt::kernels::wgemm::detail {
+
+#if defined(BASALT_TURING) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 75)
+inline constexpr bool kIsTuring = true;
+#else
+inline constexpr bool kIsTuring = false;
+#endif
 
 // a tensor map's bytes as a kernel argument (the descriptor type's own alignment is not representable on every host
 // compiler: the argument carries the bytes at the boundary the hardware needs)
@@ -89,6 +96,7 @@ template <int F, int P> __device__ __forceinline__ int swz(int r) {
     else return 0;
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 template <int N> __device__ __forceinline__ void cp_async(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     if constexpr (N == 16) asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(s), "l"(gmem));
@@ -137,6 +145,7 @@ __device__ __forceinline__ unsigned bf16x2_mul(unsigned a, unsigned b) {
     asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
     return d;
 }
+#endif
 __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
@@ -155,6 +164,102 @@ __device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
 #endif
 }
 
+// Genuine Turing (sm_75) kernel for NVFP4, BF16 and Q8 decode window products (plain and SwiGLU).
+// Exact software decode via turing_fp_cvt.cuh with FP32 accumulation; zero cp.async/TMA/BF16-MMA/smem opt-in.
+template <int F, int RS, int NM>
+__global__ void __launch_bounds__(128) wgemm_turing_kernel(const Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    namespace bt = basalt::backend::cuda::turing;
+    constexpr int kWarps = 4;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int total_items = a.tiles * a.groups;
+    const int64_t K = a.K;
+    const int64_t k_blocks64 = K >> 6;
+
+    for (int item = blockIdx.x; item < total_items; item += gridDim.x) {
+        const int grp = item % a.groups, tile = item / a.groups;
+        int mi = 0;
+        if constexpr (NM == 1) {
+            while (mi + 1 < a.n && tile >= a.tile0[mi + 1]) ++mi;
+        }
+        const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
+        const int64_t rows = a.rows[mi];
+        const int c0 = grp * kRows;
+        const int T = min(kRows, a.T - c0);
+
+        for (int r_local = warp; r_local < RS; r_local += kWarps) {
+            const int64_t r = row0 + r_local;
+            if (r >= rows) continue;
+            for (int col = 0; col < T; ++col) {
+                const uint16_t* xrow = a.act + (int64_t) (c0 + col) * K;
+                auto dot_matrix = [&](int mat) -> float {
+                    float acc = 0.0f;
+                    if constexpr (F == (int) Format::Bf16) {
+                        const uint16_t* wrow = reinterpret_cast<const uint16_t*>(a.w[mat]) + r * K;
+                        for (int64_t k = lane; k < K; k += 32) {
+                            acc = fmaf(__bfloat162float(__ushort_as_bfloat16(wrow[k])),
+                                       __bfloat162float(__ushort_as_bfloat16(xrow[k])), acc);
+                        }
+                    } else if constexpr (F == (int) Format::Q8) {
+                        const int8_t* wrow = reinterpret_cast<const int8_t*>(a.w[mat]) + r * K;
+                        const __half* srow = reinterpret_cast<const __half*>(a.sp[mat]) + r * (K >> 5);
+                        for (int64_t k = lane; k < K; k += 32) {
+                            const float sc = __half2float(srow[k >> 5]);
+                            acc = fmaf((float) wrow[k] * sc,
+                                       __bfloat162float(__ushort_as_bfloat16(xrow[k])), acc);
+                        }
+                    } else {
+                        const uint8_t* wrow = a.w[mat] + r * (K >> 1);
+                        const uint8_t* sp_tile_base = a.sp[mat] + (r >> 7) * k_blocks64 * 512 +
+                                                      ((r & 31) << 4) + (((r >> 5) & 3) << 2);
+                        for (int64_t k = lane; k < K; k += 32) {
+                            const uint8_t cb = wrow[k >> 1];
+                            const uint8_t nib = (k & 1) ? (uint8_t) (cb >> 4) : (uint8_t) (cb & 0x0Fu);
+                            const uint8_t sb = sp_tile_base[((k >> 6) << 9) + ((k >> 4) & 3)];
+                            const float wv = __half2float(__ushort_as_half(bt::e2m1_to_f16_bits(nib))) *
+                                             __half2float(__ushort_as_half(bt::e4m3_to_f16_bits(sb)));
+                            acc = fmaf(wv, __bfloat162float(__ushort_as_bfloat16(xrow[k])), acc);
+                        }
+                    }
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+                    return acc;
+                };
+
+                if constexpr (NM == 2) {
+                    const float sg = a.scale[0] ? *a.scale[0] : 1.0f;
+                    const float su = a.scale[1] ? *a.scale[1] : 1.0f;
+                    const float gv = dot_matrix(0) * sg;
+                    const float uv = dot_matrix(1) * su;
+                    if (lane == 0) {
+                        const float hv = gv / (1.0f + expf(-gv)) * uv;
+                        const int64_t cg = c0 + col;
+                        if (a.y[0]) a.y[0][cg * a.ld_y[0] + r] = hv;
+                        if (a.act_out) a.act_out[cg * rows + r] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
+                    }
+                } else {
+                    const float sum = dot_matrix(mi);
+                    if (lane == 0) {
+                        const float sc = a.scale[mi] ? *a.scale[mi] : 1.0f;
+                        const int64_t cg = c0 + col;
+                        const int64_t ld = a.ld_y[mi];
+                        if (a.epi == (int) Epilogue::AddBf16) {
+                            uint16_t* d16 = a.y16[mi] + cg * ld + r;
+                            *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
+                                __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(sum, sc))));
+                        } else {
+                            float* dst = a.y[mi] + cg * ld + r;
+                            if (a.epi == (int) Epilogue::Add) *dst = __fadd_rn(*dst, __fmul_rn(sum, sc));
+                            else *dst = sum * sc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
 // TM (NVFP4): one thread stages a chunk's codes with one tensor copy (TmArgs::wmap, 128-byte swizzle) and its scale lines
@@ -164,6 +269,7 @@ __device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false>
 __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     const Args& a = arg_of(p);
     const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
@@ -618,6 +724,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         }
     }
     cp_wait<0>();
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 /// A kernel instantiation as the host dispatch sees it.

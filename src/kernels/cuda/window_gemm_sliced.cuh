@@ -35,14 +35,17 @@ struct SlicedCfg {
     static_assert(KW == 2 || KW == 4 || KW == 8, "window gemm: warps per block");
 };
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 template <int N> __device__ __forceinline__ void cp_async_ca(void* smem, const void* gmem) {
     const unsigned s = (unsigned) __cvta_generic_to_shared(smem);
     asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
 }
+#endif
 
 // One block's 16 rows: tile `tile` of the call's tiles.
 template <int KW, int KB, int NT, int ST>
 __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* smem) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     using C = SlicedCfg<KW, KB, NT, ST>;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     int mi = 0;
@@ -163,6 +166,10 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
         if (a.epi == (int) Epilogue::Add) *dst += v;
         else *dst = v;
     }
+#elif defined(__CUDA_ARCH__)
+    (void) a; (void) tile; (void) smem;
+    __trap();
+#endif
 }
 
 template <int KW, int KB, int NT, int ST>

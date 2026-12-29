@@ -10,6 +10,7 @@
 // Each column's sums are the reference's: four 32-row fmaf chains added in row-group order.  The head's RMS norm
 // adds the four warps' butterflies in rank order through distributed shared memory. A warp computes a token's
 // alpha and beta and pushes both to all four ranks before the grid dependency wait.
+#include "basalt/backend/cuda/turing/turing_copy.cuh"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
@@ -211,10 +212,18 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         for (int i = tid; i < 2 * 32 * NJ; i += S) {   // the alpha/beta rows into shared memory
             const int r = i / (32 * NJ), k = i % (32 * NJ);
             const uint4* src = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[r][k])),
                          "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+            basalt::backend::cuda::turing::sync_copy_16(&sm.wab[r][k], src);
+#else
+            (void) src;
+#endif
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
     }
     [[maybe_unused]] const float gam = a.gamma[col];   // read by the norm, which a build below sm_90 does not compile
     stamp(a, 1);
@@ -224,7 +233,9 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     {
         const float dt = a.dt[gh], sa = a.ssm_a[gh];
         if constexpr (!PAIR) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
             rec_sync<SUB>();
         }
         if constexpr (SPLIT) {   // a token per warp
@@ -476,31 +487,54 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
     }
 }
 
-#if !DM_REC_NO_CLUSTERS
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900) || \
+    (!defined(__CUDA_ARCH__) && defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90)
+#define DM_REC_CLUSTER_ATTR
+#else
+#define DM_REC_CLUSTER_ATTR __cluster_dims__(4, 1, 1)
+#endif
+
 // Two independent 128-thread heads share the same four-block cluster. Both halves
 // run the same token count and take the same barriers. Read gate weights directly
 // to leave the two heads' state within one block's static shared-memory budget.
 template<int MAXT, int NJ, bool TREE>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
+__global__ void DM_REC_CLUSTER_ATTR __launch_bounds__(2 * S, 2) rec_pair_kernel(const DecRecArgs a, int T) {
+#if DM_REC_NO_CLUSTERS
+    (void) a;
+    (void) T;
+    __trap();
+#else
     __shared__ RecResultSmem<rec_rows(MAXT)> sm[2];
     cg::cluster_group cl = cg::this_cluster();
     const int slot = threadIdx.x / S;
     rec_block<MAXT, NJ, false, false, true, TREE>(a, T, 2 * (blockIdx.x / 4) + slot, blockIdx.x % 4, sm[slot], &cl);
+#endif
 }
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+__global__ void DM_REC_CLUSTER_ATTR __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+#if DM_REC_NO_CLUSTERS
+    (void) a;
+    (void) T;
+    __trap();
+#else
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+#endif
 }
 template<int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+__global__ void DM_REC_CLUSTER_ATTR __launch_bounds__(S) rec_tree32_kernel(const DecRecArgs a, int T) {
+#if DM_REC_NO_CLUSTERS
+    (void) a;
+    (void) T;
+    __trap();
+#else
     extern __shared__ __align__(16) unsigned char dyn_smem[];
     auto& sm = *reinterpret_cast<RecSmem<NJ, 32>*>(dyn_smem);
     cg::cluster_group cl = cg::this_cluster();
     rec_block<32, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+#endif
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 template<int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
@@ -535,16 +569,25 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
 
 // rec_kernel over a segmented window: cluster row y is a window row, of which only a segment's first works, on the
 // segment's rows and state
-#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
-                                                                              size_t state_off, const SegDst* dst,
-                                                                              size_t off_c, size_t off_hv) {
+__global__ void DM_REC_CLUSTER_ATTR __launch_bounds__(S) rec_seg_kernel(const DecRecArgs a0, const SegRow* rows,
+                                                                        size_t state_off, const SegDst* dst,
+                                                                        size_t off_c, size_t off_hv) {
+#if DM_REC_NO_CLUSTERS
+    (void) a0;
+    (void) rows;
+    (void) state_off;
+    (void) dst;
+    (void) off_c;
+    (void) off_hv;
+    __trap();
+#else
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(seg_args(a0, r, state_off, dst, off_c, off_hv), r.n, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
+#endif
 }
 
 #include "gdn_segmented.cuh"
@@ -565,7 +608,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     ab_pair<NJ, false, Add>(a, wab, t, lane, dt, sa, al, be, gh);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
 }
-#endif  // !DM_REC_NO_CLUSTERS
 
 }  // namespace
 }  // namespace basalt::kernels

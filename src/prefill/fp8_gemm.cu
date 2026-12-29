@@ -29,10 +29,20 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+#include "basalt/backend/cuda/turing/turing_mma.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::fp8 {
 namespace {
+
+namespace bt = basalt::backend::cuda::turing;
+
+#if defined(BASALT_TURING) || (defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 75)
+inline constexpr bool kIsTuring = true;
+#else
+inline constexpr bool kIsTuring = false;
+#endif
 
 constexpr int BT = 128, BR = 256, BK = 128, ST = 2;     // tokens, weight rows, K per stage, stages
 constexpr int WT = 2, WR = 4;                           // consumer warps over tokens, rows
@@ -82,6 +92,132 @@ struct Args {
     int nseg, ntok, tok_tiles, k_tiles, epi;
 };
 
+struct TuringSeg {
+    const uint8_t* w;
+    const float* scale;
+    void* dst;
+    int64_t ld;
+    int rows;
+    int tile0;
+};
+
+struct TuringArgs {
+    const uint8_t* act;
+    const float* a_scale;
+    TuringSeg seg[MAX_SEG];
+    int nseg, ntok, k_cols, epi;
+};
+
+// Genuine Turing (sm_75) E4M3 x E4M3 -> FP32/BF16 GEMM on native mma.sync.aligned.m16n8k8 FP16 Tensor Cores.
+// Exact E4M3FN -> IEEE 754 FP16 decode via turing_fp_cvt.cuh; 18 KiB static shared memory (zero opt-in required).
+constexpr int T_BM = 64, T_BN = 64, T_BK = 64, T_LD = T_BK + 8;
+constexpr int T_WT = 2, T_WR = 2, T_NT = T_WT * T_WR * 32;
+constexpr int T_MT = (T_BM / T_WT) / 16, T_MR = (T_BN / T_WR) / 8;
+
+template <bool BF16>
+__global__ void __launch_bounds__(T_NT) gemm_turing_kernel(const TuringArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    __shared__ __align__(16) uint16_t a_smem[T_BM][T_LD];
+    __shared__ __align__(16) uint16_t b_smem[T_BN][T_LD];
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wt = warp / T_WR, wr = warp % T_WR;
+    const int g = lane >> 2, t = lane & 3;
+    const int tok0 = (int) blockIdx.x * T_BM;
+    const int row_tile = (int) blockIdx.y;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) si = i;
+    const TuringSeg sg = p.seg[si];
+    const int row0 = (row_tile - sg.tile0) * T_BN;
+
+    float acc[T_MT][T_MR][4] = {};
+    for (int k0 = 0; k0 < p.k_cols; k0 += T_BK) {
+        // 64 * (64 / 4) = 1024 tasks across 128 threads (8 tasks/thread, 4 E4M3 bytes -> 4 FP16 values each).
+#pragma unroll
+        for (int it = tid; it < T_BM * (T_BK / 4); it += T_NT) {
+            const int r = it >> 4, c4 = (it & 15) * 4;
+            const int tk = tok0 + r;
+            const uint32_t w4 = (tk < p.ntok && k0 + c4 < p.k_cols)
+                                    ? *reinterpret_cast<const uint32_t*>(p.act + (int64_t) tk * p.k_cols + k0 + c4)
+                                    : 0u;
+            uint32_t lo, hi;
+            bt::e4m3x4_to_f16x2_bits(w4, lo, hi);
+            *reinterpret_cast<uint2*>(&a_smem[r][c4]) = make_uint2(lo, hi);
+        }
+#pragma unroll
+        for (int it = tid; it < T_BN * (T_BK / 4); it += T_NT) {
+            const int r = it >> 4, c4 = (it & 15) * 4;
+            const int wr_idx = row0 + r;
+            const uint32_t w4 = (wr_idx < sg.rows && k0 + c4 < p.k_cols)
+                                    ? *reinterpret_cast<const uint32_t*>(sg.w + (int64_t) wr_idx * p.k_cols + k0 + c4)
+                                    : 0u;
+            uint32_t lo, hi;
+            bt::e4m3x4_to_f16x2_bits(w4, lo, hi);
+            *reinterpret_cast<uint2*>(&b_smem[r][c4]) = make_uint2(lo, hi);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < T_BK; kk += 8) {
+            uint32_t af[T_MT][2], bf[T_MR];
+#pragma unroll
+            for (int mt = 0; mt < T_MT; ++mt) {
+                const int ar = wt * (T_BM / T_WT) + mt * 16 + g;
+                af[mt][0] = *reinterpret_cast<const uint32_t*>(&a_smem[ar][kk + 2 * t]);
+                af[mt][1] = *reinterpret_cast<const uint32_t*>(&a_smem[ar + 8][kk + 2 * t]);
+            }
+#pragma unroll
+            for (int mr = 0; mr < T_MR; ++mr) {
+                const int br = wr * (T_BN / T_WR) + mr * 8 + g;
+                bf[mr] = *reinterpret_cast<const uint32_t*>(&b_smem[br][kk + 2 * t]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < T_MT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < T_MR; ++mr)
+                    bt::mma_m16n8k8_f32_f16(acc[mt][mr], af[mt][0], af[mt][1], bf[mr]);
+        }
+        __syncthreads();
+    }
+
+    const float ws = sg.scale ? *sg.scale : 1.0f;
+    const bool add = p.epi == (int) Epilogue::Add || p.epi == (int) Epilogue::AddBf16;
+#pragma unroll
+    for (int mt = 0; mt < T_MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk = tok0 + wt * (T_BM / T_WT) + mt * 16 + g + h * 8;
+            if (tk >= p.ntok) continue;
+            const float as = __ldg(p.a_scale + tk);
+#pragma unroll
+            for (int mr = 0; mr < T_MR; ++mr) {
+                const int r = row0 + wr * (T_BN / T_WR) + mr * 8 + 2 * t;
+                if (r >= sg.rows) continue;
+                float v0 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h], as), ws);
+                float v1 = __fmul_rn(__fmul_rn(acc[mt][mr][2 * h + 1], as), ws);
+                if constexpr (BF16) {
+                    auto* dst = reinterpret_cast<__nv_bfloat16*>(sg.dst) + (int64_t) tk * sg.ld + r;
+                    if (add) {
+                        const float2 res = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(dst));
+                        v0 = __fadd_rn(res.x, v0);
+                        v1 = __fadd_rn(res.y, v1);
+                    }
+                    *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(v0, v1);
+                } else {
+                    auto* dst = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r;
+                    if (add) {
+                        const float2 res = __ldcg(reinterpret_cast<const float2*>(dst));
+                        v0 = __fadd_rn(res.x, v0);
+                        v1 = __fadd_rn(res.y, v1);
+                    }
+                    *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+                }
+            }
+        }
+#endif
+}
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
@@ -131,10 +267,12 @@ __device__ __forceinline__ void cp16z(void* dst, const void* src, int n) {
 }
 // byte offset of (row, logical byte) in a 128-byte-row tile the TMA wrote with the 128-byte swizzle
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif
 
 // BF16: the outputs are BF16 (Store rounds the product, Add widens the BF16 residual, adds in fp32 and rounds once)
 template <bool BF16>
 __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + ACT_BYTES;
@@ -335,6 +473,9 @@ __global__ void __launch_bounds__(NT, 1) gemm_kernel(const __grid_constant__ Arg
                 }
             }
     }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
@@ -513,6 +654,35 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill fp8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+    const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
+    if constexpr (kIsTuring) {
+        TuringArgs tp{};
+        tp.act = static_cast<const uint8_t*>(act);
+        tp.a_scale = (const float*) ((const uint8_t*) act + scale_off(rows, w_cols));
+        tp.nseg = nseg;
+        tp.ntok = (int) rows;
+        tp.k_cols = (int) w_cols;
+        tp.epi = (int) epi;
+        int tiles = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& s = seg[i];
+            if (s.rows <= 0 || s.rows % 2 != 0 || ((uintptr_t) s.w & 3) != 0 ||
+                ((uintptr_t) s.dst & (bf16 ? 3 : 7)) != 0 || s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
+                basalt::log::error("basalt", "prefill fp8 (turing): segment %d: [%lld x %lld] matrix, ld %lld", i,
+                                   (long long) s.rows, (long long) w_cols, (long long) s.ld_dst);
+                std::exit(1);
+            }
+            tp.seg[i] = {s.w, s.w_scale, s.dst, s.ld_dst, (int) s.rows, tiles};
+            tiles += (int) ((s.rows + T_BN - 1) / T_BN);
+        }
+        const dim3 grid((unsigned) ((rows + T_BM - 1) / T_BM), (unsigned) tiles);
+        if (bf16)
+            gemm_turing_kernel<true><<<grid, T_NT, 0, (cudaStream_t) stream>>>(tp);
+        else
+            gemm_turing_kernel<false><<<grid, T_NT, 0, (cudaStream_t) stream>>>(tp);
+        ck("gemm (turing)");
+        return;
+    }
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
@@ -525,7 +695,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         raised[dev].store(true, std::memory_order_release);
     }
-    const bool bf16 = epi == Epilogue::StoreBf16 || epi == Epilogue::AddBf16;
     Args p{};
     tmap(&p.tm[0], act, rows, w_cols, BT);
     int tiles = 0;

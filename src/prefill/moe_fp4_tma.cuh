@@ -83,6 +83,7 @@ struct Args {
     uint16_t* dm16;           // down: BF16 rows, else FP32 rows in dm
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_addr(b)), "r"(n) : "memory");
 }
@@ -113,10 +114,12 @@ __device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, i
 
 // A stage's generic-proxy reads ordered before its async-proxy refill
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
+#endif
 
 template <bool GATE>
 __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_constant__ Maps maps,
                                                                   const __grid_constant__ Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     using S = Shape<GATE>;
     const int row_tiles = a.rows / S::features;
     const int32_t* const bo = GATE ? a.blk_gate : a.blk_off;
@@ -341,6 +344,15 @@ __global__ __launch_bounds__(Shape<GATE>::threads, 1) void kernel(const __grid_c
             }
         }
     }
+#else
+    (void) maps;
+    (void) a;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill fp4: TMA NVFP4 expert kernel requires sm_100+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
@@ -383,6 +395,17 @@ bool fits(int n_embd, int ff) { return n_embd % kStep == 0 && ff % kStep == 0 &&
 // One product of the batch: the weight matrix at blob + w_off of map_rows rows of k values
 template <bool GATE> void launch(const Args& a, int map_rows, size_t w_off, int64_t total_rows, cudaStream_t s) {
     using S = Shape<GATE>;
+    int dev_check = 0;
+    ck(cudaGetDevice(&dev_check), "device");
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev_check);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev_check);
+    if (major < 10) {
+        basalt::log::error("basalt",
+                           "prefill fp4: TMA expert GEMM unsupported on sm_%d%d (requires Blackwell sm_100+)",
+                           major, minor);
+        core::end_engine(1);
+    }
     const EncodeFn f = encode_fn();
     if (f == nullptr) {
         basalt::log::error("basalt", "prefill fp4: cuTensorMapEncodeTiled is unavailable");

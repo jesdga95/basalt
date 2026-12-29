@@ -61,6 +61,7 @@ struct Args {
     int zero;   // 0, unknown to the compiler: the persistent kernel's issue order (persist_stage)
 };
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm2(unsigned& r0, unsigned& r1, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(a));
@@ -101,6 +102,7 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
                  ::"r"(su(dst)), "l"(m), "r"(k), "r"(r), "r"(su(b)) : "memory");
 }
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif
 
 // a warp's accumulators into the segment's output (Store, Add or StoreBF16): the lane's tokens are tok0 + t_off + 16 mt
 // + (0, 8), its row pairs row0 + r_off + 8 mr, as the m16n8 mma lays them out
@@ -142,6 +144,7 @@ __device__ __forceinline__ void store_tile(const Args& p, const Seg& seg, const 
 
 __global__ __launch_bounds__(160, 2)
 void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     constexpr int BT = 64, BR = 64, WT = 2, WR = 2;
     constexpr int WTOK = 32, WROW = 32, MT = 2, MR = 4;
     constexpr int ACT_B = ST * BT * BK, W_B = ST * BR * BK;
@@ -279,6 +282,14 @@ void gemm_64x64_ws_kernel(const __grid_constant__ Args p) {
         stage.template operator()<2>(full_kt & 1, (unsigned) ((full_kt / 2) & 1));
     }
     store_tile(p, seg, acc, tok0, row0, t_off, r_off);
+#else
+    (void) p;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill q8: TMA/mbarrier/m16n8k32 kernel requires sm_90+ (built for sm_%d)\n", __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 // The large shapes: a persistent CTA an SM, looping over 128 x 128 output tiles (the token tiles of eight row tiles at
@@ -301,6 +312,7 @@ static_assert(P_SMEM <= 99 * 1024, "the ring fits one SM's shared memory");
 
 constexpr int kMmaBias = 0x4B400000;   // 1.5 * 2^23 as a float's bits
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned sreg_tid() {
     unsigned v;
     asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
@@ -488,11 +500,22 @@ __device__ __forceinline__ void persist_stage(const Args& p, int cta, int ncta, 
                    (ew % PWR) * WROW + 2 * (el & 3));
     }
 }
+#endif
 
 __global__ __launch_bounds__(P_THREADS, 1)
 void gemm_persist_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     extern __shared__ __align__(1024) unsigned char raw[];
     persist_stage(p, (int) blockIdx.x, (int) gridDim.x, raw);
+#else
+    (void) p;
+#ifdef __CUDA_ARCH__
+    if (blockIdx.x == 0 && threadIdx.x == 0)
+        printf("prefill q8: persistent TMA/mbarrier/m16n8k32 kernel requires sm_90+ (built for sm_%d)\n",
+               __CUDA_ARCH__ / 10);
+#endif
+    __trap();
+#endif
 }
 
 template <bool Pad>
@@ -755,6 +778,15 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     static std::atomic<bool> configured[64];
     int dev = 0;
     cudaGetDevice(&dev);
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 9) {
+        basalt::log::error("basalt",
+                           "prefill q8: TMA GEMM unsupported on sm_%d%d (requires Hopper/Blackwell sm_90+)",
+                           major, minor);
+        std::exit(1);
+    }
     if (dev >= 0 && dev < 64 && !configured[dev].load(std::memory_order_acquire)) {
         cudaFuncSetAttribute(gemm_64x64_ws_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<64, 64>());
         cudaFuncSetAttribute(gemm_persist_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, P_SMEM);
