@@ -1,0 +1,48 @@
+{
+  "submitter": "MarkYoung",
+  "date": "2026-12-28",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2820,
+      "mem_mhz": 13801
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2895,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 182,
+  "cpu": "AMD Ryzen 9 9950X3D2, 16 cores",
+  "ram_gbps": 61.8,
+  "os": "Linux",
+  "quant": "IQ1_S",
+  "kv": "fp8+fp4",
+  "prefill_16k_tps": 3243.3,
+  "prefill_64k_tps": 4029.3,
+  "decode_tps": 131.3,
+  "decode_conv_tps": 86.5,
+  "decode_struct_tps": 157.7,
+  "decode_prose_tps": 84.4,
+  "accept_conv_pct": 79.1,
+  "accept_struct_pct": 98.5,
+  "accept_prose_pct": 66.2,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 5.3,
+  "draft_len_prose": 1.1,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 61709 --kv fp8",
+  "notes": "GSQ-RCO IQ1_M mix, experts mostly IQ1_S; converted from GGUF."
+}
