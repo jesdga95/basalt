@@ -3,19 +3,14 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
-#include <filesystem>
-#ifdef __linux__
 #include "basalt/core/progress.hpp"
+#include "../platform/file_lease.hpp"
 
-#include <csignal>
-#include <fcntl.h>
+#include <filesystem>
 #include <thread>
-#include <unistd.h>
-#endif
 
 using namespace serving_session_test;
 
-#ifdef __linux__
 namespace {
 
 template <class F>
@@ -39,20 +34,21 @@ void restore_that_hangs(const std::string& dir, bool stop) {
             counted = store.stats().counted;
             continue;
         }
-        int fd = -1;
+        std::filesystem::path state;
         for (const auto& file : std::filesystem::directory_iterator(dir))
-            if (file.path().filename().string().find("-s") != std::string::npos) fd = ::open(file.path().c_str(), O_RDWR | O_CLOEXEC);
-        const auto old = std::signal(SIGIO, SIG_IGN);
-        if (fd < 0 || ::fcntl(fd, F_SETLEASE, F_WRLCK) != 0) {
-            check(fd >= 0, "the image has a state file");
-            std::puts("SKIP: this file system gives no lease");
+            if (file.path().filename().string().find("-s") != std::string::npos) state = file.path();
+        check(!state.empty(), "the image has a state file");
+        file_lease::Lease lease(state);
+        check(lease.opened(), "the state file opens");
+        if (!lease.held()) {
+            std::puts("SKIP: no file lease here");
         } else {
             fixture.admit(0, fixture.hold(std::vector<int32_t>(128, 5)), true, stop ? 100000 : 64);
             auto second = fixture.image(std::vector<int32_t>(8192, 23));
             const auto beats = [] { return basalt::core::progress().beats.load(); };
             bool waits = false, kept = false, as_meant = false;
             std::thread other([&] {
-                waits = within(10000, [&] { return ::fcntl(fd, F_GETLEASE) != F_WRLCK; });
+                waits = within(10000, [&] { return lease.wanted(); });
                 kept = !store.put(std::move(second), 16 << 20);   // room for one image, and that one is being read
                 if (stop) {
                     rt.stop_req.store(true);
@@ -65,7 +61,7 @@ void restore_that_hangs(const std::string& dir, bool stop) {
                         return beats() == from;
                     });
                 }
-                ::fcntl(fd, F_SETLEASE, F_UNLCK);
+                lease.release();
             });
             const int64_t from = fixture.admit(1, fixture.hold(prompt), false);
             other.join();
@@ -76,15 +72,12 @@ void restore_that_hangs(const std::string& dir, bool stop) {
             rt.bs[0].stop = true;
             fixture.finish();
         }
-        if (fd >= 0) ::close(fd);
-        std::signal(SIGIO, old);
     }
     std::error_code error;
     std::filesystem::remove_all(dir, error);
 }
 
 }  // namespace
-#endif
 
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
@@ -353,9 +346,7 @@ void serving_session_edges() {
         std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>((dir + "-beside").c_str())), error);
         check(!error, "the beside-read directory is removed");
     }
-#ifdef __linux__
     for (const bool stop : {false, true}) restore_that_hangs(dir + "-hang", stop);
-#endif
     {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
         // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
