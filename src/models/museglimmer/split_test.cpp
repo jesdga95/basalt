@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <vector>
@@ -33,6 +34,8 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 void check_split_pipeline(void (*check)(bool, const char*));
+void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvType kv, int64_t ctx, uint64_t gran, int rows);
+uint64_t least_room(const std::function<bool(uint64_t)>& fits);
 
 int main() {
     constexpr uint64_t kMiB = 1ull << 20;
@@ -772,32 +775,22 @@ int main() {
               "auto moves the MXFP8 embedding before spilling global KV");
         check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
 
-        // The larger prompt chunk misses its room beside the embedding by one byte: the embedding leaves for it, and where
-        // the pin budget keeps the embedding on the card, the smaller chunk still holds every global layer there.
-        {
-            uint64_t below = 0, room = 64 * kGiB;
-            while (room - below > 1) {
-                const uint64_t mid = below + (room - below) / 2;
-                (device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, mid) ? room : below) = mid;
-            }
-            Pack small = p8;
-            small.geo.chunk = kSmallChunk;
-            const auto dry = [&](uint64_t pins) {
-                ask.cards[0].free = all_weights + room - 1;
-                ask.host_pinnable = pins;
-                basalt::model::MemoryPlan plan;
-                plan_memory(ask, plan);
-                return plan;
-            };
-            const auto workspace = [&](const Pack& p) { return shared_bytes(p.geo, ctx, kv, 1, false, false, true, kRows, false, 0); };
-            const auto stays = dry(te_bytes - 1), leaves = dry(te_bytes);
-            check(stays.why.empty() && stays.host.pinned == 0 && stays.cards[0].kv_per_token == 2 * gcell &&
-                      stays.cards[0].workspace == workspace(small),
-                  "an embedding that cannot leave the card costs the larger prompt chunk, not a global layer");
-            check(leaves.why.empty() && leaves.host.pinned == te_bytes && leaves.cards[0].kv_per_token == 2 * gcell &&
-                      leaves.cards[0].workspace == workspace(p8),
-                  "the embedding leaves the card before the larger prompt chunk does");
-        }
+        // One byte short of the larger prompt chunk beside the embedding: the embedding leaves for it, and where the pin budget
+        // keeps the embedding on the card, the smaller chunk still holds every global layer there.
+        ask.cards[0].free = all_weights - 1 + least_room([&](uint64_t f) {
+            return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, f);
+        });
+        Pack small = p8;
+        small.geo.chunk = kSmallChunk;
+        const auto dry = [&](uint64_t pins, uint64_t pinned, const Pack& p) {
+            ask.host_pinnable = pins;
+            basalt::model::MemoryPlan plan;
+            plan_memory(ask, plan);
+            return plan.why.empty() && plan.host.pinned == pinned && plan.cards[0].kv_per_token == 2 * gcell &&
+                   plan.cards[0].workspace == shared_bytes(p.geo, ctx, kv, 1, false, false, true, kRows, false, 0);
+        };
+        check(dry(te_bytes - 1, 0, small), "an embedding that cannot leave the card costs the larger prompt chunk, not a global layer");
+        check(dry(te_bytes, te_bytes, p8), "the embedding leaves the card before the larger prompt chunk does");
 
         // Uncounted runtime slack in shared_bytes: 96 MiB for a lone single-card session, 256 MiB for multi-slot or split.
         const auto slack = [&](int sessions, bool split) {
@@ -920,37 +913,7 @@ int main() {
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
-        // auto reads in the larger chunk down to the last byte that keeps the whole KV beside it, then in the smaller one down
-        // to its own last byte, and below that, where both spill, in the larger one again.
-        {
-            Pack whole = mp;
-            whole.geo.n_ff = 9216, whole.geo.draft = {};
-            basalt::model::LoadRequest lone_req;
-            lone_req.draft = false;
-            lone_req.vram_reserve_given = true;
-            const auto chunk_at = [&](uint64_t f) { return auto_chunk(whole, lone_req, ctx, kv, gran, rows, 0, f); };
-            Pack small = whole;
-            small.geo.chunk = kSmallChunk;
-            // The least free VRAM that holds the whole KV beside a chunk's buffers and rings.
-            const auto least = [&](const Pack& p) {
-                uint64_t below = 0, edge = 256 * kGiB;
-                while (edge - below > 1) {
-                    const uint64_t mid = below + (edge - below) / 2;
-                    (device_kv_fits(kv_floor_shape(p, kv, ctx, 1, false, rows, gran), 0,
-                                    shared_bytes(p.geo, ctx, kv, 1, false, p.has_stq, p.mx8, rows, false, 0), 0,
-                                    kSessionOwn + conv_bytes(p.geo, ctx, kv, false, rows), mid) ? edge : below) = mid;
-                }
-                return edge;
-            };
-            const uint64_t large_room = least(whole), small_room = least(small);
-            check(small_room < large_room && chunk_at(large_room) == kChunk && chunk_at(large_room - 1) == kSmallChunk,
-                  "auto drops to the smaller prompt chunk one byte below the larger one's room");
-            check(chunk_at(small_room) == kSmallChunk && chunk_at(small_room - 1) == kChunk && chunk_at(0) == kChunk,
-                  "auto keeps the larger prompt chunk where the smaller one would spill too");
-            check(ring_cells(small.geo) == (512 + kSmallChunk + 95) / 96 * 96 && ring_cells(whole.geo) - ring_cells(small.geo) >= kSmallChunk - 95 &&
-                      prompt_grid(0, kSmallChunk) == kSmallChunk,
-                  "a start's chunk sizes its rings and its grid");
-        }
+        check_prompt_chunk(check, mp, kv, ctx, gran, rows);
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
         const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {
