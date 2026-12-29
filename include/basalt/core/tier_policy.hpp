@@ -461,7 +461,6 @@ public:
             running_ = other();
             mode_ = Mode::ProbeWarmup;
             left_ = kEvictWarmup;
-            if (left_ == 0) mode_ = Mode::Probe;
         }
         return running_;
     }
