@@ -72,21 +72,40 @@ template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
                   std::conditional_t<TY == 14, block_q6_K,
                   std::conditional_t<TY == 17, block_iq2_xs,
                   std::conditional_t<TY == 22, block_iq2_s,
-                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>>>>;
+                  std::conditional_t<TY == 12, block_q4_K,
+                  std::conditional_t<TY == 8, block_q8_0,
+                  std::conditional_t<TY == 6, block_q5_0,
+                  std::conditional_t<TY == 7, block_q5_1,
+                  std::conditional_t<TY == 20, block_iq4_nl,
+                  std::conditional_t<TY == 39, block_mxfp4,
+                  std::conditional_t<TY == 42, block_q2_0,
+                  std::conditional_t<TY == 16, block_iq2_xxs,
+                  std::conditional_t<TY == 19, block_iq1_s,
+                  std::conditional_t<TY == 29, block_iq1_m,
+                  std::conditional_t<TY == 10, block_q2_K,
+                  std::conditional_t<TY == 11, block_q3_K,
+                  std::conditional_t<TY == 40, block_nvfp4, block_q5_K>>>>>>>>>>>>>>>>>>>;
+    // values per block; a chunk is 512 values, so SEG holds 512 / QK blocks
+    static constexpr int QK = (TY == 8 || TY == 6 || TY == 7 || TY == 20 || TY == 39) ? 32
+                            : (TY == 42 || TY == 40) ? 64 : 256;   // 16, 19, 29, 10, 11 are all QK=256
     static constexpr int R = 16 * MT;
-    static constexpr int SEG = 2 * sizeof(Block);
+    static constexpr int SEG = (512 / QK) * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
     // IQ2_XS keeps the standalone's 3 stages at the 32x16 tile (the grid-LUT decode regressed at 2);
-    // IQ2_S's 1024-entry uint64 grid leaves room for only 2.
-    static constexpr int STAGES = (MT == 2 && NT == 2) ? (TY == 17 ? 3 : 2) : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
+    // IQ2_S's 1024-entry uint64 grid leaves room for only 2.  qk=32 blocks stage 16 blocks per row, so the
+    // NT=2 tile needs only 2 stages to fit the 48 KiB shared-memory cap.
+    static constexpr int STAGES = (MT == 2 && NT == 2) ? (TY == 17 ? 3 : 2)
+                            : (NT == 2 && QK == 32) ? 2
+                            : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
     static constexpr int PITCH = FAST_CP16 && (TY == 18 || TY == 21 || TY == 17 || TY == 22)
                                      ? ((SEG + 12 + 15) / 16) * 16
                                      : SEG;
     static constexpr int WBYTES = R * PITCH;
     static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
-    static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : TY == 17 ? 512 : TY == 22 ? 1024 : 0;
-    static constexpr int GRID64 = TY == 17 || TY == 22 ? 1 : 0;   // the IQ2 grids are uint64_t
+    static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : TY == 17 ? 512 : TY == 22 ? 1024
+                            : TY == 16 ? 256 : TY == 19 || TY == 29 ? 2048 : 0;
+    static constexpr int GRID64 = TY == 17 || TY == 22 || TY == 16 ? 1 : 0;   // the IQ2 grids are uint64_t
     static constexpr int SMEM = RING + GRID * (GRID64 ? 8 : 4);
     static_assert(!FAST_CP16 || (MT == 2 && NT == 2));
     static_assert(SMEM <= 48 * 1024 && SLOT % 16 == 0 && WBYTES % 16 == 0);
@@ -160,6 +179,115 @@ __device__ __forceinline__ void iq4xs_decode(const uint8_t* bp, int ib, int t, u
 __device__ __forceinline__ void gm_mma16(int (&d)[4], const uint32_t (&a)[2], uint32_t b) {
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b), "r"(0));
+}
+// Row `bp` (the start of segment s's QK=32 blocks), block w: the A fragment's 4 values 4t..4t+3 (low nibbles of
+// qs[4t..4t+3]) and 16+4t..16+4t+3 (high nibbles), plus the 5th bits from qh.  Codes are 5-bit, value = d * (code - 16).
+__device__ __forceinline__ void q5_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                          float& dw) {
+    const uint8_t* b = bp + w * sizeof(block_q5_0);
+    const int vl = get_int_b2(b + 6, t);          // qs is at offset 6 (d, then qh)
+    const int vh = get_int_b2(b + 2, 0) >> (4 * t);   // qh is at offset 2
+    uint32_t lo4 = (vl >> 0) & 0x0F0F0F0F;
+    lo4 |= (vh << 4) & 0x00000010;
+    lo4 |= (vh << 11) & 0x00001000;
+    lo4 |= (vh << 18) & 0x00100000;
+    lo4 |= (vh << 25) & 0x10000000;
+    uint32_t hi4 = (vl >> 4) & 0x0F0F0F0F;
+    hi4 |= (vh >> 12) & 0x00000010;
+    hi4 |= (vh >> 5) & 0x00001000;
+    hi4 |= (vh << 2) & 0x00100000;
+    hi4 |= (vh << 9) & 0x10000000;
+    lo = __vsubss4(lo4, 0x10101010u);   // value = d * (code - 16), per byte: a word subtract borrows across bytes
+    hi = __vsubss4(hi4, 0x10101010u);
+    ls = 1;
+    dw = __half2float(*(const __half*) b);
+}
+// Row `bp` (the start of segment s's QK=32 blocks), block w: the A fragment's 4 values 4t..4t+3 (low nibbles of
+// qs[4t..4t+3]) and 16+4t..16+4t+3 (high nibbles), plus the 5th bits from qh.  Codes are 5-bit, value = code * dm.x + dm.y.
+__device__ __forceinline__ void q5_1_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                            float& dw, float& dm) {
+    const uint8_t* b = bp + w * sizeof(block_q5_1);
+    const int vl = get_int_b2(b + 8, t);          // qs is at offset 8 (dm, then qh)
+    const int vh = get_int_b2(b + 4, 0) >> (4 * t);   // qh is at offset 4
+    uint32_t lo4 = (vl >> 0) & 0x0F0F0F0F;
+    lo4 |= (vh << 4) & 0x00000010;
+    lo4 |= (vh << 11) & 0x00001000;
+    lo4 |= (vh << 18) & 0x00100000;
+    lo4 |= (vh << 25) & 0x10000000;
+    uint32_t hi4 = (vl >> 4) & 0x0F0F0F0F;
+    hi4 |= (vh >> 12) & 0x00000010;
+    hi4 |= (vh >> 5) & 0x00001000;
+    hi4 |= (vh << 2) & 0x00100000;
+    hi4 |= (vh << 9) & 0x10000000;
+    lo = lo4;
+    hi = hi4;
+    ls = 1;
+    const float2 dmf = __half22float2(*(const __half2*) b);
+    dw = dmf.x;
+    dm = dmf.y;
+}
+// Row `bp` (the start of segment s's QK=32 blocks), block w: the A fragment's 4 int8 values 4t..4t+3 and
+// 16+4t..16+4t+3 of the Q8_0 block, plus the block scale.  qs is at offset 2 (d first).
+__device__ __forceinline__ void q8_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                          float& dw) {
+    const uint8_t* b = bp + w * sizeof(block_q8_0);
+    lo = *(const uint16_t*) (b + 2 + 4 * t) | ((uint32_t) *(const uint16_t*) (b + 2 + 4 * t + 2) << 16);
+    hi = *(const uint16_t*) (b + 2 + 16 + 4 * t) | ((uint32_t) *(const uint16_t*) (b + 2 + 16 + 4 * t + 2) << 16);
+    ls = 1;
+    dw = __half2float(*(const __half*) b);
+}
+// Row `bp` (the start of segment s's QK=32 blocks), block w: the A fragment's 4 values 4t..4t+3 (low nibbles of
+// qs[4t..4t+3]) and 16+4t..16+4t+3 (high nibbles), mapped through the 16-entry kvalues_iq4nl codebook.  qs is at
+// offset 2 (d first).
+__device__ __forceinline__ void iq4nl_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                             float& dw) {
+    const uint32_t word = *(const uint16_t*) (bp + w * sizeof(block_iq4_nl) + 2 + 4 * t)
+        | ((uint32_t) *(const uint16_t*) (bp + w * sizeof(block_iq4_nl) + 2 + 4 * t + 2) << 16);
+    lo = 0;
+    hi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t byte = (word >> (8 * i)) & 0xFFu;
+        lo |= (uint32_t) (uint8_t) kvalues_iq4nl[byte & 0xFu] << (8 * i);
+        hi |= (uint32_t) (uint8_t) kvalues_iq4nl[byte >> 4] << (8 * i);
+    }
+    ls = 1;
+    dw = __half2float(*(const __half*) (bp + w * sizeof(block_iq4_nl)));
+}
+// Row `bp` (the start of segment s's QK=32 blocks), block w: the A fragment's 4 values 4t..4t+3 (low nibbles of
+// qs[4t..4t+3]) and 16+4t..16+4t+3 (high nibbles), mapped through the 16-entry kvalues_mxfp4 codebook.  The block
+// is 17 bytes (e, then qs), so the word is read as two uint16s.
+__device__ __forceinline__ void mxfp4_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                             float& dw) {
+    const uint8_t* b = bp + w * sizeof(block_mxfp4);   // 17 bytes: odd, so byte loads (a uint16_t at b + 1 + 4t misaligns)
+    const uint32_t word = (uint32_t) b[1 + 4 * t] | ((uint32_t) b[2 + 4 * t] << 8) | ((uint32_t) b[3 + 4 * t] << 16)
+        | ((uint32_t) b[4 + 4 * t] << 24);
+    lo = 0;
+    hi = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t byte = (word >> (8 * i)) & 0xFFu;
+        lo |= (uint32_t) (uint8_t) kvalues_mxfp4[byte & 0xFu] << (8 * i);
+        hi |= (uint32_t) (uint8_t) kvalues_mxfp4[byte >> 4] << (8 * i);
+    }
+    ls = 1;
+    dw = mxfp4_scale(b[0]);
+}
+// Row `bp` (the start of segment s's QK=64 blocks), block w / 2, half w % 2: the A fragment's 4 values 4t..4t+3
+// and 16+4t..16+4t+3 of the 32-value half.  Each qs byte holds 4 2-bit values.  qs is at offset 2 (d first).
+__device__ __forceinline__ void q2_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& ls,
+                                          float& dw) {
+    // block w / 2, half w % 2: the half's 32 values are in qs bytes 8 * (w & 1) .. +7; value 4t + k is in byte t,
+    // value 16 + 4t + k in byte 4 + t, each at bit 2 * k
+    const uint8_t* b = bp + (w / 2) * sizeof(block_q2_0);
+    const uint8_t* q = b + 2 + 8 * (w & 1);
+    const uint32_t lo_b = q[t], hi_b = q[4 + t];
+    lo = (lo_b & 3u) | ((lo_b >> 2) & 3u) << 8 | ((lo_b >> 4) & 3u) << 16 | ((lo_b >> 6) & 3u) << 24;
+    hi = (hi_b & 3u) | ((hi_b >> 2) & 3u) << 8 | ((hi_b >> 4) & 3u) << 16 | ((hi_b >> 6) & 3u) << 24;
+    lo = __vsubss4(lo, 0x01010101u);   // dq_q2_0: d * (code - 1), per byte: a word subtract borrows across bytes
+    hi = __vsubss4(hi, 0x01010101u);
+    ls = 1;
+    dw = __half2float(*(const __half*) b);
 }
 // Row `bp` (a Q6_K block in shared memory), sub-block w, 16-value half h: the A fragment's 8 values
 // (one uint32 word: row g's half for h == 0, row g + 8's half for h == 1), the sub-block's signed int8
@@ -238,6 +366,146 @@ __device__ __forceinline__ void iq2_decode(const uint8_t* bp, int w, int t, cons
         a1 = iq2s_decode4(bp, w, t, 1, grid);
     }
 }
+// Fold an IQ1 grid value g in 0..15 with delta -1 +/- 0.125 into the int8 code 8 * (g - 1) +/- 1, the 0.125
+// absorbed into dw: exact in int32, so no activation row sums are needed for the delta term.
+__device__ __forceinline__ uint32_t iq1_fold(uint32_t g, bool neg) {
+    uint32_t c = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int cv = 8 * ((int) ((g >> (8 * i)) & 0x0F) - 1) + (neg ? -1 : 1);
+        c |= (uint32_t) (uint8_t) cv << (8 * i);
+    }
+    return c;
+}
+// Row `bp` (an IQ2_XXS block in shared memory), sub-block w: the A fragment's 4 values 4t..4t+3 (group t) and
+// 16+4t..16+4t+3 (group 4 + t), the 5-bit scale and the block scale.  The grid index is a byte of the q2 word,
+// the sign bits a 7-bit pack of the aux word (Split<16>::load's layout; the aux word is the next sub-block's q2).
+__device__ __forceinline__ void iq2xxs_decode(const uint8_t* bp, int w, int t, const uint64_t* grid, uint32_t& lo,
+                                              uint32_t& hi, int& ls, float& dw) {
+    const uint16_t* qs = (const uint16_t*) (bp + 2);
+    // Fmt<16> steps iqs by 2: sub-block w's q2 is word 2*w, its aux32 word 2*w + 1
+    const uint32_t q2 = get_int_b2(qs, 2 * w);
+    const uint32_t aux32 = get_int_b2(qs, 2 * w + 1);
+    ls = (int) ((aux32 >> 27) | 1u);
+    dw = __half2float(*(const __half*) bp);
+    const int b0 = t >> 1, b1 = 2 + (t >> 1);
+    const uint2 gp0 = ((const uint2*) grid)[packed_byte(q2, b0)];
+    const uint2 gp1 = ((const uint2*) grid)[packed_byte(q2, b1)];
+    const uint32_t s0 = unpack_ksigns(aux32 >> (7 * b0));
+    const uint32_t s1 = unpack_ksigns(aux32 >> (7 * b1));
+    if ((t & 1) == 0) {
+        const uint32_t sg0 = __vcmpne4(s0 & 0x08040201u, 0);
+        lo = __vsub4(gp0.x ^ sg0, sg0);
+        const uint32_t sg1 = __vcmpne4(s1 & 0x08040201u, 0);
+        hi = __vsub4(gp1.x ^ sg1, sg1);
+    } else {
+        const uint32_t sg0 = __vcmpne4(s0 & 0x80402010u, 0);
+        lo = __vsub4(gp0.y ^ sg0, sg0);
+        const uint32_t sg1 = __vcmpne4(s1 & 0x80402010u, 0);
+        hi = __vsub4(gp1.y ^ sg1, sg1);
+    }
+}
+// Row `bp` (an IQ1_S block in shared memory), sub-block w: the A fragment's 4 values 4t..4t+3 (group t) and
+// 16+4t..16+4t+3 (group 4 + t), the 4-bit scale and the block scale (x 0.125, the delta folded into the codes).
+__device__ __forceinline__ void iq1s_decode(const uint8_t* bp, int w, int t, const uint32_t* grid, uint32_t& lo,
+                                            uint32_t& hi, int& ls, float& dw) {
+    const uint32_t qs_packed = get_int_b2(bp + 2, w);
+    const uint16_t qh = *(const uint16_t*) (bp + 34 + 2 * w);
+    ls = (int) (((qh >> 11) & 0x0E) + 1);
+    dw = __half2float(*(const __half*) bp) * 0.125f;
+    const int idx_lo = packed_byte(qs_packed, t / 2) | (((qh >> 3 * (t / 2)) & 0x07) << 8);
+    const int idx_hi = packed_byte(qs_packed, (4 + t) / 2) | (((qh >> 3 * ((4 + t) / 2)) & 0x07) << 8);
+    const uint32_t glo = grid[idx_lo], ghi = grid[idx_hi];
+    const uint32_t g_lo = (t & 1) ? (glo >> 4) & 0x0F0F0F0F : glo & 0x0F0F0F0F;
+    const uint32_t g_hi = ((4 + t) & 1) ? (ghi >> 4) & 0x0F0F0F0F : ghi & 0x0F0F0F0F;
+    lo = iq1_fold(g_lo, (qh & 0x8000) != 0);
+    hi = iq1_fold(g_hi, (qh & 0x8000) != 0);
+}
+// Row `bp` (an IQ1_M block in shared memory), sub-block w: the two 16-value halves' A fragments (groups t and
+// 4 + t), the halves' 3-bit scales folded into dw_lo / dw_hi (x 0.125, the deltas folded into the codes).
+__device__ __forceinline__ void iq1m_decode(const uint8_t* bp, int w, int t, const uint32_t* grid, uint32_t& a0,
+                                            uint32_t& a1, float& dw_lo, float& dw_hi) {
+    const uint32_t qs_packed = get_int_b4(bp, w);
+    const uint16_t* sc = (const uint16_t*) (bp + 48);
+    iq1m_scale_t scale;
+    scale.u16 = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+    const float dw = __half2float(scale.f16);
+    const int tmp = sc[w / 2] >> (6 * (w % 2));
+    dw_lo = dw * 0.125f * (float) (2 * ((tmp >> 0) & 0x07) + 1);
+    dw_hi = dw * 0.125f * (float) (2 * ((tmp >> 3) & 0x07) + 1);
+    auto group = [&](int g) -> uint32_t {
+        const int l0 = g & ~1;
+        const int qhl = bp[32 + 2 * w + l0 / 4] >> (4 * ((l0 / 2) % 2));
+        const uint32_t gv = grid[packed_byte(qs_packed, l0 / 2) | ((qhl & 0x07) << 8)];
+        const uint32_t gval = (g & 1) ? (gv >> 4) & 0x0F0F0F0F : gv & 0x0F0F0F0F;
+        return iq1_fold(gval, (qhl & 0x08) != 0);
+    };
+    a0 = group(t);
+    a1 = group(4 + t);
+}
+// The 4 values 4t..4t+3 (word t) and 16+4t..16+4t+3 (word 4 + t) of the Q2_K block at `bp` for the mma's
+// window w: sub-blocks 8*(w/4) + t and 8*(w/4) + 4 + t, group w % 4 each (q2_K_dot's strided layout).  The
+// scale folds into the codes (sc * q <= 45, fits int8); the mins are returned for the min A fragment.
+__device__ __forceinline__ void q2k_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, int& mlo,
+                                           int& mhi, float& dw, float& dm) {
+    const block_q2_K* b = reinterpret_cast<const block_q2_K*>(bp);
+    const int i = w & 3;
+    auto group = [&](int iqs, uint32_t& a, int& m) {
+        const uint32_t v = get_int_b4(b->qs, iqs);
+        const int off = (iqs & ~7) + ((iqs & 7) >> 2);
+        const uint8_t sb = b->scales[off + 2 * i];
+        const uint32_t q = (v >> (2 * i)) & 0x03030303u;
+        a = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {   // per byte: q * scale (fits int8, max 45)
+            a |= (uint32_t) (uint8_t) ((int) ((q >> (8 * j)) & 0x03) * (sb & 0x0F)) << (8 * j);
+        }
+        m = sb >> 4;
+    };
+    group(8 * (w >> 2) + t, lo, mlo);
+    group(8 * (w >> 2) + 4 + t, hi, mhi);
+    const float2 dmf = __half22float2(b->dm);
+    dw = dmf.x;
+    dm = dmf.y;
+}
+// The 4 values 4t..4t+3 (word t) and 16+4t..16+4t+3 (word 4 + t) of the Q3_K block at `bp` for the mma's
+// window w: sub-blocks 8*(w/4) + t and 8*(w/4) + 4 + t, group w % 4 each (q3_K_dot's strided layout).  The
+// signed 6-bit scales are per word, so the codes are folded as (sc + 1) * q (always fits int8: max 124,
+// min -128) and the unscaled q is returned for the second mma, whose dot is subtracted back.
+__device__ __forceinline__ void q3k_decode(const uint8_t* bp, int w, int t, uint32_t& lo, uint32_t& hi, uint32_t& qlo,
+                                           uint32_t& qhi, float& dw) {
+    const block_q3_K* b = reinterpret_cast<const block_q3_K*>(bp);
+    const int i = w & 3;
+    auto group = [&](int iqs, uint32_t& a, uint32_t& q) {
+        const uint32_t vl = get_int_b2(b->qs, iqs);
+        const uint32_t vh = (~get_int_b2(b->hmask, iqs % 8) >> (4 * (iqs / 8))) & 0x0F0F0F0F;
+        const uint32_t vil = (vl >> (2 * i)) & 0x03030303u;
+        const uint32_t vih = ((vh >> i) << 2) & 0x04040404u;
+        q = __vsubss4(vil, vih);
+        const int isc = ((iqs & ~7) + ((iqs & 7) >> 2)) + 2 * i;
+        const int sc_low = (b->scales[isc % 8] >> (4 * (isc / 8))) & 0x0F;
+        const int sc_high = ((b->scales[8 + isc % 4] >> (2 * (isc / 4))) & 3) << 4;
+        const int sc = (sc_low | sc_high) - 32;
+        a = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {   // per byte: (sc + 1) * q (fits int8)
+            a |= (uint32_t) (uint8_t) ((sc + 1) * (int) (int8_t) ((q >> (8 * j)) & 0xFF)) << (8 * j);
+        }
+    };
+    group(8 * (w >> 2) + t, lo, qlo);
+    group(8 * (w >> 2) + 4 + t, hi, qhi);
+    dw = __half2float(b->d);
+}
+// Half `half` (0 = K 0..15, 1 = K 16..31) of NVFP4 block w / 2: the A fragment's 4 values 4t..4t+3 (the
+// sub-block's group t, E2M1 codes doubled in kvalues_fp4) and the sub-block's UE4M3 scale (halved).
+__device__ __forceinline__ void nvfp4_decode(const uint8_t* bp, int w, int t, int half, uint32_t& a, float& dw) {
+    const block_nvfp4* b = reinterpret_cast<const block_nvfp4*>(bp + (w / 2) * sizeof(block_nvfp4));
+    const int iqs = 2 * (w & 1) + half;
+    const int i = t & 1;   // v[i] is the word holding group t
+    const int2 v = get_int_from_table_16(get_int_b4(b->qs, 2 * iqs + i), kvalues_fp4);
+    a = (t & 2) ? v.y : v.x;
+    dw = nvfp4_scale_dev(b->d[iqs]);
+}
 
 template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
@@ -260,7 +528,7 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             b1[ct] = xp[5 + t];
             d8a[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t) * kM3ColWords));
             d8b[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t + 1) * kM3ColWords));
-            if constexpr (TY == 12 || TY == 13) {
+            if constexpr (TY == 12 || TY == 13 || TY == 7) {
                 // ds.y is the rounded pre-quantization sum. The scalar K-quants use sum(q8) * ds.x.
                 int sum = ggml_cuda_dp4a(0x01010101, (int) b1[ct], ggml_cuda_dp4a(0x01010101, (int) b0[ct], 0));
                 sum += __shfl_xor_sync(0xffffffff, sum, 1);
@@ -274,9 +542,12 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             uint32_t a[4];
             int ls[2];
             float dw[2], dm[2];
-            uint32_t a0[2], a1[2];   // TY == 14/17/22 only: the two 16-value halves' A fragments
+            uint32_t a0[2], a1[2];   // TY == 14/17/22/29/10/11/40: the two 16-value halves' A fragments
             int sc0[2], sc1[2];      // TY == 14 only
             int ls0[2], ls1[2];      // TY == 17/22 only: the halves' 4-bit scales
+            float dw_lo[2], dw_hi[2];   // TY == 29/40 only: the halves' scales folded into dw
+            int mlo[2], mhi[2];         // TY == 10 only: the two halves' mins
+            uint32_t aq[4];             // TY == 11 only: the unscaled q A fragment
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int rr = 16 * mt + 8 * h + g;
@@ -287,6 +558,21 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                 if constexpr (TY == 18) gm_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 23) iq4xs_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
+                if constexpr (TY == 6) q5_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 7) q5_1_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
+                if constexpr (TY == 8) q8_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 20) iq4nl_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 39) mxfp4_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 42) q2_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 16) iq2xxs_decode(bp, w, t, (const uint64_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 19) iq1s_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 29) iq1m_decode(bp, w, t, (const uint32_t*) s_grid, a0[h], a1[h], dw_lo[h], dw_hi[h]);
+                if constexpr (TY == 10) q2k_decode(bp, w, t, a0[h], a1[h], mlo[h], mhi[h], dw[h], dm[h]);
+                if constexpr (TY == 11) q3k_decode(bp, w, t, a[h], a[2 + h], aq[h], aq[2 + h], dw[h]);
+                if constexpr (TY == 40) {
+                    nvfp4_decode(bp, w, t, 0, a0[h], dw_lo[h]);
+                    nvfp4_decode(bp, w, t, 1, a1[h], dw_hi[h]);
+                }
                 if constexpr (TY == 14) {
                     q6k_decode(bp, w, t, 0, s == 0, a0[h], sc0[h], dw[h]);
                     q6k_decode(bp, w, t, 1, s == 0, a1[h], sc1[h], dw[h]);
@@ -323,6 +609,48 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                     }
                     continue;
                 }
+                if constexpr (TY == 29 || TY == 40) {
+                    // two m16n8k16 MMAs (one per 16-value half), each half's scale folded into dw_lo / dw_hi
+                    int si0[4], si1[4];
+                    gm_mma16(si0, a0, b0[ct]);
+                    gm_mma16(si1, a1, b1[ct]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float d8 = (q & 1) ? d8b[ct] : d8a[ct];
+                        acc[mt][ct][IIB + s][q] += d8 * (dw_lo[q >> 1] * (float) si0[q] + dw_hi[q >> 1] * (float) si1[q]);
+                    }
+                    continue;
+                }
+                if constexpr (TY == 10) {
+                    // two m16n8k16 MMAs per half (scale-folded codes and min codes), q2_K_dot's arithmetic
+                    int si0[4], si1[4], mi0[4], mi1[4];
+                    gm_mma16(si0, a0, b0[ct]);
+                    gm_mma16(si1, a1, b1[ct]);
+                    uint32_t amin0[2], amin1[2];
+                    amin0[0] = (uint32_t) mlo[0] * 0x01010101u; amin0[1] = (uint32_t) mlo[1] * 0x01010101u;
+                    amin1[0] = (uint32_t) mhi[0] * 0x01010101u; amin1[1] = (uint32_t) mhi[1] * 0x01010101u;
+                    gm_mma16(mi0, amin0, b0[ct]);
+                    gm_mma16(mi1, amin1, b1[ct]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float d8 = (q & 1) ? d8b[ct] : d8a[ct];
+                        acc[mt][ct][IIB + s][q] += dw[q >> 1] * d8 * (float) (si0[q] + si1[q])
+                            - dm[q >> 1] * d8 * (float) (mi0[q] + mi1[q]);
+                    }
+                    continue;
+                }
+                if constexpr (TY == 11) {
+                    // two m16n8k32 MMAs: the (sc + 1) * q fold and the unscaled q, subtracted back
+                    int si[4], qi[4];
+                    gm_mma(si, a, b0[ct], b1[ct]);
+                    gm_mma(qi, aq, b0[ct], b1[ct]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const float dx = (q & 1) ? d8b[ct] : d8a[ct];
+                        acc[mt][ct][IIB + s][q] += dw[q >> 1] * dx * (float) (si[q] - qi[q]);
+                    }
+                    continue;
+                }
                 int si[4];
                 gm_mma(si, a, b0[ct], b1[ct]);
 #pragma unroll
@@ -331,9 +659,13 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                     const float dx = (q & 1) ? d8b[ct] : d8a[ct];
                     if constexpr (TY == 23) si[q] *= (ls[h] - 32);
                     else if constexpr (TY == 18) si[q] = (ls[h] * si[q] + si[q] / 2) / 2;
+                    else if constexpr (TY == 16) si[q] = (si[q] * ls[h]) / 8;   // IQ2_XXS: sumi * ls / 8
                     else si[q] *= ls[h];
                     if constexpr (TY == 12 || TY == 13) {
                         acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8v[ct][q & 1]);
+                    } else if constexpr (TY == 7) {
+                        // Q5_1: code * dm.x + dm.y, the dm.y term against the activation row sum
+                        acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) + dm[h] * (dx * sx8v[ct][q & 1]);
                     } else {
                         acc[mt][ct][IIB + s][q] += (dw[h] * dx) * si[q];
                     }
@@ -360,6 +692,10 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         for (int i = tid; i < C::GRID; i += 256) ((uint64_t*) s_grid)[i] = iq2xs_grid[i];
     if constexpr (TY == 22)
         for (int i = tid; i < C::GRID; i += 256) ((uint64_t*) s_grid)[i] = iq2s_grid[i];
+    if constexpr (TY == 16)
+        for (int i = tid; i < C::GRID; i += 256) ((uint64_t*) s_grid)[i] = iq2xxs_grid[i];
+    if constexpr (TY == 19 || TY == 29)
+        for (int i = tid; i < C::GRID; i += 256) ((uint32_t*) s_grid)[i] = iq1s_grid_gpu[i];
     const int row0 = blockIdx.x * C::R;
     const int nch = n_in / 512;
     const int last = n_out - 1;   // rows past n_out stage a valid row, never stored
