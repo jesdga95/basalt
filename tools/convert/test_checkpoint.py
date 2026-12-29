@@ -805,17 +805,24 @@ class Mxfp8DenseTest(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "out_proj\\.weight is F32"):
             self.dense()
 
-    def test_fp8_per_channel_bf16_tensor_rounds_to_nearest_even(self):
-        rng = np.random.default_rng(7)
-        codes = rng.integers(1, 0x7E, size=(48, 256), dtype=np.uint8)
-        scales = np.full((48, 1), 0.1234567, dtype=np.float32)       # non-power-of-two scale -> non-BF16 float32
+    def fp8_alpha(self, code, scale_bits):
+        codes = np.full((48, 256), code, dtype=np.uint8)
+        scales = np.full((48, 1), scale_bits, dtype="<u4").view("<f4")
         self.tens[self.L + "linear_attn.in_proj_a.weight"] = ("F8_E4M3", codes.shape, codes.tobytes())
         self.tens[self.L + "linear_attn.in_proj_a.weight_scale"] = ("F32", scales.shape, scales.tobytes())
         small_checkpoint(self.d, self.tens)
-        dn = self.dense()
-        table = np.array([e4m3(c) for c in range(256)], dtype=np.float32)
-        want = (table[codes] * scales)[S.gdn_block_source()]
-        self.assertEqual(dn.bytes("blk.0.ssm_alpha.weight").tobytes(), C._round_bf16(want).tobytes())
+        return self.dense().bytes("blk.0.ssm_alpha.weight").view("<u2")
+
+    def test_fp8_per_channel_bf16_tensor_rounds_to_nearest_even(self):
+        # E4M3 +1 times two halfway scales (tie down, tie up) and the last scale below overflow.
+        for scale, want in ((0x3f808000, 0x3f80), (0x3f818000, 0x3f82), (0x7f7f7fff, 0x7f7f)):
+            with self.subTest(scale=hex(scale)):
+                np.testing.assert_array_equal(self.fp8_alpha(0x38, scale), np.full(48 * 256, want, dtype="<u2"))
+
+    def test_fp8_per_channel_bf16_overflow_is_refused(self):
+        for code in (0x38, 0xb8):  # E4M3 +1 and -1
+            with self.subTest(code=hex(code)), self.assertRaisesRegex(S.ConvertError, "ssm_alpha.*BF16"):
+                self.fp8_alpha(code, 0x7f7f8000)
 
     def test_model_q_model_shards_are_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:

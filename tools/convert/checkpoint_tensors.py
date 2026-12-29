@@ -298,6 +298,8 @@ class CheckpointDense:
         else:
             if t.qsrc is not None:
                 out = _round_bf16(x)
+                if not np.isfinite(S._bf16_to_f32(out)).all():
+                    raise S.ConvertError(f"{name} overflows BF16")
             else:
                 u = x.view(np.uint32)
                 if np.count_nonzero(u & 0xFFFF):
