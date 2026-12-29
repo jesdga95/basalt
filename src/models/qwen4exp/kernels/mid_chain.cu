@@ -862,6 +862,10 @@ bool mid_chain_out_exact(int type_o, const void* wo, int n_in, int n_out) {
 #endif
 
 bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
+#if BASALT_CUDA_CC < 90
+    (void) a;
+    return false;
+#else
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) return mid_chain_supported_a3b(a);
 #endif
@@ -872,6 +876,7 @@ bool MID_FN(mid_chain_supported)(const MidChainArgs& a) {
            ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
            ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == MID_N && a.rec.h_v == R_HV &&
            a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
+#endif
 }
 
 void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {

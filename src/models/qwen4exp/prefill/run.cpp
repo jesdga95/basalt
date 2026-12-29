@@ -162,6 +162,7 @@ bool Prefill::Run::Chunk::execute() {
             return false;
         }
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
+        cur_step = l;
         if (!layer(l)) return false;
         if (c0 == 0) {   // this run's first chunk: c0 is the offset within it, pos0 the absolute one
             static const bool per_layer = [] {
