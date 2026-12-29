@@ -207,10 +207,15 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
 // matching dyn_conv2_kernel<1> followed by wgemm::norm_pack_kernel<float> bit for bit.
 constexpr int kConvNormThreads = 512;
 constexpr int kConvNormHeld = 16;
+// Fix the row width and tap spacing when known so the held loop loads only live
+// columns and each tap address is a shift. The lane assignment and RMS tree stay the same.
+template <int Width, int Group>
 __global__ void __launch_bounds__(kConvNormThreads) dyn_conv2_add_norm_pack_kernel(
     const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* res,
-    const float* __restrict__ norm_w, float eps, uint16_t* out16, float* xn, int64_t H, int group, int norm_row0,
+    const float* __restrict__ norm_w, float eps, uint16_t* out16, float* xn, int64_t width, int spacing, int norm_row0,
     WindowSegs segs) {
+    const int64_t H = Width ? Width : width;
+    const int group = Group ? Group : spacing;
     __shared__ float red[32];
     pdl_launch_dependents();
     const int tid = threadIdx.x;

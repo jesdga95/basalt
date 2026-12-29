@@ -94,6 +94,16 @@ struct Result {
     bool ok() const { return status == Status::Ok; }
 };
 
+/// Formats a decode pick failure without dropping draw()'s error or CUDA's copy/sync error detail.
+inline std::string pick_failure_message(const char* model, const char* context,
+                                        const std::string& draw_err, const char* detail = nullptr) {
+    std::string out = std::string(model) + ": the pick failed";
+    if (context && *context) out += std::string(" (") + context + ")";
+    if (!draw_err.empty()) out += ": " + draw_err;
+    else if (detail && *detail) out += std::string(": ") + detail;
+    return out;
+}
+
 struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)

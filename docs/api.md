@@ -13,6 +13,14 @@ check that both pages still render.
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
+  In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
+- On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
+  with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
+  listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered functions available
+  to the model. Replay advertises only entries with `type: "function"` or no `type`, including namespace
+  members. To make a `custom` tool available, declare it directly in `tools` or in a namespace there.
+  An `additional_tools` item supplies tool definitions only when the top-level `tools` field is absent.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.

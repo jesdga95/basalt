@@ -230,12 +230,15 @@ bool SessionRuntime::park_idle_slot(int b) {
         else if (!session().streams_cells())
             why_disk = "this model copies its cells rather than writing them a piece at a time";
     }
+    bool disk_later = false;
     if (keep && !to_ram && !on_disk && disk_can_stream) {
         std::string se;
         bool refused_before = false;
+        basalt::core::Admission stream_why;
         written = write_streamed(ids, imgs, cks, adapter, guard_park_floor(), "disk write", se,
-                                 noted != since, nullptr, &refused_before);
+                                 noted != since, nullptr, &refused_before, &stream_why);
         on_disk = written;
+        if (!written && park_refusal_retryable(true, stream_why.check)) disk_later = true;
         if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
         if (basalt::program::serve::idle_slot_asks_ram_after_stream(stream_park, written, refused_before)) {
             // refused before it began: the RAM tier is asked for the image it would have held had the park not been
@@ -247,7 +250,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     }
     if (!to_ram && !on_disk && keep) {
         const ParkRefusal kind =
-            park_refusal_retryable(true, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+            disk_later || park_refusal_retryable(true, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
         if (note_park_refusal(b, since, kind)) {
             const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
             if (why_disk.empty())
