@@ -355,6 +355,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
+    const uint64_t avail_ram_room = core::ram_tier_room(ram_avail_host(usable), plan_extra + tier_extra, true);
+    int total_file = 0;
+    for (size_t c = 0; c < ns; ++c) total_file += homes[c].file;
+    if (core::policy::resident_budget_limited_by_ram(shared_budget, avail_ram_room, total_file, any_diag_ram))
+        basalt::log::warn("basalt generate",
+                          "--resident-budget-gib %.2f: limiting the RAM expert tier to %.1f GiB "
+                          "to leave the RAM floor free",
+                          (double) shared_budget / 1073741824.0, (double) avail_ram_room / 1073741824.0);
     const bool commit_short = hm.commit_short();   // "free" is then the free commit charge, which bounds the reading
     basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
                       (double) avail / 1073741824.0, commit_short ? " commit charge" : "",

@@ -433,7 +433,7 @@ Basalt refuses settings that would leave the machine without memory, and never s
 - Experts on the SSD give one warning, the same for every model: `N experts on SSD (X GiB) · free X GiB RAM`. The console
   repeats it and the stats page adds an SSD tier and turns its Experts heading amber.
 - The disk tier keeps its floor a GiB above the reserve.
-- `--resident-budget-gib` is an upper limit. Qwen4-35B-A3B caps the page-locked copy at the room above the floor.
+- `--resident-budget-gib` is an upper limit, capped at the free RAM above the floor; when that cap leaves off-card experts on the SSD (or trims Qwen4's pinned prompt-lend arena), the start log warns with the requested budget and available room.
 - With an explicit `--resident-budget-gib`, the shared expert tier on Linux reads the experts it brings back from the file
   through the OS file cache, which other programs can reclaim, when the RAM free at start above the reserve holds every
   expert left on the SSD. Otherwise, and in an automatically sized tier, it reads them around the cache.
