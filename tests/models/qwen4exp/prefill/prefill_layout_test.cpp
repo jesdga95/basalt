@@ -12,6 +12,8 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
+#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "models/qwen4exp/prefill/layout.hpp"
@@ -30,7 +32,8 @@ using basalt::prefill::Prefill;
 
 constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Nl = 20;
 
-bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
+bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, std::string& err) {
+    const int64_t layers = g.n_layers;
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
     std::ostringstream t;
     t << "# experts v6: test\n";
@@ -41,11 +44,11 @@ bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
         if (mode == "fused") { gt = kQ4K; dt = kIq4Nl; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
         cpu::NativeFmt f;
-        if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
+        if (!cpu::native_fmt(gt, dt, (int) g.n_embd, (int) g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
-        off += f.bytes * 512;
+        off += f.bytes * (uint64_t) g.n_expert;
     }
-    return cpu::expert_layout_load_text(t.str(), layers, 512, err, 2560, 640);
+    return cpu::expert_layout_load_text(t.str(), layers, g.n_expert, err, g.n_embd, g.n_ff);
 }
 }  // namespace
 
@@ -57,8 +60,13 @@ int main(int argc, char** argv) {
     }
     const std::string mode = argc > 1 ? argv[1] : "nvfp4";
     basalt::core::ModelGeometry g;
+    if (mode == "nvfp4-a3b") {
+        const auto& s = basalt::models::qwen4exp::kA3b;
+        g.n_embd = s.embd; g.n_head = s.heads; g.ssm_v_heads = s.gdn_v; g.idx_key_dim = s.idx_dim; g.n_ff = s.ff; g.hc_lr = s.lr;
+        g.n_layers = 40; g.n_expert = 256; g.n_expert_used = 8;
+    }
     std::string err;
-    if (!load_layout(mode, g.n_layers, err)) {
+    if (!load_layout(mode, g, err)) {
         std::printf("layout %s: %s\n", mode.c_str(), err.c_str());
         return 1;
     }
@@ -145,6 +153,17 @@ int main(int argc, char** argv) {
         }
         Prefill::set_adapted_experts(false);
         ss.qsa_states = nullptr;
+    }
+    if (mode == "nvfp4-a3b") {   // a card's half of every expert has other widths than the model's: the flat batch must take those
+        cases += 2;
+        if (basalt::prefill::detail::fp4_fused_layout(16384, true) != basalt::prefill::fp4::batch_supported(2048, 512)) {
+            ++fails;
+            std::printf("  FAIL whole experts: a long chunk does not follow batch_supported\n");
+        }
+        if (!cpu::expert_layout_halve_ff(err) || basalt::prefill::detail::fp4_fused_layout(16384, true) != basalt::prefill::fp4::batch_supported(2048, 256)) {
+            ++fails;
+            std::printf("  FAIL halved experts: the flat layout does not follow their widths %s\n", err.c_str());
+        }
     }
     std::printf("layout %s: %d cases, %d failed, least headroom %llu B\n", mode.c_str(), cases, fails,
                 (unsigned long long) (worst_headroom == ~0ull ? 0 : worst_headroom));

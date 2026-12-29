@@ -649,7 +649,9 @@ __device__ __forceinline__ int ada_b_tile_row(int warp_n, int r) {
     return SWIGLU ? (r < 2 ? warp_n * 16 + r * 8 : 64 + warp_n * 16 + (r - 2) * 8) : warp_n * 32 + r * 8;
 }
 
+#if BASALT_CUDA_CC >= 89
 #include "moe_fp8_ada.cuh"
+#endif
 
 }  // namespace
 
@@ -859,6 +861,7 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     return runs;
 }
 
+#if BASALT_CUDA_CC >= 89
 bool tma_fits(int n_embd, int ff) { return ada8::width_ok(n_embd) && ada8::width_ok(ff); }
 bool batch_supported(int n_embd, int ff) { return tma_fits(n_embd, ff); }
 void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream) {
@@ -915,6 +918,20 @@ void run_batch(const Batch& b, void* stream) {
     }
     run_batch_fp8(b, (cudaStream_t) stream);
 }
+#else
+bool tma_fits(int, int) { return false; }
+bool batch_supported(int, int) { return false; }
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int, void* a4, float* gs, void* stream) {
+    if (tokens <= 0) return;
+    if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
+    else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+}
+void run_batch(const Batch& b, void*) {
+    if (b.n <= 0 || b.total_rows <= 0) return;
+    basalt::log::error("basalt", "prefill fp4: flat FP8 batch requires sm_89 or higher");
+    std::exit(1);
+}
+#endif
 void warm() {}
 
 }  // namespace basalt::prefill::fp4

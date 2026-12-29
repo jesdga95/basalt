@@ -44,9 +44,9 @@ float to_half(float v, uint16_t& bits) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#if BASALT_CUDA_CC >= 90
+#if BASALT_CUDA_CC < 89 || BASALT_CUDA_CC >= 90
     (void) argc, (void) argv;
-    std::printf("skip: this build runs the batch on the FP4 tensor cores\n");
+    std::printf("skip: the Ada FP8 flat batch runs only on sm_89\n");
     return 77;
 #endif
     int nd = 0;
