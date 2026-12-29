@@ -72,6 +72,18 @@ int main() {
         CHECK(st.n == kEvictSamples && st.fresh(10) == kEvictSamples && st.mean(10) == 5.0);
         CHECK(st.fresh(100) == 0 && st.mean(100) < 0);
 
+        // Expiring just one sample changes both the mean and whether there is enough evidence to switch.
+        EvictStats trial, current;
+        trial.add(0, 1.0);
+        trial.add(1, 3.0);
+        current.add(1, 5.0);
+        current.add(2, 5.0);
+        CHECK(evict_clearly_better(trial, current, kEvictHorizon - 1));
+        CHECK(trial.fresh(kEvictHorizon) == 1 && trial.mean(kEvictHorizon) == 3.0);
+        CHECK(!evict_clearly_better(trial, current, kEvictHorizon));
+        trial.add(kEvictHorizon, 3.0);
+        CHECK(evict_clearly_better(trial, current, kEvictHorizon));
+
         // the lead and its hysteresis: both need kEvictMinSamples fresh windows, and only a kEvictLead lower mean wins
         EvictStats good, bad;
         CHECK(!evict_clearly_better(bad, good, 0));   // no data
