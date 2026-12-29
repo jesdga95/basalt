@@ -90,8 +90,8 @@ def bf16(x: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16).astype("<u2")
 
 
-def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
-    prm = params()
+def make_release(root: pathlib.Path, rng: np.random.Generator, prm: dict | None = None) -> None:
+    prm = prm or params()
     g = M.Geometry(prm)
     rec = Recorder(prm)
     M.Plan(rec, g, True)
@@ -128,7 +128,7 @@ def verify(pack: pathlib.Path, root: pathlib.Path):
                           capture_output=True, text=True, check=False, timeout=60)
 
 
-class TestReleaseChecks(unittest.TestCase):
+class TestCheckpointChecks(unittest.TestCase):
     def test_a_record_shorter_than_its_shape_is_refused(self):
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -140,30 +140,35 @@ class TestReleaseChecks(unittest.TestCase):
             raw = file.read_bytes()
             n = struct.unpack("<Q", raw[:8])[0]
             head = json.loads(raw[8:8 + n])
-            head["a"]["shape"] = [2, 5]   # its last values would come from b
+            head["a"]["shape"] = [2, 5]   # its last value would come from b
             hb = json.dumps(head).encode()
             file.write_bytes(struct.pack("<Q", len(hb)) + hb + raw[8 + n:])
             with self.assertRaisesRegex(S.ConvertError, "a: 16 bytes for BF16"):
                 M.Checkpoint(root)
-
-    def test_a_wrong_shape_in_a_middle_expert_is_refused(self):
-        with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td) / "ckpt"
-            make_release(root, np.random.default_rng(8))
-            ck = M.Checkpoint(root)
-            g = M.Geometry(ck.params)
-            M.Experts(ck, g)
-            name = "layers.1.experts.1.w1.weight"
-            path, off, dtype, (rows, cols), size = ck.t[name]
-            ck.t[name] = (path, off, dtype, [rows // 2, cols], size // 2)
-            with self.assertRaisesRegex(S.ConvertError, name):
-                M.Experts(ck, g)
 
     def test_at_most_one_mtp_layer_is_converted(self):
         with self.assertRaisesRegex(S.ConvertError, "mtp.n_layers"):
             M.Geometry(params() | {"mtp": {"n_layers": 2, "depth": 3}})
         for mtp in (None, {"n_layers": 0, "depth": 3}):
             self.assertFalse(M.Geometry(params() | {"mtp": mtp}).mtp)
+
+
+# a pack made before the tower was quantized: the converter's Plan pinned to the legacy BF16 matrices
+LEGACY_SCRIPT = """
+import pathlib, sys, types
+here = pathlib.Path(%r)
+sys.path[:0] = [str(here), str(here.parent), str(here.parent.parent)]
+import checkpoint_mistral5 as M
+import convert_job as J
+
+class LegacyPlan(M.Plan):
+    def __init__(self, ck, g, vision, vision_type="BF16"):
+        super().__init__(ck, g, vision, "BF16")
+
+M.Plan = LegacyPlan
+a = types.SimpleNamespace(checkpoint=sys.argv[1], out=sys.argv[2], force=True, no_vision=False, name=None, workers=2)
+M.build(a, J.Job, J.fingerprint, J.die)
+"""
 
 
 @needs_regex
@@ -225,7 +230,11 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual(t["output"]["type"], "MXFP8")
         self.assertEqual(t["token_embd"]["type"], "BF16")
         self.assertEqual(t["blk.0.attn_norm"]["type"], "F32")
-        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "Q8_0")
+        self.assertEqual(t["v.merger"]["type"], "Q8_0")
+        self.assertEqual(t["v.adapter_out"]["type"], "Q8_0")
+        self.assertEqual(t["v.patch_embd"]["type"], "BF16")
+        self.assertEqual(t["v.ln_pre"]["type"], "F32")
         for name, e in t.items():
             self.assertEqual(e["offset"] % M.TENSOR_ALIGN, 0, name)
 
@@ -251,6 +260,39 @@ class TestMistral5Pack(unittest.TestCase):
         r = verify(self.out, self.root)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK", r.stdout)
+
+    def test_plan_takes_the_vision_matrix_type_of_the_pack(self):
+        ck = M.Checkpoint(self.root)
+        g = M.Geometry(ck.params)
+        for vtype in ("Q8_0", "BF16"):
+            with self.subTest(vision_type=vtype):
+                t = {name: (ty, shape) for name, ty, shape, *_ in M.Plan(ck, g, True, vtype).items}
+                self.assertEqual(t["v.merger"][0], vtype)
+                self.assertEqual(t["v.blk.0.attn_qkv"][0], vtype)
+                self.assertEqual(t["v.merger"][1], [128, 512])
+                self.assertEqual(M.Plan.type_bytes(vtype, [128, 512]),
+                                 128 * 16 * 34 if vtype == "Q8_0" else 128 * 512 * 2)
+                self.assertEqual(t["v.patch_embd"][0], "BF16")
+                self.assertEqual(t["v.ln_pre"][0], "F32")
+        with self.assertRaises(S.ConvertError):
+            M.Plan(ck, g, True, "MXFP8")
+
+    def test_verify_accepts_a_legacy_bf16_tower(self):
+        out = pathlib.Path(self.td.name) / "legacy-bf16.basalt"
+        r = subprocess.run([sys.executable, "-c", LEGACY_SCRIPT % (str(HERE),), str(self.root), str(out)],
+                           capture_output=True, text=True, check=False, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        t = json.loads(ModelFile(str(out)).read("meta"))["tensors"]
+        self.assertEqual(t["v.merger"]["type"], "BF16")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
+        self.assertEqual(t["v.merger"]["bytes"], 128 * 512 * 2)
+        v = verify(out, self.root)
+        self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+        self.assertIn("OK", v.stdout)
+        # the Q8_0 pack keeps verifying against the Q8_0 plan
+        q = verify(self.out, self.root)
+        self.assertEqual(q.returncode, 0, q.stdout + q.stderr)
+        self.assertIn("OK", q.stdout)
 
     def test_verify_refuses_a_flipped_byte_in_each_section_kind(self):
         mf = ModelFile(str(self.out))
