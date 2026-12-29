@@ -39,13 +39,15 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             // chunk-1 Engram reads go out before the prompt path opens: their SSD wait overlaps the tier shrink, the
             // workspace fit and the embedding upload instead of stalling the first Engram layer. A T the fit does
             // not carry leaves chunk()'s hash mismatch to drain and re-issue them (only no gain is lost).
-            // Only a first chunk that opens a fresh workspace (pos 0, or a fresh prefill_ after close) prefetches:
-            // a gridded continuation slice keeps its live prefill_, whose chunk() already issued the next slice's
-            // reads into ahead_ (cancel + re-issue would expose that SSD wait again and log an adopt at pos > 0).
+            // Only a first chunk that opens a fresh workspace (pos 0, or a fresh prefill_ after close, or a retained
+            // shared short prefill_ which release_short_prompt() replaces with a fresh long workspace right after)
+            // prefetches: a gridded continuation slice keeps its live long prefill_, whose chunk() already issued the
+            // next slice's reads into ahead_ (cancel + re-issue would expose that SSD wait again and log an adopt at
+            // pos > 0).
             const int engram_T = (int) std::min<int64_t>(prefillp::kMaxChunk, r.n_tokens);
             const bool want_first_reads = !m_.pack().engram.layers.empty() && plan_tokens > prefillp::kShortPrompt &&
                                           r.tokens != nullptr && engram_T > 0 &&
-                                          (int64_t) hist_.size() == r.pos && (r.pos == 0 || !prefill_);
+                                          (int64_t) hist_.size() == r.pos && (r.pos == 0 || !prefill_ || short_prompt_);
             bool first_reads_issued = false;
             struct FirstReadsGuard {   // drains the chunk-1 reads on every early return that does not hand them over
                 DsModel& m;
