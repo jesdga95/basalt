@@ -105,6 +105,23 @@ inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
     return cards == 1 && !is_exl3 && !per_expert;
 }
 
+// Allow one launch's worth of reads for a full chunk, scaled down with the attention work available to hide them.
+// The previous chunk's first launches are in expert ID order. Fill unused places from the startup ranking.
+template<class Rank, class Issue>
+void prime_iq_experts(int rows, size_t places, const std::vector<int>& recent, int experts, Rank rank, Issue issue) {
+    if (rows < kShortPrompt) return;
+    const size_t limit = std::min(places, (size_t) rows * kStageExperts / kHomeChunk);
+    size_t count = 0;
+    for (int e : recent) {
+        if (count == limit) return;
+        if (issue(e)) ++count;
+    }
+    for (int r = 0; r < experts && count < limit; ++r) {
+        const int e = rank(r);
+        if (!std::binary_search(recent.begin(), recent.end(), e) && issue(e)) ++count;
+    }
+}
+
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;

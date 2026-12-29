@@ -93,8 +93,38 @@ static void early_experts() {
     CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
+static void file_predictions() {
+    const auto rank = [](int r) { return 63 - r; };
+    auto predict = [&](int rows, size_t places, const std::vector<int>& recent) {
+        std::vector<int> reads;
+        prime_iq_experts(rows, places, recent, 64, rank, [&](int e) {
+            if (e % 2 == 0) return false;   // already resident
+            reads.push_back(e);
+            return true;
+        });
+        return reads;
+    };
+    CHECK(predict(kShortPrompt - 1, 32, {1}).empty());
+    CHECK(predict(kHomeChunk, 0, {1}).empty());
+    CHECK(predict(kShortPrompt, 32, {}).size() == 8);
+    CHECK(predict(kHomeChunk / 2, 32, {}).size() == 16);
+    CHECK(predict(kHomeChunk, 31, {}).size() == 31);
+    CHECK(predict(kHomeChunk, 2, {1, 2, 3, 5}) == std::vector<int>({1, 3}));
+    CHECK(predict(kHomeChunk, 5, {2, 9, 61, 62}) == std::vector<int>({9, 61, 63, 59, 57}));
+    const auto full = predict(kHomeChunk, 32, {1, 3, 63});
+    CHECK(full.size() == 32);
+    for (int e = 1; e < 64; e += 2) CHECK(std::count(full.begin(), full.end(), e) == 1);
+    int attempts = 0;
+    prime_iq_experts(kHomeChunk, 31, {0, 7, 63}, 64, rank, [&](int) {
+        ++attempts;
+        return false;   // every expert is resident
+    });
+    CHECK(attempts == 64);
+}
+
 int main() {
     early_experts();
+    file_predictions();
     constexpr uint64_t GiB = 1ull << 30;
     // Unaligned mixed-size experts must neither read outside the pack section nor
     // overwrite a neighbouring slot, even with both ends on different pages.
