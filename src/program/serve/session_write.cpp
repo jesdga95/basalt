@@ -197,8 +197,9 @@ bool SessionRuntime::write_beside(basalt::core::ConversationSource& src, std::st
 bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                     const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                     const char* what, std::string& e,
-                    bool say, bool* failed, bool* refused_before) {
+                    bool say, bool* failed, bool* refused_before, basalt::core::Admission* admit_why) {
     if (refused_before) *refused_before = false;
+    if (admit_why) *admit_why = {};
     if (park_mode_route() == ParkModeRoute::Image) {
         e = "image mode requires a queued snapshot";
         if (refused_before) *refused_before = true;
@@ -221,6 +222,7 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
     const uint64_t need = basalt::core::ConversationStore::write_bytes(ids.size()) + session().running_bytes();
     basalt::core::Admission why;
     if (!admit_streamed(need, floor, &why)) {
+        if (admit_why) *admit_why = why;
         if (say) refuse_parking(why, what, ids.size(), need);
         if (refused_before) *refused_before = true;
         return false;

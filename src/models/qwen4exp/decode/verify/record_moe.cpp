@@ -81,7 +81,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K, packed_xh};
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
@@ -310,10 +310,37 @@ bool Verifier::WindowRecorder::layer_tail(int64_t l) {
 // a dense model's feed-forward: gate and up on the ffn read's rows, silu(gate) * up, down, into the layer's output
 bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     using namespace basalt::kernels;
+    using basalt::models::qwen4exp::Proj;
     const int n = T;
     const WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                     *wd = need(v, "ffn_down.weight", err);
     if (!wg || !wu || !wd) return false;
+    // the dense STQ-Trellis feed-forward (meta.dense_stq): all three in that form run as ONE fused MLP
+    // (stq_dense_mlp); a pack mixing forms here is refused, and no adapter can ride an STQ projection
+    if (wg->has_stq() || wu->has_stq() || wd->has_stq()) {
+        if (!wg->has_stq() || !wu->has_stq() || !wd->has_stq()) {
+            err = v.name("ffn_gate/up/down.weight") + ": the dense STQ feed-forward needs all three projections in STQ form";
+            return false;
+        }
+        if (touched(l, Proj::Gate) || touched(l, Proj::Up) || touched(l, Proj::Down)) {
+            err = v.name("ffn_gate/up/down.weight") + ": no adapter can ride a dense STQ projection";
+            return false;
+        }
+        StqDenseMat m_gate, m_up, m_down;
+        if (!stq_mat_of(*wg, m_gate) || !stq_mat_of(*wu, m_up) || !stq_mat_of(*wd, m_down)) {
+            err = v.name("ffn_gate/up/down.weight") + ": the dense STQ form is incomplete";
+            return false;
+        }
+        try {
+            PdlScope psh(false);
+            if (!stq_mlp_chunked(m_gate, m_up, m_down, v_.mixed_, v_.bo_, n, v_.stq_sc_, cs, err)) return false;
+        } catch (const std::exception& e) {
+            err = std::string("verify dense feed-forward: ") + e.what();
+            return false;
+        }
+        stamp(l, 18);
+        return true;
+    }
     if (!native_of(wg, v.name("ffn_gate.weight"), err) || !native_of(wu, v.name("ffn_up.weight"), err) ||
         !native_of(wd, v.name("ffn_down.weight"), err))
         return false;
