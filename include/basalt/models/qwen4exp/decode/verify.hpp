@@ -36,11 +36,11 @@
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
-#include <chrono>
 #include <map>
 #include <cstdint>
 #include <string>
@@ -101,8 +101,8 @@ public:
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
     /// drains instead of staying resident, then wait up to `timeout_ms` for its streams.  For the paths that give up on
     /// the engine (a timed-out window, the serve watchdog): the window then ran on whatever the flags guarded, so this
-    /// verifier refuses every later window.  True when the streams finished.
-    bool release_gpu_waits(int timeout_ms);
+    /// verifier refuses every later window.  Returns cudaSuccess on completion, cudaErrorNotReady on timeout or the stream query error.
+    cudaError_t release_gpu_waits(int timeout_ms);
 
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -112,9 +112,15 @@ public:
     /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
-    /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
-    /// Load kernel modules and tables before measuring free memory for the expert cache.
+    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
+    /// rows with `k` routed experts a token, and with `fold` the GDN fold's (fold_rule).
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold);
+    /// The GDN fold runs on every batch window of a server with two or more slots on one card, a K/V with batch kernels,
+    /// the MTP drafter alone (`mtp_only`), no image input and a width whose batch GDN runs in place.
+    static bool fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
+                          bool vision, int spec);
+    /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
+    /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
     /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }
@@ -279,11 +285,45 @@ public:
                            PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
-    bool commit_slots(const int* n_keep, std::string& err);
+    /// With the GDN fold on, `keep` names the window: its ticket and its slots as their sessions hold them.
+    struct FoldKeep {
+        uint64_t ticket = 0;
+        const int* slots = nullptr;
+        const uint32_t* gens = nullptr;
+        int n = 0;
+    };
+    bool commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     /// The same in two halves: `begin` stages the counts and launches the commit graph, `end` waits for it.  What
     /// does not read the committed state (the draft layer from the window's rows) can run between them.
-    bool commit_slots_begin(const int* n_keep, std::string& err);
+    bool commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     bool commit_slots_end(std::string& err);
+
+    // ---- the GDN fold (fold_rule; fold_book.hpp, decode/verify/gdn_fold.hpp) ----
+    // A batch commit leaves each multi-row segment's kept rows pending in its slot's rows of P instead of replaying them
+    // into the state; the slot's next fold window replays them in its recurrence's prologue (the same bits), or a settle
+    // does before anything else reads or writes the state.
+    /// After init_slots, before graph capture. Mode 2 also compares with an unfused shadow.
+    bool fold_init(int mode, std::string& err);
+    bool fold_fits(std::string& why) const;
+    bool fold_on() const { return fold_ != nullptr; }
+    uint64_t fold_ticket() const;
+    uint32_t fold_gen(int slot) const;
+    /// Replay pending rows for the named slots (n == 0 means all) before reading or replacing state.
+    bool fold_settle(const int* slots, int n, const char* why, bool writes, std::string& err);
+    bool fold_restore_begin(int slot, std::string& err);
+    bool fold_restored(int slot, std::string& err);
+    bool fold_release(int slot, std::string& err);
+    void fold_zeroed(int slot, bool ok);
+    bool fold_zero_check(int slot, std::string& err);
+    void fold_revoke_window();
+    std::string fold_summary();
+    bool fold_check_failed() const;
+    int fold_pending(int slot) const;
+    bool fold_current(int slot) const;
+    bool fold_digest(int slot, uint64_t d[3], std::string& err);
+    void fold_fail_next_stage();
+    bool fold_counts(int slot, uint64_t c[4], std::string& err);
+
     void set_slot_rope_offset(int slot, int32_t offset);
     void set_solo_rope_offset(int32_t offset);
     void set_slot_adapter(int slot, int adapter);
@@ -319,7 +359,7 @@ public:
     /// The next window's graph on this verifier waits for `e` (then it forgets it): work on the same card it must not
     /// overlap, such as the drafter's chain.
     void set_wait_event(cudaEvent_t e) { wait_ev_ = e; }
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
+    void set_dflash2_taps(uint16_t* taps, int64_t ld, std::vector<int> layers, bool hc_mean = false);
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
     /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
     /// start there, beside the window's head.
@@ -328,7 +368,7 @@ public:
     /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
-    void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
+    void set_dmtp_taps(uint16_t* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
 
     Verifier* next_stage() const { return next_; }
     /// run_slot_segs goes on into next_stage() after this stage's window (not the last stage).
@@ -420,7 +460,7 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
-    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    uint16_t* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
     bool df_hc_mean_ = false;
@@ -430,6 +470,30 @@ private:
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    struct GdnFold;
+    GdnFold* fold_ = nullptr;   // fold_init
+    void fold_free();
+    /// A slot's GDN state of layer 0, as the segment tables address it (layer l's at + l * gdn_floats).
+    float* fold_gdn_base(int slot) const;
+    bool fold_confirm_commit(std::string& err);
+    void fold_commit_end(bool ok);
+    bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
+    void fold_launched(const int* slots, int S);   // the staged lengths
+    void fold_window_end(bool ok);
+    bool fold_window_read(std::string& err);
+    bool fold_window_check(std::string& err);
+    std::string fold_verdict() const;
+    bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
+    void fold_commit_launched(const int* n_keep, bool ok);
+    bool fold_boundary_check(int slot, std::string& err);
+    bool fold_poll(std::string& err);
+    bool fold_check_ok(std::string& err) const;
+    void fold_note(int i, const uint64_t before[4], int at, const char* where);
+    // the graphs' parts: the tables' copies, a layer's recurrence, the commit's stash
+    void fold_record_inputs(int T, cudaStream_t cs);
+    void fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs);
+    void fold_record_commit(int R, cudaStream_t cs);
+    static uint64_t fold_bytes(const ModelGeometry& g, int slots, int max_t, int mode);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
@@ -539,6 +603,7 @@ private:
     /// The zero-doorbell graph's routed-expert counts [n_layers * n_expert] (device, ever growing): the plan kernels add
     /// one per routed entry, the server's expert map reads them (route_tally_read) since the host never sees the routing.
     uint32_t* tally_ = nullptr;
+    uint32_t* route_done_ = nullptr;   ///< the arrivals of native_router_pair_plan_2048's blocks, zero between launches
     int64_t lb_ = 0, le_ = -1;           ///< set_stage: the layers this verifier runs (-1: to the last)
     const float* hand_in_ = nullptr;
     float* hand_out_ = nullptr;

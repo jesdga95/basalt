@@ -105,10 +105,10 @@ slots beside them adapt. The engine logs which at the start; no flag.
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS or IQ2_S experts,
-  ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split while preserving delayed
-  VRAM promotions. The CPU handles its share and waits for the read before computing each file miss. The final TIER report gives the
-  share of GPU bus copies and the count of experts read into RAM.
+  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
+  STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
+  while preserving delayed VRAM promotions. The CPU handles its share and waits for the read before computing each file miss.
+  The final TIER report gives the share of GPU bus copies and the count of experts read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -175,14 +175,15 @@ modes it runs.
   small-row rule. Read-ahead and decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
-  brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM. Below
-  the read-ahead threshold a layer's reads all start as soon as its routing is known.
+- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache: a prompt goes
+  through them once, and their copies in the cache would only cost CPU time and free RAM. Below the read-ahead threshold a
+  layer's reads all start as soon as its routing is known.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
   `--prompt-replay` shortens that to 128 positions and changes output ([precision](../precision/deepseek41.md#prompt-replay)).
-- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
-  tokens were kept.
+- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
+  request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
+  the `done` line shows how many tokens were kept.
 
 ## Tool calls
 

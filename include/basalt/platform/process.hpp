@@ -79,6 +79,12 @@ void child_close(Child& c);
 /// still delivering `code` cleanly to the parent.
 [[noreturn]] void hard_exit(int code) noexcept;
 
+/// Arms a one-shot backup timer that calls `hard_exit(code)` after `timeout_ms` milliseconds on a detached thread
+/// that touches no locks, stdio streams, or GPU APIs. Subsequent calls after the first are no-ops. Guarantees an
+/// abrupt exit path still terminates the process if a diagnostic or GPU-release hook blocks inside a wedged driver
+/// call or lock.
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept;
+
 /// Names the child a stop signal should end (the run's engine), or says there is none.
 void set_stop_child(const Child& c);
 void clear_stop_child();

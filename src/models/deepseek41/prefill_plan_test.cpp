@@ -2,6 +2,7 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdio>
+#include <limits>
 
 using namespace basalt::models::deepseek41::prefillp;
 
@@ -119,12 +120,23 @@ int main() {
         }
         CHECK(file_pieces(0, page) == kRingPieces);
         CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
-        // Single-card all-STQ packs use the banked file reader; peer, split, and non-STQ packs stay off it.
+        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
         CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, true, true));
-        CHECK(!stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, false, false));
         CHECK(!stq_file_reader_allowed(0, false, true));
+        // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
+        // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
+        CHECK(iq_prefill_allowed(1, false, false));
+        CHECK(!iq_prefill_allowed(2, false, false));
+        CHECK(!iq_prefill_allowed(4, false, false));
+        CHECK(!iq_prefill_allowed(0, false, false));
+        CHECK(!iq_prefill_allowed(-1, false, false));
+        CHECK(!iq_prefill_allowed(1, true, false));
+        CHECK(!iq_prefill_allowed(1, false, true));
+        CHECK(!iq_prefill_allowed(2, true, false));
+        CHECK(!iq_prefill_allowed(2, false, true));
         const uint64_t stq_slot = 11ull * (1ull << 20);
         const int stq_pieces = file_pieces(stq_slot, page);
         CHECK(stq_pieces < kRingPieces);
@@ -144,10 +156,15 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
         // --prompt-replay: off, then the last N rows and 8 the rings step back, and no later than the exact cut
         CHECK(replay_from(kStop, 0, 8, cut) == 0 && replay_from(kStop, 128, 8, cut) == kStop - 136);
         CHECK(replay_from(kStop, 2660, 8, cut) == 0 && replay_from(kStop, 2659, 8, cut) == cut + 1);
@@ -158,13 +175,20 @@ int main() {
         CHECK(replay_floor(from, from - 40, 0) == from - 40);    // rows run from before the floor lower it: nothing behind them
         CHECK(replay_floor(0, 500, 0) == 0 && replay_floor(from, 0, 0) == 0);
         CHECK(whole_from(kStop, kWin, from, 8) == kStop - 1);    // a full window and the rewind past the floor
-        CHECK(may_resume(kStop - 2, kStop, kStop - 1, from, kStop - 8) && may_resume(kStop - 8, kStop, kStop - 1, from, kStop - 8));   // in place
-        CHECK(!may_resume(kStop - 9, kStop, kStop - 1, from, kStop - 8) && !may_resume(from, kStop, kStop - 1, from, kStop - 8));
+        CHECK(may_step_back(kStop - 2, kStop, from, kStop - 8) && may_step_back(kStop - 8, kStop, from, kStop - 8));   // in place
+        CHECK(!may_step_back(kStop - 9, kStop, from, kStop - 8) && !may_step_back(from, kStop, from, kStop - 8));
         // a second step back is bounded by the furthest row written, not by what is left after the first
-        CHECK(!may_resume(kStop - 15, kStop - 7, kStop - 1, from, kStop - 8));
+        CHECK(!may_step_back(kStop - 15, kStop - 7, from, kStop - 8));
         // decoding has moved on 10 rows: the read's stop is out of the rings' reach too
-        CHECK(!may_resume(kStop - 1, kStop + 10, kStop - 1, from, kStop + 2) && may_resume(kStop + 2, kStop + 10, kStop - 1, from, kStop + 2));
-        CHECK(!may_resume(from - 1, from + 2, kStop - 1, from) && !may_resume(kStop - 2, kStop, kStop - 1, 0));
+        CHECK(!may_step_back(kStop - 1, kStop + 10, from, kStop + 2) && may_step_back(kStop + 2, kStop + 10, from, kStop + 2));
+        CHECK(!may_step_back(from - 1, from + 2, from, 0) && may_step_back(1, kStop, 0, kStop - 8));   // no floor: no ring bound
+        // a decode step: in place below `whole` only under a floor, and only once the read got there
+        CHECK(may_go(kStop - 8, kStop, kStop - 1, from, kStop - 8) && !may_go(kStop - 8, kStop, kStop - 1, 0, kStop - 8));
+        CHECK(!may_go(from + 40, from + 40, kStop - 1, from, from + 32) && !may_go(from + 36, from + 40, kStop - 1, from, from + 32));
+        // a replayed read given up goes on to its own stop or a later one, not to a sooner one
+        const auto replayed = [&](int64_t stop) { return may_resume(from + 40, from + 40, stop, kStop - 1, kWin, 128, 8); };
+        CHECK(replayed(kStop) && replayed(kStop + 5000) && !replayed(kStop - 1) && !replayed(from + 41));
+        CHECK(may_resume(from + 40, from + 40, std::numeric_limits<int64_t>::max(), kStop - 1, kWin, 128, 8));   // a picture
         CHECK(whole_from(0, kWin, from - 40, 8) == from - 40 + kWin + 7);   // where a lowered floor lets a state be saved
         CHECK(whole_from(kStop, kWin, 0, 8) == whole && whole_from(kStop, kWin, cut, 8) == whole);
     }
@@ -173,7 +197,14 @@ int main() {
     d.expert_blob_bytes = 6ull << 20;
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
-    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
+    CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
+    CHECK(engram_scratch_rows(kGridChunk) == 5120);
+    CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    CHECK(engram_stripe(kMinChunk) == kMinChunk);
+    CHECK(engram_stripe(kHomeChunk) == 1024);
+    CHECK(engram_stripe(kMaxChunk) == 3072);
+    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) ==
+          per_token_bytes(d) * 4096 - 1024ull * d.n_embd * sizeof(float));
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
@@ -251,7 +282,7 @@ int main() {
         a.attn_token_bytes = 10272;
         CHECK(workspace_bytes(a, kShortChunk) ==
               workspace_bytes(d, kShortChunk) + a.attn_fixed_bytes + a.attn_token_bytes * kShortChunk);
-        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096);
+        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096 - 1024ull * a.n_embd * sizeof(float));
         CHECK(plan_chunk(a, workspace_bytes(a, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk == kShortChunk);
         CHECK(plan_chunk(a, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk < kShortChunk);
     }

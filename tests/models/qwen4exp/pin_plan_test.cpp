@@ -362,6 +362,15 @@ int main() {
               max_auto_prefill_chunk(1, false, false, 2 * MiB) == 65536,
           "shared automatic prefill chunk cap");
 
+    check(check_file_tier_ssd_warning(19 * GiB, true, false),
+          "file-backed non-TP load runs the SSD warning check");
+    check(!check_file_tier_ssd_warning(19 * GiB, true, true),
+          "tensor mode skips the file-tier SSD warning check");
+    check(!check_file_tier_ssd_warning(19 * GiB, false, false),
+          "arena mode without mmap_experts skips the SSD warning check");
+    check(!check_file_tier_ssd_warning(0, true, false),
+          "unknown model size skips the SSD warning check");
+
     std::printf("pin_plan_test: %s\n", failures ? "FAIL" : "OK");
     return failures ? 1 : 0;
 }

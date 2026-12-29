@@ -3,8 +3,8 @@
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
-//                                                 experts, 256 experts top-8, windows of 1..32 rows; the fused VRAM check
-//                                                 at windows of up to kVerifyDmMaxRows rows, and a two-card window of every width up to them)
+//                                                 experts, 256 experts top-8, windows of 1..32 rows, and a two-card
+//                                                 window of every width up to kVerifyDmMaxRows)
 //     build/dec_moe_parity --a3b-kq [--bench]    (Qwen4-35B-A3B K-quant/IQ pairs including peer math for Q5_K down)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -23,6 +23,8 @@
 // --bench adds: the VRAM share's grouped call (us, GB/s of expert bytes), and per ring on CUDA0 the route + wait
 // with and without peer entries, alone and behind the VRAM call (what CUDA0 waits for the peer).
 #include "dec_moe_parity.hpp"
+
+#include <sstream>
 
 using namespace dec_moe_parity_test;
 
@@ -175,7 +177,7 @@ int main(int argc, char** argv) {
         ck(cudaSetDevice(0), "dev0");
 
         // ---- peer math: groups of 1..8 entries, scattered destinations
-        if (!peer_ok) std::printf("  peer math, fused VRAM, two-card window: skipped (their kernels take experts up to 640 wide, in 32-value steps)\n");
+        if (!peer_ok) std::printf("  peer math, two-card window: skipped (their kernels take experts up to 640 wide, in 32-value steps)\n");
         for (int d = 0; peer_ok && d < (two ? 2 : 1); ++d) {
             ck(cudaSetDevice(d), "dev");
             Groups G;
@@ -311,8 +313,6 @@ int main(int argc, char** argv) {
         float* d_parts = dmal<float>((size_t) K::kDmCap * H);
         float* d_hit = dmal<float>((size_t) K::kDmCap * H);
         unsigned int* d_ctr = dmal<unsigned int>(4);
-        void* d_vscr = dmal<uint8_t>(K::dec_moe_vram_scratch_bytes((int) FF));
-        unsigned int* d_vsync = dmal<unsigned int>(K::kDmCap + 1);
         constexpr int RINGS = 48;
         K::DmRing* h_rings = hmap<K::DmRing>(RINGS);
         float* h_x = hmap<float>((size_t) RINGS * MT * H);
@@ -326,7 +326,7 @@ int main(int argc, char** argv) {
         LayerCase c{.bench = bench, .a3b = a3b, .s0 = s0, .s1 = s1, .rng = rng, .nd = nd, .l = l, .L = L,
                     .peer_ok = peer_ok, .blobs = blobs, .x = x, .dv = dv, .d_res0 = d_res0, .d_res1 = d_res1, .res0 = res0, .res1 = res1,
                     .d_plan = d_plan, .d_xq2 = d_xq2, .d_ids = d_ids, .d_w = d_w, .d_sh = d_sh, .d_bo = d_bo, .d_bo2 = d_bo2, .d_parts = d_parts,
-                    .d_hit = d_hit, .d_ctr = d_ctr, .d_vscr = d_vscr, .d_vsync = d_vsync, .h_rings = h_rings, .h_x = h_x, .h_xq = h_xq, .h_words = h_words,
+                    .d_hit = d_hit, .d_ctr = d_ctr, .h_rings = h_rings, .h_x = h_x, .h_xq = h_xq, .h_words = h_words,
                     .h_cpu = h_cpu, .h_peer = h_peer, .h_ymiss = h_ymiss, .xq_stride = xq_stride};
         for (int T : Ts) {
             window_checks(c, T);

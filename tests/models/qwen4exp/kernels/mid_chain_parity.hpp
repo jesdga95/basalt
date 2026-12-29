@@ -69,5 +69,5 @@ inline std::vector<uint8_t> rand_weights_host(int type, int n_out, int n_in, std
     return type == K::kNativeI8Row ? rand_i8row_host(n_out, n_in, r) : rand_type_host(type, (size_t) n_out * (n_in / 256), r);
 }
 // --a3b-bench (mid_chain_parity_a3b_bench.cpp)
-int a3b_bench(int ty);
+int a3b_bench(int ty, int tq);
 }  // namespace mid_chain_parity_test

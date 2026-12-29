@@ -1,5 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
@@ -23,7 +25,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -386,11 +387,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -414,6 +415,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
@@ -464,18 +466,18 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return -1;
                 }
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
-                const bool drained = release_gpu_waits(5000);
-                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
+                const cudaError_t release_status = release_gpu_waits(5000);
+                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(release_status) + peer_released();
                 return -1;
             }
             return 0;

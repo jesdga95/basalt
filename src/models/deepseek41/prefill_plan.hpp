@@ -11,6 +11,15 @@
 
 namespace basalt::models::deepseek41::prefillp {
 
+// Engram emits five vectors per token before attention needs its one-vector scratch.
+// Preserve whole dense sub-chunks so slicing does not change the matrix products.
+constexpr int kSharedRows = 1024;
+constexpr int engram_stripe(int cap) {
+    return std::min(cap, std::max(1, cap / (5 * kSharedRows)) * kSharedRows);
+}
+
+constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
+
 constexpr int kMaxChunk = 16384;
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
@@ -55,6 +64,7 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
+inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
 /// --prompt-replay: the layers from the skip layer on run only a read's last `rows` rows, and the `rewind` positions their
 /// window rings can step back, with their windows clipped there. The first position they run; 0 = off, or where the exact cut
 /// (`exact`, far_below) already starts as late.
@@ -71,10 +81,20 @@ inline int64_t replay_floor(int64_t floor, int64_t pos0, int64_t from) { return 
 inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
     return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
 }
-/// `held`: the furthest position written. Forward and the start need nothing behind them. Under a floor a step back in place
-/// goes no further than the floor and `deepest`: before that the unclipped layers' rings hold later rows.
-inline bool may_resume(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0, int64_t deepest = 0) {
-    return pos == 0 || pos >= held || pos >= (floor > 0 ? std::max(floor, deepest) : whole);
+/// Under a floor a step back in place goes no further than the floor and `deepest`: before that the unclipped layers' rings
+/// hold later rows. `held`: the furthest position written. Without a floor nothing is refused here.
+inline bool may_step_back(int64_t pos, int64_t held, int64_t floor, int64_t deepest) {
+    return floor <= 0 || pos == 0 || pos >= held || pos >= std::max(floor, deepest);
+}
+/// A decode step at `pos`. Under a floor it may also step back in place below `whole`, once the rows held reach `whole`.
+inline bool may_go(int64_t pos, int64_t held, int64_t whole, int64_t floor, int64_t deepest) {
+    return may_step_back(pos, held, floor, deepest) && (may_decode(pos, whole) || (floor > 0 && pos < held && held >= whole));
+}
+/// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
+/// before `whole`, a forward read keeps the first read's window margin. `rows` and `rewind`: replay_from()'s, under a floor;
+/// the new read is then measured by the floor it would set itself (rows 0: none).
+inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window, int64_t rows = 0, int64_t rewind = 0) {
+    return may_decode(pos, whole) || (pos >= held && whole_from(stop, window, replay_from(stop, rows, rewind, 0), rewind) >= whole);
 }
 
 // A direct read can land in a pinned slot if both ends round out inside the expert
@@ -99,9 +119,16 @@ inline int file_pieces(uint64_t slot, uint64_t align) {
     return (int) ((need + slot - 1) / slot);
 }
 
-// Single-card all-STQ packs read file-backed experts in aligned banks without a peer or layer split.
+// All-STQ packs read file-backed experts in aligned banks when the tier has no peer card. The cards of a layer split
+// share the banks: each one's copies out of them end with its last layer of a chunk, before the other card's reads start.
 inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
-    return cards == 1 && !peer && all_stq;
+    return cards >= 1 && !peer && all_stq;
+}
+
+// Split mode (cards > 1) retains MMQ on every stage card; single-card and peer-tier main cards
+// may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
+inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
+    return cards == 1 && !is_exl3 && !per_expert;
 }
 
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
@@ -172,10 +199,10 @@ struct Dims {
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
     const uint64_t n = (uint64_t) d.n_embd;
-    // 11*n = x (4n) + kv_dev/x2/attn/moe (5n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
+    // 7*n = x (4n) + attn/moe (1n) + cur/sh (1n) + normed/sum (1n), matching prefill.cpp's aliased scratch.
     // STQ/EXL3 layers take x as FP16 (2*n), MMQ ones as q8_1 (n*36/32); a pack with both kinds holds both buffers.
     const uint64_t tok_act = (d.stq_dq_bytes > 0 ? 2 * n : 0) + (d.native_experts ? n * 36 / 32 : 0);
-    return 4 * (11 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
+    return 4 * (7 * n + (uint64_t) d.hc_coef * 3 + (uint64_t) d.n_expert + 16 + (uint64_t) d.engram_cols +
                 (uint64_t) d.n_used * (n + 2) + (uint64_t) d.hc_splits * (uint64_t) (d.hc_coef + 1)) +
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
@@ -196,7 +223,8 @@ inline uint64_t fixed_bytes(const Dims& d, int chunk) {
     const uint64_t q8 = (uint64_t) d.n_embd * R * 36 / 32 + (uint64_t) d.n_ff_exp * R * 36 / 32;
     // An all-STQ/EXL3 pack stages one expert per ring slot, MMQ products kStageExperts.
     const uint64_t stage_exp = d.native_experts ? (uint64_t) kStageExperts : 1ull;
-    return q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
+    const int extra = engram_scratch_rows(chunk) - chunk;
+    return (uint64_t) extra * d.n_embd * sizeof(float) + q8 + R * (uint64_t) d.n_ff_exp * 8 + 2 * (d.expert_blob_bytes * stage_exp + R * 4) + d.attn_fixed_bytes +
            d.stq_dq_bytes;
 }
 
