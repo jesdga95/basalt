@@ -726,6 +726,7 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    int solo_repair_ = 0;   // the alternate row replacing an early draft commit, if any
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;

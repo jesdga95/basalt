@@ -591,4 +591,56 @@ void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t*
     check("draft_finish_signal");
 }
 
+namespace {
+constexpr int kForkBlocksPerLayer = 16, kForkHeadBlocks = 64;
+
+template <class T>
+__device__ void move_fork_row(T* base, int n, int src, int dst, int part = 0, int parts = 1) {
+    for (int j = part * blockDim.x + threadIdx.x; j < n; j += parts * blockDim.x)
+        base[(size_t) dst * n + j] = base[(size_t) src * n + j];
+}
+
+__global__ void compact_fork_kernel(const __grid_constant__ ForkRows p) {
+    const int b = blockIdx.x, src = p.from, dst = p.to;
+    if (b < p.layers * kForkBlocksPerLayer) {
+        const int base = (b / kForkBlocksPerLayer) * p.mt, part = b % kForkBlocksPerLayer;
+        move_fork_row(p.h, p.channels, base + src, base + dst, part, kForkBlocksPerLayer);
+        move_fork_row(p.qkv, p.channels, base + src, base + dst, part, kForkBlocksPerLayer);
+        if (part == 0) {
+            move_fork_row(p.gate, p.heads, base + src, base + dst);
+            move_fork_row(p.beta, p.heads, base + src, base + dst);
+        }
+        return;
+    }
+    const int i = b - p.layers * kForkBlocksPerLayer;
+    if (i < p.qsa) {
+        move_fork_row(p.index, p.index_dim, i * p.mt + src, i * p.mt + dst);
+        const auto& r = p.pool[i];
+        for (int h = 0; h < p.kv_heads; ++h) {
+            const auto row = [&](int t) {
+                const int cell = p.first + t;
+                return (r.table[cell / p.page] * p.kv_heads + h) * p.page + cell % p.page;
+            };
+            const int a = row(src), d = row(dst);
+            move_fork_row(r.k, p.width, a, d);
+            move_fork_row(r.v, p.width, a, d);
+            move_fork_row(r.ks, p.width / 64, a, d);
+            move_fork_row(r.vs, p.width / 64, a, d);
+        }
+        return;
+    }
+    const int part = i - p.qsa;
+    move_fork_row(p.mixed, p.dim, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.logits, p.vocab, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.history, p.history_dim, src, dst, part, kForkHeadBlocks);
+    move_fork_row(p.taps, p.tap_dim, src, dst, part, kForkHeadBlocks);
+}
+}  // namespace
+
+void compact_fork(ForkRows p, void* stream) {
+    const int blocks = p.layers * kForkBlocksPerLayer + p.qsa + kForkHeadBlocks;
+    compact_fork_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(p);
+    check("compact_fork");
+}
+
 }  // namespace basalt::kernels

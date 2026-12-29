@@ -202,6 +202,11 @@ public:
     const float* slot_q_p_dev(int sess, int out_bank = 0) const {
         return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
     }
+    int32_t second(int j, float& odds) const {
+        odds = alt_ready_ ? h_solo_->alt[j].ratio : 0.f;
+        return alt_ready_ ? h_solo_->alt[j].id : -1;
+    }
+    bool has_alternates() const { return alt_ready_; }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
     const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
     const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
@@ -406,6 +411,7 @@ private:
     std::vector<SoloGraph> solo_graphs_;   // the most recently used last
     bool solo_warmed_ = false;     // a draft has run every kernel once
     bool solo_declined_ = false;   // the card had no room for a graph
+    bool alt_ready_ = false;
     bool solo_signalled_ = false;  // the draft in flight ends with its number in `done`
     struct SoloIo {
         kernels::CandidateDraw draw;
@@ -413,6 +419,7 @@ private:
         int32_t meta[4 * Dflash2Config::kMaxBlock] = {};   // the block's tokens, then three positions a row
         int32_t ids[Dflash2Config::kMaxBlock] = {};
         float conf[Dflash2Config::kMaxBlock] = {};
+        kernels::CandidateDraw::Alternate alt[Dflash2Config::kMaxBlock] = {};
         alignas(64) uint32_t done = 0;
     };
     SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;

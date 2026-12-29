@@ -143,9 +143,14 @@ public:
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
+    /// For a full-prefix solo window, the last row may be a sibling of row d.
+    /// Only captured graphs with every participating kernel available qualify.
+    bool can_fork(int T, int64_t pos) const;
+    void keep_fork(int src, int dst);
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
-    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err, int sibling = 0);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -390,6 +395,12 @@ public:
 
 private:
     struct WindowRecorder;
+    int fork_row_ = 0;
+    bool fork_ready_[9] = {};
+    // The unused token slots after a short window hold the logical row numbers.
+    const int32_t* fork_offsets(int T) const {
+        return !batch_rec_ && T >= 3 && T <= 8 && max_t_ >= 2 * T && ar_on() && df_taps_ ? tok_ + T : nullptr;
+    }
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;

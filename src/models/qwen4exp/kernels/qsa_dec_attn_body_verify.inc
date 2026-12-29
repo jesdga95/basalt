@@ -100,7 +100,21 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             first = rw.first;
             len = rw.len;
         }
-        // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
+        // A sibling's query uses its own packet. Its last KV cell is stored beyond
+        // the primary chain, but the attention length stops at the logical depth.
+        int fork_cell = -1;
+        if constexpr (!SEG) {
+            const auto* tail = a.steps + (size_t) (len - 1) * kStepCount;
+            const int cell = __ldg(tail + kStepPos);
+            if (cell >= __ldg(tail + kStepNKv)) {
+                if (z == len - 1) {
+                    fork_cell = cell;
+                    first = z;
+                    len = 1;
+                } else --len;
+            }
+        }
+        // The packet of RP rows runs as one block when every row selects its whole prefix.
         const int leader = first + (z - first) / RP * RP;
         const int pend = min(leader + RP, first + len);
         bool all_prefix = true;
@@ -144,7 +158,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             const int e = e0 + j;
             int r = -1;
             if (e < max_ids) {
-                const int cell = all_prefix ? e : __ldg(ids + e);
+                const int cell = all_prefix ? (fork_cell >= 0 && e == max_ids - 1 ? fork_cell : e) : __ldg(ids + e);
                 const int page = pools.page_table[cell / a.page_size];
                 if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
             }
