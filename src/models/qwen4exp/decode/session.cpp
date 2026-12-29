@@ -1,6 +1,10 @@
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
+#include "host_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -22,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,8 +74,27 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
+// Keep the full-context host budget. If rounding each plane up to a host granule would exceed it,
+// or the host cannot map pinned pages, keep the original portable allocation.
+static bool open_host_kv(const ModelGeometry& g, SessionState& s) {
+    if (!s.qsa_alloc || !qsa_kv_fp4() || !qsa_kv_disk_dir().empty() || !qsa_state_host_bytes(g, s.max_cells)) return true;
+    const auto shape = qsa_shapes(g);
+    const int64_t pages = (s.max_cells + shape.page_size - 1) / shape.page_size;
+    const uint64_t page = shape.page_size * shape.n_head_kv * kernels::kv_q4_bytes_per_head((int) shape.head_dim);
+    const uint64_t gran = vmm::host_granularity();
+    if (!gran || pages * page <= gran || pages * page % gran) return true;
+    auto host = std::make_unique<QsaHostKv>();
+    std::string err;
+    if (!host->open(s.qsa_alloc, pages, shape.page_size, page, err)) {
+        basalt::log::error("basalt", "streamed KV: %s", err.c_str());
+        return false;
+    }
+    s.host_kv = host.release();
+    return true;
+}
+
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, bool grow_host) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -102,6 +126,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    if (grow_host && !open_host_kv(g, s)) return 0;
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
@@ -137,7 +162,7 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0], 0,
-                           s.kv_disk, (int) j) == 0) {
+                           s.kv_disk, (int) j, s.host_kv) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -211,6 +236,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+    if (rope_from.host_kv && !open_host_kv(g, s)) return 0;
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
@@ -218,7 +244,8 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope, 0,
+                           nullptr, (int) j, s.host_kv) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -277,6 +304,8 @@ void session_release(SessionState& s) {
         }
         qsa_state_release(q);
     }
+    delete s.host_kv;
+    s.host_kv = nullptr;
     delete s.kv_disk;
     s.kv_disk = nullptr;
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
@@ -359,6 +388,7 @@ int64_t session_kv_shared_cells(const SessionState& s) {
 }
 
 bool session_kv_usable(const SessionState& s) {
+    if (s.host_kv && !s.host_kv->usable()) return false;
     if (s.kv_group != nullptr && !s.kv_group->usable()) return false;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)

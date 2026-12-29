@@ -7,6 +7,8 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "models/qwen4exp/serve/regrow_refill.hpp"
+#include "models/qwen4exp/decode/host_kv.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -38,11 +40,13 @@ std::vector<uint8_t> read_bytes(const uint8_t* dev, uint64_t n) {
 int g_fail_map_only_at = 0;
 int g_fail_set_access_at = 0;
 int g_fail_map_host_at = 0;
+bool g_host_oom = false;
 int g_map_only_hits = 0;
 int g_set_access_hits = 0;
 int g_map_host_hits = 0;
 
 void reset_vmm_faults() {
+    g_host_oom = false;
     g_fail_map_only_at = g_fail_set_access_at = g_fail_map_host_at = 0;
     g_map_only_hits = g_set_access_hits = g_map_host_hits = 0;
 }
@@ -69,13 +73,66 @@ unsigned long long __real__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64
 unsigned long long __wrap__ZN6basalt4core3vmm8map_hostEPhmPb(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     if (g_fail_map_host_at > 0 && --g_fail_map_host_at == 0) {
         ++g_map_host_hits;
-        if (out_of_memory) *out_of_memory = false;
+        if (out_of_memory) *out_of_memory = g_host_oom;
         return 0;
     }
     return __real__ZN6basalt4core3vmm8map_hostEPhmPb(va, bytes, out_of_memory);
 }
 }
 #endif
+
+// Two ranks, two layers, both K and V. Cross a host mapping boundary in the middle of a page.
+static void check_host_kv(uint64_t gran) {
+    constexpr int64_t cells = 262144, page_cells = 4;
+    constexpr uint64_t page_bytes = 4 * 144;
+    if (gran >= (cells / page_cells) * page_bytes) return;
+    basalt::core::QsaHostKv a, b;
+    std::string err;
+    if (!a.open(2, cells / page_cells, page_cells, page_bytes, err) ||
+        !b.open(2, cells / page_cells, page_cells, page_bytes, err)) {
+        check(false, err.c_str());
+        return;
+    }
+    const int64_t boundary = (int64_t) (gran / page_bytes) * page_cells;
+    uint8_t* addr[8];
+    for (int i = 0; i < 8; ++i) {
+        addr[i] = (i < 4 ? a : b).plane((i / 2) % 2, i % 2);
+        addr[i][0] = (uint8_t) (i + 1);
+    }
+    bool refused = false;
+    check(a.ensure(boundary, &b, refused, err) && a.backed() == 4 * gran && b.backed() == 4 * gran,
+          "a full last page fits the initial host mapping");
+    check(a.cells() == boundary && b.cells() == boundary, "only complete pages can be copied");
+    const uint64_t reserve = basalt::platform::ram_reserve();
+    basalt::platform::set_ram_reserve(UINT64_MAX);
+    bool known = false;
+    (void) basalt::platform::ram_budget(&known);
+    if (known) check(!a.ensure(boundary + 1, &b, refused, err) && refused, "growth respects the RAM reserve");
+    basalt::platform::set_ram_reserve(reserve);
+#ifdef BASALT_TEST_VMM_FAULTS
+    for (int fail = 1; fail <= 8; ++fail) {
+        reset_vmm_faults();
+        g_host_oom = true;
+        g_fail_map_host_at = fail;
+        check(!a.ensure(boundary + 1, &b, refused, err) && refused && g_map_host_hits == 1,
+              "allocation failure on either rank refuses growth");
+        check(a.usable() && b.usable() && a.backed() == 4 * gran && b.backed() == 4 * gran,
+              "allocation rollback restores both ranks");
+    }
+    reset_vmm_faults();
+#endif
+    check(a.ensure(boundary + 1, &b, refused, err) && !refused && a.backed() == 8 * gran && b.backed() == 8 * gran,
+          "a partial page across the boundary needs the next granule");
+    check(a.ensure(cells, &b, refused, err) && a.cells() >= cells, "grow through the context ceiling");
+    check(!a.ensure(cells + 1, &b, refused, err) && !refused, "reject requests past the context ceiling");
+    check(a.trim(0) && b.trim(1) && a.backed() == 4 * gran && b.backed() == 4 * gran,
+          "a fresh request keeps only the initial mappings");
+    for (int i = 0; i < 8; ++i) {
+        check(addr[i] == (i < 4 ? a : b).plane((i / 2) % 2, i % 2) && addr[i][0] == i + 1,
+              "growth and trim preserve addresses and the original bytes");
+    }
+    check(a.ensure(cells, nullptr, refused, err) && b.backed() == 4 * gran, "one rank can grow alone");
+}
 
 int main() {
     int n = 0;
@@ -84,6 +141,7 @@ int main() {
         std::puts("no CUDA device with virtual memory management: skipped");
         return 77;
     }
+    if (const auto g = basalt::core::vmm::host_granularity()) check_host_kv(g);
     using basalt::core::KvArena;
     const uint64_t gran = basalt::core::vmm::granularity();
     // QSA page layout: 4 cells per page, 40 KiB codes + 1280 B scales + 5120 B pooled per page (10-layer grouped layout).

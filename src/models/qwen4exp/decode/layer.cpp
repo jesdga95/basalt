@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/layer.cpp - the QSA layer's state: KV layout and pools, prompt layout, cell copy, attention pools.
 #include "basalt/core/device_copy.hpp"
 #include "layer_internal.hpp"
+#include "host_kv.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -241,7 +242,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope, int64_t ring_cells,
-                        basalt::kernels::KvDiskBacking* kv_disk, int kv_disk_layer) {
+                        basalt::kernels::KvDiskBacking* kv_disk, int host_layer, QsaHostKv* host_kv) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -511,7 +512,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host = basalt::kernels::KvHostPools{};
     st.kv_disk = nullptr;
     st.kv_disk_layer = -1;
-    if (p.mode != 0) {
+    st.host_kv = host_kv;
+    if (host_kv) {
+        st.host.k_q4 = host_kv->plane(host_layer, 0);
+        st.host.v_q4 = host_kv->plane(host_layer, 1);
+    } else if (p.mode != 0) {
         const int kv_fmt = st.kv_k8v5 ? basalt::kernels::kKvK8V5
                                        : st.kv_q4 ? basalt::kernels::kKvQ4
                                                   : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
@@ -557,13 +562,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 uint16_t* h_ks = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
                 uint16_t* h_vs = hh.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
                 std::string kerr;
-                if (!kv_disk->register_layer(kv_disk_layer, h_kq, h_vq, h_ks, h_vs, kerr)) {
-                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
+                if (!kv_disk->register_layer(host_layer, h_kq, h_vq, h_ks, h_vs, kerr)) {
+                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", host_layer, kerr.c_str());
                     qsa_state_release(st);
                     return 0;
                 }
                 st.kv_disk = kv_disk;
-                st.kv_disk_layer = kv_disk_layer;
+                st.kv_disk_layer = host_layer;
             }
         } else {
             st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
@@ -575,14 +580,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                 uint16_t* h_kp = hh.take<uint16_t>(hrows * s.head_dim);
                 uint16_t* h_vp = hh.take<uint16_t>(hrows * s.head_dim);
                 std::string kerr;
-                if (!kv_disk->register_layer(kv_disk_layer, reinterpret_cast<int8_t*>(h_kp),
+                if (!kv_disk->register_layer(host_layer, reinterpret_cast<int8_t*>(h_kp),
                                              reinterpret_cast<int8_t*>(h_vp), nullptr, nullptr, kerr)) {
-                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", kv_disk_layer, kerr.c_str());
+                    basalt::log::error("basalt", "kv_disk: register_layer(%d): %s", host_layer, kerr.c_str());
                     qsa_state_release(st);
                     return 0;
                 }
                 st.kv_disk = kv_disk;
-                st.kv_disk_layer = kv_disk_layer;
+                st.kv_disk_layer = host_layer;
             }
         }
     }
@@ -629,8 +634,9 @@ void qsa_state_release(QsaState& st) {
     if (st.host_pinned != nullptr) {
         cudaFreeHost(st.host_pinned);
         st.host_pinned = nullptr;
-        st.host = basalt::kernels::KvHostPools{};
     }
+    st.host = basalt::kernels::KvHostPools{};
+    st.host_kv = nullptr;
 }
 
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
@@ -775,6 +781,10 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
         return false;
     }
     if (cell1 == cell0) return true;
+    if ((src.host_kv && cell1 > src.host_kv->cells()) || (dst.host_kv && cell1 > dst.host_kv->cells())) {
+        err = "a QSA state copy past its streamed KV host backing";
+        return false;
+    }
     // the pools, page by page: each array holds a page's rows (kv heads x page cells) back to back
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;

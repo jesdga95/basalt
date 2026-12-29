@@ -7,6 +7,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
+#include "models/qwen4exp/decode/host_kv.hpp"
 #include "elastic_plan.hpp"
 #include "split_budget.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -275,6 +276,7 @@ int sessions(Context& context) {
     // whole base out of the expert cache.
     const bool tp_on = context.tp != nullptr && context.tp->active;
     const int64_t kv_floor = elastic_kv_floor(context);
+    const bool grow_host = o.serve && !multi_gpu && o.kv_resident > 0 && o.kv == "nvfp4" && o.kv_disk.empty();
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;
@@ -316,7 +318,7 @@ int sessions(Context& context) {
             return 1;
         }
         solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, grow_host) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
@@ -339,6 +341,11 @@ int sessions(Context& context) {
                              (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
                              (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
                              (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+            } else if (ss.host_kv) {
+                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, "
+                                  "%.1f MiB of pinned RAM initially, growing on demand",
+                                  (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4), (long long) o.max_context,
+                                  (double) ss.host_kv->backed() / 1048576.0);
             } else {
                 basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                      "%.2f GiB of pinned RAM",
@@ -369,7 +376,7 @@ int sessions(Context& context) {
         const basalt::core::OnDevice on1(tp.dev);
         const uint64_t tp_sbytes = basalt::core::session_bytes(g, o.max_context, K, 0, -1);
         if (cudaMalloc(&tp.sbuf, tp_sbytes) != cudaSuccess ||
-            basalt::core::session_init(g, o.max_context, K, tp.sbuf, tp.ss, 0, -1) == 0) {
+            basalt::core::session_init(g, o.max_context, K, tp.sbuf, tp.ss, 0, -1, grow_host) == 0) {
             basalt::log::error("basalt generate", "TP=2 rank 1: session state allocation failed");
             return 1;
         }

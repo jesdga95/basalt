@@ -1,7 +1,9 @@
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
 // and the facts the shared server reports.
 #include "admission.hpp"
+#include "../decode/host_kv.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -11,6 +13,7 @@
 #include "session.hpp"
 #include "slot_back.hpp"
 
+#include <utility>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -89,6 +92,10 @@ bool Engine::slot_kv_usable_all(int b, std::string& e) {
             return false;
         }
     }
+    if (tp.active && tp_slot_state(b).host_kv && !tp_slot_state(b).host_kv->usable()) {
+        e = "streamed KV: peer host backing is uncertain";
+        return false;
+    }
     return true;
 }
 
@@ -103,8 +110,45 @@ int64_t Engine::slot_backed_cells(int b) {
     return cells > 0 ? cells : 0;
 }
 
+// The host planes grow independently of the device KV floor, which is zero in tensor mode.
+Result Engine::back_host_kv(int b, int64_t positions) {
+    if (positions <= 0) return {};
+    auto& u = slot_state(b);
+    auto* main = u.host_kv;
+    auto* peer = tp.active ? tp_slot_state(b).host_kv : nullptr;
+    if (!main) std::swap(main, peer);
+    if (!main) return {};
+    const uint64_t before = main->backed();
+    bool refused = false;
+    std::string err;
+    if (!main->ensure(cells_needed(u, positions), peer, refused, err)) {
+        kv_short = refused;
+        return {refused ? Status::Refused : Status::Error, err};
+    }
+    if (before != main->backed() && basalt::core::diagnostics().decode_timing)
+        basalt::log::info("basalt serve", "slot %d: streamed KV host backing grew to %llu bytes", b,
+                          (unsigned long long) (main->backed() + (peer ? peer->backed() : 0)));
+    return {};
+}
+
+bool Engine::trim_host_kv(int b, int64_t positions) {
+    auto& u = slot_state(b);
+    auto* main = u.host_kv;
+    auto* peer = tp.active ? tp_slot_state(b).host_kv : nullptr;
+    if (!main) std::swap(main, peer);
+    if (!main) return true;
+    const int64_t keep = cells_needed(u, positions);
+    const uint64_t before = main->backed();
+    if (!main->trim(keep) || (peer && !peer->trim(keep))) return false;
+    if (before != main->backed() && basalt::core::diagnostics().decode_timing)
+        basalt::log::info("basalt serve", "slot %d: streamed KV host backing trimmed to %llu bytes", b,
+                          (unsigned long long) (main->backed() + (peer ? peer->backed() : 0)));
+    return true;
+}
+
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (const Result r = back_host_kv(b, end_pos); !r.ok()) return r;
     if (kv_floor <= 0 || end_pos <= 0) return {};
     bool short_cells = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -240,6 +284,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    if (!trim_host_kv(b, keep_cells)) return {Status::Error, "cannot trim streamed KV on reset"};
     ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
@@ -294,6 +339,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
     if (std::string ue; !slot_kv_usable_all(b, ue)) return {Status::Error, ue};
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
+    if (const Result r = back_host_kv(b, positions); !r.ok()) return r;
     if (kv_floor <= 0) return {};
     const auto need_for = [&](const basalt::core::SessionState& u) {
         const int64_t pos_need = positions >= 0 ? cells_needed(u, positions) : 0;
@@ -367,6 +413,8 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
         e.clear();
     }
+    if (positions <= 0 && !trim_host_kv(b, 0))
+        basalt::log::error("basalt serve", "slot %d: cannot release streamed KV", b);
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for
     // it): the KV cannot move until the loan is back. The trim waits for it (trims_due_apply), so a parked conversation's
