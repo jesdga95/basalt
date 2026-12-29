@@ -366,7 +366,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // dense::size_kv_pool alone: the count its refusal names is the one a start with it holds
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o, req.gpus.cards.size() > 1) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                             (req.gpus.cards.size() < 2 ? 0
                              : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)

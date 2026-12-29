@@ -12,6 +12,7 @@
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -130,6 +131,15 @@ int selftest(const std::string& dir, uint32_t rb) {
             if (cache > 0) CHECK(rd.stats().cache_hits > 0, "the row cache never hit");
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
+    }
+    {
+        const auto backing = basalt::platform::OpenedFile::open(path);
+        CHECK(backing != nullptr, "open the table descriptor");
+        ng::PleReader rd;
+        std::string err;
+        CHECK(backing && rd.open(path + ".missing", HEADER, N, 8, 0, err, rb, backing->fd()),
+              "read descriptor-backed PLE with a missing path: %s", err.c_str());
+        if (rd.is_open()) check_rows(rd, {0, 5, N - 1}, N, rb, "descriptor-backed data");
     }
     // uint64 wraparound bounds checks in open() and straddle-tail page deduplication
     {

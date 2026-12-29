@@ -32,6 +32,7 @@
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "tensor_budget.hpp"
@@ -454,6 +455,13 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
     k.n_vocab = (int64_t) es->items[1].u64();
+    // Startup checks an explicit vocabulary even when speculation is off.
+    if (!o.draft_vocab.empty()) {
+        std::string vocab_error = k.n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+        if (vocab_error.empty() && !core::draft_list_read(o.draft_vocab, k.n_vocab, k.srcs.mtp_draft_vocab, vocab_error))
+            vocab_error = vocab_error.empty() ? "cannot be read" : vocab_error;
+        if (!vocab_error.empty()) return refuse("--draft-vocab " + o.draft_vocab + ": " + vocab_error);
+    }
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
