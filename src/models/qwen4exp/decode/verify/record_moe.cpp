@@ -33,11 +33,12 @@ namespace basalt::core {
 using namespace verify_detail;
 
 // post(l, group): experts, combine
-bool Verifier::WindowRecorder::post(int64_t l) {
+bool Verifier::WindowRecorder::post(int64_t step) {
     using namespace basalt::kernels;
-    if (g.dense()) return layer_tail(l);   // the feed-forward ran in `pre`
+    if (g.dense()) return layer_tail(step);   // the feed-forward ran in `pre`
+    const int64_t l = step_phys(step);
     const int n = T;
-    const uint32_t ring = (uint32_t) (l - v_.lb_ + 1);
+    const uint32_t ring = (uint32_t) (step - step_lo + 1);
     const int64_t cap = (int64_t) n * K, capx = (int64_t) v_.max_t_ * K;
     int32_t* pl = v_.plan_;
     const int32_t* p_counts = pl;
@@ -89,7 +90,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         adapt_experts(l, tty, native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), gs, gn, gd, h16, dst_buf);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
-        stamp(l, 19);
+        stamp(cur_step, 19);
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         // the grouped call's activation: the layer input's float rows (the route kernel's xm) or the q8_1 rows, by the
@@ -107,7 +108,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (l - v_.lb_);
+                ga.landed = v_.dm_->landed + (step - step_lo);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
@@ -125,18 +126,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                 adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
             }
         }
-        stamp(l, 20);
-        stamp(l, 21);
-        stamp(l, 22);
+        stamp(cur_step, 20);
+        stamp(cur_step, 21);
+        stamp(cur_step, 22);
     } else if (v_.ar_on()) {
-        stamp(l, 19);
+        stamp(cur_step, 19);
         if (tty != 0) {
             PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
             tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
-        stamp(l, 20);
+        stamp(cur_step, 20);
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
@@ -145,34 +146,34 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             wait_flag_ge(v_.m_flagA_, ring, cs, wait_abort_device_word());   // the pool published this group's GPU plan
             copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, nullptr, 0, cs);
         }
-        stamp(l, 19);
+        stamp(cur_step, 19);
         if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
         else grouped(p_ptr, p_start, p_counts, 0, hit_out);
-        stamp(l, 20);
+        stamp(cur_step, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
         else wait_flag_ge(v_.m_flagB_, ring, cs, wait_abort_device_word());   // the PCIe groups are planned
         {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
             const bool timed = v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 0, cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (step - step_lo), 0, cs);
             fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
             rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
-            if (timed) gpu_stamp(v_.link_st_ + 2 * (l - v_.lb_), 1, cs);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * (step - step_lo), 1, cs);
         }
-        stamp(l, 21);
+        stamp(cur_step, 21);
         // the PCIe share is pcie_frac of the misses: a few groups when the cache is cold, usually none (none when the
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
         if (tty != 0) tiles(p_ptr2, p_start2, p_counts + 2, p_dst, p_tok, hit_out);
         else grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
-        stamp(l, 22);
+        stamp(cur_step, 22);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
                                      v_.skip_, ring, cs);
         } else {
             wait_flag_ge(v_.m_flag_, ring, cs, wait_abort_device_word());   // the CPU's share is in the mapped rows
-            stamp(l, 23);
+            stamp(cur_step, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
                                   p_dst, p_counts + 1, cs);
@@ -188,9 +189,10 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // projection weights into L2 while this layer's combine waits; forked after the routed experts and side
         // streams finish so its blocks do not hold SMs against the high-SMEM tile kernels, capped to half the
         // device so the next layer's fused read can still start via PDL
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        const bool lz_next = lazy && step + 1 < step_hi && (lazy_layer(step + 1) || is_qsa_layer(g, step_phys(step + 1)));
         if (lz_next) {
-            GdnLazyPf pf = read_ahead_list(wt, l + 1, is_qsa_layer(g, l + 1), v_.read_ahead_bytes_);
+            const int64_t next_l = step_phys(step + 1);
+            GdnLazyPf pf = read_ahead_list(wt, next_l, is_qsa_layer(g, next_l), v_.read_ahead_bytes_);
             pf.ids = v_.ids_;
             pf.n_ids = n * (int) K;
             pf.n_expert = (int) g.n_expert;
@@ -199,7 +201,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
-                            lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
+                            lazy_layer(step + 1) ? (int) (gdn_idx[(size_t) (step + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,
                             std::max(v_.solo_max_t(), T));
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
@@ -214,7 +216,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope pw(false);
             dec_moe_wait(v_.dm_->plan, v_.dm_->m_w + 16, v_.m_flag_, ring, cs, v_.dm_->wstat, (int) l, true, dm_tag);
         }   // true: the combine is the wait's programmatic dependent
-        stamp(l, 23);
+        stamp(cur_step, 23);
         try {
             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
@@ -229,7 +231,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope ptp(pdl);
             tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
         } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
-    } else if (comb_next(l)) {
+    } else if (comb_next(step)) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
@@ -244,8 +246,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         mb.weights = v_.w_ + t * K; mb.shared = v_.shared_ + t * N;
         if (!moe_combine_parts(g, l, K, mb, v_.parts_ + (size_t) t * K * N, v_.bo_ + t * N, cs, err)) return false;
     }
-    stamp(l, 24);
-    return layer_tail(l);
+    stamp(cur_step, 24);
+    return layer_tail(step);
 }
 
 // the widest window whose combine layer l's first read forms once a token: the FP8 read's, else one token
@@ -255,8 +257,9 @@ int Verifier::WindowRecorder::comb_columns(int64_t l) const {
 }
 
 // a narrow window (comb_columns) without a control vector between the two
-bool Verifier::WindowRecorder::comb_next(int64_t l) const {
-    return T <= comb_columns(l + 1) && l + 1 < v_.le_ && !steered(l) && dec_hc && K <= 16;
+bool Verifier::WindowRecorder::comb_next(int64_t step) const {
+    const int64_t l = step_phys(step);
+    return step + 1 < step_hi && T <= comb_columns(step_phys(step + 1)) && !steered(l) && dec_hc && K <= 16;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
@@ -265,9 +268,10 @@ void Verifier::WindowRecorder::flush_comb() {
 }
 
 // the layer's output is written (the last layer's, when the head does not fuse it) and a control vector applied
-bool Verifier::WindowRecorder::layer_tail(int64_t l) {
+bool Verifier::WindowRecorder::layer_tail(int64_t step) {
     using namespace basalt::kernels;
-    if (l == g.n_layers - 1) {
+    const int64_t l = step_phys(step);
+    if (step == step_hi - 1 && v_.le_ >= g.n_layers) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             steer(l, false);

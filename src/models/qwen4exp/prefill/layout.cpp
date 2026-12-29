@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -562,6 +563,19 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        m.loop_anchor = o.take<float>(T * D, ok);
+        m.loop_mprev = o.take<float>(T * D, ok);
+        m.loop_m0 = la.loopcd_omega() != 0.0f ? o.take<float>(T * D, ok) : nullptr;
+        m.loop_cat16 = o.take<uint16_t>(T * 2 * D, ok);
+        m.loop_mid = o.take<float>(T * (size_t) la.rank(), ok);
+        m.loop_mid16 = o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        m.loop_delta = o.take<float>(T * D, ok);
+        m.loop_rms = o.take<float>(T * 2 * HC, ok);
+    } else {
+        m.loop_anchor = m.loop_m0 = m.loop_mprev = m.loop_mid = m.loop_delta = m.loop_rms = nullptr;
+        m.loop_cat16 = m.loop_mid16 = nullptr;
+    }
     take_stage(o, ss, s, m.stage, ok);
     m.T = (int64_t) T;
     return ok;
@@ -662,6 +676,16 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
+    if (const auto& la = basalt::kernels::loop_adapter(); la.loaded()) {
+        f(T * D);
+        f(T * D);
+        if (la.loopcd_omega() != 0.0f) f(T * D);
+        o.take<uint16_t>(T * 2 * D, ok);
+        f(T * (size_t) la.rank());
+        o.take<uint16_t>(T * (size_t) la.rank(), ok);
+        f(T * D);
+        f(T * 2 * HC);
+    }
     basalt::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
     return o.used + kSizingSlack;

@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
@@ -34,6 +35,27 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
+void session_state_counts(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi,
+                          int64_t& q_ord0, int64_t& q_alloc, int64_t& q_total,
+                          int64_t& gdn_ord0, int64_t& gdn_alloc) {
+    const auto& la = basalt::kernels::loop_adapter();
+    if (la.loaded() && layer_lo == 0 && layer_hi == g.n_layers) {
+        q_ord0 = 0;
+        q_total = la.n_qsa_virt();
+        q_alloc = std::max<int64_t>(q_total, g.n_qsa_layers() > 0 ? 1 : 0);
+        gdn_ord0 = 0;
+        gdn_alloc = la.n_gdn_virt();
+        return;
+    }
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    q_ord0 = layer_lo / I;
+    q_total = g.n_qsa_layers();
+    q_alloc = std::max<int64_t>(q_n_range, q_total > 0 ? 1 : 0);
+    gdn_ord0 = layer_lo - layer_lo / I;
+    gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+}
+
 }  // namespace
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
@@ -50,16 +72,13 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
                        bool elastic_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    int64_t q_ord0 = 0, q_n = 0, q_total = 0, gdn_ord0 = 0, gdn_n = 0;
+    session_state_counts(g, layer_lo, layer_hi, q_ord0, q_n, q_total, gdn_ord0, gdn_n);
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
     // One QSA state carries the RoPE table; the others borrow it.
-    if (g.n_qsa_layers() > 0)
+    if (q_total > 0)
         n += qsa_state_bytes(g, max_cells, true, 0, elastic_kv) +
              (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false, 0, elastic_kv);
     n += qsa_buffers_bytes(g, max_cells);
@@ -85,12 +104,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
-    s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    int64_t q_total = 0;
+    session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
 
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
@@ -101,8 +116,8 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
     // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_state_arena = take(q_total > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
+    s.qsa_states = new QsaState[(size_t) q_total]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
@@ -167,13 +182,11 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi, bool elastic_kv) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
-    const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
-    const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    int64_t q_ord0 = 0, q_n = 0, q_total = 0, gdn_ord0 = 0, gdn_n = 0;
+    session_state_counts(g, layer_lo, layer_hi, q_ord0, q_n, q_total, gdn_ord0, gdn_n);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
-    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
+    if (q_total > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
@@ -202,16 +215,12 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
-    s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    int64_t q_total = 0;
+    session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
     const uint64_t rest = qsa_state_bytes(g, max_cells, false);
-    s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
-    s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    s.qsa_state_arena = take(q_total > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
+    s.qsa_states = new QsaState[(size_t) q_total]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
@@ -315,8 +324,8 @@ uint64_t session_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64
                                 int64_t cells) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t states = std::max<int64_t>(layer_hi / I - layer_lo / I, g.n_qsa_layers() > 0 ? 1 : 0);   // the session's qsa_alloc
+    int64_t q_ord0 = 0, states = 0, q_total = 0, gdn_ord0 = 0, gdn_n = 0;
+    session_state_counts(g, layer_lo, layer_hi, q_ord0, states, q_total, gdn_ord0, gdn_n);
     uint64_t b = qsa_kv_floor_bytes(g, max_cells, states, solo, gran, cells);
     if (!solo) b += KvArena::array_bytes(slot_state_bytes(g, max_cells, layer_lo, layer_hi, true), 0, 1, max_cells, 0, gran, cells);
     return b;
@@ -519,18 +528,14 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
         used = align_up(used + bytes, SESSION_STATE_ALIGN);
         return r;
     };
-    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
-    const int64_t q_n_range = layer_hi / I - layer_lo / I;
+    int64_t q_total = 0;
     s.max_cells = max_cells;
     s.k = k;
     s.layer_lo = layer_lo;
     s.layer_hi = layer_hi;
-    s.qsa_ord0 = layer_lo / I;
-    s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);   // the primary state, as session_init
-    s.gdn_ord0 = layer_lo - layer_lo / I;
-    s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
+    session_state_counts(g, layer_lo, layer_hi, s.qsa_ord0, s.qsa_alloc, q_total, s.gdn_ord0, s.gdn_alloc);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    if (s.qsa_states == nullptr && g.n_qsa_layers() > 0) s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
+    if (s.qsa_states == nullptr && q_total > 0) s.qsa_states = new QsaState[(size_t) q_total]();
     const uint64_t per = qsa_prompt_state_bytes(g, max_cells);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_prompt_state_carve(g, max_cells, take(per), s.qsa_states[s.qsa_ord0 + j]);
     s.ple_hist = (float*) take(ple_hist_bytes());
