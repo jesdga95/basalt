@@ -762,21 +762,28 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         int l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!n) {
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
             sms[dev].store(n, std::memory_order_relaxed);
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
-        // Slice T into L2-sized super-chunks (multiple of CK) so qk, ctl, and y stay resident in L2 between
-        // prepare -> chunk -> out_norm instead of round-tripping through DRAM.  Snap down to a full wave of
-        // gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
+        // Slice T into super-chunks (multiple of CK).  An integrated GPU takes L2-sized ones so qk, ctl, and y stay
+        // resident in L2 between prepare -> chunk -> out_norm instead of round-tripping through DRAM, snapped down to a
+        // full wave of gdn_prepare_kernel (4 blocks/SM) when within range so no partial tail wave stalls prepare.
+        // A discrete GPU (l2 = 0) takes the largest slice the work buffer holds: small slices cost it more time than
+        // the DRAM traffic they save.
         const int64_t bytes_per_chunk =
             (int64_t) HK * sizeof(QkChunk) + (int64_t) HV * sizeof(Control) + (int64_t) CK * HV * S * sizeof(__nv_bfloat16);
-        int64_t slice_chunks = l2 > 0 ? ((int64_t) l2 * 3 / 10) / bytes_per_chunk : 24;
-        const int64_t prep_wave = (int64_t) 4 * n / HK;
-        if (prep_wave > 0 && slice_chunks >= prep_wave)
-            slice_chunks = (slice_chunks / prep_wave) * prep_wave;
-        if (slice_chunks < 8) slice_chunks = 8;
-        if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        int64_t slice_chunks = kMaxSliceChunks;
+        if (l2 > 0) {
+            slice_chunks = ((int64_t) l2 * 3 / 10) / bytes_per_chunk;
+            const int64_t prep_wave = (int64_t) 4 * n / HK;
+            if (prep_wave > 0 && slice_chunks >= prep_wave)
+                slice_chunks = (slice_chunks / prep_wave) * prep_wave;
+            if (slice_chunks < 8) slice_chunks = 8;
+            if (slice_chunks > kMaxSliceChunks) slice_chunks = kMaxSliceChunks;
+        }
         const int64_t slice_step = slice_chunks * CK;
         const int stripe = pick_stripe(HV, n, sizeof(In) == 2);
         const bool tp_norm = yq && g_amax_hook != nullptr;
