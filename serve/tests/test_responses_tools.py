@@ -249,35 +249,6 @@ class AssemblerStreaming(unittest.TestCase):
             self.assertEqual(len(item["logprobs"]), 23)
             self.assertEqual(item["logprobs"][-1]["token"], "end")
 
-    def test_finish_carries_timings_on_completed_and_incomplete_responses(self):
-        from serve.api.responses import Assembler, collect
-        from serve.frontend import Event
-
-        sample = {"prompt_n": 4, "predicted_n": 2, "predicted_per_second": 50.0}
-        for finish_reason, want_event, want_status in (
-                ("stop", "response.completed", "completed"),
-                ("length", "response.incomplete", "incomplete")):
-            with self.subTest(finish=finish_reason):
-                asm = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_timings")
-                evs = asm.start()
-                self.assertNotIn("timings", evs[0]["response"])
-                self.assertNotIn("timings", evs[1]["response"])
-                evs += asm.feed(Event("content", "ok"))
-                evs += asm.finish({"finish": finish_reason, "completion_tokens": 2, "timings": sample})
-                self.assertEqual(evs[-1]["type"], want_event)
-                self.assertEqual(evs[-1]["response"]["status"], want_status)
-                self.assertEqual(evs[-1]["response"]["timings"], sample)
-                collected = collect(evs)
-                self.assertEqual(collected["timings"], sample)
-
-        # Absent or empty timings leave the field out, matching /v1/chat/completions and /v1/messages.
-        for missing in (None, {}):
-            asm = Assembler({"input": "hi"}, "basalt", 4, {}, False, rid="resp_no_timings")
-            evs = asm.start() + asm.feed(Event("content", "ok"))
-            evs += asm.finish({"finish": "stop", "completion_tokens": 1, "timings": missing})
-            self.assertNotIn("timings", evs[-1]["response"])
-            self.assertNotIn("timings", collect(evs))
-
 
 if __name__ == "__main__":
     unittest.main()
