@@ -75,6 +75,11 @@ static void check_candidate_paths() {
                         dr.pos0 = 99;
                         dr.q_ids = dq_ids;
                         dr.q_p = dq_p;
+                        using Alternate = basalt::kernels::CandidateDraw::Alternate;
+                        Alternate* alt = nullptr;
+                        cudaMalloc(&alt, P * sizeof(Alternate));
+                        dr.alternate = alt;
+                        std::vector<Alternate> choice[2];
                         std::vector<int32_t> ri[2], rq[2];
                         std::vector<float> rc[2], rp[2];
                         for (int f = 0; f < 2; ++f) {
@@ -84,10 +89,17 @@ static void check_candidate_paths() {
                             cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
                             basalt::kernels::candidate_path(dlp2, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P,
                                                             dids, dconf, dr, S, nullptr, nullptr, f ? dpairs : nullptr);
+                            choice[f] = down(alt, P);
                             ri[f] = down(dids, P);
                             rc[f] = down(dconf, P);
                             rq[f] = down(dq_ids, (size_t) P * top);
                             rp[f] = down(dq_p, (size_t) P * top);
+                        }
+                        cudaFree(alt);
+                        for (int p = 0; p < P; ++p) {
+                            const auto a = choice[0][p], b = choice[1][p];
+                            if (a.id != b.id || a.ratio != b.ratio || !(a.ratio >= 0.f && a.ratio <= 1.f) ||
+                                ((a.id < 0) != (holes && p == 3))) ++bad;
                         }
                         const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
                                        rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
