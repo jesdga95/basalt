@@ -212,7 +212,7 @@ public:
                   bool& windows, std::string& err, int plan_rows = 0);
 
 private:
-    bool begin(int rows, bool& windows, std::string& err);
+    bool begin(int rows, int64_t pos_end, bool& windows, std::string& err);
     void destroy();
 
     Mistral5Model& m_;

@@ -21,7 +21,7 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 using namespace tp_pf;
 
-bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
+bool TpPromptPath::begin(int rows, int64_t pos_end, bool& windows, std::string& err) {
     TpExpertStore* ex = m_.tp_experts();
     if (!began_) fit_ = kTpMaxChunk;
     const int want = std::min(fit_, std::max(kMinChunk, (rows + 127) / 128 * 128));
@@ -29,8 +29,14 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return r_chunk < rows ? std::min(kMaxPass, std::min(4, (rows + r_chunk - 1) / r_chunk)) : 1;
     };
     const int want_passes = init_want_p(want);
-    if (tp_prompt_reuse_ok(began_, rows_, want, tp_->ex_gen == ex->generation(), tp_->pass_rows, rows, want_passes,
-                           tp_->multi_pass_capped))
+    const uint64_t kv_stage_rows =
+        (uint64_t) std::max<int64_t>(rows, std::min<int64_t>(std::max<int64_t>(pos_end, 0), 131072));
+    const uint64_t kv_stage_reserve =
+        m_.kv_host_vmm() ? ((kv_stage_rows * (uint64_t) kv_row_bytes(m_.kv_fmt()) + 255ull) & ~255ull) : 0ull;
+    const bool kv_ok = !m_.kv_host_vmm() ||
+                       (tp_->rk[0].kv_stage_cap >= kv_stage_reserve && tp_->rk[1].kv_stage_cap >= kv_stage_reserve);
+    if (kv_ok && tp_prompt_reuse_ok(began_, rows_, want, tp_->ex_gen == ex->generation(), tp_->pass_rows, rows,
+                                    want_passes, tp_->multi_pass_capped))
         return true;
     if (began_ && !end(err)) return false;
     rows_ = want;
@@ -99,12 +105,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    // Reserve host-VMM KV staging inside the prompt loan (mirroring #5047) so stage_tp_kv_begin never falls back to
-    // uncached PCIe host-VMM reads in sdsa_attend_rows when expert staging borrows VRAM down to floor + kMargin.
-    const uint64_t kv_stage_rows =
-        (uint64_t) std::max<int64_t>(rows, std::min<int64_t>(m_.context(), 131072));
-    const uint64_t kv_stage_reserve =
-        m_.kv_host_vmm() ? ((kv_stage_rows * (uint64_t) kv_row_bytes(m_.kv_fmt()) + 255ull) & ~255ull) : 0ull;
+    // Reserve host-VMM KV staging inside the prompt loan (mirroring #5047) sized to pos_end (not full max-context)
+    // so short prompts under a large max-context do not over-reserve VRAM while still preventing PCIe fallbacks.
     uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kv_stage_reserve + kMargin;
     int most0 = 0, most1 = 0;
     scan_res();

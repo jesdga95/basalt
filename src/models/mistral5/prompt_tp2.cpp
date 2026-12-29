@@ -100,7 +100,9 @@ void TpPromptPath::destroy() {
 
 bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0,
                             const std::function<bool()>& stop_fn, bool& windows, std::string& err, int plan_rows) {
-    if (!begin(std::max(rows, plan_rows), windows, err)) return false;
+    const int plan = std::max(rows, plan_rows);
+    const int64_t pos_end = std::min<int64_t>(m_.context(), pos0 + (int64_t) plan);
+    if (!begin(plan, pos_end, windows, err)) return false;
     if (windows) return true;
     for (int r = 0; r < 2; ++r) { tp_->rk[r].kv_pass_layer = -1; tp_->rk[r].kv_pass_staged = 0; }
 
