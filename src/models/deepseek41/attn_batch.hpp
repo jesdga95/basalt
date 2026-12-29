@@ -58,4 +58,13 @@ uint64_t attn_batch_fixed_bytes(CacheFormat format, int adapter_rank);
 uint64_t attn_batch_scratch_bytes(CacheFormat format, int rank);
 uint64_t attn_batch_token_bytes();
 
+/// Sizes of the dense EXL3 prompt Q8 scratch AttnBatch allocates for a pack: the Q8-plane weight scratch of the
+/// largest dense attention projection, the activation plane of kAttnBatchRows rows over the widest product (the
+/// 8*4096-column attention row plane on the wo_a slice route), and the eight hoisted attn_output_a slice Q8 planes.
+/// All zero for a pack with no dense EXL3 attention tensor. Impl::init allocates exactly these; prompt_dims counts
+/// them (attn_batch_dense_q8_bytes) in Dims::dense_q8_bytes.
+struct AttnDenseQ8 { uint64_t w_bytes = 0, act_bytes = 0, slice_bytes = 0; };
+AttnDenseQ8 attn_dense_q8_layout(const DsModel& model);
+uint64_t attn_batch_dense_q8_bytes(const DsModel& model);
+
 }  // namespace basalt::models::deepseek41
