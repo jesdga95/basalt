@@ -236,6 +236,8 @@ struct HostMemory {
     // free commit charge. The host readings above are then the smaller of the two, because a new allocation takes both.
     // 0 and ~0 where there is no such limit.
     uint64_t physical_available = 0;
+    // On Windows this may include the page file's growth headroom (what the OS will still grant by growing it),
+    // not only the free charge as it stands; available_commit() reports the raw figure.
     uint64_t commit_available = ~uint64_t{0};
 
     /// Whether the commit charge, not the RAM, is what bounds a new allocation.
