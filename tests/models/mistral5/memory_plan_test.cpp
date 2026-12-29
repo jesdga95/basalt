@@ -116,6 +116,10 @@ uint64_t scratch_bytes(const Geometry&, int, int, int64_t, bool) { return 0; }
 uint64_t ImageEncoder::staged_bytes(const Geometry&) { return 0; }
 uint64_t draft_head_bytes(const Geometry&, size_t) { return 0; }
 std::string read_draft_ids(int, std::vector<int32_t>&, std::string&, std::string&) { return {}; }
+std::string& tensor_link_mode() {
+    static std::string mode;
+    return mode;
+}
 }  // namespace basalt::models::mistral5
 
 int main() {
@@ -361,19 +365,75 @@ int main() {
     task.context = 32768;
     task.kv = "fp8";
     task.host_available = available;
-    uint64_t prev_kv = 0, prev_ws0 = 0;
+    uint64_t prev_kv = 0, prev_ws0 = 0, prev_pin = 0;
+    uint64_t base_pin = 0;
+    {
+        basalt::models::mistral5::tensor_link_mode() = "p2p";
+        task.req.sessions = 1;
+        basalt::model::MemoryPlan p2p1;
+        basalt::models::mistral5::plan_memory(task, p2p1);
+        base_pin = p2p1.host.pinned;
+        basalt::models::mistral5::tensor_link_mode().clear();
+    }
     for (int s : {1, 2, 4, 8}) {
         task.req.sessions = s;
         basalt::model::MemoryPlan tp;
         basalt::models::mistral5::plan_memory(task, tp);
+        const int br = s > 1 ? 16 : 0;
+        const uint64_t want_pin = base_pin + basalt::models::mistral5::tp_host_logits_bytes(s, 1, br, 131072 / 2);
         if (!tp.reason.empty() || !tp.why.empty() || tp.cards.size() != 2u ||
             tp.cards[0].kv <= prev_kv || tp.cards[0].workspace <= prev_ws0 ||
-            tp.cards[0].workspace <= tp.cards[1].workspace) {
-            std::fprintf(stderr, "tensor --max-running %d failed: %s %s\n", s, tp.reason.c_str(), tp.why.c_str());
+            tp.cards[0].workspace <= tp.cards[1].workspace ||
+            tp.host.pinned <= prev_pin || tp.host.pinned != want_pin) {
+            std::fprintf(stderr, "tensor --max-running %d failed: %s %s (pin=%llu want=%llu)\n", s,
+                         tp.reason.c_str(), tp.why.c_str(), (unsigned long long) tp.host.pinned,
+                         (unsigned long long) want_pin);
             ++failures;
         }
         prev_kv = tp.cards[0].kv;
         prev_ws0 = tp.cards[0].workspace;
+        prev_pin = tp.host.pinned;
+    }
+    // Tight host RAM: 1 MiB above the 1-slot host-link minimum fits 1 slot, fails at 2/4/8 slots on host link
+    // (shared batch + per-session mapped logits staging), and still fits all slot counts over P2P.
+    {
+        uint64_t lo = 0, hi = 60 * GiB;
+        while (hi - lo > 1) {
+            const uint64_t mid = lo + (hi - lo) / 2;
+            std::string why;
+            const uint64_t pin1 = base_pin + basalt::models::mistral5::tp_host_logits_bytes(1, 1, 0, 131072 / 2);
+            (basalt::models::mistral5::tp_ram_fits(experts * unit, 0, mid, pin1, basalt::platform::ram_reserve(), why)
+                 ? hi
+                 : lo) = mid;
+        }
+        available = task.host_available = hi + (1ull << 20);
+        for (const char* link : {"", "host"}) {
+            basalt::models::mistral5::tensor_link_mode() = link;
+            for (int s : {1, 2, 4, 8}) {
+                task.req.sessions = s;
+                basalt::model::MemoryPlan tp;
+                basalt::models::mistral5::plan_memory(task, tp);
+                const bool should_fit = (s == 1);
+                if (tp.why.empty() != should_fit) {
+                    std::fprintf(stderr, "tensor tight-RAM link='%s' slots=%d: expected %s, got '%s'\n",
+                                 link, s, should_fit ? "fit" : "refusal", tp.why.c_str());
+                    ++failures;
+                }
+            }
+        }
+        basalt::models::mistral5::tensor_link_mode() = "p2p";
+        for (int s : {1, 2, 4, 8}) {
+            task.req.sessions = s;
+            basalt::model::MemoryPlan tp;
+            basalt::models::mistral5::plan_memory(task, tp);
+            if (!tp.why.empty() || tp.host.pinned != base_pin) {
+                std::fprintf(stderr, "tensor tight-RAM p2p slots=%d failed: pin=%llu base=%llu why='%s'\n",
+                             s, (unsigned long long) tp.host.pinned, (unsigned long long) base_pin, tp.why.c_str());
+                ++failures;
+            }
+        }
+        basalt::models::mistral5::tensor_link_mode().clear();
+        available = task.host_available = 60 * GiB;
     }
     task.req.sessions = basalt::kernels::kWindowSegsMax + 1;
     {

@@ -460,7 +460,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.expert_cache = req.expert_cache;
     ecfg.diag_tier_vram = req.diag_tier_vram;
     ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) +
+                        (tp_link_ == bk::TpLink::P2P ? 0 : tp_host_logits_bytes(slots_, verify_rows_, batch_rows_, head_[1].rows));
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
     // as the conversation grows (matching one-card ExpertTier).

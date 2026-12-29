@@ -261,6 +261,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
     p.host.pinned += TpPromptPath::host_bytes(vr);
+    // Host-link pairs stage rank-1 logits in mapped pinned RAM per session plus the shared batch buffer; P2P does not.
+    if (tensor_link_mode() != "p2p") p.host.pinned += tp_host_logits_bytes(slots, vr, br, V / 2);
     const uint64_t phys = platform::total_physical_memory();
     platform::HostMemory hm;
     const bool have_hm = platform::host_available_memory(hm);

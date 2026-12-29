@@ -41,6 +41,13 @@ inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, in
     return true;
 }
 
+// Mapped pinned host staging for rank-1 logits over the host link: one window per session plus the shared batch buffer.
+inline uint64_t tp_host_logits_bytes(int slots, int verify_rows, int batch_rows, int64_t head1_rows) {
+    const uint64_t rows = (uint64_t) std::max(1, slots) * (uint64_t) std::max(0, verify_rows) +
+                          (uint64_t) std::max(0, batch_rows);
+    return rows * (uint64_t) std::max<int64_t>(0, head1_rows) * sizeof(float);
+}
+
 inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending,
                         uint64_t reserve, std::string& err) {
     if (budget && bytes > budget) {
