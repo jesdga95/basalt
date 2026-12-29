@@ -28,6 +28,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
+void read_prompt_counts(Done& d, const std::vector<std::string>& fields) {
+    if (fields.size() > 8) d.reused = std::atoll(fields[8].c_str());
+    if (fields.size() > 14) d.read_n = std::atoll(fields[14].c_str());
+}
+
 void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {
     if (fields.size() <= first + 1) return;
     d.hits = std::atoll(fields[first].c_str());
@@ -169,9 +174,8 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
             d.finish = f[5];
             d.accepted = std::atoll(f[6].c_str());
             d.offered = std::atoll(f[7].c_str());
-            if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
+            read_prompt_counts(d, f);
             read_expert_counts(d, f, 9);
-            if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -205,6 +209,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
         } else if (line.rfind("DONE ", 0) == 0) {
+            read_prompt_counts(d, split(line, ' '));   // BDONE carries no prompt counts
             admission = line;   // only a request ending here takes its expert counts from DONE
         } else if (line.rfind("BADM 0 ", 0) == 0) {
             if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
