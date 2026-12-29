@@ -355,7 +355,7 @@ Flow Request::restore() {
             // in its prompt read, which hands the slot back)
             if ((runtime_.stop_req.load() || runtime_.stdin_lost.load()) && !in_slot && runtime_.admit_slot < 0) {
                 if (incoming_lent) return_incoming();
-                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
+                else if (incoming && incoming->from_slot) runtime_.conversations->put_slot(std::move(*incoming), runtime_.park_slots());
                 else if (incoming) (void) runtime_.conversations->put(std::move(*incoming));
                 runtime_.store_spilled();
                 drop_incoming();
