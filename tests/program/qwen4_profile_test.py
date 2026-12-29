@@ -18,9 +18,9 @@ def main(engine, pack, *extra):
         elapsed = []
         try:
             eng.ready()
-            for prompt in prompts:
+            for prompt, tokens in zip(prompts, (64, 1)):
                 start = time.monotonic()
-                eng.gen(prompt, 64)
+                eng.gen(prompt, tokens)
                 elapsed.append((time.monotonic() - start) * 1000)
             start = time.monotonic()
             eng.batch(dict(enumerate(prompts)), 32)
@@ -32,16 +32,17 @@ def main(engine, pack, *extra):
     assert len(reports) == len(elapsed), f"{len(reports)} profiles for two solo requests and one batch"
     host_stages = ("waitA ", "waitB ", "PCIe stage ", "PCIe grp ")
     device_plan = "the MoE tail planned on the device" in log
-    for report, elapsed_ms in zip(reports, elapsed):
+    for report, elapsed_ms, limit in zip(reports, elapsed, (64, 1, 64)):
         print(report)
         assert "VRAM hits " in report and "copy+combine " in report, report
         for stage in host_stages:
             assert (stage in report) == (not device_plan), (stage, report)
         windows = re.search(r"over (\d+) windows", report)
-        assert windows and 0 < int(windows[1]) <= 64, report
+        assert windows and 0 < int(windows[1]) <= limit, report
         for phase in ("run entry", "graph start->layer0"):
             timing = re.search(rf"{phase} ([\d.]+)", report)
             assert timing and float(timing[1]) * int(windows[1]) <= elapsed_ms, report
+    assert "run entry 0.000 " in reports[1], reports[1]
 
 
 if __name__ == "__main__":
