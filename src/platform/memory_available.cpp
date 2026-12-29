@@ -790,6 +790,7 @@ void ram_guard_refresh() {
     HostMemory hm;
     const bool have_hm = read_host_available_memory(hm, "", "", "", "");
     guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
+    g_guard_epoch.invalidate();
 }
 
 }  // namespace basalt::platform

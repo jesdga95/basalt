@@ -506,8 +506,9 @@ struct BelowFloorClock {
     }
 };
 
-/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
-/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+/// A polling sample belongs to the running period in which it was started. Pause transitions and synchronous refreshes
+/// are serialized by the judgement lock; polling takes an epoch without holding that lock during OS reads or view
+/// reclamation.
 class RamGuardEpoch {
     std::atomic<uint64_t> epoch_{0};
 
@@ -519,6 +520,8 @@ public:
         const uint64_t epoch = sample();
         if (pause != paused(epoch)) epoch_.store(epoch + 1);
     }
+    /// Rejects any earlier polling sample while preserving the pause bit.
+    void invalidate() { epoch_.store(sample() + 2); }
 };
 
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
