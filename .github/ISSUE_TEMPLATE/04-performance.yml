@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![Basalt Performance & field report](https://raw.githubusercontent.com/jesdga95/basalt/aaede87212eb7cac39933d05b639ed391eba6f1e/assets/issue-forms/header-performance.png)
+        ![Basalt Performance & field report](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-performance.png)
 
         [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
         Name the model, hardware and main finding in the title.
