@@ -1,12 +1,150 @@
-// src/core/expert_tier_peer.cpp - the routed-expert tiers' moves onto the second cards: which expert goes there and which one
-// makes room for it.
+// src/core/expert_tier_peer.cpp - peer placement at startup and exchanges during decode.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace basalt::core {
+
+int ExpertTier::peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const {
+    if (!p.any_per_expert || peers_.empty()) return 0;
+    if (p.ranked_bytes.empty()) {
+        p.ranked_bytes.resize((size_t) n_layers_);
+        for (int l = 0; l < n_layers_; ++l) {
+            p.ranked_bytes[(size_t) l].resize((size_t) n_expert_);
+            for (int r = 0; r < n_expert_; ++r) p.ranked_bytes[(size_t) l][(size_t) r] = blob_bytes_at(l, ranked(l, r));
+        }
+    }
+    std::vector<uint64_t> eff_room = peer_init_room_;
+    if (!s_.gpus.given.empty() && eff_room.size() > 1) {
+        const std::vector<double> sh = model::peer_shares(s_.gpus, model::ShareUse::Experts);
+        if (sh.size() == eff_room.size()) {
+            uint64_t all = 0;
+            for (uint64_t r : eff_room) all += r;
+            for (size_t c = 0; c < eff_room.size(); ++c)
+                eff_room[c] = std::min<uint64_t>(eff_room[c], (uint64_t) (sh[c] * (double) all));
+        }
+    }
+    const uint64_t fetch_need = (uint64_t) core::policy::kPeerFetchSlots * p.max_blob;
+    std::vector<uint64_t> base_res(eff_room.size(), 0);
+    std::vector<uint64_t> fetch_res(eff_room.size(), 0);
+    for (size_t c = 0; c < eff_room.size(); ++c) {
+        base_res[c] = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + peer_prefill_keep(peer_init_room_[c]);
+        fetch_res[c] = base_res[c] + fetch_need;
+    }
+    int n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, fetch_res, n_expert_);
+    if (n <= 0) n = core::policy::compact_peer_slots(blocks_, p.ranked_bytes, rank_offset, eff_room, base_res, n_expert_);
+    return n;
+}
+
+// Second card `card` (1 = the first): its plain slots, then its prompt share's buffers, before the slots are sized.
+bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
+    auto is_exl3_or_stq = [](int t) { return kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t); };
+    std::string pe;
+    auto p = std::make_unique<core::PeerExperts>();
+    p->set_lead_quantizer(s_.lead_quantizer);
+    bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
+    if (ok) {
+        const auto& lay = kernels::cpu::expert_layout();
+        for (int l = 0; l < n_layers_; ++l) {
+            const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+            std::vector<int> gu_types, d_types;
+            if (el.has_per_expert()) {
+                gu_types = el.expert_gu_type;
+                d_types = el.expert_d_type;
+            } else if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(l)) {
+                gu_types = lay.expert_gu_type[(size_t) l];
+                d_types = lay.expert_d_type[(size_t) l];
+            }
+            bool layer_stq = is_exl3_or_stq(el.gu_type) || is_exl3_or_stq(el.d_type);
+            if (!layer_stq)
+                for (int t : gu_types)
+                    if (is_exl3_or_stq(t)) { layer_stq = true; break; }
+            if (!layer_stq)
+                for (int t : d_types)
+                    if (is_exl3_or_stq(t)) { layer_stq = true; break; }
+            if (layer_stq && !p->set_stq_layer(l, std::move(gu_types), std::move(d_types), pe)) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            peers_.push_back(std::move(p));
+            ok = open_share(card - 1, pe);
+        }
+    }
+    if (!ok) err = s_.name + ": a second card cannot open: " + pe;
+    return ok;
+}
+
+// Every card is open with its share's buffers, so its room is what its slots will get.
+uint64_t ExpertTier::peer_room(size_t card) const { return peers_[card - 1]->room(); }
+
+// The blocks of layers, one slot of each layer as one_each counts them (bigger late layers go to more cards).
+model::PeerSpec ExpertTier::peer_spec() const {
+    model::PeerSpec s;
+    s.deal = model::PeerDeal::Blocks;
+    for (int l = 0; l < n_layers_; ++l) s.unit.push_back((s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256);
+    s.block_most = n_expert_;
+    uint64_t prefill_keep = 0;
+    if (s_.peer_prefill_reserve_bytes > 0 && !peers_.empty()) {
+        uint64_t min_room = peers_[0]->room();
+        for (size_t c = 1; c < peers_.size(); ++c) min_room = std::min(min_room, peers_[c]->room());
+        prefill_keep = peer_prefill_keep(min_room);
+    }
+    s.reserve = ((uint64_t) std::max(s_.peer_reserve_mib, 0) << 20) + prefill_keep;
+    if (!s_.peer_reserves_mib.empty()) {
+        s.reserves.reserve(peers_.size());
+        for (size_t c = 0; c < peers_.size(); ++c) s.reserves.push_back(((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep);
+    }
+    s.main_holds_all = main_homes_ >= n_expert_;
+    return s;
+}
+
+// Each card's block, then each block's prompt-share prices.
+bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
+    blocks_ = {};
+    for (size_t c = 1; c < p.first.size(); ++c) {
+        blocks_.lo.push_back(p.first[c]);
+        blocks_.hi.push_back(p.end[c]);
+        for (int l = p.first[c]; l < p.end[c]; ++l) layer_card_[(size_t) l] = (int) c - 1;
+    }
+    // Split homes: card c's share of a layer is its block's bytes of the deal over one slot in every layer, so no card
+    // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
+    split_ = {};
+    bool per_expert = false;
+    for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
+    if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
+        std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
+        uint64_t all_unit = 0;
+        for (size_t c = 0; c < blocks_.lo.size(); ++c)
+            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+                const uint64_t u = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+                block_unit[c] += u;
+                all_unit += u;
+            }
+        const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        bool every = true;
+        for (int k : per) every = every && k > 0;
+        if (every) split_ = core::policy::split_homes(per);
+    }
+    fill_share_rates();
+    return true;
+}
+
+std::string ExpertTier::peer_main() const {
+    char b[160];
+    std::snprintf(b, sizeof b, "dense, KV, %lld of %d experts per layer (%.1f GiB)", (long long) per_layer_, n_expert_, cache_.gib());
+    return b;
+}
 
 void ExpertTier::peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const {
     main_gbps = peer_gbps = 0.0;
@@ -42,7 +180,7 @@ int32_t ExpertTier::oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& 
         const int32_t po = peer_owner_[(size_t) s];
         const uint64_t st = stamp_[base + po];
         if (st == tick_) continue;
-        if (!looks_.empty()) {
+        if (vram_by_use()) {
             const uint16_t lv = looks_[base + po];
             if (slot < 0 || core::policy::yields_before(lv, st, best_looks, best_stamp)) {
                 best_looks = lv;
@@ -78,7 +216,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);
@@ -114,13 +252,13 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
         if (e < 0 || e >= n_expert_) continue;
         const int32_t ms = res_[base + e];
         if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
-        const uint16_t lv = looks_.empty() ? 1 : looks_[base + e];
+        const uint16_t lv = vram_by_use() ? looks_[base + e] : 1;
         if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
     }
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
-    if (slot < 0 || (!looks_.empty() && best_looks > hot_looks)) return;
+    if (slot < 0 || (vram_by_use() && best_looks > hot_looks)) return;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const int32_t place = take_place(layer, slot_stride);
     const int rank = (int) (slot - (int64_t) layer * homes_.peer);

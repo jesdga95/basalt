@@ -2,8 +2,10 @@
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/adapter/apply.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/beside.hpp"
@@ -42,10 +44,15 @@ struct PromptPath::Carve {
         at += n * sizeof(T);
         return p;
     }
+    /// Where the drafter's matrix, cuBLAS workspace and activation would end.
+    size_t drafter_end(size_t E, size_t C) {
+        take<uint16_t>(E * E), take<uint8_t>(kBlasWorkspace), take<uint16_t>(C * E);
+        return at;
+    }
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                        size_t min_stage_bytes) {
+                        size_t min_stage_bytes, bool split) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
@@ -94,7 +101,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
             stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
+            const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;
+            stq_.u_gu = strips <= plane ? mlp_ : c.take<float>(strips);
         } else {
             uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
             stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
@@ -104,18 +113,23 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
     wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        // A tap and the commit run at a layer's end, where the attention's rows (qp_, qg_, att_) are dead. A split's first
+        // card has the next chunk's attention there then, and a later card keeps taps in wb_.
+        Carve dead{c.base, qp_at};
+        Carve& d = !split && Carve{nullptr, qp_at}.drafter_end(E, C) <= qp_at + attn_pool_bytes ? dead : c;
+        wb_ = d.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        blas_ws_ = d.take<uint8_t>(kBlasWorkspace);
+        dact_ = d.take<uint16_t>(C * E);
         zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = c.take<float>(C * E), cpos_ = c.take<int32_t>(C * 3);
     }
 }
 
 uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
-                           size_t min_stage_bytes) {
+                           size_t min_stage_bytes, bool split) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes, split);
     return c.at;
 }
 
@@ -259,7 +273,8 @@ bool PromptPath::unpark(std::string& err) {
         (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
             ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
             : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    const bool split = m_->cut().split();
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     const cudaError_t rc = cudaMalloc(&base_, c.at);
     if (rc != cudaSuccess) {
         cudaGetLastError();
@@ -278,25 +293,58 @@ bool PromptPath::unpark(std::string& err) {
         }
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes, split);
     base_bytes_ = c.at;
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
 
-const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
-    cudaEventSynchronize(staged_);
+void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse) {
+    if (status == cudaSuccess) return;
+    const auto retire = [&](const char* pending, cudaError_t wait) {
+        try {
+            basalt::log::error("basalt museglimmer", "prompt input %s failed (%s). Cannot drain %s (%s)",
+                               operation, core::cuda_error_text(status).c_str(), pending, core::cuda_error_text(wait).c_str());
+        } catch (...) {
+            // Formatting the CUDA errors can allocate. The staging buffers are still unsafe to reuse.
+        }
+        core::end_engine(1);
+    };
+    (void) cudaGetLastError();
+    // The previous uploads may be on a different stream from this chunk.
+    if (reuse) {
+        if (const cudaError_t wait = cudaEventSynchronize(staged_); wait != cudaSuccess) retire("the staging event", wait);
+    }
+    // A refused copy or record can leave earlier work using the host and device buffers.
+    if (cudaError_t wait = cudaStreamSynchronize(st); wait != cudaSuccess) {
+        (void) cudaGetLastError();
+        wait = cudaStreamSynchronize(st);
+        if (wait != cudaSuccess) retire("the prompt stream", wait);
+    }
+    throw std::runtime_error(std::string("prompt input ") + operation + " failed (" + core::cuda_error_text(status) + ")");
+}
+
+const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
+    if (tokens) std::copy_n(tokens, rows, io_h_);
     for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const size_t bytes = (size_t) rows * sizeof(*io_h_);
+    if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
+    check_stage(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaEventRecord(staged_, st), st, "completion record");
     return io_ + kChunk;
+}
+
+const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
+    return stage(nullptr, rows, pos0, st);
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1, int adapter) {
     const int E = m_->geo().n_embd;
     const int32_t* pos = positions(n, pos0, st);
-    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);   // `rows` may be pageable and go away after the call
+    check_stage(cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st), st, "picture copy");
+    // Picture rows may be pageable and go away after the call.
+    check_stage(cudaStreamSynchronize(st), st, "picture copy wait");
     forward(0, l1 < 0 ? m_->geo().n_layers : l1, n, pos0, pos, caches, st, false, adapter);
 }
 
@@ -304,14 +352,7 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
                        int l1, int adapter, bool taps, bool kv_only, std::span<const PictureRows> pics) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
-    cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) {
-        io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    }
-    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(staged_, st);
+    const int32_t* pos = stage(tokens, rows, pos0, st);
     if (const int at = embed_place(g); adapter >= 0 && m.adapters()->host(at, adapter) != nullptr) {   // the step comes before the rows' norm
         const adapter::Bank& bank = *m.adapters();
         embed_tokens(m, io_, rows, tmp_, st, false);
@@ -321,8 +362,9 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
         embed_tokens(m, io_, rows, x_, st);
     }
     for (const PictureRows& p : pics)
-        cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4, cudaMemcpyHostToDevice, st);
-    const int32_t* pos = io_ + kChunk;
+        check_stage(cudaMemcpyAsync(x_ + (size_t) p.at * g.n_embd, p.rows, (size_t) p.n * g.n_embd * 4,
+                                   cudaMemcpyHostToDevice, st),
+                    st, "picture copy");
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced, adapter, taps, kv_only);
 }
 

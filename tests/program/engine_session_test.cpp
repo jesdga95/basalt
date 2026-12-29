@@ -6,6 +6,7 @@
 
 #include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -33,9 +34,14 @@ int stand_in(const std::string& mode) {
         for (std::string line; std::getline(std::cin, line);) {
             if (line == "QUIT") break;
             if (line.rfind("BGEN 0 ", 0) != 0) return 1;
-            std::printf("T 7\nDONE 1 3 2.0 1.0 length 0 0 0 4 5 0 0 0.0 3 1 1\n");
+            const std::string ids = line.substr(line.find_last_of(' ') + 1);
+            const int n = 1 + (int) std::count(ids.begin(), ids.end(), ',');
+            const int reused = run == 1 || n < 3 ? 0 : 2;
+            std::printf("PP %d %d 2 %d\nT 7\nDONE 1 %d 2.0 1.0 length 0 0 %d 4 5 0 0 0.0 %d 1 1\n",
+                        n, n, (n - reused) * 500, n, reused, n - reused);
             // A missed CRLF terminator must fail the test instead of waiting for a BDONE that never comes.
             if (++run == 3) std::printf("BADM 0 0\r\nERR read past BADM\n");
+            else if (line.rfind("BGEN 0 1 ", 0) == 0) std::printf("BADM 0 0\n");
             else std::printf("BADM 0 1\nBT 0 8\nBT 0 9\nBDONE 0 3 stop 20.0 0 2 2%s\n", run == 1 ? " 27 30 4" : "");
             std::fflush(stdout);
         }
@@ -196,10 +202,13 @@ int main(int argc, char** argv) {
         if (up) {
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 27 && d.lookups == 30,
                   "BDONE gives the slot's expert counts", d.err);
+            check(d.reused == 2 && d.read_n == 1, "a continuing slot keeps the prompt counts from DONE");
             check(e.request("", 8, {1, 2, 3}, d) && d.hits == 0 && d.lookups == 0,
                   "a short BDONE carries no expert counts", d.err);
+            check(d.reused == 0 && d.read_n == 3, "a fresh prompt resets reuse");
             check(e.request("", 1, {1, 2, 3}, d) && d.hits == 4 && d.lookups == 5,
                   "CRLF admission end keeps DONE's expert counts", d.err);
+            check(d.reused == 2 && d.read_n == 1, "a slot ending at admission keeps the prompt counts from DONE");
         }
         e.stop();
         std::filesystem::remove(log);

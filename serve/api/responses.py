@@ -925,14 +925,15 @@ class Assembler:
             "total_tokens": prompt + n}
         if done.get("reasoning_wrap_up"):
             self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
+        extra = {"timings": done["timings"]} if done.get("timings") else {}
         if length or unfinished:
             self.response["status"] = "incomplete"
             if length:
                 self.response["incomplete_details"] = {"reason": "max_output_tokens"}
-            return out + [self.event("response.incomplete", response=self.snapshot())]
+            return out + [self.event("response.incomplete", response=self.snapshot(), **extra)]
         self.response["status"] = "completed"
         self.response["completed_at"] = int(time.time())
-        return out + [self.event("response.completed", response=self.snapshot())]
+        return out + [self.event("response.completed", response=self.snapshot(), **extra)]
 
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
@@ -952,4 +953,6 @@ def collect(events) -> dict | None:
     for e in events:
         if isinstance(e, dict) and "response" in e:
             last = e["response"]
+            if e.get("timings"):
+                last = {**last, "timings": e["timings"]}
     return last

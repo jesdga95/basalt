@@ -11,6 +11,14 @@ target_link_libraries(platform_memory_test PRIVATE core ${_gpu_runtime_target})
 basalt_embed_manifest(platform_memory_test)
 basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
 
+# a process that started the RAM guard ends with its own exit code, the guard sampling or paused (CPU only).
+add_executable(ram_guard_exit_test tests/platform/ram_guard_exit_test.cpp)
+target_link_libraries(ram_guard_exit_test PRIVATE platform warnings)
+basalt_embed_manifest(ram_guard_exit_test)
+basalt_cpu_test(NAME ram_guard_exit_test COMMAND ram_guard_exit_test)
+basalt_cpu_test(NAME ram_guard_exit_paused_test COMMAND ram_guard_exit_test paused)
+set_tests_properties(ram_guard_exit_test ram_guard_exit_paused_test PROPERTIES TIMEOUT 30)
+
 add_executable(ram_table_shared_processes_test
   tests/platform/ram_table_shared_processes_test.cpp)
 target_link_libraries(ram_table_shared_processes_test PRIVATE core ${_gpu_runtime_target})
@@ -246,6 +254,10 @@ set_tests_properties(card_link_gpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1
 add_executable(staged_copy_test tests/core/staged_copy_test.cpp)
 target_include_directories(staged_copy_test PRIVATE include ${_gpu_include_directories})
 target_link_libraries(staged_copy_test PRIVATE core ${_gpu_runtime_target})
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(staged_copy_test PRIVATE BASALT_TEST_STAGED_FAILURE=1)
+    target_link_options(staged_copy_test PRIVATE "-Wl,--wrap=cudaStreamSynchronize" "-Wl,--wrap=cudaEventRecord")
+endif()
 basalt_embed_manifest(staged_copy_test)
 basalt_cpu_test(NAME staged_copy_test COMMAND staged_copy_test)
 set_tests_properties(staged_copy_test PROPERTIES TIMEOUT 60)

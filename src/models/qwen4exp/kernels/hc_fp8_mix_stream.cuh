@@ -117,7 +117,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
             a = warp_reduce_sum(a);
             if (lane == 0) dots[t][warp] = a;
         }
-        maximum = warp_max(maximum);
+        maximum = warp_magnitude_max(maximum);
         if (lane == 0) maxima[t][warp] = maximum;
     }
     __syncthreads();
