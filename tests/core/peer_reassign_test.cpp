@@ -16,6 +16,23 @@
 #include <string>
 #include <vector>
 
+namespace basalt::core {
+struct PeerReassignTestAccess {   // (the name PeerExperts befriends)
+    static void corrupt_slot(PeerExperts& p, int32_t idx, int32_t slot) { p.res_[(size_t) idx] = slot; }
+    static void null_event(PeerExperts& p, bool evict) {
+        if (evict) p.evict_ev_ = nullptr; else p.refill_ev_ = nullptr;
+    }
+    static void push_evict(PeerExperts& p, int layer, int in, int out, int slot) {
+        PeerExperts::Evict e;
+        e.layer = layer; e.in = in; e.out = out; e.slot = slot; e.off = 0;
+        p.evicting_.push_back(e);
+    }
+    static void push_pending(PeerExperts& p, int32_t idx, int32_t slot) { p.pending_.emplace_back(idx, slot); }
+    static size_t evicting_count(const PeerExperts& p) { return p.evicting_.size(); }
+    static size_t pending_count(const PeerExperts& p) { return p.pending_.size(); }
+};
+}  // namespace basalt::core
+
 namespace {
 using namespace basalt::core;
 constexpr int dim = 256, layers = 2, experts = 5;
@@ -205,6 +222,52 @@ void run_v8_mixed(const std::filesystem::path& path, uint64_t wide, uint64_t nar
 }
 }
 
+// The first copy of adapt failing must publish nothing: the victim's slot is corrupted to an unmapped one, so
+// device_slot returns null and the evict copy is rejected at submission.  The failed sync of issue_pending /
+// apply_pending must likewise leave the pending work untouched.
+void run_fail(const FixtureFile& file, size_t bytes) {
+    std::string err;
+    FileExpertSource src;
+    check(src.open(FileRange(file.path.string()), layers, experts, err), err);
+    ExpertCache primary;
+    check(primary.open(1, layers, experts, (int64_t) bytes, err), err);
+    src.set_spares(2);
+    check(src.pin_cache_complement(primary, err, false, {{0, 0}, {0, 1}}, -1, 0), err);
+    PeerExperts peer;
+    check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
+    check(peer.open_slots(std::vector<int64_t>(2, (int64_t) bytes), err), err);
+    for (int e = 0; e < 2; ++e) {
+        peer.admit(0, e, e);
+        peer.slot_in(e, src.blob(0, e), 0, bytes);
+    }
+    check(peer.read_wait(err), err);
+    peer.set_exclusive(&src);
+
+    std::vector<int32_t> main(layers * experts, -1);
+    std::vector<float> usage(layers * experts, 0);
+    main[0] = 0;
+    usage[0] = 100;
+    usage[2] = 3;
+    check(peer.reassign(0, 0, 0, 1, src.blob(0, 1), err), err);
+    check(peer.reassign(0, 0, 0, 2, nullptr, err), err);
+    check(peer.reassign(0, 4, 0, 2, src.blob(0, 2), err), err);
+    PeerReassignTestAccess::corrupt_slot(peer, 0, 999);   // expert 0's slot maps to no device memory
+    check(!peer.adapt(usage.data(), main.data(), 1, err), "adapt with a failing first copy reported success");
+    check(peer.incoming().empty(), "a failed adapt published a pending or evicting entry");
+    check(peer.residency()[0] == 999, "a failed adapt moved the victim's residency");
+    // issue_pending on a failed evict sync is not ready and keeps the evicting work
+    PeerReassignTestAccess::null_event(peer, /*evict=*/true);
+    PeerReassignTestAccess::push_evict(peer, 0, 2, 0, 0);
+    check(!peer.issue_pending(true), "issue_pending applied a failed evict sync");
+    check(PeerReassignTestAccess::evicting_count(peer) == 1, "issue_pending dropped an unissued evict");
+    // apply_pending on a failed refill sync is not ready and keeps the pending work
+    PeerReassignTestAccess::null_event(peer, /*evict=*/false);
+    PeerReassignTestAccess::push_pending(peer, 2, 0);
+    peer.apply_pending(true);
+    check(PeerReassignTestAccess::pending_count(peer) == 1, "apply_pending applied a failed refill sync");
+    check(peer.residency()[2] == -1, "apply_pending published a pending entry");
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return 77;
@@ -229,6 +292,7 @@ int main() {
         check(expert_layout_load_text(layout, layers, experts, err, dim, dim), err);
         run(file, fmt.bytes, false);
         run(file, fmt.bytes, true);
+        run_fail(file, fmt.bytes);
         run_give_back(file, fmt.bytes);
         std::puts("peer promotion, refill, loans, slot bytes and exclusive RAM ownership passed");
         {   // the v8 mixed rates: layer 0 per-expert (wide and narrow alternating), layer 1 uniform

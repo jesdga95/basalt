@@ -518,6 +518,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
+                    (void) cudaEventRecord(evict_ev_, refill_);   // the victims already copied stay behind this event
                     return false;
                 }
             }
@@ -531,8 +532,10 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_size(s.layer, s.in), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
+                                refill_), "refill", err)) {
+            (void) cudaEventRecord(refill_ev_, refill_);   // the pending copies stay behind this event
             return false;
+        }
         res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
@@ -760,7 +763,7 @@ bool PeerExperts::wake_wait(std::string& err) {
 bool PeerExperts::issue_pending(bool wait) {
     if (evicting_.empty()) return true;
     On on(device_);
-    if (wait) cudaEventSynchronize(evict_ev_);
+    if (wait) { if (cudaEventSynchronize(evict_ev_) != cudaSuccess) return false; }
     else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -796,7 +799,7 @@ void PeerExperts::apply_pending(bool wait) {
     if (pending_.empty()) return;
     {
         On on(device_);
-        if (wait) cudaEventSynchronize(refill_ev_);
+        if (wait) { if (cudaEventSynchronize(refill_ev_) != cudaSuccess) return; }
         else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
     }
     for (const auto& [i, slot] : pending_) {
