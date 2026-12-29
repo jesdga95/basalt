@@ -119,12 +119,23 @@ int main() {
         }
         CHECK(file_pieces(0, page) == kRingPieces);
         CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
-        // Single-card all-STQ packs use the banked file reader; peer, split, and non-STQ packs stay off it.
+        // All-STQ packs use the banked file reader on one card and on a layer split; peer and non-STQ packs stay off it.
         CHECK(stq_file_reader_allowed(1, false, true));
+        CHECK(stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, true, true));
-        CHECK(!stq_file_reader_allowed(2, false, true));
         CHECK(!stq_file_reader_allowed(1, false, false));
         CHECK(!stq_file_reader_allowed(0, false, true));
+        // Single-card and peer-tier main cards (cards == 1) may use moe_iq on uniform non-STQ layers;
+        // split mode (cards > 1), invalid card counts, EXL3/STQ layers, and per-expert layers retain MMQ.
+        CHECK(iq_prefill_allowed(1, false, false));
+        CHECK(!iq_prefill_allowed(2, false, false));
+        CHECK(!iq_prefill_allowed(4, false, false));
+        CHECK(!iq_prefill_allowed(0, false, false));
+        CHECK(!iq_prefill_allowed(-1, false, false));
+        CHECK(!iq_prefill_allowed(1, true, false));
+        CHECK(!iq_prefill_allowed(1, false, true));
+        CHECK(!iq_prefill_allowed(2, true, false));
+        CHECK(!iq_prefill_allowed(2, false, true));
         const uint64_t stq_slot = 11ull * (1ull << 20);
         const int stq_pieces = file_pieces(stq_slot, page);
         CHECK(stq_pieces < kRingPieces);
@@ -144,17 +155,29 @@ int main() {
         // saves and resumes: at the stop and past it, not inside the part
         CHECK(may_save(kStop, whole) && may_save(kStop + 7, whole) && may_save(whole, whole));
         CHECK(!may_save(whole - 1, whole) && !may_save(cut, whole) && !may_save(cut - 1, whole));
-        CHECK(may_resume(kStop, kStop, whole) && may_resume(whole, kStop, whole));
-        CHECK(!may_resume(whole - 1, kStop, whole) && !may_resume(cut, kStop, whole) && !may_resume(1, kStop, whole));
+        const auto resumes = [&](int64_t pos, int64_t held, int64_t stop) { return may_resume(pos, held, stop, whole, kWin); };
+        CHECK(resumes(kStop, kStop, kStop + 1) && resumes(whole, kStop, kStop));
+        CHECK(!resumes(whole - 1, kStop, kStop) && !resumes(cut, kStop, kStop) && !resumes(1, kStop, kStop));
         // forward through the part, and a new sequence, need nothing behind them
-        CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
+        CHECK(resumes(cut, cut, kStop) && resumes(0, kStop, 1));
+        // a read given up at 8192 goes on to its own stop or a later one; a sooner stop and a decode step need the rows left short
+        CHECK(resumes(8192, 8192, kStop) && resumes(8192, 8192, kStop + 5000));
+        CHECK(!resumes(8192, 8192, kStop - 1) && !resumes(8192, 8192, 8200));
+        CHECK(!may_decode(8192, whole) && may_decode(kStop, whole) && may_decode(0, whole) && may_decode(8192, 0));
     }
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
-    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
+    CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
+    CHECK(engram_scratch_rows(kGridChunk) == 5120);
+    CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    CHECK(engram_stripe(kMinChunk) == kMinChunk);
+    CHECK(engram_stripe(kHomeChunk) == 1024);
+    CHECK(engram_stripe(kMaxChunk) == 3072);
+    CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) ==
+          per_token_bytes(d) * 4096 - 1024ull * d.n_embd * sizeof(float));
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
@@ -232,7 +255,7 @@ int main() {
         a.attn_token_bytes = 10272;
         CHECK(workspace_bytes(a, kShortChunk) ==
               workspace_bytes(d, kShortChunk) + a.attn_fixed_bytes + a.attn_token_bytes * kShortChunk);
-        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096);
+        CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096 - 1024ull * a.n_embd * sizeof(float));
         CHECK(plan_chunk(a, workspace_bytes(a, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk == kShortChunk);
         CHECK(plan_chunk(a, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk < kShortChunk);
     }

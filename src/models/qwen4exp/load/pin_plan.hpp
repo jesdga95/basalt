@@ -180,4 +180,10 @@ inline bool auto_ple_in_ram(const AutoPleInputs& in) {
     return true;
 }
 
+/// Whether startup checks if file-backed experts overflow VRAM + RAM to the SSD. Tensor mode requires both ranks to
+/// hold every expert half in VRAM (aborting startup otherwise), so routed experts never spill to the SSD.
+inline bool check_file_tier_ssd_warning(uint64_t model_bytes, bool mmap_experts, bool tp_active) {
+    return model_bytes > 0 && mmap_experts && !tp_active;
+}
+
 }  // namespace basalt::models::qwen4exp::generate

@@ -447,7 +447,7 @@ bool Prefill::carve(size_t T, void* alloc) {
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    m.cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    m.cap = basalt::kernels::qsa_selection_capacity(s);
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     m.qsa_bf16 = qsa_bf16_layout(ss, s, m.cap);
     {
@@ -638,7 +638,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    const int64_t cap = basalt::kernels::qsa_selection_capacity(s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, norm_rows(g)), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),

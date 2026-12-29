@@ -48,7 +48,7 @@ void Prefill::release() {
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
+        free_hand_off_buffer(impl_->hand[b], impl_->hand_pinned[b]);
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
         if (impl_->ple_go) { cudaEventDestroy(impl_->ple_go); impl_->ple_go = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
@@ -107,8 +107,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (next_ != nullptr && m.hand[0] == nullptr) m.hand_row_bytes = (size_t) D * 2;   // a layer split hands its rows on in BF16
     for (int b = 0; next_ != nullptr && b < 2; ++b)
-        if (!m.hand[b] && core::host_alloc((void**) &m.hand[b], (size_t) chunk * m.hand_row_bytes, cudaHostAllocPortable) != cudaSuccess) {
-            err = "prefill: the layer split's hand-off buffers";
+        if (!m.hand[b] && !alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) chunk * m.hand_row_bytes, b, err)) {
+            for (int j = 0; j < b; ++j) free_hand_off_buffer(m.hand[j], m.hand_pinned[j]);
             return false;
         }
     if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
@@ -189,18 +189,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         for (int b = 0; b < 2; ++b) m.ahead_slot[b].assign((size_t) m.g->n_expert, -1);
     }
     if (const auto& qs0 = ss.qsa_states[ss.qsa_primary()]; qs0.kv_mode == 1) {   // KV streaming: staging identity table & async copy stream
-        if (qs0.kv_disk == nullptr) {
-            if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-            for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
-                if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
-            m.history_busy = false;
-            const core::DeviceRates rates = core::device_rates(m.device);
-            if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
-                constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
-                m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
-            }
-            m.card_bw_gbps = rates.mem_bytes / 1e9;
+        if (!m.history_copy && cudaStreamCreateWithFlags(&m.history_copy, cudaStreamNonBlocking) != cudaSuccess) ok = false;
+        for (cudaEvent_t* ep : {&m.stage_available, &m.stage_append_done, &m.history_done})
+            if (!*ep && cudaEventCreateWithFlags(ep, cudaEventDisableTiming) != cudaSuccess) ok = false;
+        m.history_busy = false;
+        const core::DeviceRates rates = core::device_rates(m.device);
+        if (m.link_gbps <= 0.0 && rates.link_bytes > 0.0) {
+            constexpr double kCopyShare = 0.9;   // host-to-device copy share of the driver's link rate (load/helpers)
+            m.link_gbps = rates.link_bytes * kCopyShare / 1e9;
         }
+        m.card_bw_gbps = rates.mem_bytes / 1e9;
         const int64_t pages = qs0.n_pages;
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;

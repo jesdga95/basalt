@@ -182,6 +182,11 @@ bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 Engine::~Engine() {
+    if (ver.fold_on()) {
+        const std::string fs = ver.fold_summary();
+        if (ver.fold_check_failed()) basalt::log::error("basalt batch", "gdn fold: %s", fs.c_str());
+        else basalt::log::info("basalt batch", "gdn fold: %s", fs.c_str());
+    }
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {
@@ -216,7 +221,7 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
-    for (float* dh : df_tap_hosts)
+    for (uint16_t* dh : df_tap_hosts)
         if (dh != nullptr) cudaFreeHost(dh);
     df_tap_hosts.clear();
     df_pf_tap_dev.clear();

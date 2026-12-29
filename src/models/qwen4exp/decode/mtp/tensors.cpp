@@ -1,5 +1,7 @@
 #include "common.hpp"
 
+#include <sstream>
+
 namespace basalt::core {
 
 using namespace mtp_detail;

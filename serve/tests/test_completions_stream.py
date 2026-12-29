@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import handler, handler_body, service_stream
+from serve import handler, handler_body, handler_raw, service_stream
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -322,6 +322,110 @@ class StreamSession(unittest.TestCase):
         self.addCleanup(setattr, handler_cls, "_start_body_feed", orig_start_feed)
         self.addCleanup(setattr, handler_cls, "_watch_client", orig_watch)
         return server_errors, feed_threads, watch_threads, request_done
+
+    def _upload_socket(self, length: int, chunked: bool):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {length}"
+        head = (f"POST /v1/completions/stream HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Content-Type: application/x-ndjson\r\n{framing}\r\n\r\n")
+        try:
+            sock.sendall(head.encode())
+            return sock
+        except OSError:
+            sock.close()
+            raise
+
+    @staticmethod
+    def _upload_part(sock, data: bytes, chunked: bool):
+        if chunked:
+            data = f"{len(data):x}\r\n".encode() + data + b"\r\n"
+        sock.sendall(data)
+
+    def test_each_upload_framing_delivers_a_reply_before_upload_ends(self):
+        first = ndjson(REQUEST, {"prompt": "first"})
+        last = ndjson({"prompt": "last"})
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked), self._upload_socket(len(first) + len(last), chunked) as sock:
+                head = f"{len(first) + len(last):x}\r\n".encode() if chunked else b""
+                sock.sendall(head + first)
+                received = bytearray()
+                while b'"chunk": 0, "text":' not in received:
+                    data = sock.recv(65536)
+                    self.assertTrue(data, "The first reply must arrive while the request body is still open.")
+                    received.extend(data)
+                sock.sendall(last + (b"\r\n0\r\n\r\n" if chunked else b""))
+                while b"data: [DONE]" not in received:
+                    data = sock.recv(65536)
+                    self.assertTrue(data)
+                    received.extend(data)
+                events, _, done = self.events(bytes(received).partition(b"\r\n\r\n")[2])
+                self.assertTrue(done)
+                self.assertEqual([e["chunk"] for e in events if "chunk" in e and "done" in e], [0, 1])
+
+    def _check_disconnect_with_spooled_input(self, chunk, *, chunked):
+        errors, feeds, watches, request_done = self._track_server_lifecycle()
+        handler_cls = self.httpd.RequestHandlerClass
+        start_feed = handler_cls._start_body_feed
+        inputs, decoded = [], []
+        entered = threading.Event()
+        engine_closed = threading.Event()
+        generate = self.engine.generate
+        chunks_of = handler_raw._chunks_of
+
+        def see_input(req_handler, inp, source):
+            inputs.append(inp)
+            start_feed(req_handler, inp, source)
+
+        def see_decoded(lines):
+            for item in chunks_of(lines):
+                decoded.append(item.prompt)
+                yield item
+
+        def wait_for_disconnect(ids, max_new, sampling, cancel, **kwargs):
+            entered.set()
+            try:
+                if not cancel.wait(5):
+                    yield from generate(ids, max_new, sampling, cancel, **kwargs)
+            finally:
+                engine_closed.set()
+
+        pad = json.dumps(chunk).encode() + b" " * (4 << 10) + b"\n"
+        body = ndjson(REQUEST, chunk) + pad * 24
+        with mock.patch.object(handler_cls, "_start_body_feed", see_input), \
+             mock.patch.object(handler_raw, "_chunks_of", see_decoded), \
+             mock.patch.object(self.engine, "generate", wait_for_disconnect):
+            with self._upload_socket(len(body), chunked) as sock:
+                self._upload_part(sock, body, chunked)
+                if chunked:
+                    sock.sendall(b"0\r\n\r\n")
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(len(feeds), 1)
+                feeds[0].join(2)
+                self.assertFalse(feeds[0].is_alive(), "The reader must finish while generation is stalled.")
+                self.assertEqual(len(decoded), 1)
+                (inp,) = inputs
+                self.assertTrue(inp.closed)
+                self.assertTrue(inp._chunks)
+                self.assertTrue(inp._chunks.file._rolled)
+                sock.shutdown(socket.SHUT_RDWR)
+            self.assertTrue(engine_closed.wait(2))
+            self.assertTrue(request_done.wait(2))
+            for thread in feeds + watches:
+                thread.join(1)
+                self.assertFalse(thread.is_alive())
+
+        self.assertEqual(errors, [])
+        self.assertTrue(inp.cancelled)
+        self.assertFalse(inp._chunks)
+        self.assertTrue(inp._chunks.file.closed)
+        self.assertEqual(self.svc.status["queued"], 0)
+        self.assertFalse(self.svc.status["busy"])
+
+    def test_spooled_content_length_text_input_is_discarded_on_disconnect(self):
+        self._check_disconnect_with_spooled_input({"prompt": "a"}, chunked=False)
+
+    def test_spooled_chunked_ids_input_is_discarded_on_disconnect(self):
+        self._check_disconnect_with_spooled_input({"prompt_tokens": [65]}, chunked=True)
 
     def test_early_session_end_stops_background_reader_without_error(self):
         self.engine.max_context = CTX_SLACK + 3

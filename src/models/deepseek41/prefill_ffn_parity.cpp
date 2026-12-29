@@ -207,6 +207,7 @@ void test_engram_dense_rows(dstest::Verdict& v, void* st) {
 }
 
 #include "prefill_ffn_stq_peer.inc"
+
 }  // namespace
 
 int main() {

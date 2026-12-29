@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -93,7 +94,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && N == 2560 &&
+    const bool qhalf = qsaf_wide && !v_.batch_rec_ && !touched(l, Proj::Q) && (N == 2560 || N == 2048) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD), n);
     // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
     // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
@@ -106,8 +107,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             PdlScope ps(pdl);   // after the hc read
             if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
+        // the key and value projections side by side in one launch, where no adapter adds its rows behind either
+        const bool kv_pair = !v_.batch_rec_ && !touched(l, Proj::K) && !touched(l, Proj::V) &&
+                             wk->native_type == kNativeI8Row && wv->native_type == kNativeI8Row &&
+                             dense_sk_supported((int) N, n, (int) (NKV * HD), (int) (NKV * HD), wk->native_data, wv->native_data,
+                                                v_.xq_);
         cudaEventRecord(v_.qev_[0], cs);
-        for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
+        cudaStreamWaitEvent(v_.qs_[0], v_.qev_[0], 0);
+        if (!kv_pair) cudaStreamWaitEvent(v_.qs_[1], v_.qev_[0], 0);
+        cudaStreamWaitEvent(v_.qs_[2], v_.qev_[0], 0);
         if (v_.batch_rec_) {
             {
                 PdlScope pz(pdl, true);
@@ -135,28 +143,39 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
+            // Complete blocks consume the budget and the unfinished tail is always included. If the last row
+            // fits, the whole window takes the identity selection. Keep all keys for later sparse windows.
+            QsaDecQPost qp = q_post_args();
+            qp.replay_index = n > 1 && v_.ar_on();
+            qp.skip_identity = ID == 128 && n <= kVerifySegMaxT;   // qsa_block_scores' bounded decode grid
+            const int32_t* last = qp.skip_identity ? v_.step_ + (n - 1) * kStepCount + kStepNKv : nullptr;
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
-                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
-            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2],
+                                     last, (int) qsa_selection_capacity(s));
+            qsa_dec_idx_post(kv_post_args(), qp, n, s, rope_scaling(), v_.qs_[2]);
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
                              s, v_.scores_, v_.qs_[2], -1, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
-        {
+        if (kv_pair) {   // both in one launch
             PdlScope pz(pdl, true);
-            dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[1]);
-            adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
+            dense_sk(wk->native_data, v_.kcur_, (int) (NKV * HD), wv->native_data, v_.vcur_, (int) (NKV * HD), v_.xq_, (int) N, n,
+                     v_.qs_[0]);
+        } else {
+            {
+                PdlScope pz(pdl, true);
+                dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, v_.qs_[1]);
+                adapt(l, {{Proj::V, v_.vcur_, NKV * HD}}, xm, N, kAdV, v_.qs_[1]);
+            }
+            cudaEventRecord(v_.qev_[1], v_.qs_[1]);
+            {
+                PdlScope pz(pdl, true);
+                dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, v_.qs_[0]);
+                adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
+            }
+            cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         }
-        cudaEventRecord(v_.qev_[1], v_.qs_[1]);
-        {
-            PdlScope pz(pdl, true);
-            dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
-                       n, v_.qs_[0]);
-            adapt(l, {{Proj::K, v_.kcur_, NKV * HD}}, xm, N, kAdK, v_.qs_[0]);
-        }
-        cudaStreamWaitEvent(v_.qs_[0], v_.qev_[1], 0);
         {
             QsaDecKvPost ka = kv_post_args();
             ka.part = 1;
@@ -339,6 +358,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // staged chunks and the gate in the merge, the same bits. An NVFP4 cache has rotated keys: the
     // merge turns each head's output back by the same Hadamard before gating, so it takes these pools too.
     gated_merge = !st.kv_hybrid && qsa_dec_attn_supported(pools, s);
+    if (v_.fork_offsets(n) && !(gated_merge && st.kv_int8)) v_.fork_ready_[n] = false;
     chunk_attn = gated_merge || (fused_q4 && qsa_dec_attn_supported(pools, s));
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
