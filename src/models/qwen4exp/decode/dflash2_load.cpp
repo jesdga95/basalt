@@ -131,8 +131,8 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
                           lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, prompt_taps(), 0));
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
-    // the solo draft's mask-token rows and candidate_path's pair scores
-    const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
+    // the solo mask rows, shared pair weights and candidate_path pair scores
+    const uint64_t solo = (uint64_t) (c.block - 1) * (N + 1) * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
     const int64_t head_rows = (int64_t) (head_bytes / (uint64_t) g.n_embd);
@@ -464,6 +464,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     selh_ = (float*) dev((size_t) RB * c_.rank * 4, ok);
     mask_x_ = (float*) dev((size_t) (B - 1) * N * 4, ok);
     mask_x_set_ = false;
+    pair_weight_ = (float*) dev((size_t) (B - 1) * sizeof(float), ok);
     pairs_ = (float*) dev(kernels::candidate_path_pair_floats(B - 1, c_.top_k) * 4, ok);
     hq_ = dev((size_t) RB * N * 2 + 4096, ok);
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
@@ -567,6 +568,13 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // the block's input rows: the anchor (set per draft), then the mask token
     std::vector<int32_t> tk((size_t) RB, c_.mask_id);
     cudaMemcpy(tok_, tk.data(), (size_t) RB * 4, cudaMemcpyHostToDevice);
+    // Blend the pair predictor with the head log probabilities before both picking and recording q.
+    // Both see the same context. Discount the pair term so it contributes less to the window length decision.
+    const std::vector<float> weights((size_t) (B - 1), .6f);
+    if (cudaMemcpy(pair_weight_, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = "dflash2: selector weights failed to load";
+        return false;
+    }
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     kernels::gqa_warmup();   // opt HD=256 NTL=2 into extended dynamic SMEM before draft graph capture
     df_batch_graph_on_ = basalt::core::exp_flag("df_batch_graph", 1) != 0;
