@@ -233,7 +233,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
         ar_handoff();
         tp_peer_->ar_handoff();
-        if (!sample_rows(R, err, false)) return false;
+        if (!sample_rows(R, err, false)) {
+            // both ranks' windows are launched and running: drain them before reporting the failure, as the
+            // ple_defer failure above does, so the next window does not launch beside a finished-but-unwaited one
+            (void) cudaStreamSynchronize(cs_);
+            { const OnDevice on1(tp_peer_->device_); (void) cudaStreamSynchronize(tp_peer_->cs_); }
+            return false;
+        }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
             taps_hook_ = nullptr;
