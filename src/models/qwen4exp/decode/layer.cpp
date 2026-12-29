@@ -484,8 +484,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
     if (g_kv_group && g_kv_group->slot_index) {
-        st.idx_pooled = g_kv_group->slot_rows + g_kv_group->pooled_taken++ * s.idx_dim;
-        st.idx_pooled_stride = g_kv_group->layers * s.idx_dim;
+        const int64_t layer = g_kv_group->pooled_taken++;
+        if (g_kv_group->compact) {
+            constexpr int words = kernels::kIndex12Bytes / sizeof(uint32_t);
+            st.idx_preview = reinterpret_cast<uint32_t*>(g_kv_group->slot_rows) + layer * words;
+            st.idx_preview_stride = int(g_kv_group->layers) * words;
+            st.idx_pooled_stride = s.idx_dim;
+        } else {
+            st.idx_pooled = g_kv_group->slot_rows + layer * s.idx_dim;
+            st.idx_pooled_stride = g_kv_group->layers * s.idx_dim;
+        }
         st.idx_pooled_arena = g_kv_group->slot_index;
     } else if (!elastic) {
         st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
@@ -525,7 +533,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t hrows = (uint64_t) host_blocks * s.n_head_kv * s.page_size;
         const uint64_t bytes = disk_mode
             ? (uint64_t) host_blocks * basalt::kernels::kv_block_bytes(s, kv_fmt) + 4 * 256
-            : qsa_state_host_bytes(g, max_cells, ring_cells);
+            : qsa_state_host_bytes(g, max_cells, ring_cells) +
+              (st.idx_preview ? uint64_t(p.pooled_rows) * s.idx_dim * sizeof(float) : 0);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
@@ -542,6 +551,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.host_pinned = h;
         g_kv_host_bytes += bytes;
         Cursor hc{d};
+        if (st.idx_preview) st.idx_pooled = hc.take<float>(uint64_t(p.pooled_rows) * s.idx_dim);
         if (st.kv_k8v5) {
             st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
             st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
@@ -626,6 +636,9 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
+    if (st.idx_preview) st.idx_pooled = nullptr;
+    st.idx_preview = nullptr;
+    st.idx_preview_stride = 0;
     st.kv_arena = nullptr;
     st.idx_pooled_arena = nullptr;
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }

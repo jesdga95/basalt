@@ -68,6 +68,8 @@ struct KvStreamMap {
     int64_t n_slots = 0;
 };
 
+inline constexpr int kIndex12Bytes = 128 * 12 / 8 + 2 * sizeof(float);
+inline constexpr int kIndex12End = 13;   ///< number of complete preview rows, zeroed with the stream map
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] misses found so far, [12] blocks arrived (both 0 between calls)
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;

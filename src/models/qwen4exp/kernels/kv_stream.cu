@@ -44,6 +44,13 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     if (sg.slot < 0 || sg.len <= 0) return;
     const KvStreamMap m = t.slots[sg.slot].map;
     if (m.ctl == nullptr) return;
+    if (t.compact && sg.len > 1 && t.slots[sg.slot].host_rows()) {
+        // More verification rows can hide more PCIe latency.
+        const int limit = sg.len <= 4 ? 1 : sg.len <= 6 ? 2 : 3;
+        resolve_part<true>(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap,
+                           page_size, (int) blockIdx.x, (int) gridDim.x, (int) gridDim.x, limit);
+        return;
+    }
     resolve_part(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap, page_size,
                  (int) blockIdx.x, (int) gridDim.x, (int) gridDim.x);
 }

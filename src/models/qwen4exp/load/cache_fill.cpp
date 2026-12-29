@@ -1,4 +1,5 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/model_file.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -522,10 +523,17 @@ int cache_fill(Context& context) {
             int cur_buf = 0, epoch = 0, done_workers = 0;
             bool stop = false;
             std::atomic<bool> slice_ok{true};
+            // All expert halves are admitted before this load. Use the range
+            // reader's bounded, uncached reads for this one pass instead of
+            // faulting the full mapped pack alongside the pinned host index.
+            const bool range_fill = o.tensor_compact && o.mmap_experts && context.expert_files;
+            std::atomic<int64_t> range_blobs{0};
             std::vector<std::thread> workers;
             workers.reserve((size_t) n_threads);
             for (int tid = 0; tid < n_threads; ++tid) {
                 workers.emplace_back([&, tid] {
+                    std::vector<uint8_t> read_buffer;
+                    std::string read_error;
                     int seen = 0;
                     for (;;) {
                         int64_t b0 = 0, cnt = 0;
@@ -541,7 +549,31 @@ int cache_fill(Context& context) {
                         }
                         for (int64_t k = tid; k < cnt; k += n_threads) {
                             const auto [l, e] = profile[(size_t) (b0 + k)];
-                            const uint8_t* full = srcp->blob(l, e);
+                            const uint8_t* full = nullptr;
+                            if (range_fill) {
+                                int fd = -1;
+                                uint64_t at = 0;
+                                const auto& section = context.expert_files->experts;
+                                // The active layout now describes halves. The source
+                                // still holds full NVFP4 blobs, each with one tail.
+                                const auto& f = lay.fmt[size_t(l)];
+                                const uint64_t bytes = 6ull * (f.n_embd / 64) * 36 * f.n_ff + f.tail;
+                                const uint64_t index = uint64_t(l) * g.n_expert + e;
+                                if (srcp->file_extent(l, e, fd, at) && at >= section.offset &&
+                                    bytes && bytes <= 2 * half_bytes &&
+                                    section.bytes / bytes == uint64_t(n_exp) && section.bytes % bytes == 0 &&
+                                    index < uint64_t(n_exp) && at - section.offset == index * bytes) {
+                                    read_buffer.resize(size_t(bytes));
+                                    if (!basalt::core::read_range_at(section, at - section.offset,
+                                                                     read_buffer.data(), bytes, read_error)) {
+                                        slice_ok.store(false, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                    full = read_buffer.data();
+                                    range_blobs.fetch_add(1, std::memory_order_relaxed);
+                                }
+                            }
+                            if (!full) full = srcp->blob(l, e);
                             if (full == nullptr) {
                                 slice_ok.store(false, std::memory_order_relaxed);
                                 break;
@@ -632,6 +664,9 @@ int cache_fill(Context& context) {
                 if (stage0[b]) cudaFreeHost(stage0[b]);
                 if (stage1[b]) cudaFreeHost(stage1[b]);
             }
+            if (range_fill)
+                basalt::log::info("basalt generate", "tensor: read %lld of %lld expert blobs by range",
+                                  (long long) range_blobs.load(), (long long) n_exp);
             if (!ok) {
                 basalt::log::error("basalt generate", "TP=2 MoE loader: slicing/upload failed");
                 return 1;

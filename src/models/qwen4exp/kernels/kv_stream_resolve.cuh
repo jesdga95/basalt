@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "kv_disk_fp16.cuh"
+#include "kv_admission.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -117,8 +118,11 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
 // One block's part of a map's resolve (RT threads): phase 1 over the ids `chunk`, `chunk + n_chunks`, ... (RT each) of
 // the rows [0, n_q) of `ids`; the last of the map's `n_blocks` blocks to finish runs phases 2 and 3 on the lists the
 // others filled. The miss list's order follows the order the threads find the misses, as it always has.
-__device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                             int n_q, int cap, int page_size, int chunk, int n_chunks, int n_blocks) {
+// Negative page states only live during this resolve. -3 means seen once,
+// -2 means shared across rows. Neither is published to attention.
+template <bool Mixed = false>
+__device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int n_q,
+                             int cap, int page_size, int chunk, int n_chunks, int n_blocks, int cut = 0) {
     __shared__ int s_lookups, s_cut, s_last;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;   // read before this block arrives: only the last block moves it
@@ -134,14 +138,23 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
             // Different queries can visit the same page. Claim misses and observe hits in one atomic operation.
-            const int sl = atomicCAS(&m.page_table[b], -1, -2);
+            const int sl = atomicCAS(&m.page_table[b], -1, Mixed ? -3 : -2);
+            if constexpr (Mixed) {
+                if (sl == -3) atomicCAS(&m.page_table[b], -3, -2);
+            }
             if (sl >= 0) {
                 atomicExch(&m.slot_stamp[sl], epoch);
                 atomicExch(&m.slot_ref[sl], 1);
             } else if (sl == -1) {
                 const int idx = atomicAdd(&m.ctl[10], 1);
-                if (idx < (int) m.n_slots) m.miss_block[idx] = b;
-                else atomicExch(&m.page_table[b], -1);
+                if (idx < (int)m.n_slots) {
+                    int tag = b;
+                    if constexpr (Mixed) {
+                        if (admission::bypass(qi, i, width, b, steps[q * kStepCount + kStepPos] / 4, cut)) tag = ~b;
+                    }
+                    m.miss_block[idx] = tag;
+                } else
+                    atomicExch(&m.page_table[b], -1);
             }
         }
     }
@@ -158,7 +171,27 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
     const int raw_need = __ldcg(&m.ctl[10]), n = (int) m.n_slots;
-    const int need = raw_need < n ? raw_need : n;
+    int need = raw_need < n ? raw_need : n;
+    if constexpr (Mixed) {
+        // Stable in-place compaction. All source reads finish before any
+        // writes, including when the miss list spans several CTA tiles.
+        int placed = 0;
+        for (int base = 0; base < need; base += RT) {
+            const int idx = base + threadIdx.x;
+            const int tag = idx < need ? __ldcg(&m.miss_block[idx]) : 0;
+            const int b = tag < 0 ? ~tag : tag;
+            const bool direct = tag < 0 && __ldcg(m.page_table + b) == -3;
+            int count;
+            const int rank = block_scan(idx < need && !direct, warp_sums, count);
+            if (direct)
+                m.page_table[b] = -1;
+            else if (idx < need)
+                m.miss_block[placed + rank] = b;
+            placed += count;
+            __syncthreads();
+        }
+        need = placed;
+    }
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -199,9 +232,9 @@ __device__ bool resolve_part(const KvStreamMap& m, const int32_t* __restrict__ i
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < raw_need) m.ctl[3] = 1;
+        if (raw_need > n || placed < need) m.ctl[3] = 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
-        c[0] += (unsigned long long) placed;
+        c[0] += (unsigned long long)(Mixed ? raw_need : placed);
         c[2] += 1ull;
         m.ctl[10] = 0;   // ready for the next call
         atomicExch(&m.ctl[12], 0);

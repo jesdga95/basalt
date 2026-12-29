@@ -35,6 +35,8 @@
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
+#include "models/qwen4exp/decode/tensor_index.hpp"
 #include "tensor_budget.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -513,7 +515,8 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
 
 }  // namespace
 
-void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p, bool* compact) {
+    if (compact) *compact = false;
     const Options& raw_o = static_cast<const Options&>(*ask.o);
     const size_t n_cards = ask.cards.size();
     const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
@@ -610,7 +613,19 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         r.spec = o.plan_spec;
         // the runtime sizes read the process-wide layout: it holds the halves for this sizing only
         const kernels::cpu::ExpertLayoutScope halves(k.tensor_half);
+        const auto initial = p;
         tensor_cards(ask, r, k, p);
+        // Keep the full device index whenever the requested slots and every expert half already fit.
+        if (!p.fits_full() && sessions > 1 && !r.vram_elastic && !r.kv_floor && !r.prompt_cache &&
+            r.kv == "nvfp4" && r.kv_resident > 0 && r.kv_disk.empty() &&
+            core::tensor_compact_bytes(tp2_geometry(k.g), want)) {
+            auto candidate = initial;
+            tensor_cards(ask, r, k, candidate, true);
+            if (candidate.fits_full()) {
+                p = std::move(candidate);
+                if (compact) *compact = true;
+            }
+        }
         return;
     }
     const int spec = o.plan_spec;

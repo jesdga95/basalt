@@ -288,9 +288,12 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
-In tensor mode with streamed `nvfp4` KV, extra slots can give unused FP32 index pages back to the GPU after
-warm-up and on reset. The first slot, resident KV rings and expert placement stay fixed. Each card still needs
-room for all requested slots at full length during startup. A later request can be refused if that memory is
-no longer free. This requires virtual memory management and the default `kv-pool` setting.
+In tensor mode with streamed `nvfp4` KV and default `kv-pool`, CUDA VMM lets extra slots return unused
+index pages after warm-up and reset. The first slot, KV rings and expert placement stay fixed. Each card needs
+room for the full planned layout at startup. Later growth can be refused if that memory is no longer free.
+If the slots and experts cannot fit together, the engine also checks a smaller layout with prompt caching off
+and block-aligned contexts from 65,536 to 262,144 cells. Extra slots keep FP32 keys in pinned RAM and
+12-bit previews in VRAM. Only proven losers skip FP32 rescoring. A learned reuse table lets batched attention
+read selected low-reuse KV pages directly from RAM. Both layouts use the same NVFP4 KV format.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.

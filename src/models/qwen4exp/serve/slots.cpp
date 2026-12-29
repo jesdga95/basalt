@@ -85,7 +85,7 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.adapter = adapter_of(b);
 }
 
-// Only the index tail grows. The expert cache, the resident ring, RoPE and slot zero stay fixed.
+// Only the index tail (keys or previews) grows. The expert cache, the resident ring, RoPE and slot zero stay fixed.
 Result Engine::tensor_slot_index(int b, int64_t positions, bool trim) {
     if (!tp.active || b <= 0) return {};
     const auto& u = slot_state(b);

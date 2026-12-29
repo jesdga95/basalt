@@ -75,7 +75,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         return kp;
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
-    const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
+    QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
+    seg_tab.compact = v_.batch_rec_ && v_.batch_stream_ && v_.slots_.size() > 1 &&
+                      v_.slots_[1]->qsa_states[qi].idx_preview != nullptr;
+    auto segment_scores = [&](void* stream) {
+        if (seg_tab.compact && v_.cap_ >= 1026)
+            qsa_index12_scores(seg_tab, v_.qidx_, v_.step_, int(n), int(v_.max_blocks_), v_.scores_, v_.sel_, stream);
+        else
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, stream, true);
+    };
     auto kv_post = [&](const QsaDecKvPost& a, cudaStream_t q) {
         if (v_.batch_rec_) qsa_dec_kv_post_seg(a, seg_tab, (int) n, s, rope_scaling(), st.kv_int8, q);
         else qsa_dec_kv_post(a, n, s, rope_scaling(), q);
@@ -138,7 +146,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_post(ia, v_.qs_[2]);
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            segment_scores(v_.qs_[2]);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
@@ -307,7 +315,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            segment_scores(cs);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         }
         stamp(l, 11);

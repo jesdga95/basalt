@@ -119,7 +119,7 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
                          const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
-                         KvArena* slot_index = nullptr);
+                         KvArena* slot_index = nullptr, bool compact = false);
 /// A slot whose state was given back and backed again (zeroed): its streaming maps (mode 1) and PLE window as a new
 /// session's. Returns false with `err` on a CUDA synchronization error.
 bool slot_state_remap(SessionState& s, std::string& err);

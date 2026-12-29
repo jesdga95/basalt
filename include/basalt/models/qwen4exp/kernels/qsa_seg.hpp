@@ -52,6 +52,13 @@ struct QsaSegSlot {
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
 
+    uint32_t* preview = nullptr;
+    int32_t preview_stride = 0;  ///< words between previews of successive blocks
+
+    QSA_SEG_HD bool host_rows() const {
+        return preview && kv_fp4 && map.ctl && page_table == map.page_table && !host.ring_blocks && host.k_q4 && host.v_q4;
+    }
+
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
@@ -76,6 +83,7 @@ struct QsaSegTable {
     const QsaSeg* rows = nullptr;
     const QsaSeg* segs = nullptr;
     int n_rows = 0, n_seg = 0;
+    bool compact = false;   ///< host FP32 index and mixed NVFP4 reads in extra tensor slots
 };
 
 /// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
@@ -90,6 +98,13 @@ void qsa_dec_kv_post_seg(const QsaDecKvPost& a, const QsaSegTable& t, int n, con
 /// qsa_block_scores over rows of different sequences: row r reads its slot's pooled / dead. nq <= kQsaSegMaxRows.
 void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                           const QsaShapes& s, float* scores, void* stream, bool skip_identity = false);
+/// Publish previews of complete FP32 keys. A stream reset retires them.
+void qsa_pack_index12(const float* keys, int count, uint32_t* preview, int stride, int* end, void* stream);
+
+/// For top-k only. Uses ids as temporary storage. Scores of provably excluded blocks may be zero.
+void qsa_index12_scores(QsaSegTable table, const float* queries, const int* steps, int n, int pitch,
+                        float* scores, int* ids, void* stream);
+
 /// qsa_block_scores_seg for a 256-wide indexer head (Qwen4-MoE); qsa_block_scores_seg calls it for that geometry.
 void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                const QsaShapes& s, float* scores, void* stream);

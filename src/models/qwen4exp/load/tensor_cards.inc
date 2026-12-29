@@ -2,7 +2,8 @@
 // memory_plan.cpp).
 // TP keeps a complete, different half of the routed weights on each rank. There is no
 // elastic KV tail or loan from the expert cache. Size the requested slots, never fewer.
-void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack& k, model::MemoryPlan& p) {
+void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack& k, model::MemoryPlan& p,
+                  bool compact = false) {
     using core::cuda_malloc_bytes;
     const auto session_g = tp2_geometry(k.g);   // the sessions are sized before the feed-forward rows are halved
     auto g = session_g;
@@ -36,13 +37,14 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
     const int r1 = (int) (k.n_vocab - k.n_vocab / 2 / 128 * 128);
     const uint64_t taps = k.dflash2 ? core::Dflash2Drafter::prompt_taps().device_bytes(
         (int64_t) k.dc.targets.size() * g.n_embd) : 0;
-    p.host.pinned = embd + 2 * k.dflash2_book + taps +
+    const uint64_t host_index = compact ? 2ull * (sessions - 1) * core::tensor_host_index_bytes(session_g, want) : 0;
+    p.host.pinned = host_index + embd + 2 * k.dflash2_book + taps +
                     2 * (uint64_t) sessions * core::session_host_bytes(session_g, want);
     if (mtp) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, o.spec, o.mtp_window, o.batch);
     if (ask.req.ple_io == "ram") p.host.ple = tensor_bytes(tensors, "per_layer_token_embd.weight");
     if (!o.mmap_experts) p.host.expert_bytes = p.experts_total_bytes;
     const uint64_t mapped = core::pin_mapping_bytes(p.host.pinned + p.host.ple);
-    const uint64_t mapped_early = core::pin_mapping_bytes(embd + p.host.ple +
+    const uint64_t mapped_early = core::pin_mapping_bytes(host_index + embd + p.host.ple +
         2 * (uint64_t) sessions * core::session_host_bytes(session_g, want));
     for (int rank = 0; rank < 2; ++rank) {
         const auto& room = ask.cards[(size_t) rank];
@@ -79,8 +81,13 @@ void tensor_cards(const model::MemoryAsk& ask, const Options& o, const PlanPack&
             }
         }
         generate::size_sessions(c, o, session_g, nullptr, o.spec, want, 0, sessions - 1);   // no elastic KV: no floor
-        const uint64_t slot_bytes = core::slot_state_bytes(session_g, want, 0, -1);
+        uint64_t slot_bytes = core::slot_state_bytes(session_g, want, 0, -1);
         const uint64_t session_bytes = c.kv - (uint64_t) (sessions - 1) * slot_bytes;
+        if (compact) {
+            slot_bytes = core::tensor_compact_bytes(session_g, want);
+            c.kv = c.kv_full = session_bytes + (sessions - 1) * slot_bytes;
+            c.kv_per_token -= (sessions - 1) * session_g.n_qsa_layers() * (512 - kernels::kIndex12Bytes) / 4;
+        }
         c.sessions = sessions;
         c.workspace += cuda_malloc_bytes(session_bytes) - session_bytes +
                        (sessions - 1) * (cuda_malloc_bytes(slot_bytes) - slot_bytes);

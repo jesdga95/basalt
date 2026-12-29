@@ -543,9 +543,12 @@ int sessions(Context& context) {
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
+                const bool compact = tp_on && b > 0 && o.tensor_compact;
                 const uint64_t bytes = b == 0 && slot0_shared
                                            ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
-                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
+                                       : compact ? basalt::core::tensor_compact_bytes(g, slot_cap[(size_t) b])
+                                                 : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
+                if (compact && !bytes) return fatal_start_error("invalid compact tensor slot layout");
                 if (b == 0 && slot0_shared) {
                     sessions_on_card.push_back(SlotSession(&stage_ss, SlotDelete{false}));
                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is %s session (%.2f GiB)", dev,
@@ -605,7 +608,7 @@ int sessions(Context& context) {
                 if (tp_on && b > 0 && o.serve && !o.vram_elastic && o.kv_floor == 0 && o.kv_resident > 0 && o.kv == "nvfp4") {
                     index = std::make_unique<basalt::core::KvArena>();
                     std::string why;
-                    if (!basalt::core::open_tensor_slot(g, slot_cap[(size_t) b], *index, why)) {
+                    if (!basalt::core::open_tensor_slot(g, slot_cap[(size_t) b], *index, why, compact)) {
                         basalt::log::warn("basalt generate", "tensor slot %d CUDA%d: %s", b, dev, why.c_str());
                         slot_limit = slot_limit_info("slot_allocation_failed", dev, bytes, std::nullopt);
                         fit = b;
@@ -614,9 +617,10 @@ int sessions(Context& context) {
                     if (!index->valid()) index.reset();
                     else buf = index->array(0);
                 }
+                if (compact && !index) return fatal_start_error("compact tensor slot requires device paging");
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((buf == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi, index.get()) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi, index.get(), compact) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
                     if (lazy == nullptr && !index && buf != nullptr) cudaFree(buf);
@@ -641,6 +645,9 @@ int sessions(Context& context) {
                     else u.get_deleter().buf = buf;
                     basalt::core::slot_state_zero(*u, g, nullptr);
                 }
+                if (compact)
+                    basalt::log::info("basalt generate", "tensor slot %d CUDA%d: 12-bit device index, %llu FP32 bytes in RAM",
+                                      b, dev, (unsigned long long) basalt::core::tensor_host_index_bytes(g, slot_cap[(size_t) b]));
                 sessions_on_card.push_back(std::move(u));
                 total += bytes;
                 basalt::log::info("basalt generate", "slots: slot %d on CUDA%d holds %lld tokens (%.2f GiB)", b, dev,
@@ -690,7 +697,12 @@ int sessions(Context& context) {
                     kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
+            if (o.tensor_compact) {
+                const auto extra = basalt::core::tensor_compact_bytes(g, slot_cap[0]);
+                basalt::log::info("basalt generate", "%d slots: %.2f GiB for the first and %.2f GiB per extra slot "
+                                  "at full length on each card", o.batch, (double) per_slot / 1073741824.0,
+                                  (double) extra / 1073741824.0);
+            } else basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
                                  "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,

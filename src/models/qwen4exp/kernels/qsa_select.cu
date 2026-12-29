@@ -27,6 +27,7 @@
 #include "qsa_select_scores.cuh"
 #include "qsa_select_topk.cuh"
 #include "qsa_select_seg.cuh"
+#include "qsa_index12.cuh"
 #include "qsa_select_cluster.cuh"
 #include "qsa_select_entry.cuh"
 #include "qsa_select_two_pass.cuh"

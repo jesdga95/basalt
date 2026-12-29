@@ -253,6 +253,8 @@ struct QsaState {
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
     KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning), or null
+    uint32_t* idx_preview = nullptr;   ///< optional interleaved preview of immutable host rows
+    int idx_preview_stride = 0;        ///< uint32_t words between rows
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -359,6 +361,7 @@ struct QsaKvGroup {
     // A streamed tensor slot can put all layers' index rows after its fixed state in one allocation.
     KvArena* slot_index = nullptr;
     float* slot_rows = nullptr;
+    bool compact = false;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
 };
 void qsa_set_kv_group(QsaKvGroup* group);

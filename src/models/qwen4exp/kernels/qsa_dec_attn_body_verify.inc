@@ -457,8 +457,7 @@ __device__ __forceinline__ unsigned hmul2_u32_d(uint32_t a, __half2 b) {
 
 // Each warp decodes its 16 entries directly into MMA fragments. Keep the same two-way
 // span split, tile order and four dot-product accumulators as verify_attn.
-template <bool SEG>
-__global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
+template <bool SEG, bool Mixed = false> __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
     if constexpr (G == 8) {
         extern __shared__ __align__(16) unsigned char smem_raw[];
         VSmem4Direct& sm = *reinterpret_cast<VSmem4Direct*>(smem_raw);
@@ -477,14 +476,28 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
 
+        constexpr int hostFlag = 1 << 28;
+        const uint8_t *hostK = nullptr, *hostV = nullptr;
+        if constexpr (Mixed) {
+            static_assert(SEG);
+            const auto& sl = a.tab.slots[a.tab.rows[z].slot];
+            if (a.tab.rows[z].len > 1 && sl.host_rows()) {
+                hostK = sl.host.k_q4;
+                hostV = sl.host.v_q4;
+            }
+        }
         auto load_rows = [&](int tile_base) -> int {
             const int e = tile_base + (lane & 15);
             if (e >= n_ids) return -1;
             const int cell = is_prefix ? e : __ldg(ids + e);
             const int page = pools.page_table[cell / a.page_size];
+            // A valid directly served cell is positive, distinct from the
+            // masked -1 lane. Host layout is identity for one KV head.
+            if constexpr (Mixed)
+                if (page == -1 && hostK) return hostFlag | cell;
             return page >= 0 ? (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size) : -1;
         };
-        auto stage_warp = [&](int rows, const uint8_t* src4, unsigned char* dst_base) {
+        auto stage_warp = [&](int rows, const uint8_t* src4, const uint8_t* host, unsigned char* dst_base) {
 #pragma unroll
             for (int j = 0; j < 5; ++j) {
                 const int idx = j * 32 + lane;
@@ -493,16 +506,19 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                 if (idx < 144) {
                     const int pc = idx - k * 9;
                     const bool ok = r >= 0;
-                    cp_async16_ca_zfill(dst_base + k * NV4_ROWB + pc * 16,
-                                        src4 + (ok ? (size_t) r * NV4_ROWB + pc * 16 : 0), ok);
+                    const bool mapped = Mixed && r >= hostFlag;
+                    const int offset = mapped ? r - hostFlag : r;
+                    const uint8_t* base = mapped ? host : src4;
+                    cp_async16_ca_zfill(dst_base + k * NV4_ROWB + pc * 16, base + (ok ? (size_t)offset * NV4_ROWB + pc * 16 : 0),
+                                        ok);
                 }
             }
         };
 
         const int rows0 = load_rows(e0 + warp * 16);
-        stage_warp(rows0, pools.k_q4, sm.s.kr[warp]);
+        stage_warp(rows0, pools.k_q4, hostK, sm.s.kr[warp]);
         cp_async_commit();
-        stage_warp(rows0, pools.v_q4, sm.s.vr[warp]);
+        stage_warp(rows0, pools.v_q4, hostV, sm.s.vr[warp]);
         cp_async_commit();
 
         uint32_t qf[HD / 16][2];
@@ -566,7 +582,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             for (int j = 0; j < 4; ++j) sc[j] = (sq[0][j] + sq[1][j]) + (sq[2][j] + sq[3][j]);
 
             __syncwarp();
-            if (more) stage_warp(next_rows, pools.k_q4, sm.s.kr[warp]);
+            if (more) stage_warp(next_rows, pools.k_q4, hostK, sm.s.kr[warp]);
             cp_async_commit();
 
             const bool v0 = __shfl_sync(0xffffffffu, cur_rows, gid) >= 0;
@@ -644,7 +660,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                 }
             }
             __syncwarp();
-            if (more) stage_warp(next_rows, pools.v_q4, sm.s.vr[warp]);
+            if (more) stage_warp(next_rows, pools.v_q4, hostV, sm.s.vr[warp]);
             cp_async_commit();
             cur_rows = next_rows;
         }
@@ -706,13 +722,14 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
 // the tiles), one tile staged ahead.
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
 constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
-template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
+template <bool SEG, bool FP4 = false, bool Mixed = false>
+void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
     if constexpr (FP4) {
-        constexpr auto k = verify_attn_nvfp4<SEG>;
+        constexpr auto k = verify_attn_nvfp4<SEG, Mixed>;
         constexpr size_t bytes = sizeof(VSmem4Direct);
-        opt_in_merge<8 + SEG>(k, bytes);
+        opt_in_merge<8 + SEG + 2 * Mixed>(k, bytes);
         launch_pdl(k, grid, dim3(64), bytes, st, a);
     } else if (n_rows == 1) {
         constexpr auto k = verify_attn<1, VNW_ONE, VSTG_ONE, SEG>;

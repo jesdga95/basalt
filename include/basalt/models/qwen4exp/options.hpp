@@ -8,6 +8,7 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    bool tensor_compact = false;   ///< the admitted slots need host-backed FP32 index rows
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)

@@ -1,4 +1,4 @@
-// Fixed resident ring and state, followed by a row-interleaved FP32 index shared by the slot's layers.
+// Fixed resident ring and state, followed by row-interleaved FP32 keys or packed previews shared by the slot's layers.
 #pragma once
 
 #include <cstdint>
@@ -9,8 +9,12 @@ namespace basalt::core {
 class KvArena;
 struct ModelGeometry;
 
-/// Reserve the usual tensor slot budget. An unsupported layout leaves the arena closed.
-bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std::string& err);
+/// Replace only the extra slots' FP32 index. Zero means this geometry cannot use the compact layout.
+uint64_t tensor_compact_bytes(const ModelGeometry& g, int64_t cells);
+uint64_t tensor_host_index_bytes(const ModelGeometry& g, int64_t cells);
+
+/// Reserve the planned slot budget. An unsupported full layout leaves the arena closed.
+bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std::string& err, bool compact = false);
 
 struct TensorIndexSide {
     KvArena* slot;

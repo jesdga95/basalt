@@ -213,6 +213,39 @@ void test_tensor_slot(const ModelGeometry& g, int64_t cells, const SessionState&
     delete[] s.qsa_states;
 }
 
+void test_compact_slot(ModelGeometry g, int64_t cells, const SessionState& solo) {
+    check(!tensor_compact_bytes(g, cells), "reject unsplit geometry");
+    g.n_head_kv = 1; g.n_head = 8;
+    const auto bytes = tensor_compact_bytes(g, cells);
+    check(bytes && bytes < slot_state_bytes(g, cells), "smaller compact tensor allocation");
+    check(!tensor_compact_bytes(g, cells - 1), "reject incomplete block");
+    check(tensor_host_index_bytes(g, cells) == 2 * (uint64_t(cells) / 4 + 2) * 512, "host charge includes spare rows");
+    KvArena arena;
+    std::string err;
+    if (!open_tensor_slot(g, cells, arena, err, true) || !arena.valid()) { check(false, "open compact tensor slot"); return; }
+    SessionState slot;
+    if (!slot_state_init(g, cells, g.n_expert_used, arena.array(0), slot, solo, 0, -1, &arena, true)) {
+        check(false, "compact tensor carve"); return;
+    }
+    auto& a = slot.qsa_states[0]; auto& b = slot.qsa_states[1];
+    const auto full = arena.mapped_bytes();
+    check(a.idx_preview && b.idx_preview == a.idx_preview + 50 && a.idx_preview_stride == 100 &&
+          a.idx_pooled_stride == 128 && a.idx_pooled != b.idx_pooled, "separate host keys, interleaved previews");
+    const auto last = b.idx_pooled_rows - 1;
+    auto* tail = b.idx_preview + last * b.idx_preview_stride + 49;
+    cuda_check(cudaMemset(tail, 1, sizeof(*tail)), "touch last preview");
+    cuda_check(cudaDeviceSynchronize(), "settle preview writes");
+    check(arena.unmap(kElasticKvBaseBatch, err) && arena.mapped_bytes() < full, "trim packed index");
+    slot_state_zero(slot, g, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "reset compact slot");
+    check(arena.map(cells, err) && arena.mapped_bytes() == full, "regrow packed index");
+    uint32_t value = 1;
+    cuda_check(cudaMemcpy(&value, tail, sizeof(value), cudaMemcpyDeviceToHost), "read regrown preview");
+    check(!value, "preview address is stable and cleared");
+    session_release(slot);
+    delete[] slot.qsa_states;
+}
+
 void test_format(const char* name, bool int8, bool fp4, bool k8v5, int dev) {
     const ModelGeometry g = tiny_qsa_geometry();
     const int64_t K = g.n_expert_used;
@@ -490,6 +523,7 @@ void test_format(const char* name, bool int8, bool fp4, bool k8v5, int dev) {
     if (fp4) {
         qsa_set_kv_elastic(0);
         test_tensor_slot(g, max_cells, ss, dev);
+        test_compact_slot(g, max_cells, ss);
         qsa_set_kv_elastic(floor_cells);
     }
     session_release(ss);

@@ -54,12 +54,14 @@ public:
             std::string why;
             for (; o.batch > 1; --o.batch) {
                 model::MemoryPlan plan;
-                plan_memory(ask, plan);
+                bool compact = false;
+                qwen4exp::plan_memory(ask, plan, &compact);
                 if (!plan.reason.empty()) {
                     log::error("basalt generate", "tensor slot plan: %s", plan.reason.c_str());
                     return 1;
                 }
                 if (plan.cards.size() == 2 && plan.fits_full()) {
+                    static_cast<Options&>(o).tensor_compact = compact;
                     for (size_t i = 0; i < 2; ++i) o.gpus.cards[i].tensor_keep = plan.cards[i].tensor_keep;
                     break;
                 }

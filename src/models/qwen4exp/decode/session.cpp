@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "tensor_index.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -193,7 +194,25 @@ uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t l
     return (uint64_t) q_n * qsa_state_host_bytes(g, max_cells, 0);
 }
 
-bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std::string& err) {
+uint64_t tensor_host_index_bytes(const ModelGeometry& g, int64_t cells) {
+    return uint64_t(g.n_qsa_layers()) * (cells / g.idx_block + 2) * g.idx_key_dim * sizeof(float);
+}
+
+uint64_t tensor_compact_bytes(const ModelGeometry& g, int64_t cells) {
+    const auto s = qsa_shapes(g);
+    if (s.idx_dim != 128 || s.idx_block != 4 || s.idx_n_head != 4 || s.idx_top_k != 2048 || s.page_size != 4 ||
+        s.n_head_kv != 1 || s.head_dim != 256 || s.n_head != 8 || g.n_qsa_layers() <= 0 ||
+        cells < 65536 || cells > 262144 || cells % s.idx_block || !vmm::supported() ||
+        !qsa_kv_fp4() || qsa_kv_elastic() || !qsa_kv_disk_dir().empty() || qsa_kv_resident() <= 0 ||
+        std::max(qsa_kv_resident(), qsa_kv_resident_min()) > cells - s.page_size)
+        return 0;
+    const uint64_t bytes = slot_state_bytes(g, cells, 0, -1, true) +
+                           uint64_t(g.n_qsa_layers()) * (cells / s.idx_block + 2) * kernels::kIndex12Bytes;
+    const uint64_t gran = vmm::granularity();
+    return gran && (bytes + gran - 1) / gran * gran <= cuda_malloc_bytes(bytes) ? bytes : 0;
+}
+
+bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std::string& err, bool compact) {
     const int64_t layers = g.n_qsa_layers();
     if (layers <= 0 || cells <= kElasticKvBaseBatch || !qsa_kv_fp4() || qsa_kv_resident() <= 0 ||
         qsa_kv_elastic() || !qsa_kv_disk_dir().empty() || !vmm::supported()) return true;
@@ -201,10 +220,10 @@ bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std
     if (shape.idx_block <= 0 || shape.idx_block != shape.page_size || cells % shape.idx_block ||
         std::max(qsa_kv_resident(), qsa_kv_resident_min()) > cells - shape.page_size) return true;
     const uint64_t gran = vmm::granularity();
-    const uint64_t row = (uint64_t) layers * shape.idx_dim * sizeof(float);
+    const uint64_t row = (uint64_t) layers * (compact ? kernels::kIndex12Bytes : shape.idx_dim * sizeof(float));
     const int64_t pages = cells / shape.idx_block;
     const uint64_t fixed = slot_state_bytes(g, cells, 0, -1, true);
-    const uint64_t total = slot_state_bytes(g, cells, 0, -1, false);
+    const uint64_t total = compact ? tensor_compact_bytes(g, cells) : slot_state_bytes(g, cells, 0, -1, false);
     // One extent covers the slot state, two spare rows and the first pages. Grow only the row-interleaved tail.
     if (!gran || fixed + (pages + 2) * row != total || (total + gran - 1) / gran * gran > cuda_malloc_bytes(total) ||
         KvArena::array_bytes(row, fixed + 2 * row, pages, shape.idx_block, 0, gran, kElasticKvBaseBatch) >= total)
@@ -250,7 +269,8 @@ bool grow_tensor_slot(TensorIndexSide primary, TensorIndexSide peer, int64_t cel
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, KvArena* slot_index) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, KvArena* slot_index, bool compact) {
+    if (compact && (!slot_index || !tensor_compact_bytes(g, max_cells))) return 0;
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     if (slot_index && (layer_lo != 0 || layer_hi != g.n_layers || slot_index->array(0) != base ||
@@ -284,6 +304,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.tensor_slot = slot_index;
     if (slot_index) {
         group.slot_index = slot_index;
+        group.compact = compact;
         group.slot_rows = (float*) (p + slot_state_bytes(g, max_cells, layer_lo, layer_hi, true));
     }
     qsa_set_kv_group(&group);
