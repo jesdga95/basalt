@@ -101,6 +101,8 @@ int guard_reclaim_cases() {
     const double kept = resident();
     report("withdrawn, read again, reading within the lead", kept, !measured || kept > 0.9);
     start_ram_guard(0);
+    ram_guard_refresh();
+    report("refresh after floor reset reports ok", -1.0, ram_guard_level() == RamLevel::Ok);
 
 #if defined(_WIN32)
     UnmapViewOfFile((void*) base);
@@ -128,6 +130,23 @@ int reclaim_due_cases() {
     check("less than a chunk refilled: no", reclaim_due(after - step + 1, floor, lead, after, 10000), false);
     check("low and nothing refilling: no", reclaim_due(floor + lead - 1, floor, lead, floor + lead - 1, 10000), false);
     check("rose above the lead, fell back a chunk: yes", reclaim_due(floor + lead - 1, floor, lead, gib(9.0), 250), true);
+    check("watermark below refill step: no underflow", reclaim_due(step / 4, floor, lead, step / 2, 10000), false);
+    // Transient external pressure drops post-reclaim availability under one refill chunk: recovering above the lead
+    // resets the watermark so the next dip reclaims immediately instead of staying latched off.
+    uint64_t latched = step / 2;
+    latched = reclaim_after_update(0, floor, lead, latched);
+    check("unknown reading preserves watermark", latched == step / 2, true);
+    latched = reclaim_after_update(floor + lead, floor, lead, latched);
+    check("full recovery above lead clears watermark", latched == 0, true);
+    check("dip after recovery reclaims immediately", reclaim_due(floor + lead - 1, floor, lead, latched, 0), true);
+    // Partial recovery inside the lead band raises the watermark so subsequent view refill triggers reclaim again.
+    uint64_t partial = step / 2;
+    partial = reclaim_after_update(floor + lead - step, floor, lead, partial);
+    check("partial recovery raises watermark inside lead band", partial == floor + lead - step, true);
+    check("steady after partial recovery does not churn", reclaim_due(partial, floor, lead, partial, 10000), false);
+    check("subsequent chunk drop after partial recovery reclaims", reclaim_due(partial - step, floor, lead, partial, 250), true);
+    // Immediate guard refresh stays safe when the guard is running or idle.
+    ram_guard_refresh();
     return fail;
 }
 // The watchdog's line: the budget flag is named only when the resident copy is big enough for it to shrink.

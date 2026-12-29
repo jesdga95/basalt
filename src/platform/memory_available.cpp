@@ -716,6 +716,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                                                 : RamGuardReading{fallback_avail, configured};
             uint64_t avail = cur.available;
             const uint64_t floor = cur.floor;
+            avail_after = reclaim_after_update(avail, floor, kReclaimLead, avail_after);
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
@@ -726,16 +727,18 @@ void start_ram_guard(uint64_t floor_bytes) {
                     have = g_reclaim_base != nullptr;
                 }
                 if (have) {
-                    if (!logged_reclaim) {
-                        basalt::log::info("basalt", "RAM guard: mapped experts view given back at %llu MiB free",
-                                     (unsigned long long) (avail >> 20));
-                        logged_reclaim = true;
-                    }
+                    const uint64_t before_reclaim = avail;
                     reclaim_view_now();
                     have_hm = read_host_available_memory(hm, "", "", "", "");
                     fallback_avail = have_hm ? 0 : os_available_memory();
                     avail_after = have_hm ? ram_guard_reading(hm.physical(), configured).available : fallback_avail;
                     last_reclaim = std::chrono::steady_clock::now();
+                    if (!logged_reclaim || (avail_after > before_reclaim && avail_after - before_reclaim > (256ull << 20))) {
+                        basalt::log::info("basalt", "RAM guard: mapped experts view given back at %llu MiB free (%llu MiB free now)",
+                                     (unsigned long long) (before_reclaim >> 20),
+                                     (unsigned long long) (avail_after >> 20));
+                        logged_reclaim = true;
+                    }
                 }
             }
 #endif
@@ -779,6 +782,14 @@ void ram_guard_pause(bool paused) {
         }
     }
     g_guard_epoch.set_paused(paused);
+}
+
+void ram_guard_refresh() {
+    std::lock_guard<std::mutex> judge(g_judge_mu);
+    if (!g_guard_on.load() || RamGuardEpoch::paused(g_guard_epoch.sample())) return;
+    HostMemory hm;
+    const bool have_hm = read_host_available_memory(hm, "", "", "", "");
+    guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
 }
 
 }  // namespace basalt::platform
