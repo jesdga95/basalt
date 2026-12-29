@@ -729,13 +729,18 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
-                    # a call the model left unparsable (cut off, unescaped, or too deeply nested to decode) is
+                    from serve.handler_body import JSON_MAX_DEPTH, _json_depth
+                    # imported here, not at the top: handler_body -> engine.process -> api.grammar -> this module
+                    # a call the model left unparsable (cut off, unescaped) or one that decodes but nests past the
+                    # depth bound (the template's tojson walker would recurse to death on the parsed value) is
                     # history like any other: it goes to the template as written, beside the client's error
                     # result, so the model sees what it sent
                     try:
                         args = json.loads(args) if args.strip() else {}
                     except (json.JSONDecodeError, RecursionError):
                         pass
+                    if _json_depth(args) > JSON_MAX_DEPTH:
+                        args = fn["arguments"]          # the string goes to the template as it was sent
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
                     "each tool call"))
