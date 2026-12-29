@@ -227,7 +227,7 @@ void Verifier::give_back() {
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
-    cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    cap_ = basalt::kernels::qsa_selection_capacity(s);
     max_blocks_ = max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)

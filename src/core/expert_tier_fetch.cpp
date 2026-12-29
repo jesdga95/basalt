@@ -39,7 +39,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
-            if (!looks_.empty()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
+            if (vram_by_use()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
                 const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
                 bool take = false;
@@ -80,7 +80,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
         (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
         scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
-    if (slot < 0 && !looks_.empty()) best = tick_;
+    if (slot < 0 && vram_by_use()) best = tick_;
     return slot;
 }
 
@@ -314,7 +314,9 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, const std::vector<i
     return fetch_impl(layer, lk, use, nullptr, warm);
 }
 
-int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start) { return fetch_impl(layer, lk, nullptr, start); }
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, const std::vector<int>* warm) {
+    return fetch_impl(layer, lk, nullptr, start, warm);
+}
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, const std::vector<int>* warm) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
@@ -372,7 +374,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     int far = pc ? std::min(core::policy::adaptive_peer_bus_count(left, link0, link1), pc->scratch_free()) : 0;
     const auto earns_slot = [&](int i) -> bool {
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
-        if (s_.admit_margin > 0 && !looks_.empty()) {
+        if (s_.admit_margin > 0 && vram_by_use()) {
             uint64_t best = 0;
             const uint64_t need = blob_bytes_at(layer, lk.experts[i]);
             const int32_t vs = oldest_slot(layer, /*homes_too=*/false, best, need);
@@ -416,7 +418,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 if (ord_earns[a] != ord_earns[b]) return ord_earns[a];
                 if (ord_bytes[a] != ord_bytes[b]) return ord_bytes[a] < ord_bytes[b];
             }
-            if (warm && !looks_.empty()) {
+            if (warm && vram_by_use()) {
                 const size_t offset = (size_t) layer * n_expert_;
                 return looks_[offset + lk.experts[a]] > looks_[offset + lk.experts[b]];
             }
@@ -454,7 +456,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             if (admit) {
                 // With one card and read-ahead these copies are also the way new experts enter the cache.
                 // Give a burst of hits in the last eight windows a short lead over stale counts.
-                const uint64_t recent_span = warm && !pc ? 8ull * n_layers_ : 0;
+                const uint64_t recent_span = warm && !pc ? core::policy::recent_look_span(n_layers_) : 0;
                 slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, false, /*whole=*/true, /*later=*/false, recent_span);
             }
             if (slot >= 0) {

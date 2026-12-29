@@ -78,6 +78,20 @@ void last_look_dump(const char* why);
 
 enum class Flow { proceed, next, quit, error };
 
+enum class ParkRefusal : uint8_t { None = 0, Permanent = 1, HostRam = 2 };
+
+inline bool park_refusal_retryable(bool try_ram, basalt::core::AdmitCheck check) {
+    return try_ram && (check == basalt::core::AdmitCheck::BelowGuard || check == basalt::core::AdmitCheck::Short);
+}
+
+inline bool idle_park_refused_at(double idle_busy, double noted_busy, ParkRefusal refusal,
+                                 Clock::time_point refused_wall, Clock::time_point now, double retry_after_s) {
+    if (refusal == ParkRefusal::None || noted_busy != idle_busy) return false;
+    if (refusal != ParkRefusal::HostRam) return true;
+    if (refused_wall == Clock::time_point{} || retry_after_s <= 0.0) return false;
+    return std::chrono::duration<double>(now - refused_wall).count() < retry_after_s;
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -368,6 +382,8 @@ public:
     void wake_park_prefault();
     void run_park_prefault();
     void release_park_heap();
+    /// What the RAM cache has pushed out goes to the disk tier. Until then no lookup finds it and no budget counts it.
+    void store_spilled();
     basalt::core::RefusalEpisodes parking_refusals;
     // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
     // refused= stays the total; these name which gate turned the capture away
@@ -507,6 +523,8 @@ public:
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
+        ParkRefusal park_refusal = ParkRefusal::None;
+        Clock::time_point park_refused_wall{};
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
@@ -641,6 +659,7 @@ public:
     // turn reads it back like any parked conversation.  Before a prompt is refused for want of VRAM, any idle
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
+    static constexpr double kParkRetrySeconds = 15.0;
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
@@ -659,6 +678,8 @@ public:
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    ParkRefusal solo_park_refusal = ParkRefusal::None;
+    Clock::time_point solo_park_refused_wall{};
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
     /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
     double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }
