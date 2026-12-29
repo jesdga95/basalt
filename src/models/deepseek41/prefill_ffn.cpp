@@ -705,7 +705,8 @@ bool PrefillFfnImpl::shared(int il, int T, const float* x, float* out, void* str
     // gu_, xq1_ and xq2_ hold max_rows_ rows of one expert's width
     const int most = (int) (max_rows_ / std::max(g_.n_shared, 1)) / kSharedRows * kSharedRows;
     // MXFP8 only: MMQ's larger launches would move its split points, and with them bits of the output
-    const bool wide = gt->type == kMxfp8 && up->type == kMxfp8 && dn->type == kMxfp8;
+    // An adapter on the down product keeps a third set of rows in gu_, placed for pieces of kSharedRows.
+    const bool wide = gt->type == kMxfp8 && up->type == kMxfp8 && dn->type == kMxfp8 && !(ops_ && ops_->adapts_chunk(il, At::Down));
     const int sub = wide ? std::max(kSharedRows, std::min(kSharedRowsMax, most)) : kSharedRows;
     float* sg = gu_;
     float* su = gu_ + (size_t) sub * nf;

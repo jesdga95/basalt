@@ -37,6 +37,16 @@ std::vector<uint8_t> q8_0(const std::vector<float>& w) {
     return out;
 }
 
+// MXFP8 blocks of 128 values under one scale, 2^-6.
+std::vector<uint8_t> mxfp8(const std::vector<float>& w) {
+    std::vector<uint8_t> out;
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (i % 128 == 0) out.insert(out.end(), 4, 121);
+        out.push_back(__nv_fp8_e4m3(w[i] * 64.f).__x);
+    }
+    return out;
+}
+
 // A GGUF file of FP32 tensors, each a multiple of 32 bytes.
 struct Named { std::string name; std::vector<uint64_t> dims; std::vector<float> v; };
 void write(const fs::path& path, const std::vector<std::pair<std::string, std::string>>& meta, const std::vector<Named>& tensors) {
@@ -124,6 +134,16 @@ struct Synthetic {
         return ok;
     }
 
+    /// The shared expert's own weights in MXFP8 from here on.
+    void shared_mxfp8() {
+        for (const Matrix& x : mats) {
+            if (x.w.empty() || (x.at != At::Gate && x.at != At::Up && x.at != At::Down)) continue;
+            cudaFree(m.dev_.at(x.name).ptr);
+            const std::vector<uint8_t> w = mxfp8(x.w);
+            tensor(x.name.substr(std::strlen("blk.0.")), kMxfp8, w.data(), w.size());
+        }
+    }
+
     /// The layer with matrix `i` holding the adapter's product (`on`), or its own weights again.
     void merge(size_t i, bool on) {
         const Matrix& x = mats[i];
@@ -141,9 +161,10 @@ struct Synthetic {
 /// The shared expert of the prompt path without the experts' tier it opens with.
 struct PromptShared {
     PrefillFfnImpl f;
-    PromptShared(const DsModel& m, LayerOps& ops) : f(m, ops, 1024, 0) {
+    PromptShared(const DsModel& m, LayerOps& ops, size_t R = kSharedRows) : f(m, ops, (int) R, 0) {
         namespace mmq = basalt::prefill::mmq;
-        const size_t F = (size_t) m.geo().n_ff_exp, R = kSharedRows;
+        const size_t F = (size_t) m.geo().n_ff_exp;
+        f.max_rows_ = (int64_t) R;
         std::vector<int32_t> ident(R);
         for (size_t i = 0; i < R; ++i) ident[i] = (int32_t) i;
         const bool ok = f.dev(f.xq1_, mmq::q8_bytes((int64_t) R, m.geo().n_embd)) && f.dev(f.xq2_, mmq::q8_bytes((int64_t) R, (int64_t) F)) &&
@@ -295,6 +316,27 @@ int run() {
         s.m.clear_shared_prefill();
         v.expect(s.m.shared_attn_batch(0) == nullptr && s.m.shared_attn_batch_cap(0) == 0,
                  "clear_shared_prefill releases shared AttnBatch");
+    }
+    // MXFP8 weights take a longer chunk in larger pieces: its rows are those of the halves
+    s.shared_mxfp8();
+    {
+        constexpr int kHalf = kSharedRows;
+        need(ops.open_batch(1024, err), "the batch workspace again");
+        PromptShared wide(s.m, ops, 2 * kHalf);
+        std::vector<float> base;
+        dstest::Dev<float> in(dstest::randn(2 * kHalf * E, 21)), whole(2 * kHalf * E), halves(2 * kHalf * E);
+        for (int i = -1; i < (int) s.mats.size(); ++i) {
+            const At at = i < 0 ? At::Gate : s.mats[(size_t) i].at;
+            if (at != At::Gate && at != At::Up && at != At::Down && at != At::DownAfter) continue;
+            ops.set_adapter(i);
+            need(wide.f.shared(0, 2 * kHalf, in.p, whole.p, s.st, err) && wide.f.shared(0, kHalf, in.p, halves.p, s.st, err) &&
+                 wide.f.shared(0, kHalf, in.p + kHalf * E, halves.p + kHalf * E, s.st, err) && cudaDeviceSynchronize() == cudaSuccess, "a long chunk");
+            const std::vector<float> got = whole.down();
+            if (i < 0) base = got;
+            const double off = dstest::compare(got, halves.down()).rms_rel;
+            std::printf("%-28s 2048 rows at once against 1024 twice: %.2g\n", i < 0 ? "no adapter, MXFP8" : s.mats[(size_t) i].name.c_str(), off);
+            v.expect(off < 1e-5 && (i < 0 || dstest::compare(got, base).rms_rel > 0.2), "a long chunk of the shared expert");
+        }
     }
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;
