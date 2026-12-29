@@ -649,6 +649,112 @@ void test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned() 
     }
 }
 
+void test_sustained_pressure_drops_permanently_refused_slot() {
+    const uint64_t M = 1ull << 20;
+    const double drop_grace = basalt::program::serve::Runtime::kDropRefusedAfterBusy;
+
+    // Pure boundary checks on idle_park_drop_due_at.
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::None, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::HostRam, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(81.0, 80.0, ParkRefusal::Permanent, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, -1.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, 100.0,
+                                                         100.0 + drop_grace - 0.1, drop_grace));
+    CHECK(basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, 100.0,
+                                                        100.0 + drop_grace, drop_grace));
+
+    // Case 1: Permanently refused slot survives within drop grace, survives past grace when cache is not short,
+    // yields after lossless ripe slots when cache stays short, and drops once sustained pressure persists.
+    {
+        Harness h(4, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 80.0, 2000 * M);   // ripe (20 s >= 15 s), oversized for 16 B RAM tier
+
+        // First refusal at busy_s = 100.0: stays in VRAM, refusal recorded with busy timestamp.
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::Permanent);
+        CHECK(h.rt->bs[1].park_refused_busy == 100.0);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Just before drop grace expires: still protected ("first refusal is not abandonment").
+        h.rt->busy_s = 100.0 + drop_grace - 0.1;
+        CHECK(h.rt->pool_admit(2, 6144, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Past drop grace, but expert cache is NOT short (kv_room_wanted == 0): must NOT drop.
+        h.rt->busy_s = 100.0 + drop_grace + 5.0;
+        h.sh->ripe_kv_want = 0;
+        CHECK(h.rt->pool_admit(2, 7168, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Expert cache IS short past drop grace: slot 1 is dropped and kv_room_take() regrows the cache.
+        h.sh->ripe_kv_want = 100 * M;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->bs[1].cached);
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::None);
+        CHECK(h.rt->bs[1].park_refused_busy < 0.0);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // Case 2: A lossless ripe slot is parked BEFORE a drop-due permanently refused slot; if parking the lossless
+    // slot satisfies kv_room_wanted, the permanently refused slot stays in VRAM.
+    {
+        Harness h(4, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 2000 * M;    // satisfied once slot 3 (500 M) leaves, leaving only slot 1 (2000 M)
+        h.make_idle(1, 20.0, 2000 * M);   // older, marked Permanent at busy_s = 35.0
+        h.rt->busy_s = 35.0;
+        CHECK(h.rt->note_park_refusal(1, 20.0, ParkRefusal::Permanent));
+        h.make_idle(3, 80.0, 500 * M);    // newer, parkable to RAM
+        h.rt->busy_s = 100.0;             // 100 - 35 = 65 >= 60 s -> slot 1 is drop_due
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        // Parking slot 3 drops total idle KV to 2000 M <= ripe_kv_keep, so kv_room_wanted == 0 and slot 1 stays.
+        CHECK(!h.rt->bs[3].cached && h.rt->conversations->size() == 1);
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // Case 3: Transient HostRam refusal is NEVER dropped under sustained pressure (only retried losslessly).
+    {
+        Harness h(3, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 20.0, 2000 * M);
+        h.opts.conversation_cache_min_free_mib = INT32_MAX;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+        h.rt->busy_s = 100.0 + drop_grace + 100.0;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+        CHECK(h.sh->kv_room_take_calls == 0);
+    }
+
+    // Case 4: Solo session (-1) permanent refusal drops after sustained pressure and triggers kv_room_take().
+    {
+        Harness h(3, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->live.assign(64, 9);
+        h.rt->live_ok = true;
+        h.rt->solo_idle_busy = 80.0;
+        h.rt->solo_idle_wall = Clock::now();
+        h.sessions[0]->cells = h.rt->live;
+        h.sessions[0]->state = {99ULL, 64};
+        h.sh->slot_kv_bytes[0] = 2000 * M;
+
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::Permanent);
+        h.rt->busy_s = 100.0 + drop_grace;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::None);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -666,6 +772,7 @@ int main() {
     test_deferred_bgen_admit_room_preempts_before_prefill();
     test_host_ram_refusal_retry_policy_boundaries();
     test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
+    test_sustained_pressure_drops_permanently_refused_slot();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;
