@@ -47,6 +47,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -110,7 +113,7 @@ int main() {
         float worst = 0.0f, worst_rel = 0.0f;
         for (size_t i = 0; i < n; ++i) {
             const float d = std::fabs(out_gpu[i] - out_cpu[i]);
-            worst = std::fmax(worst, d);
+            worst = worse(worst, d);
             const float m = std::fabs(out_cpu[i]);
             if (m > 1e-3f) worst_rel = std::fmax(worst_rel, d / m);
         }
