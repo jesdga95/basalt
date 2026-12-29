@@ -101,7 +101,7 @@ cached per model instance, format and active worker count. Recalibration can cha
 Other prompts use that fixed limit, except that a split read of 512 tokens or more with a helper card gives the CPU none. The
 limit passes over an expert whose copy to the main card is already under way, so the card rounds that expert instead of the CPU;
 `--reproducible` does not. Against `dsv41-bf16-base.kld` (100 chunks, 25,500 rows, two cards in peer mode, placement pinned),
-compared with the same build choosing without the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
+compared with the parent build, whose rule ignores the copies: mean KLD 0.398248 to 0.400129, paired +0.001881 (95% CI -0.000261 to
 +0.004093), top-1 80.33% to 80.34% (+0.02 points, -0.20 to +0.24), PPL ratio 0.99976 (0.99648 to 1.00298).
 
 ### Prompt skip
