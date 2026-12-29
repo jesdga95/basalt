@@ -62,6 +62,7 @@ struct QsaDecQPost {
     int part = 0;
     /// qsa_dec_idx_post only, for one contiguous sequence. Queries are unused while every row selects its prefix.
     bool skip_identity = false;
+    bool replay_index = false;    // index appends will be replayed on commit
 };
 
 bool qsa_dec_fused_supported(const QsaShapes& s);
