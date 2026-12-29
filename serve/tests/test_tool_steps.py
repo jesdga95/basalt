@@ -127,6 +127,19 @@ class Steps(unittest.TestCase):
                 self.assertEqual(shape(convert([*merged, {"role": "user", "content": "and then?"}]))[1],
                                  ("assistant", (A1, A2, B1)))
 
+    def test_last_step_keeps_reasoning_precedence_and_validation(self):
+        def merged(**fields):
+            return convert([USER, {**asst([call(A1), call(B1)]), **fields}, result(A1), result(B1)])
+
+        for primary, expected in (("", None), (None, "backup"), ("first", "first")):
+            with self.subTest(primary=primary):
+                messages = merged(reasoning_content=primary, reasoning="backup")
+                self.assertNotIn("reasoning_content", messages[1])
+                self.assertEqual(messages[3].get("reasoning_content"), expected)
+        for key in ("reasoning_content", "reasoning"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, f"{key} must be a string"):
+                merged(**{key: False})
+
     def test_closing_text_follows_the_last_step(self):
         merged = [USER, asst([call(A1), call(B1)], "The 07:20 ferry works."), result(A1), result(B1),
                   {"role": "user", "content": "thanks"}]
