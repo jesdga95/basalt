@@ -4,8 +4,87 @@
 #include "basalt/platform/system.hpp"
 
 #include <filesystem>
+#ifdef __linux__
+#include "basalt/core/progress.hpp"
+
+#include <csignal>
+#include <fcntl.h>
+#include <thread>
+#include <unistd.h>
+#endif
 
 using namespace serving_session_test;
+
+#ifdef __linux__
+namespace {
+
+template <class F>
+bool within(int ms, F&& done) {
+    for (; ms > 0 && !done(); --ms) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return done();
+}
+
+// A restore from disk that hangs beside a decoding slot. A write lease on the state's file holds the read at its open().
+void restore_that_hangs(const std::string& dir, bool stop) {
+    const std::vector<int32_t> prompt(8193, 17), prefix(8192, 17);
+    uint64_t counted = 0;
+    for (const bool sizing : {true, false}) {
+        Fixture fixture(false, 0, 2);
+        auto& rt = *fixture.runtime;
+        auto& store = rt.disk;
+        check(store.open(dir, 17, sizing ? 16 << 20 : counted * 3 / 2, fixture.error), "the hanging read's disk tier opens");
+        if (sizing) {
+            check(store.put(fixture.image(prefix), 16 << 20), "the hanging read's image queues to disk");
+            store.flush();
+            counted = store.stats().counted;
+            continue;
+        }
+        int fd = -1;
+        for (const auto& file : std::filesystem::directory_iterator(dir))
+            if (file.path().filename().string().find("-s") != std::string::npos) fd = ::open(file.path().c_str(), O_RDWR | O_CLOEXEC);
+        const auto old = std::signal(SIGIO, SIG_IGN);
+        if (fd < 0 || ::fcntl(fd, F_SETLEASE, F_WRLCK) != 0) {
+            check(fd >= 0, "the image has a state file");
+            std::puts("SKIP: this file system gives no lease");
+        } else {
+            fixture.admit(0, fixture.hold(std::vector<int32_t>(128, 5)), true, stop ? 100000 : 64);
+            auto second = fixture.image(std::vector<int32_t>(8192, 23));
+            const auto beats = [] { return basalt::core::progress().beats.load(); };
+            bool waits = false, kept = false, as_meant = false;
+            std::thread other([&] {
+                waits = within(10000, [&] { return ::fcntl(fd, F_GETLEASE) != F_WRLCK; });
+                kept = !store.put(std::move(second), 16 << 20);   // room for one image, and that one is being read
+                if (stop) {
+                    rt.stop_req.store(true);
+                    const uint64_t from = beats();
+                    as_meant = within(5000, [&] { return beats() > from + 100; });
+                } else {
+                    as_meant = within(50, [&] {   // the slot ends; then nothing moves
+                        const uint64_t from = beats();
+                        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                        return beats() == from;
+                    });
+                }
+                ::fcntl(fd, F_SETLEASE, F_UNLCK);
+            });
+            const int64_t from = fixture.admit(1, fixture.hold(prompt), false);
+            other.join();
+            check(waits, "the read waits for the lease");
+            check(kept, "an image being read is not evicted");
+            check(as_meant, stop ? "a STOP leaves the decoding slot its windows" : "a read that hangs gives the watchdog no beat");
+            if (!stop) check(from == 8192, "the read goes on and restores the image");
+            rt.bs[0].stop = true;
+            fixture.finish();
+        }
+        if (fd >= 0) ::close(fd);
+        std::signal(SIGIO, old);
+    }
+    std::error_code error;
+    std::filesystem::remove_all(dir, error);
+}
+
+}  // namespace
+#endif
 
 void serving_session_edges() {
     const std::vector<int32_t> prompt(8193, 17);
@@ -250,6 +329,33 @@ void serving_session_edges() {
             reader.reset();
         }
     }
+    {
+        // A restore from disk beside a decoding slot: the slot's windows run during the read, before the restore.
+        Fixture fixture(false, 0, 2);
+        auto& store = fixture.runtime->disk;
+        check(store.open(dir + "-beside", 17, 16 << 20, fixture.error), "the beside-read disk tier opens");
+        check(store.put(fixture.image(prefix), 16 << 20), "the beside-read image queues to disk");
+        store.flush();
+        std::vector<int32_t> other(128, 5);
+        fixture.admit(0, fixture.hold(other), true, 64);
+        const int64_t before = fixture.runtime->bs[0].p;
+        int64_t at_restore = -1;
+        fixture.sessions[1]->on_restore = [&] { at_restore = fixture.runtime->bs[0].p; };
+        check(fixture.admit(1, fixture.hold(prompt), false) == 8192, "the second slot restores from disk");
+        check(at_restore > before, "the decoding slot's windows run while the disk tier is read");
+        check(fixture.runtime->restore_reserved == 0 && !fixture.runtime->checks_read,
+              "the read's holds end with it");
+        check(store.landed() > 0, "what the read brought in is counted as it lands");
+        fixture.finish();
+    }
+    {
+        std::error_code error;
+        std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>((dir + "-beside").c_str())), error);
+        check(!error, "the beside-read directory is removed");
+    }
+#ifdef __linux__
+    for (const bool stop : {false, true}) restore_that_hangs(dir + "-hang", stop);
+#endif
     {
         // Concurrent read_beside pacing: a fresh admission reads chunks beside an active decoding slot,
         // runs decode rounds across both chunks, and leaves shared pacing atomics cleanly reset.
