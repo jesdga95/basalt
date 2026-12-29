@@ -199,11 +199,12 @@ inline void test_cpu_rows_exl3(Verdict& v, cudaStream_t st, int n, int ff, float
         cpu_rows.run(host, fmt, pool, /*parallel_quant=*/true);
         if (ri == 1) v.expect(cpu_rows.act_tokens.size() >= 128,
                               "GEMM-rate EXL3 control covers >= 128 inputs (parallel quantize branch)");
-        // Host-side positive control (after run(): run() quantizes every distinct input into host.act): each EXL3 F32
-        // activation row sits at act_stride with the same bytes a serial native_quant_act produces.
+        // Host-side positive control (after run(): host.act holds each distinct input's EXL3 row; host.hrows now holds
+        // the pair outputs): read the staged input from x at act_tokens[i] and compare a serial native_quant_act to
+        // host.act row i at act_stride.
         std::vector<uint8_t> tmp(fmt.act_bytes);
         for (size_t i = 0; i < cpu_rows.act_tokens.size(); ++i) {
-            cpu::native_quant_act(fmt, host.hrows + i * (size_t) n, tmp.data());
+            cpu::native_quant_act(fmt, x.data() + (size_t) cpu_rows.act_tokens[i] * (size_t) n, tmp.data());
             v.expect(std::memcmp(tmp.data(), host.act + i * host.act_stride, fmt.act_bytes) == 0,
                      "EXL3 CPU input matches serial quantization after run");
         }
