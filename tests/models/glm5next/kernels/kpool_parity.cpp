@@ -40,6 +40,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -106,7 +109,7 @@ int main() {
         }
 
         float worst = 0.0f;
-        for (size_t i = 0; i < n_out; ++i) worst = std::fmax(worst, std::fabs(out_gpu[i] - out_cpu[i]));
+        for (size_t i = 0; i < n_out; ++i) worst = worse(worst, std::fabs(out_gpu[i] - out_cpu[i]));
         std::printf("kpool=%d head=%d: max |gpu - oracle| = %.3e\n", kpool, hd, worst);
         char what[96];
         std::snprintf(what, sizeof what, "kpool matches the oracle within 1e-4 at kpool=%d hd=%d", kpool, hd);
