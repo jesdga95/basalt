@@ -146,7 +146,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead, !r.prompt_rows)) return {model::Status::Error, "mistral5: " + err};
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
