@@ -183,6 +183,11 @@ def _parse_verdicts(text: str, wanted: set) -> dict | None:
         return None
     out = {}
     for item in data:
+        if isinstance(item, str):                     # the judge sometimes stringifies the object inside the array
+            try:
+                item = json.loads(item)
+            except ValueError:
+                continue
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
         flagged = item.get("flagged") is True

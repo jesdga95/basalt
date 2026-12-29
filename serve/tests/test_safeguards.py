@@ -198,6 +198,14 @@ class ParseTests(unittest.TestCase):
         got = safeguards._parse_verdicts('[{"id": "a", "flagged": true}]', {"a"})
         self.assertEqual(got["a"], (True, "Flagged by the auto-mode classifier."))
 
+    def test_a_stringified_object_counts_as_one_verdict(self):
+        got = safeguards._parse_verdicts('["{\\"id\\": \\"a\\", \\"flagged\\": false}"]', {"a"})
+        self.assertEqual(got, {"a": (False, None)})
+
+    def test_a_wrapped_array_counts(self):
+        got = safeguards._parse_verdicts('{"arr": [{"id": "a", "flagged": true, "explanation": "x"}]}', {"a"})
+        self.assertEqual(got, {"a": (True, "x")})
+
     def test_a_lone_object_counts_as_one_verdict(self):
         got = safeguards._parse_verdicts('{"id": "a", "flagged": true, "explanation": "x"}', {"a"})
         self.assertEqual(got, {"a": (True, "x")})
