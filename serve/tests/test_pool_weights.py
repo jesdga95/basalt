@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
+from serve import router_queue
 from serve.config import build_parser, model_settings
 from serve.router import Router
 from serve.service import Service
@@ -76,6 +78,27 @@ class PoolWeights(Base):
         self.assertTrue(self.router.wait(turn, 5))
         self.assertIs(turn.replica, replica)
         self.router.leave(turn)
+
+    def test_weighted_spread_uses_the_prefix_once_to_break_a_ratio_tie(self):
+        self.router.pool_spread = True
+        primary, replica = self.router.pools[self.svcs["A"]]
+        primary.engine.batch = replica.engine.batch = 4
+        primary.pool_weight, replica.pool_weight = 4, 2
+        shared = "A long shared system prompt for several conversations. "
+        self.router.pool_prefixes[primary].append(shared + "other")
+        self.router.pool_prefixes[replica].append(shared + "question")
+        self.router.in_flight[primary] = 2
+        self.router.in_flight[replica] = 1
+        turns = []
+        for expected in (replica, primary):
+            with mock.patch.object(router_queue, "prefix_length", wraps=router_queue.prefix_length) as match:
+                turn = self.router.join(primary, generation=True, prefix=shared + "question")
+                self.assertTrue(self.router.wait(turn, 5))
+                turns.append(turn)
+                self.assertIs(turn.replica, expected)
+                self.assertEqual(match.call_count, 2)
+        for turn in turns:
+            self.router.leave(turn)
 
     def test_overflow_queue_follows_slots_not_weights(self):
         # every replica full: queued requests wait unbound and take the slot that frees, by slot rather than by
