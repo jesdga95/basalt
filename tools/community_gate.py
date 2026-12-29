@@ -52,6 +52,7 @@ class Gate:
     reasons: list = field(default_factory=list)   # why it failed (status fail) or why a person must look (human)
     notes: list = field(default_factory=list)     # facts that held, given to the model review
     new_rows: list = field(default_factory=list)
+    comparisons: list = field(default_factory=list)   # log only, outside the model's input
 
     def fail(self, msg):
         self.status = "fail"
@@ -184,6 +185,8 @@ def plausible(row, earlier, label, gate):
                         detail = f"Structured draft length {row['draft_len_struct']} vs median {median(drafts):.1f}."
                 human(gate, f"{label}: {key} {v} outside {lo:.1f} to {hi:.1f} "
                             f"(median {center:.1f}, {len(xs)} rows, {scope}). {detail}")
+    names = len({r["submitter"].casefold() for r in peers})
+    gate.comparisons.append(f"{label.partition(' ')[0]}: {len(peers)} earlier rows, {names} distinct submitter names ({scope})")
     gate.notes.append(f"{label}: compared with {len(peers)} earlier rows of {setup}, {scope}")
 
 
@@ -346,6 +349,8 @@ def main(argv):
                  current=current, owned=owned)
     Path(out).write_text(json.dumps(g.to_json(), allow_nan=False))
     print(g.status)
+    for comparison in g.comparisons:
+        print(" -", comparison)
     for r in g.reasons:
         print(" -", r)
     return 0

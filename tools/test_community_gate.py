@@ -381,6 +381,17 @@ class Gate(unittest.TestCase):
         self.assertIn("median 100", g.reasons[0])
         self.assertIn("all versions", g.reasons[0])
 
+    def test_comparison_log_counts_names_in_the_selected_group(self):
+        row = good_row(engine_version="new")
+        past = [dict(row, submitter=name) for name in ("Alice", "ALICE", "Bob")]
+        past.append(dict(row, engine_version="old", submitter="Carol"))
+        g = gate.Gate()
+        gate.plausible(row, past, "row", g)
+        self.assertEqual(g.status, "pass")
+        self.assertEqual(g.comparisons, ["row: 3 earlier rows, 2 distinct submitter names (same version)"])
+        self.assertNotIn("comparisons", g.to_json())
+        self.assertNotIn("submitter names", g.notes[0])
+
     def test_comparisons_prefer_all_cards_mode_quant_and_kv(self):
         r = good_row(engine_args="--gpu 0,1 --gpu-mode peer")
         r["gpus"].append(dict(r["gpus"][0], name="second"))
