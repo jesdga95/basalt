@@ -354,7 +354,7 @@ class Bf16ProjTest(unittest.TestCase):
                     files.append(p)
                 convert.export_tokenizer = lambda *_: files
                 for dry in (True, False):
-                    args = convert.argparse.Namespace(
+                    args = argparse.Namespace(
                         gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
                         out=str(out_pack), mtp_source=None, mtp_dense=None, draft_vocab=None,
                         name="Tiny", compat_bf16=True, no_vision=False, force=True,
