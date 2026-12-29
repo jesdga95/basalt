@@ -57,7 +57,9 @@ body:
     id: scope
     attributes:
       label: Affected setups and references
-      description: Mention relevant models, platforms, related issues or documentation.
+      description: >-
+        Mention relevant models or platforms. Link related issues, pull requests, commits or documentation
+        and explain how your use case differs.
   - type: markdown
     attributes:
       value: |

@@ -54,7 +54,9 @@ body:
     id: result
     attributes:
       label: Expected and actual behavior
-      description: What did you expect? What happened instead? Include the exact error if available.
+      description: >-
+        What did you expect and what happened? Include any error or silent corruption, the impact on
+        your work and which models are affected.
     validations:
       required: true
   - type: input
@@ -64,6 +66,19 @@ body:
       description: Release tag or commit SHA. For a failed install, give the version you tried.
     validations:
       required: true
+  - type: dropdown
+    id: tested-versions
+    attributes:
+      label: Versions tested
+      description: Choose the closest match for this workload. No additional testing is required.
+      options:
+        - Latest release only
+        - Current main only
+        - Both latest release and current main
+        - Older release only
+        - Custom build or fork
+        - Unable to retest
+        - Other or unknown
   - type: markdown
     attributes:
       value: |
@@ -101,7 +116,9 @@ body:
     id: steps
     attributes:
       label: Steps to reproduce
-      description: Include the shortest sequence of commands or UI actions that shows the problem.
+      description: >-
+        Give the shortest sequence of commands or UI actions. If known, say how often it failed
+        (e.g. 4 of 5) and whether it happens with default settings.
       placeholder: |
         1. Start Basalt with …
         2. Send …
@@ -151,6 +168,7 @@ body:
         If available, run [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
         Copy only the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
 
+        For multiple GPUs, identify each device by index and role. For integrated GPUs, note shared memory.
         Alternatively, fill in the rows you know.
 
         ```markdown
@@ -159,7 +177,11 @@ body:
         | OS and version | |
         | CPU architecture (if known) | |
         | Installation method (if known) | |
-        | GPU(s) and VRAM | |
+        | Primary GPU and VRAM | |
+        | Peer GPU(s) and VRAM per device | |
+        | Vision sidecar GPU and VRAM | |
+        | GPU mode and device order | |
+        | Shared memory (if applicable) | |
         | RAM | |
         | NVIDIA driver | |
         | CUDA toolkit | |
@@ -173,7 +195,7 @@ body:
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
         per device, RAM and driver. If known, add CPU architecture, installation method and CUDA toolkit.
-      placeholder: OS version, GPU(s), VRAM, RAM, driver and CUDA toolkit
+      placeholder: OS, GPU roles and memory per device, shared memory if applicable, RAM, driver, toolkit
     validations:
       required: true
   - type: markdown
@@ -212,8 +234,8 @@ body:
     attributes:
       label: Failure and recovery
       description: >-
-        For intermittent failures, include uptime, concurrent requests and whether retrying, starting a new
-        session or restarting helps.
+        What helps, if anything? Include workarounds, retries, a fresh session, a server restart or a reboot.
+        For intermittent failures, include uptime and concurrent requests.
   - type: textarea
     id: config
     attributes:
@@ -242,6 +264,11 @@ body:
     attributes:
       value: |
         ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-06-final-checks.png)
+  - type: textarea
+    id: related
+    attributes:
+      label: Related issues, pull requests or commits
+      description: Link related reports or possible fixes. Mention any differences or retest results.
   - type: checkboxes
     id: checks
     attributes:
