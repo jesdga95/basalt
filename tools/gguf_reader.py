@@ -99,6 +99,8 @@ class GGUFFile:
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
             shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
+            while len(shape) > 2 and shape[-1] == 1:
+                shape.pop()  # Drop trailing padding dimensions, keeping matrices two-dimensional.
             type_id, offset = struct.unpack("<IQ", fh.read(12))
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
