@@ -696,11 +696,67 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
+# A tool call id that names the response which issued it: "call_<16 hex>_<n>" (DeepseekParser).
+_STEP_ID = re.compile(r"call_([0-9a-f]{16})_\d+\Z")
+
+
+def _split_tool_steps(messages: list[dict]) -> list[dict]:
+    """Some clients keep one assistant message per user turn and send every tool call of the turn in it, followed
+    by all the results. The model wrote them step by step (calls, results, calls, results); the merged form moves
+    each later call in front of the earlier results, so every request of the turn stops continuing the last one
+    right after the user's message and the turn is read again from there. Ids that name their response say which
+    calls were issued together, so the steps are put back: one assistant message per response, each followed by
+    its own results in the order they were sent. Calls of one response stay together, however many there are.
+    Text sent with the calls stays with the first step while the turn is running and becomes the closing assistant
+    message once the conversation went on; reasoning goes with the last step. Anything else is left as it was
+    sent: an id without a response mark (another server's, or an older one), one response's calls not adjacent,
+    a result of an unknown call."""
+    out, i = [], 0
+    while i < len(messages):
+        m = messages[i]
+        i += 1
+        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+            out.append(m)                               # an id that is no string: left for the checks further on
+            continue
+        steps: list[tuple[str, list[dict]]] = []        # (response mark, its calls in order)
+        marked = True
+        for c in calls:
+            found = _STEP_ID.match(c["id"])
+            if not found:
+                marked = False
+                break
+            if steps and steps[-1][0] == found.group(1):
+                steps[-1][1].append(c)
+            else:
+                steps.append((found.group(1), [c]))
+        j = i
+        while j < len(messages) and messages[j].get("role") == "tool":
+            j += 1
+        owner = {c["id"]: n for n, (_, cs) in enumerate(steps) for c in cs}
+        if not marked or len(steps) < 2 or len({mark for mark, _ in steps}) != len(steps) or len(owner) != len(calls) \
+                or any(not isinstance(r.get("tool_call_id"), str) or r["tool_call_id"] not in owner for r in messages[i:j]):
+            out.append(m)
+            continue
+        went_on = j < len(messages)
+        for n, (_, cs) in enumerate(steps):
+            step = {"role": "assistant", "content": m.get("content") if n == 0 and not went_on else None,
+                    "tool_calls": cs}
+            if n == len(steps) - 1:                     # thinking arrives under either name
+                step.update({k: m[k] for k in ("reasoning_content", "reasoning") if m.get(k)})
+            out.append(step)
+            out.extend(r for r in messages[i:j] if owner[r["tool_call_id"]] == n)
+        if went_on and m.get("content"):
+            out.append({"role": "assistant", "content": m["content"]})
+        i = j
+    return out
+
+
 def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
     a system turn after the first message (place_late_system)."""
     messages = []
-    for m in _object_list(req.get("messages"), "messages"):
+    for m in _split_tool_steps(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if not isinstance(role, str) or not role:
             raise ValueError("each message must have a string role")
