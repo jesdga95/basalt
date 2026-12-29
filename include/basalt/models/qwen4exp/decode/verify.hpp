@@ -33,6 +33,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -781,6 +782,11 @@ private:
     // device
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
+    // the dense STQ-Trellis decode scratch (meta.dense_stq): one carve shared by every STQ projection of the
+    // window's layers on this card, so no two of their gemms ever run beside each other (the fused and forked
+    // native paths are off while any projection is STQ)
+    void* stq_sc_buf_ = nullptr;
+    basalt::kernels::StqDecodeScratch stq_sc_ = {};
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

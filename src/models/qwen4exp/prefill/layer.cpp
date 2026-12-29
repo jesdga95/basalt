@@ -49,20 +49,22 @@ static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
     return target;
 }
 
-// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj);
+// one holding the dense STQ-Trellis form reads the BF16 image's rows, so the half writes them
 static bool qsa_reads_fp16_only(const core::LayerView& v) {
     std::string e;
     for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
         const core::WeightRef* w = need(v, n, e);
-        if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
+        if (w == nullptr || w->has_stq() || w->i8 == nullptr || w->ne0 != N) return false;
     }
     return true;
 }
 
 // The norm or attention epilogue already wrote the int8 plane. Finish every output
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
+// A dense STQ-Trellis out projection reads the FP16 rows, never the plane: never deferred.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
-    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+    if (!m.tp_sync || !wo->i8 || wo->has_stq() || wo->ne1 != N || wo->ne0 != ZV ||
         !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;

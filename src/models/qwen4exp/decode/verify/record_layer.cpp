@@ -40,6 +40,7 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+using basalt::models::qwen4exp::Proj;
 
 // --exp hc_pf_next: a read ends by pulling the next read's int8-row w_down and w_up into L2 (the weights are constant data), so
 // the next read's dependent hops run against L2 rather than DRAM
@@ -591,6 +592,38 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),
                         *wsu = need(v, "ffn_up_shexp.weight", err), *wsd = need(v, "ffn_down_shexp.weight", err);
         if (!wgi || !wsg || !wsu || !wsd) return false;
+        // the dense STQ-Trellis shared expert (meta.dense_stq): all three projections in that form run as ONE fused
+        // MLP (stq_dense_mlp) on the side branch, then the scalar gate - the same arithmetic shared_expert_multi's
+        // gate step is.  A pack mixing forms here is refused (the canonical path cannot read an STQ projection's
+        // planes), and no adapter can ride an STQ projection.  sh_read's and sh_gate_late's gate dots are applied
+        // by post's combine; otherwise the gate is dotted and applied here.
+        if (wsg->has_stq() || wsu->has_stq() || wsd->has_stq()) {
+            if (!wsg->has_stq() || !wsu->has_stq() || !wsd->has_stq()) {
+                err = v.name("ffn_gate/up/down_shexp.weight") +
+                      ": the dense STQ shared expert needs all three projections in STQ form";
+                return false;
+            }
+            if (touched(l, Proj::Gate) || touched(l, Proj::Up) || touched(l, Proj::Down)) {
+                err = v.name("ffn_gate/up/down_shexp.weight") + ": no adapter can ride a dense STQ projection";
+                return false;
+            }
+            StqDenseMat m_gate, m_up, m_down;
+            if (!stq_mat_of(*wsg, m_gate) || !stq_mat_of(*wsu, m_up) || !stq_mat_of(*wsd, m_down)) {
+                err = v.name("ffn_gate/up/down_shexp.weight") + ": the dense STQ form is incomplete";
+                return false;
+            }
+            try {
+                PdlScope psh(false);   // the side chain's kernels follow each other
+                if (!stq_mlp_chunked(m_gate, m_up, m_down, xm, v_.shared_, n, v_.stq_sc_, sh_stream, err)) return false;
+                if (!sh_read && !sh_gate_late)
+                    shared_expert_apply_gate(xm, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_g_, v_.shared_,
+                                             N, n, sh_stream, sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+            } catch (const std::exception& e) {
+                err = std::string("verify shared expert: ") + e.what();
+                return false;
+            }
+            if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
+        } else {
         if (!native_of(wsg, v.name("ffn_gate_shexp.weight"), err) || !native_of(wsu, v.name("ffn_up_shexp.weight"), err) ||
             !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
             return false;
@@ -617,6 +650,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             return false;
         }
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
+        }
         }
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
