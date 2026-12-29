@@ -103,7 +103,7 @@ __global__ __launch_bounds__(256, 2) void grouped_up_kernel(const std::uint8_t* 
         for (int k = 0; k < 2; ++k) {
             if (k < cols) {
                 lv[k] = latent[(std::size_t) k * Sg::kRank + tid];
-                const float m = warp_max(fabsf(lv[k]));
+                const float m = warp_magnitude_max(fmaxf(0.F, fabsf(lv[k])));
                 if (lane == 0) maxima[k][warp] = m;
             }
         }
