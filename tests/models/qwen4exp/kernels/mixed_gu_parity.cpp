@@ -22,6 +22,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "dec_moe_peer_math.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>

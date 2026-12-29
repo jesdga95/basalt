@@ -1,6 +1,6 @@
 // src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
-// Split / Fmt / grid helpers).
+// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp, and
+// the programmatic chain's launch helpers.  Its kernels are templates: a file that includes it compiles those it launches.
 //
 // Bitwise native_gu_multi_kernel's: each lane sums the calls k = lane, lane + 32, ... of a row in that order (fused
 // multiply-adds of the block scale product and the integer sum, as the contracted `s += apply`), then the same
@@ -11,6 +11,17 @@
 // 2-byte block layout, the grid table is in shared memory for every format, and a sign byte's masks come from
 // prmt's sign-replicating mode instead of the SIMD compare and subtract.
 #pragma once
+
+#include "iq_kernels_multi.cuh"
+
+#include "basalt/kernels/pdl.hpp"
+
+#include <cuda_runtime.h>
+
+#include <cstdint>
+
+namespace basalt::kernels {
+namespace {
 
 namespace gu2 {
 
@@ -478,23 +489,6 @@ __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid
     for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
 }
 
-// swiglu_q8_1_entries_kernel's body after the wait
-__global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
-                                                                      const float* __restrict__ up,
-                                                                      const int32_t* __restrict__ grp_start,
-                                                                      const int32_t* __restrict__ n_groups, int n_ff,
-                                                                      block_q8_1* __restrict__ hq) {
-    pdl_trigger();
-    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
-    pdl_wait();
-    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
-         i += (long long) gridDim.x * blockDim.x) {
-        const float g = gate[i];
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
-        q8_1_store(h, hq, i);
-    }
-}
-
 template<unsigned Threads = 256, typename... KArgs, typename... Args>
 void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cudaStream_t s, Args... args) {
     cudaLaunchAttribute at[1];
@@ -514,3 +508,6 @@ template<typename... KArgs, typename... Args>
 void launch_dependent(void (*kernel)(KArgs...), dim3 grid, cudaStream_t s, Args... args) {
     launch_dependent_smem(kernel, grid, 0, s, args...);
 }
+
+}  // namespace
+}  // namespace basalt::kernels

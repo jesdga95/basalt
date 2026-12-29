@@ -104,7 +104,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, const ModelFile& m
             return false;
         }
         LoadItem it;   // read in the caller's pass; finish() rewrites the rows once they have landed
-        it.file = reads.file(gguf.path());
+        it.file = reads.file(gguf.path(), gguf.file());
         it.off = gguf.data_start() + tensor->offset;
         it.bytes = bytes;
         it.dev = weights;
@@ -163,7 +163,7 @@ bool NativeHead::load_i8(const ModelFile& mf, int64_t n_in, int64_t n_out, LoadP
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    const int file = reads.file(r.path);
+    const int file = reads.file(r);
     const uint64_t codes = (uint64_t) n_in_ * (uint64_t) n_out_;
     LoadItem c;
     c.file = file;
@@ -278,7 +278,7 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
             return false;
         }
         LoadItem it;   // the table, read in the caller's pass
-        it.file = reads.file(gguf.path());
+        it.file = reads.file(gguf.path(), gguf.file());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
         if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {

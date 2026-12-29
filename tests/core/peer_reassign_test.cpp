@@ -1,12 +1,14 @@
-// A promoted expert keeps its slot reusable when the requested replacement cannot take it.
+// A promoted expert keeps its slot reusable when the requested replacement cannot take it.  And a v8 mixed-rate
+// pack's fill verifies the dealt expert against its own blob size.
+#include "basalt/core/loader.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -23,8 +25,10 @@ void check(bool ok, const std::string& error) {
 }
 
 struct FixtureFile {
-    std::filesystem::path path = std::filesystem::temp_directory_path() /
-        ("basalt-peer-reassign-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::path path;
+    explicit FixtureFile(std::string name = "basalt-peer-reassign-")
+        : path(std::filesystem::temp_directory_path() /
+               (name + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {}
     ~FixtureFile() { std::error_code e; std::filesystem::remove(path, e); }
 };
 
@@ -128,6 +132,77 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
         verify(experts, 3);
     }
 }
+
+// Lent slots come back whole from both places an expert can be: the RAM copy and the file.  Those only the file holds are
+// read by the loader, never through the mapping.
+void run_give_back(const FixtureFile& file, size_t bytes) {
+    std::string err;
+    FileExpertSource src;
+    check(src.open(FileRange(file.path.string()), layers, experts, err), err);
+    ExpertCache primary;
+    check(primary.open(1, layers, experts, (int64_t) bytes, err), err);
+    check(src.pin_cache_complement(primary, err, false, {{0, 0}, {0, 1}}, -1, 0), err);   // these two get no RAM copy
+    check(!src.has_resident(0, 0) && !src.has_resident(0, 1) && src.has_resident(0, 2), "which experts the RAM copy backs");
+    PeerExperts peer;
+    check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
+    check(peer.open_slots(std::vector<int64_t>(3, (int64_t) bytes), err), err);
+    for (int e = 0; e < 3; ++e) peer.admit(0, e, e);
+    std::vector<std::pair<int32_t, int32_t>> lent;
+    check(peer.lend(0, lent, err), err);
+    check(lent.size() == 3, "every slot is lent");
+    const std::vector<uint8_t> stage(bytes, 0xee);
+    for (int s = 0; s < 3; ++s) peer.slot_in(s, stage.data(), 0, bytes);   // the borrower writes over them
+    check(peer.read_wait(err), err);
+    const int64_t mapped = src.file_reads(), ram = src.ram_reads();
+    check(peer.give_back(lent, err), err);
+    check(peer.give_back_wait(lent, err), err);
+    check(src.file_reads() == mapped, "a lent expert was read through the mapping");
+    check(src.ram_reads() == ram + 1, "the expert with a RAM copy comes from it");
+    check(lent.empty() && peer.slot_stats().loaned == 0 && peer.slot_stats().mapped == 3, "the loan is settled");
+    std::vector<uint8_t> read(bytes);
+    for (int e = 0; e < 3; ++e) {
+        check(peer.residency()[(size_t) e] == e, "a lent expert came back to another slot");
+        peer.slot_out(e, read.data(), 0, bytes);
+        check(peer.read_wait(err), err);
+        check(std::all_of(read.begin(), read.end(), [e](uint8_t v) { return v == e + 1; }), "wrong bytes after the loan");
+    }
+}
+
+// A v8 mixed-rate pack: fill copies each expert's own blob_size bytes into its slot, and verify_fill must compare
+// exactly those - comparing the layer's widest blob instead reads past the packed blob into the next expert's bytes,
+// which the slot's zero padding never matches.  The first pair here is the narrow expert verify_fill checks.
+void run_v8_mixed(const std::filesystem::path& path, uint64_t wide, uint64_t narrow) {
+    std::string err;
+    FileExpertSource src;
+    const bool opened = src.open(FileRange(path.string()), layers, experts, err);
+    check(opened, err);
+    PeerExperts peer;
+    const bool prepared = peer.prepare(1, src, layers, experts, dim, dim, err);
+    check(prepared, err);
+    LoadPlan plan;
+    const std::vector<std::pair<int32_t, int32_t>> pick{{0, 1}, {0, 0}, {1, 4}};
+    const bool filled = peer.fill(pick, plan, err);
+    check(filled, err);
+    Loader loader;
+    const bool ran = loader.run(plan, err);
+    check(ran, err);
+    const bool verified = peer.verify_fill(err);
+    check(verified, "v8 mixed-rate verify_fill of the narrow first expert: " + err);
+    const auto& r = peer.residency();
+    auto expect = [&](int64_t l, int64_t e, uint8_t value, uint64_t bytes) {
+        const int32_t slot = r[(size_t) (l * experts + e)];
+        check(slot >= 0, "a picked expert is not resident");
+        std::vector<uint8_t> read((size_t) bytes);
+        peer.slot_out(slot, read.data(), 0, bytes);
+        const bool waited = peer.read_wait(err);
+        check(waited, err);
+        check(std::all_of(read.begin(), read.end(), [value](uint8_t v) { return v == value; }),
+              "a v8 expert's slot does not hold its blob");
+    };
+    expect(0, 1, 2, narrow);
+    expect(0, 0, 1, wide);
+    expect(1, 4, 10, wide);
+}
 }
 
 int main() {
@@ -154,7 +229,37 @@ int main() {
         check(expert_layout_load_text(layout, layers, experts, err, dim, dim), err);
         run(file, fmt.bytes, false);
         run(file, fmt.bytes, true);
-        std::puts("peer promotion, refill, slot bytes and exclusive RAM ownership passed");
+        run_give_back(file, fmt.bytes);
+        std::puts("peer promotion, refill, loans, slot bytes and exclusive RAM ownership passed");
+        {   // the v8 mixed rates: layer 0 per-expert (wide and narrow alternating), layer 1 uniform
+            const uint64_t w = fmt.bytes, nn = fmt.bytes / 2;
+            const uint64_t l0 = 3 * w + 2 * nn, total = l0 + (uint64_t) experts * w;
+            FixtureFile v8file("basalt-peer-reassign-v8-");
+            std::ofstream v8out(v8file.path, std::ios::binary);
+            for (int l = 0; l < layers; ++l)
+                for (int e = 0; e < experts; ++e) {
+                    const uint64_t b = l == 0 && e % 2 == 1 ? nn : w;
+                    const std::vector<char> data((size_t) b, (char) (l * experts + e + 1));
+                    v8out.write(data.data(), (std::streamsize) data.size());
+                }
+            v8out.close();
+            check((bool) v8out, "write the v8 expert fixture");
+            const std::string q = std::to_string(GGML_TYPE_Q4_K);
+            const std::string narrow = std::to_string(42);   // Q2_0: its blocks make nn = w / 2 at this geometry
+            std::string v8layout = "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " +
+                                   std::to_string(experts) + ", total " + std::to_string(total) + ")\n" +
+                                   "0 " + q + " " + q + " 0 " + std::to_string(w) + " " + q + "\n" +
+                                   "1 " + q + " " + q + " " + std::to_string(l0) + " " + std::to_string(w) + " " + q + "\n";
+            for (int e = 0; e < experts; ++e) {
+                const bool narrow_e = e % 2 == 1;
+                const std::string t = narrow_e ? narrow : q;
+                v8layout += "e 0 " + std::to_string(e) + " " + t + " " + t + " " + t + " " +
+                            std::to_string(narrow_e ? nn : w) + "\n";
+            }
+            check(expert_layout_load_text(v8layout, layers, experts, err, dim, dim), err);
+            run_v8_mixed(v8file.path, w, nn);
+        }
+        std::puts("v8 mixed-rate fill verifies the dealt expert against its own blob size");
     } catch (const std::exception& e) {
         std::fprintf(stderr, "peer_reassign_test: %s\n", e.what());
         return 1;

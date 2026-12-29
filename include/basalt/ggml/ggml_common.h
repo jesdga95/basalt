@@ -137,6 +137,16 @@ typedef half2 ggml_half2;
 #define GGML_EXTENSION
 #endif
 
+#define QI1_0 (QK1_0 / 32)
+#define QR1_0 1
+
+#define QK1_0 128
+typedef struct {
+    ggml_half d;              // delta (scale)
+    uint8_t qs[QK1_0 / 8];    // 1 bit per element
+} block_q1_0;
+static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
+
 #define QK2_0 64
 typedef struct {
     ggml_half d;              // delta (scale)

@@ -3,6 +3,8 @@
 #include "conversation_store_fixture.hpp"
 #include "../../src/core/conversation_store_format.hpp"
 
+#include <filesystem>
+
 using namespace basalt::core;
 
 namespace conversation_store_test {
@@ -55,20 +57,20 @@ void cleared_store(const std::string& dir, uint64_t id) {
     const auto gone = st.clear();
     CHECK(gone.conversations == 2 && gone.bytes > 0);
     CHECK(st.stats().files == 0 && st.queued_bytes() == 0);
-    CHECK(st.best(p.data(), p.size(), {}, true).tokens == 0);
+    CHECK(st.best(p.data(), p.size(), {}, 0).tokens == 0);
     CHECK(dir_files(dir) == others);   // this setting's files are gone, the other's are as they were
     {
         Store again;
         CHECK(again.open(dir, id, 1ull << 30, err));
-        CHECK(again.stats().files == 0 && again.best(p.data(), p.size(), {}, true).tokens == 0);
+        CHECK(again.stats().files == 0 && again.best(p.data(), p.size(), {}, 0).tokens == 0);
     }
     // an image still queued when clear() runs is never stored, or its file is removed when the writer ends
     CHECK(st.put(SavedConversation(a), 1ull << 30));
     CHECK(st.clear().conversations == 1);
     st.flush();
-    CHECK(!st.holds(a.live.ids, a.live.imgs, a.cvec) && st.stats().files == 0);
+    CHECK(!st.holds(a.live.ids, a.live.imgs, a.adapter) && st.stats().files == 0);
     CHECK(dir_files(dir) == others);
-    CHECK(st.write(source(a), err) && st.holds(a.live.ids, a.live.imgs, a.cvec));   // usable again
+    CHECK(st.write(source(a), err) && st.holds(a.live.ids, a.live.imgs, a.adapter));   // usable again
 }
 
 // A conversation written from its source: the files of the queued write of its image, read back the same, whole and
@@ -95,15 +97,15 @@ void written_from_source(const std::string& dir, uint64_t id) {
         for (size_t k : c.checks) deepest = std::max(deepest, k);
         const bool trimmed = deepest >= 2 && deepest < c.tokens && c.tokens - deepest <= 4096;   // stored as of it
         CHECK(d.queued_bytes() == 0 && d.stats().written == 1);
-        CHECK(d.holds(img.live.ids, img.live.imgs, img.cvec) == !trimmed);
+        CHECK(d.holds(img.live.ids, img.live.imgs, img.adapter) == !trimmed);
         const auto qf = dir_files(qdir), df = dir_files(ddir);
         CHECK(!qf.empty() && qf == df);
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
         {   // after a restart, beside the queued write's files
             Store restarted, baseline;
             CHECK(restarted.open(ddir, id, 1ull << 30, err) && baseline.open(qdir, id, 1ull << 30, err));
-            const auto m = restarted.best(p.data(), p.size(), {}, true);
-            const auto qm = baseline.best(p.data(), p.size(), {}, true);
+            const auto m = restarted.best(p.data(), p.size(), {}, 0);
+            const auto qm = baseline.best(p.data(), p.size(), {}, 0);
             SavedConversation got, want;
             CHECK(m.tokens == (int64_t) (trimmed ? deepest : c.tokens) && restarted.load(m, got, err));
             CHECK(qm.tokens == m.tokens && baseline.load(qm, want, err));
@@ -114,7 +116,7 @@ void written_from_source(const std::string& dir, uint64_t id) {
                 CHECK(got.checkpoints[i].ids == want.checkpoints[i].ids &&
                       same_state(got.checkpoints[i], want.checkpoints[i]));
         }
-        check_kv_read(d, d.best(p.data(), p.size(), {}, true));
+        check_kv_read(d, d.best(p.data(), p.size(), {}, 0));
         remove_dir(qdir);
         remove_dir(ddir);
     }
@@ -145,7 +147,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
     const std::vector<int32_t> prompt = prompt_at(old_ids, old_ids.size());
     std::string err;
     const auto holds_old = [&](ConversationStore& d) {
-        const auto match = d.best(prompt.data(), prompt.size(), {}, true);
+        const auto match = d.best(prompt.data(), prompt.size(), {}, 0);
         SavedConversation got;
         CHECK(match.tokens == (int64_t) old_ids.size() && d.load(match, got, err));
         CHECK(same_state(got.live, old.checkpoints[0]) && same_kv(got.kv, old.kv));
@@ -183,7 +185,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
         Store d;
         CHECK(d.open(dir, id, 1ull << 30, err));
         holds_old(d);
-        const auto match = d.best(prompt.data(), prompt.size(), {}, true);
+        const auto match = d.best(prompt.data(), prompt.size(), {}, 0);
         std::unique_ptr<ConversationKvRead> held;
         SavedConversation shape;
         CHECK(d.load(match, shape, err, &held) && held);
@@ -195,7 +197,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
             CHECK(d.write(source(same), err));
         }
         held.reset();
-        const auto updated = d.best(prompt.data(), prompt.size(), {}, true);
+        const auto updated = d.best(prompt.data(), prompt.size(), {}, 0);
         SavedConversation replacement;
         CHECK(updated.tokens == (int64_t) old_ids.size() && d.load(updated, replacement, err));
         CHECK(same_state(replacement.live, same.checkpoints[0]) && same_kv(replacement.kv, same.kv));
@@ -236,7 +238,7 @@ void index_before_name(const std::string& dir, uint64_t id) {
     const SavedConversation y = shaped(kShapes[0], ids);   // the same tokens, other bytes: the same file name
     const std::vector<int32_t> p = prompt_at(ids, ids.size());
     const auto holds = [&](ConversationStore& st, const SavedConversation& want) {
-        const auto m = st.best(p.data(), p.size(), {}, true);
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation got;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
         CHECK(same_state(got.live, want.live) && same_kv(got.kv, want.kv));
@@ -257,6 +259,23 @@ void index_before_name(const std::string& dir, uint64_t id) {
     holds(st, x);
     CHECK(st.write(source(y), err));
     holds(st, y);
+    // A queued replacement must still belong to the caller if preparing its index entry fails.
+    auto retry = x;
+    fail_new_of = ids.size() * sizeof(int32_t);
+    bool failed = false;
+    try {
+        st.put(std::move(retry), 1ull << 30);
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_new_of = 0;
+    CHECK(failed && st.queued_bytes() == 0 && retry.live.ids == ids);
+    holds(st, y);
+    if (failed && retry.live.ids == ids) {
+        CHECK(st.put(std::move(retry), 1ull << 30));
+        st.flush();
+        holds(st, x);
+    }
     remove_dir(dir);
 }
 
@@ -271,7 +290,7 @@ void failed_allocation_in_load(const std::string& dir, uint64_t id) {
     Store st;
     CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.write(source(x), err));
-    const auto m = st.best(p.data(), p.size(), {}, true);
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     CHECK(m.tokens == (int64_t) ids.size());
     SavedConversation got;
     fail_new_of = ids.size() * sizeof(int32_t);   // the entry's tokens, copied at the start of the read
@@ -334,7 +353,7 @@ void failed_allocation_in_writer(const std::string& dir, uint64_t id) {
     CHECK(st.put(SavedConversation(x), 1ull << 30));
     st.flush();
     CHECK(st.stats().files == 1);
-    const auto m = st.best(p.data(), p.size(), {}, true);
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation got;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
     CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
@@ -357,7 +376,7 @@ void stale_match(const std::string& dir, uint64_t id) {
     CHECK(st.put(image(a_ids, {1000}), 1ull << 30) && st.put(SavedConversation(b), 1ull << 30));
     st.flush();
     const std::vector<int32_t> p = prompt_at(b_ids, b_ids.size());
-    const auto m = st.best(p.data(), p.size(), {}, true);
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     CHECK(m.tokens == (int64_t) b_ids.size());
     // Rewriting a replaces its entry and shifts b.
     CHECK(st.put(image(a_ids, {1000}), 1ull << 30));
@@ -400,13 +419,13 @@ void touched_evicted_last(const std::string& dir, uint64_t id) {
         CHECK(st.put(image(b_ids, {1000}), 1ull << 30));
         st.flush();
         const std::vector<int32_t> p = prompt_at(a_ids, a_ids.size());
-        const auto m = st.best(p.data(), p.size(), {}, true);
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         CHECK(m.tokens == (int64_t) a_ids.size());
         if (touched) st.touch(m);
         CHECK(st.put(image(c_ids, {1000}), 1ull << 30));
         st.flush();
-        CHECK(st.stats().files == 2 && st.holds(c_ids, {}, true));
-        CHECK(st.holds(a_ids, {}, true) == touched && st.holds(b_ids, {}, true) == !touched);
+        CHECK(st.stats().files == 2 && st.holds(c_ids, {}, 0));
+        CHECK(st.holds(a_ids, {}, 0) == touched && st.holds(b_ids, {}, 0) == !touched);
         remove_dir(dir);
     }
 }
@@ -449,7 +468,7 @@ void written_within_budget(const std::string& dir, uint64_t id) {
         for (size_t i = 0; i < small.size(); ++i) small[i] = (int32_t) (i * 7 + 3);
         CHECK(st.write(source(image(small, {})), err));
         CHECK(!st.write(source(x), err));
-        CHECK(st.stats().files == 1 && st.stats().evicted == 0 && st.holds(small, {}, true));
+        CHECK(st.stats().files == 1 && st.stats().evicted == 0 && st.holds(small, {}, 0));
     }
     remove_dir(dir);
     uint64_t one = 0;
@@ -470,28 +489,28 @@ void written_within_budget(const std::string& dir, uint64_t id) {
             CHECK(!direct.put(SavedConversation(y), 1ull << 30));
             CHECK(direct.stats().refused_budget == 1);
         }));
-        CHECK(attempted && direct.holds(ids, {}, true));
+        CHECK(attempted && direct.holds(ids, {}, 0));
         CHECK(direct.stats().counted == dir_bytes(dir + "-active"));
         remove_dir(dir + "-active");
     }
     Store st;
     CHECK(st.open(dir, id, one + one / 2, err));
     const std::vector<int32_t> p = prompt_at(ids, ids.size());
-    const auto m = st.best(p.data(), p.size(), {}, true);
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation whole, part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
     // The read holds x's files. Refuse y before writing anything, without losing x.
     CHECK(!st.may_take(source(y).bytes()));
     CHECK(!st.write(source(y), err));
-    CHECK(st.stats().files == 1 && st.stats().evicted == 0 && st.holds(ids, {}, true));
+    CHECK(st.stats().files == 1 && st.stats().evicted == 0 && st.holds(ids, {}, 0));
     CHECK(st.stats().counted <= st.stats().budget);
     std::vector<ConversationKv> got;
     CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));   // the read goes on, undestroyed
     kv.reset();
     CHECK(dir_bytes(dir) == one);   // the original conversation is still indexed
-    CHECK(!st.holds(other, {}, true));
-    CHECK(st.write(source(y), err) && st.holds(other, {}, true));
+    CHECK(!st.holds(other, {}, 0));
+    CHECK(st.write(source(y), err) && st.holds(other, {}, 0));
     CHECK(st.stats().counted <= st.stats().budget);
     remove_dir(dir);
 }
@@ -535,7 +554,7 @@ void read_held_files_count_against_budget(const std::string& dir, uint64_t id) {
         CHECK(probe.write(source(x), err));
         x_files = probe.stats().counted;   // x's files as the budget counts them
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
-        const auto m = probe.best(p.data(), p.size(), {}, true);
+        const auto m = probe.best(p.data(), p.size(), {}, 0);
         SavedConversation pw;
         std::unique_ptr<ConversationKvRead> pkv;
         CHECK(m.tokens == (int64_t) ids.size() && probe.load(m, pw, err, &pkv) && pkv);
@@ -552,7 +571,7 @@ void read_held_files_count_against_budget(const std::string& dir, uint64_t id) {
     CHECK(st.open(dir, id, budget, err));
     CHECK(st.write(source(x), err));
     const std::vector<int32_t> p = prompt_at(ids, ids.size());
-    const auto m = st.best(p.data(), p.size(), {}, true);
+    const auto m = st.best(p.data(), p.size(), {}, 0);
     SavedConversation whole, part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
@@ -567,7 +586,7 @@ void read_held_files_count_against_budget(const std::string& dir, uint64_t id) {
     CHECK(st.stats().counted == 0);   // the read closed: the held files went
     CHECK(st.put(SavedConversation(y), 1ull << 30));
     st.flush();
-    CHECK(st.stats().files == 1 && st.holds(y.live.ids, y.live.imgs, y.cvec));
+    CHECK(st.stats().files == 1 && st.holds(y.live.ids, y.live.imgs, y.adapter));
     remove_dir(dir);
 }
 
@@ -578,7 +597,7 @@ void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids, other(13001);
     for (size_t i = 0; i < other.size(); ++i) other[i] = (int32_t) (i * 5 + 2);
-    const SavedConversation a = shaped(kShapes[1], ids);   // the largest shape: its write takes milliseconds
+    const SavedConversation a = shaped({13001, {1000}, 0}, ids);
     const SavedConversation b = image(other, {1000});
     uint64_t files_bytes = 0;
     {   // measure what a's files hold once written: the budget holds them, and not a and b together
@@ -601,17 +620,45 @@ void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
     // a is on disk and jobless now: the second put(b) is over the projected boundary, makes room by evicting a
     // (LRU trim), and is queued — race-free
     CHECK(st.fits(b.bytes(), 1ull << 30));   // reclaimable blocks are part of the LRU room, not only metadata
-    CHECK(st.put(SavedConversation(b), 1ull << 30));
-    CHECK(st.stats().evicted >= 1);
+    const auto before = st.stats();
+    const auto manifests = files_of(dir, 0), blocks = files_of(dir, 'b'), states = files_of(dir, 's');
+    auto retry = b;
+    bool failed = false;
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        fail_new_of = other.size() * sizeof(int32_t);
+        try {
+            st.put(std::move(retry), 1ull << 30);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        CHECK(failed && fail_new_of == 0 && st.queued_bytes() == 0);
+        fail_new_of = 0;
+        CHECK(retry.live.ids == other && same_state(retry.live, b.live) && same_kv(retry.kv, b.kv));
+        CHECK(st.stats().evicted == before.evicted && st.stats().counted == before.counted);
+        CHECK(files_of(dir, 0) == manifests && files_of(dir, 'b') == blocks && files_of(dir, 's') == states);
+        CHECK(st.holds(ids, {}, 0) && !st.holds(other, {}, 0));
+        const auto old_prompt = prompt_at(ids, ids.size());
+        const auto old_match = st.best(old_prompt.data(), old_prompt.size(), {}, 0);
+        SavedConversation old;
+        CHECK(st.load(old_match, old, err) && old.live.ids == ids && same_state(old.live, a.live) && same_kv(old.kv, a.kv));
+    }
+    CHECK(st.put(std::move(retry), 1ull << 30));
+    CHECK(st.stats().evicted == before.evicted + 1);
     st.flush();
-    CHECK(st.stats().files == 1 && st.holds(b.live.ids, b.live.imgs, b.cvec));
+    const auto new_prompt = prompt_at(other, other.size());
+    const auto new_match = st.best(new_prompt.data(), new_prompt.size(), {}, 0);
+    SavedConversation landed;
+    CHECK(st.stats().files == 1 && st.queued_bytes() == 0 && !st.holds(ids, {}, 0));
+    CHECK(st.load(new_match, landed, err) && landed.live.ids == other && same_state(landed.live, b.live) && same_kv(landed.kv, b.kv));
     remove_dir(dir);
 
 }
 
 // A conversation queued again under the name of the file a read holds open: written, its new file stays when the read
-// closes; not written, the old file goes then.  A write from a source of a conversation that is queued takes its place
-// in the queue's books.  The RAM figures of a write and of a read that leaves the K/V in its files.
+// closes; not written, the old file stays too - a failed replacement never drops the snapshot it would replace.
+// A write from a source of a conversation that is queued takes its place in the queue's books.  The RAM figures
+// of a write and of a read that leaves the K/V in its files.
 void same_name_again(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids;
@@ -622,7 +669,7 @@ void same_name_again(const std::string& dir, uint64_t id) {
         CHECK(st.open(dir, id, 1ull << 30, err));
         CHECK(st.put(SavedConversation(x), 1ull << 30));
         st.flush();
-        const auto m = st.best(p.data(), p.size(), {}, true);
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation whole, part;
         std::unique_ptr<ConversationKvRead> kv;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
@@ -635,15 +682,15 @@ void same_name_again(const std::string& dir, uint64_t id) {
         if (fails) CHECK(basalt::platform::make_dirs(blocker));
         CHECK(st.put(SavedConversation(x), 1ull << 30));
         st.flush();
-        const bool again = st.stats().files == 1;   // (not where a file open for a read cannot be replaced)
-        CHECK(!(fails && again));
+        const bool again = st.stats().files == 1;   // written or not, exactly one conversation stays
+        CHECK(again);
         std::vector<ConversationKv> got;
         CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));
         kv.reset();
         uint64_t sz = 0;
         CHECK(basalt::platform::file_size(path, sz) == again);
         CHECK(files_of(dir, 'b').size() == (again ? 2u : 0u));
-        if (again) check_kv_read(st, st.best(p.data(), p.size(), {}, true));
+        if (again) check_kv_read(st, st.best(p.data(), p.size(), {}, 0));
         if (fails) basalt::platform::remove_file(blocker);
         remove_dir(dir);
     }
@@ -654,7 +701,7 @@ void same_name_again(const std::string& dir, uint64_t id) {
         CHECK(st.write(source(x), err));
         st.flush();
         CHECK(st.queued_bytes() == 0 && st.stats().files == 1 && files_of(dir, 0).size() == 1);
-        const auto m = st.best(p.data(), p.size(), {}, true);
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation got;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
         CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
@@ -739,244 +786,12 @@ void interrupted_write(const std::string& dir, uint64_t id) {
         }
         st.flush();
         const std::vector<int32_t> p = prompt_at(ids, ids.size());
-        const auto m = st.best(p.data(), p.size(), {}, true);
+        const auto m = st.best(p.data(), p.size(), {}, 0);
         SavedConversation got;
         CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err) && same_kv(got.kv, x.kv));
         remove_dir(dir);
     }
 }
 
-namespace {
-
-// Independent scalar reference XXH64 implementation used only for parity verification.
-uint64_t ref_xxh64(const void* data, size_t n, uint64_t seed) {
-    constexpr uint64_t P1 = 11400714785074694791ull;
-    constexpr uint64_t P2 = 14029467366897019727ull;
-    constexpr uint64_t P3 = 1609587929392839161ull;
-    constexpr uint64_t P4 = 9650029242287828579ull;
-    constexpr uint64_t P5 = 2870177450012600261ull;
-    auto rl = [](uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
-    auto ld64 = [](const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; };
-    auto ld32 = [](const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; };
-    auto rd = [&](uint64_t acc, uint64_t in) { return rl(acc + in * P2, 31) * P1; };
-    auto mg = [&](uint64_t acc, uint64_t v) { return (acc ^ rd(0, v)) * P1 + P4; };
-    const uint8_t* p = static_cast<const uint8_t*>(data);
-    size_t rem = n;
-    uint64_t h;
-    if (rem >= 32) {
-        uint64_t a = seed + P1 + P2, b = seed + P2, c = seed, d = seed - P1;
-        while (rem >= 32) {
-            a = rd(a, ld64(p));
-            b = rd(b, ld64(p + 8));
-            c = rd(c, ld64(p + 16));
-            d = rd(d, ld64(p + 24));
-            p += 32;
-            rem -= 32;
-        }
-        h = rl(a, 1) + rl(b, 7) + rl(c, 12) + rl(d, 18);
-        h = mg(h, a);
-        h = mg(h, b);
-        h = mg(h, c);
-        h = mg(h, d);
-    } else {
-        h = seed + P5;
-    }
-    h += static_cast<uint64_t>(n);
-    while (rem >= 8) { h = rl(h ^ rd(0, ld64(p)), 27) * P1 + P4; p += 8; rem -= 8; }
-    if (rem >= 4) { h = rl(h ^ static_cast<uint64_t>(ld32(p)) * P1, 23) * P2 + P3; p += 4; rem -= 4; }
-    while (rem > 0) { h = rl(h ^ static_cast<uint64_t>(*p) * P5, 11) * P1; ++p; --rem; }
-    h ^= h >> 33;
-    h *= P2;
-    h ^= h >> 29;
-    h *= P3;
-    h ^= h >> 32;
-    return h;
-}
-
-}  // namespace
-
-// Verifies 2x-unrolled XXH64, streaming Xxh64Stream prefix hashing, and parallel hash_srcs against scalar references.
-void xxh64_and_parallel_hash_parity() {
-    namespace fmt = basalt::core::conversation_store_format;
-    const uint64_t seeds[] = {0ull, 1ull, 2ull, 7ull, 131ull, 0x9e3779b185ebca87ull, UINT64_MAX};
-
-    // Known canonical XXH64 empty-input vector and nullptr handling.
-    CHECK(conversation_store_hash(nullptr, 0, 0) == 0xef46db3751d8e999ull);
-    for (uint64_t seed : seeds) {
-        CHECK(conversation_store_hash(nullptr, 0, seed) == ref_xxh64(nullptr, 0, seed));
-        fmt::Xxh64Stream s(seed);
-        CHECK(s.digest() == ref_xxh64(nullptr, 0, seed));
-        s.update(nullptr, 0);
-        CHECK(s.digest() == ref_xxh64(nullptr, 0, seed));
-    }
-
-    // Lengths 0..512 and unaligned offsets 0..15 across multiple seeds.
-    std::vector<uint8_t> buf(600);
-    for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>((i * 223 + 37) ^ (i >> 3));
-    for (uint64_t seed : seeds) {
-        for (size_t len = 0; len <= 512; ++len) {
-            const uint64_t want = ref_xxh64(buf.data(), len, seed);
-            CHECK(conversation_store_hash(buf.data(), len, seed) == want);
-        }
-        for (size_t off = 1; off < 16; ++off) {
-            for (size_t len : {size_t(0), size_t(1), size_t(4), size_t(7), size_t(8), size_t(15), size_t(31),
-                               size_t(32), size_t(33), size_t(63), size_t(64), size_t(65), size_t(95), size_t(96),
-                               size_t(127), size_t(128), size_t(129), size_t(257)}) {
-                CHECK(conversation_store_hash(buf.data() + off, len, seed) == ref_xxh64(buf.data() + off, len, seed));
-            }
-        }
-    }
-
-    // Non-destructive streaming digest at every byte boundary 0..256 and across diverse chunk sizes.
-    for (uint64_t seed : {uint64_t(0), uint64_t(1), uint64_t(0x123456789abcdef0ull)}) {
-        fmt::Xxh64Stream byte_stream(seed);
-        CHECK(byte_stream.digest() == ref_xxh64(buf.data(), 0, seed));
-        for (size_t i = 0; i < 256; ++i) {
-            byte_stream.update(buf.data() + i, 1);
-            CHECK(byte_stream.digest() == ref_xxh64(buf.data(), i + 1, seed));
-        }
-        for (size_t step : {size_t(3), size_t(7), size_t(13), size_t(31), size_t(32), size_t(33),
-                            size_t(63), size_t(64), size_t(65), size_t(97)}) {
-            byte_stream.reset(seed);
-            size_t pos = 0;
-            while (pos < 512) {
-                const size_t n = std::min(step, size_t(512) - pos);
-                byte_stream.update(buf.data() + pos, n);
-                pos += n;
-                CHECK(byte_stream.digest() == ref_xxh64(buf.data(), pos, seed));
-            }
-        }
-    }
-
-    // Multi-MB one-shot + streaming parity.
-    {
-        const size_t big_n = (3u << 20) + 137;
-        std::vector<uint8_t> big(big_n);
-        for (size_t i = 0; i < big_n; ++i) big[i] = static_cast<uint8_t>((i * 131 + 19) ^ (i >> 11));
-        const uint64_t want = ref_xxh64(big.data(), big_n, 42);
-        CHECK(conversation_store_hash(big.data(), big_n, 42) == want);
-        fmt::Xxh64Stream s(42);
-        size_t pos = 0;
-        for (size_t chunk : {size_t(17), size_t(32), size_t(65537), size_t(1u << 20), size_t(500000), big_n}) {
-            const size_t n = std::min(chunk, big_n - pos);
-            s.update(big.data() + pos, n);
-            pos += n;
-            CHECK(s.digest() == ref_xxh64(big.data(), pos, 42));
-            if (pos == big_n) break;
-        }
-        CHECK(s.digest() == want);
-    }
-
-    // Incremental prefix key_from_ids_hash parity against key_of (with empty, sorted, and unsorted images).
-    {
-        std::vector<int32_t> ids(fmt::kBlockCells * 8);
-        for (size_t i = 0; i < ids.size(); ++i) ids[i] = static_cast<int32_t>(i * 37 - 11);
-        const std::vector<std::vector<ConversationImageKey>> img_sets = {
-            {},
-            {{100, 0xaaa1ull}, {4096, 0xbbb2ull}, {12287, 0xccc3ull}, {20000, 0xddd4ull}},
-            {{20000, 0xddd4ull}, {100, 0xaaa1ull}, {12288, 0xeee5ull}, {4095, 0xfff6ull}},
-        };
-        for (bool cvec : {true, false}) {
-            for (const auto& imgs : img_sets) {
-                fmt::Xxh64Stream stream(cvec ? 1 : 2);
-                for (int64_t b = 0; b < 8; ++b) {
-                    const size_t c0 = static_cast<size_t>(b * fmt::kBlockCells);
-                    stream.update(ids.data() + c0, static_cast<size_t>(fmt::kBlockCells) * sizeof(int32_t));
-                    const size_t len = c0 + static_cast<size_t>(fmt::kBlockCells);
-                    CHECK(fmt::key_from_ids_hash(stream.digest(), len, imgs) == fmt::key_of(ids.data(), len, imgs, cvec));
-                }
-            }
-        }
-    }
-
-    // Parallel hash_srcs parity: multi-source, single-large-source, mixed view+copy, kLive seed, and failure.
-    {
-        fmt::Aligned stage(fmt::kStage);
-        CHECK(stage.p != nullptr);
-
-        // Multi-source viewable payload across heterogeneous sources.
-        std::vector<std::vector<uint8_t>> bufs(6);
-        const size_t sizes[6] = {(2u << 20) + 17, (3u << 20), 65539, (4u << 20) + 511, 13, (1u << 20) + 1};
-        for (size_t i = 0; i < 6; ++i) {
-            bufs[i].resize(sizes[i]);
-            for (size_t j = 0; j < sizes[i]; ++j) bufs[i][j] = static_cast<uint8_t>((i * 53 + j * 19) ^ (j >> 7));
-        }
-        fmt::Srcs srcs;
-        for (size_t i = 0; i < 6; ++i)
-            fmt::add(srcs, fmt::kK + static_cast<uint32_t>(i % 5), static_cast<uint32_t>(i), sizes[i],
-                     fmt::host_bytes(bufs[i].data(), sizes[i]));
-        // Add a kLive-indexed source to verify 32-bit wrap seed parity.
-        fmt::add(srcs, fmt::kGdn, fmt::kLive, sizes[2], fmt::host_bytes(bufs[2].data(), sizes[2]));
-        const uint64_t total_blocks = fmt::number_blocks(srcs);
-        std::vector<uint64_t> got;
-        CHECK(fmt::hash_srcs(srcs, stage, got));
-        CHECK(got.size() == total_blocks);
-        for (const auto& s : srcs) {
-            const uint64_t seed = s.s.kind * 131u + s.s.index;
-            for (uint64_t from = 0; from < s.s.bytes; from += fmt::kBlock) {
-                const uint64_t n = std::min(fmt::kBlock, s.s.bytes - from);
-                const uint8_t* p = s.view(from, n);
-                CHECK(p != nullptr && got[s.s.first_hash + from / fmt::kBlock] == ref_xxh64(p, static_cast<size_t>(n), seed));
-            }
-        }
-
-        // Single large viewable source spanning multiple hash blocks.
-        {
-            const size_t single_n = (6u << 20) + 29;
-            std::vector<uint8_t> single_buf(single_n);
-            for (size_t j = 0; j < single_n; ++j) single_buf[j] = static_cast<uint8_t>((j * 41 + 9) ^ (j >> 9));
-            fmt::Srcs single;
-            fmt::add(single, fmt::kGdn, 0, single_n, fmt::host_bytes(single_buf.data(), single_n));
-            const uint64_t n_blk = fmt::number_blocks(single);
-            std::vector<uint64_t> got_single;
-            CHECK(fmt::hash_srcs(single, stage, got_single));
-            CHECK(got_single.size() == n_blk);
-            const uint64_t seed = single[0].s.kind * 131u + single[0].s.index;
-            for (uint64_t from = 0; from < single_n; from += fmt::kBlock) {
-                const uint64_t n = std::min(fmt::kBlock, static_cast<uint64_t>(single_n) - from);
-                CHECK(got_single[from / fmt::kBlock] == ref_xxh64(single_buf.data() + from, static_cast<size_t>(n), seed));
-            }
-        }
-
-        // Mixed viewable + copy-only blocks in the same Srcs list.
-        fmt::Srcs mixed;
-        fmt::add(mixed, fmt::kK, 0, sizes[3], fmt::host_bytes(bufs[3].data(), sizes[3]));
-        {
-            ConversationBytes alternating;
-            alternating.size = sizes[1];
-            const uint8_t* raw = bufs[1].data();
-            alternating.read = [raw](uint64_t o, uint8_t* d, uint64_t n) {
-                std::memcpy(d, raw + o, static_cast<size_t>(n));
-                return true;
-            };
-            alternating.view = [raw](uint64_t o, uint64_t) -> const uint8_t* {
-                return ((o / fmt::kBlock) % 2 == 0) ? (raw + o) : nullptr;
-            };
-            fmt::add(mixed, fmt::kV, 0, sizes[1], std::move(alternating));
-        }
-        fmt::number_blocks(mixed);
-        std::vector<uint64_t> got_mixed;
-        CHECK(fmt::hash_srcs(mixed, stage, got_mixed));
-        for (const auto& s : mixed) {
-            const uint64_t seed = s.s.kind * 131u + s.s.index;
-            for (uint64_t from = 0; from < s.s.bytes; from += fmt::kBlock) {
-                const uint64_t n = std::min(fmt::kBlock, s.s.bytes - from);
-                std::vector<uint8_t> tmp(static_cast<size_t>(n));
-                CHECK(s.copy(from, tmp.data(), n));
-                CHECK(got_mixed[s.s.first_hash + from / fmt::kBlock] == ref_xxh64(tmp.data(), tmp.size(), seed));
-            }
-        }
-
-        // Copy failure returns false cleanly.
-        fmt::Srcs failing;
-        fmt::add(failing, fmt::kK, 0, sizes[3], fmt::host_bytes(bufs[3].data(), sizes[3]));
-        ConversationBytes bad;
-        bad.size = sizes[1];
-        bad.read = [](uint64_t, uint8_t*, uint64_t) { return false; };
-        fmt::add(failing, fmt::kV, 0, sizes[1], std::move(bad));
-        fmt::number_blocks(failing);
-        std::vector<uint64_t> bad_hashes;
-        CHECK(!fmt::hash_srcs(failing, stage, bad_hashes));
-    }
-}
+#include "conversation_store_hash_cases.inc"
 }  // namespace conversation_store_test

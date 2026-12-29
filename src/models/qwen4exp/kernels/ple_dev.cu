@@ -2,11 +2,12 @@
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
-#include <chrono>
 #include <mutex>
-#include <stdexcept>
+#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -175,10 +176,10 @@ const PleDev* ple_dev_get(const PleTable& table, const PleConsts& consts, std::s
 }
 
 void ple_dev_gather(const PleDev& d, const int32_t* tokens, const int32_t* prev2, int T, float* out, void* stream) {
-    if (T < 1 || d.rows == nullptr) throw std::invalid_argument("ple_dev_gather: no table or no tokens");
+    if (T < 1 || d.rows == nullptr) basalt::throw_invalid("ple_dev_gather: no table or no tokens");
     ple_dev_gather_kernel<<<dim3(PLE_N_HEADS, (unsigned) T), PLE_HEAD_DIM, 0, (cudaStream_t) stream>>>(d, tokens, prev2, out);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("ple_dev_gather: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("ple_dev_gather: %s", cudaGetErrorString(e));
 }
 
 }  // namespace basalt::kernels

@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -314,8 +314,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
         return false;
     }
     const std::string& path = experts.path;
-    uint64_t fsize = 0;
-    if (!platform::file_size(path, fsize)) { err = "FileExpertSource: cannot open " + path; return false; }
+    auto file = experts.file ? experts.file : platform::OpenedFile::open(path);
+    if (!file) { err = "FileExpertSource: cannot open " + path; return false; }
+    const uint64_t fsize = file->size();
     // a whole file is exactly the experts; a section must be, and lie inside the file
     const uint64_t have = experts.bytes != 0 ? experts.bytes : fsize;
     if (have != want || experts.offset > fsize || have > fsize - experts.offset) {
@@ -333,12 +334,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
     mo.bytes = want;
     mo.shared = true;
     std::string map_err;
-    auto view_map = platform::MappedFile::open_ro(path, &map_err, mo);
+    auto view_map = platform::MappedFile::open_ro_fd(file->fd(), path, &map_err, mo);
     if (!view_map) { err = "FileExpertSource: " + map_err; return false; }
-    // A plain descriptor for the prompt path's positional reads: the view stays read-only for the compute.  The
-    // bulk fills read it unbuffered through the loader.  A failure here is not fatal - the caller
-    // falls back to copying from the view.
-    fd_ = platform::open_fd_utf8(path);
+    file_ = std::move(file);
     path_ = path;
     view_ = std::move(*view_map);
     file_off_ = experts.offset;
@@ -432,8 +430,7 @@ void FileExpertSource::close() {
     file_us_.store(0);
     basalt::platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     view_.reset();
-    platform::close_fd(fd_);
-    fd_ = -1;
+    file_.reset();
     path_.clear();
     base_ = nullptr;
     blobs_ = 0;
@@ -445,7 +442,7 @@ void FileExpertSource::close() {
     layer_blob_bytes_.clear();
     expert_bytes_.clear();
     expert_off_.clear();
-    reads_ = 0;
+    reads_.store(0, std::memory_order_relaxed);
 }
 
 
@@ -565,12 +562,12 @@ bool FileExpertSource::copy_blob(int64_t layer, int64_t expert, uint8_t* dst) {
 
 bool FileExpertSource::file_extent(int64_t layer, int64_t expert, int& fd, uint64_t& offset) const {
     const uint8_t* b = mapped_blob(layer, expert);
-    if (b == nullptr || fd_ < 0) return false;
+    if (b == nullptr || !file_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     // a blob held in RAM (the complement, or a staged exchange) is not read from the file
     if (complement_ready_ && (complement_offsets_[index] != kNoComplement || (!override_.empty() && override_[index] != nullptr)))
         return false;
-    fd = fd_;
+    fd = file_->fd();
     offset = file_off_ + (uint64_t) (b - base_);
     return true;
 }
@@ -635,7 +632,7 @@ const uint8_t* FileExpertSource::blob(int64_t layer, int64_t expert) {
             file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         if (complement_ready_ && result != nullptr) file_reads_.fetch_add(1, std::memory_order_relaxed);
     }
-    if (result != nullptr) ++reads_;
+    if (result != nullptr) reads_.fetch_add(1, std::memory_order_relaxed);
     return result;
 }
 

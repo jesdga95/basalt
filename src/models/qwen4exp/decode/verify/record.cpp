@@ -4,8 +4,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
 #include <string>
 
@@ -37,12 +37,11 @@ bool Verifier::WindowRecorder::run() {
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) &&
                    ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
-                   !cvec().covers(g.n_layers - 1) &&
+                   !steered(g.n_layers - 1) &&
                    !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
     const auto& la = loop_adapter();
     const bool looped = la.loaded();
-    // a later stage of a layer split starts with the write the stage before it handed over (inputs())
-    cur_pending = step_lo > 0 && !cvec().covers(step_lo - 1);
+    cur_pending = step_lo > 0 && !steered(step_lo - 1);
     for (int64_t step = step_lo; step < step_hi; ++step) {
         if (looped) {
             const auto& st = la.step(step);

@@ -1,0 +1,38 @@
+{
+  "submitter": "zyf0717",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.3,
+      "sm_mhz": 2940,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "13th Gen Intel Core i7-13700KF, 16 cores",
+  "ram_gbps": 87.6,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 6906.6,
+  "prefill_64k_tps": 11344.4,
+  "decode_tps": 469.2,
+  "decode_conv_tps": 193.3,
+  "decode_struct_tps": 824.7,
+  "decode_prose_tps": 208.6,
+  "accept_conv_pct": 51.7,
+  "accept_struct_pct": 98.0,
+  "accept_prose_pct": 51.9,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 16.6,
+  "draft_len_prose": 1.3,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

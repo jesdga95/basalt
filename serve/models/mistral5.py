@@ -32,7 +32,7 @@ RESULTS, RESULTS_END = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
 SETTINGS, SETTINGS_END = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
 THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
-_CALL, _ARGS = "\U000F2700", "\U000F2701"  # Detokenizer marks only the control IDs
+_CALL, _ARGS = "\udc00", "\udc01"  # Only control IDs can produce these marks. UTF-8 never decodes to surrogates.
 _EMBEDDED_CALL = re.compile(_CALL + r"\s*[\w.-]+\s*" + _ARGS)
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
@@ -114,8 +114,6 @@ class Mistral5Template:
                 segs.append((t, False))
         if not any(m.get("role") == "user" for m in messages):      # the tools and settings lead a user turn: without one,
             messages = frontend.place_late_system(messages, False)  # the system messages after the first are it
-        users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-        last_user = users[-1] if users else -1
         head_done = False
         i = 0
         while i < len(messages):
@@ -124,7 +122,7 @@ class Mistral5Template:
             end = i + 1
             while role in ("user", "assistant") and end < len(messages) and messages[end].get("role") == role:
                 end += 1
-            run, first, i = messages[i:end], i, end
+            run, i = messages[i:end], end
             if role == "system":
                 ctl(SYSTEM)
                 for p in _text(m.get("content")):
@@ -154,10 +152,11 @@ class Mistral5Template:
                         data(p)
                 ctl(INST_END)
             elif role == "assistant":
+                keep_thinking = preserve_thinking is not False or end == len(messages)
                 pieces = []                             # text, and (thinking,) for a block kept in the prompt
-                for n, a in enumerate(run, first):
+                for a in run:
                     rc = a.get("reasoning_content")
-                    if rc and (preserve_thinking is not False or n > last_user):
+                    if rc and keep_thinking:
                         pieces.append((rc,))
                     parts = _text(a.get("content"))
                     if None in parts:
@@ -208,6 +207,14 @@ def _finite_number(raw: str) -> float:
     return value
 
 
+def _unique_object(pairs: list) -> dict:
+    # A duplicate key at any depth makes the object ambiguous: reject it rather than silently keep the last value.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate tool argument key")
+    return obj
+
+
 def _unmark(text: str) -> str:
     return text.replace(_CALL, CALL).replace(_ARGS, ARGS)
 
@@ -221,13 +228,24 @@ class Mistral5Parser:
         self.state = "content"
         self.buf = ""
         self._opener, self._separator = (_CALL, _ARGS) if marked else (CALL, ARGS)
+        # A marked opener is one control character. A literal '[' already belongs to the arguments.
+        self._call_hold = () if marked else _CALL_HOLD
+        self.tools_offered = {t["name"] for t in tools or [] if t.get("name")}  # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
+        self.call_retry_prompt: str | None = None
         self._args: list[str] = []
+        self._pending: tuple[str, list[str]] | None = None
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
+
+    def set_forced_opening(self, opening: str) -> None:
+        """Keep a named choice in effect for every call in the reply."""
+        name = opening.removeprefix(CALL).removesuffix(ARGS)
+        if name:
+            self.tools_offered.intersection_update((name,))
 
     def _emit(self, out: list, kind: str, text: str) -> None:
         if not text:
@@ -239,24 +257,51 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, _unmark(text)))
 
+    def pending_tool_call(self, limit: int) -> dict | None:
+        """The monitor can read the tail while the parser buffers the call. Only _end_call validates it."""
+        pending = self._pending
+        if pending is None:
+            return None
+        name, pieces = pending
+        if not pieces:
+            return None
+        # Pieces are only appended. Read one extra character to detect truncation without joining the whole call.
+        tail, left = [], limit + 1
+        for piece in reversed(pieces):
+            tail.append(piece[-left:])
+            left -= len(tail[-1])
+            if not left:
+                break
+        text = _unmark("".join(reversed(tail)))
+        return {"name": name, "arguments": text[-limit:], "truncated": len(text) > limit, "unvalidated": True}
+
     def _end_call(self, out: list, cut: bool = False) -> None:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
+        self._pending = None
         marked = "".join(self._args).strip()
         raw = _unmark(marked)
         try:
-            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
+            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number,
+                              object_pairs_hook=_unique_object)
         except ValueError:
             args = None
         # A missing quote can swallow another call header and accidentally form valid JSON.
         # Leave the whole span as text rather than executing either fragment.
-        if isinstance(args, dict) and not _EMBEDDED_CALL.search(marked):
+        embedded = _EMBEDDED_CALL.search(marked)
+        if isinstance(args, dict) and not embedded and self.call.name in self.tools_offered:
+            self.call_retry_prompt = None
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
                 out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        elif not cut:                     # arguments that do not parse: the text as the model wrote it
+        elif not cut:                     # not a valid call: the text as the model wrote it
+            if embedded:
+                # The server may ask for a fresh call at a normal stop. Neither fragment is a tool result.
+                self.call_retry_prompt = (EOS + INST + "Your last tool call contained another call inside its arguments. "
+                                          "Nothing ran. Close every JSON string and write one object per call, "
+                                          "or answer directly if no tool is needed." + INST_END)
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
         self._in_str = self._esc = False
@@ -297,7 +342,7 @@ class Mistral5Parser:
             self.buf = buf[len(buf) - keep:]
             return False
         if self.state == "content":
-            think, call = buf.find(THINK), buf.find(self._opener)
+            think, call = buf.find(THINK), buf.find(self._opener) if self.tools_offered else -1
             if think >= 0 and (call < 0 or think < call):
                 self._emit(out, "content", buf[:think])
                 self.buf, self.state = buf[think + len(THINK):], "reasoning"
@@ -316,11 +361,13 @@ class Mistral5Parser:
             if at < 0:
                 return False
             self.call = ToolCall(_unmark(buf[:at].strip()), {})
+            # Publish the name and its own append-only argument list together, even across consecutive calls.
+            self._pending = (self.call.name, self._args)
             self.name_done = True
             self.buf = buf[at + len(self._separator):]
             return True
         nxt = self._next_call(buf)
-        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
+        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, self._call_hold)]
         if piece:
             self._args.append(piece)
         self.buf = buf[len(piece):]

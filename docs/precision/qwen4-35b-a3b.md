@@ -5,13 +5,14 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 [quality suite](quality-suite.md).
 
 - **Drafting:** greedy output with either drafter on is bitwise identical to plain decoding. The DFlash 2 drafter with
-  the pack's draft vocabulary proposes only the listed and context-row tokens: their scores are the whole head's, so only
-  the drafts change, never what verify keeps; the same holds for the MTP drafter and for a list `--draft-vocab` gives
-  (under exact verification: greedy text is identical, sampled text keeps its distribution but a seeded reply can
-  differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
+  the pack's draft vocabulary proposes only the listed and context-row tokens: on an int8 head, a 2-bit copy screens
+  those rows and the rows near each position's best approximate score are scored exactly against the int8 head (falling
+  back to the exact pass when the copy does not fit); only the drafts change, never what verify keeps. The same holds
+  for the MTP drafter and for a list `--draft-vocab` gives (under exact verification: greedy text is identical, sampled
+  text keeps its distribution but a seeded reply can differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
-  On one GPU with DFlash 2 and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
+  On one GPU with DFlash 2, prompt lookup (`--suffix-draft`, on by default) and GPU KV, `--spec 32` lets a lone request verify repeating sequences in windows of
   up to 32 rows, even with several slots configured. Batched windows allow up to 16 rows per request. DFlash 2 keeps
   its eight-row block. The verifier checks each proposed token and commits only the accepted prefix.
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
@@ -27,57 +28,30 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   batched prompt can round differently from the decode windows that produced the reply.
 - **Prompt attention:** eight adjacent queries walk the union of their selected blocks once (FP16 MMAs, FP32
   accumulation) when that union holds at most 2,048 blocks; any other tile takes split-D per query, which sums in
-  another order. On sm_89 the walk over an int8 KV pool sums the query-key products as integers over the pool's codes,
-  the queries as 15-bit integers under one scale a row, and the values in FP16 for 64 keys at a time, over a power of
-  two from their largest scale; among 64 keys with a value past about 1,000 the smallest probabilities round more
-  coarsely than elsewhere. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds the kernels against
-  FP64.
+  another order. A query's bits depend on its tile alone; `qsa_prompt_union_parity` bounds both kernels against FP64.
 - **Batching:** every slot's tokens are bitwise its tokens alone (`tools/batch_identity.py` at 2, 8, 16 and 64 slots).
 
 ## Where each stage rounds
 
 | Stage | Format |
 | --- | --- |
-| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint. Below `sm_100` (`src/prefill/moe_fp4_ada.cuh`), grouped prompt batches dequantize each expert and activation row to symmetric per-row int8 (`m16n8k32`, chunked within a 256 MiB scratch cap), while long flat prompt batches on `sm_89` round weights and activations to E4M3 ([activations](#activations)) |
+| Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
-| Routed experts (GGUF packs) | The GPU grouped and device-planned decode kernels use `q8_1` activations and keep GGUF blocks as stored. At `2048 x 512`, the device-planned tail supports `IQ4_NL`, `IQ3_S`, `IQ2_S` or `IQ4_XS` gate/up with either `Q4_K` or `Q5_K` down. It also supports the per-layer mixes of ISTA's GSQ-RCO `Q4_K_S` file: `Q2_K`, `Q3_K`, `Q4_K` or `IQ4_XS` gate/up with `IQ4_XS` down, and `Q3_K` gate/up with `Q4_K` down. The prompt path uses fused int8 v2 kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ. The CPU tier uses `ggml` dot products. |
-| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products. A pack that keeps the QSA K and V at BF16 (ISTA's GSQ-RCO builds) reads them through the BF16 GEMV in decode and the BF16 product in the prompt path, unchanged |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
+| Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
+| Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
 | Hyper-connection down and up matrices | E4M3 rows with one BF16 scale each (`hc_fp8`), rounded once from BF16, their only copy; the prompt path rounds its activations to E4M3 per token (amax / 448) |
 | n-gram table (PLE) | IQ4_NL (`--ple-q iq4_nl`): one signed fp16 scale per 32 values, the best of 16 candidates by least squares weighted by x², so a positive peak can take the codebook's -127 end; else Q8_0 |
 | Output head | int8 rows, one FP32 scale per row (amax / 127), rounded once from BF16 (`head_i8`), its only copy |
 | Token embedding | Q8_0 |
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
-| DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
+| DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16; on an int8 head, the draft vocabulary is screened through a 2-bit copy with the rows near each position's best scored exactly (drafts only: the target verifies every draft) |
 | KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
 
 ## Tensor mode
 
-`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each product between two cards and sums the halves:
-
-- **Where the sums round:** each card's half of a product stays FP32; the two are added card 0's first and rounded to BF16
-  once, where one card rounds the whole product once. A prompt half layer's sum is split by columns: each card sums its
-  half of every row and sends the other the BF16 result, so both cards hold the same bits.
-- **Activation scales:** a product whose input rows are split between the cards (GDN's output norm, the QSA o-projection,
-  the shared expert's down product, the routed experts' down input) takes each row's int8 or FP4 scale from the whole
-  row's amax, exchanged between the cards, so its codes are one card's codes.
-- **What differs:** the halves split each product's dot products in another order than one card's kernels, so a few
-  elements of the first sum land one BF16 ulp apart, and later layers carry that difference as any reordering would.
-  Every replicated step is bitwise the same on both cards.
-
-Forced KL over the decode fixtures and the 3,800-token prompt fixture `k38`, against an RTX 5090 alone (every expert in
-VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed first in turn:
-
-| Fixture | Tensor, 5090 first | Tensor, 5060 Ti first | 5060 Ti alone | 5090, one BF16 ulp nudged in layer 0 |
-| --- | ---: | ---: | ---: | ---: |
-| `k38` (prompt path) | 0.026 | 0.023 | 0.041 | 0.233 |
-| `conv` (decode) | 0.030 | 0.024 | 0.044 | |
-| `prose` (decode) | 0.017 | 0.018 | 0.026 | |
-| `struct` (decode) | 0.031 | 0.028 | 0.027 | |
-
-The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
-so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
+How `--gpu-mode tensor` rounds the sums of the two cards, and what it costs: [tensor mode](qwen4-35b-a3b-tensor.md).
 
 ## Quality against BF16
 
@@ -173,13 +147,38 @@ multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the 
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
 
-On sm_89 the experts of a prompt chunk of 1,024 tokens or more are FP16 products, and from the streaming threshold on they run
-on the FP8 tensor cores: weights and activations as E4M3, sums in FP16. A shorter chunk keeps the int8 products with q8_1
-activations. The threshold is 2,048 tokens on one card, up to 16,384 on a slow link, and 6,144 with a peer card or a layer
-split. The FP8 products take experts 512, 1,024 or 2,048 values wide on each side, so the halved experts of tensor mode stay
-FP16 products at every size. With every prompt read of the suite on those kernels (threshold
-at 64 tokens in both builds, 417 conversations, 205,459 rows) the KLD is 0.0715 against 0.0714 with FP16 products (paired
-+0.0001 ± 0.0002) and top-1 93.65% against 93.68% (paired -0.02 ± 0.03).
+### Prompt rows on a peer
+
+With `--gpu-mode peer`, each layer of a routed-only prompt chunk (up to 6,143 tokens) divides the peer's experts between the two
+cards. With NVFP4 experts, the expert's card sets its activation precision in chunks of 1,024 tokens or more: the peer computes
+with 8-bit activations (q8_1), the main card with FP4 activations (W4A4). Below 1,024 tokens both cards use 8-bit activations. An
+expert that moves to the other card can then change only the rounding. Decode does not change.
+
+The published NVFP4 pack over the whole quality suite (417 conversations, 205,459 assistant rows), `--kv fp16`, `--prefill 2048`,
+RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`62a3710b7`) gives the peer all of its experts in
+chunks of up to 767 tokens and none in larger chunks. The balanced build uses hardware-derived analytical rates:
+
+| Prompt rows on the peer | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| fixed limit, 767 tokens | 0.07188 ± 0.00364 | 93.625 ± 0.243% | 1.04716 ± 0.00259 |
+| balanced per layer | 0.07159 ± 0.00364 | 93.642 ± 0.249% | 1.04761 ± 0.00263 |
+
+Paired on the same rows (2,000 conversation-bootstrap resamples, 1 SE), the balanced build changes KLD by -0.00029 ± 0.00025 and
+top-1 by +0.017 ± 0.034 points: no measurable difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens
+or more, where the precision can change. On those, KLD changes by -0.00336 ± 0.00195 and top-1 by +0.025 ± 0.410 points (4 lower
+and 3 higher, within the 95% interval), so the suite cannot show a small effect there.
+
+Rates are derived from hardware properties and startup host-link measurements (driver-only link facts under `--reproducible`),
+with no startup kernel micro-probing, so the per-layer split is deterministic across starts.
+
+On layers where peer-side FP32 reduction (`PeerShare::Reduce`) strictly lowers modeled layer time at the fixed raw-return
+expert split, the peer sums its weighted expert outputs before returning them, changing FP32 summation order without moving
+experts between cards; paired 417-conversation quality-suite results are in
+[peer-side prompt reduction](qwen4-35b-a3b-peer-reduce.md).
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
+```
 
 ### KV cache
 
@@ -285,7 +284,7 @@ Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-3
 Reproduce any row against `ref_qwen4_35b_assistant.safetensors` with:
 
 ```sh
-basalt-bench --model Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv fp16 --ple-io ram --quality --quality-ref ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 --quality-role assistant --quality-boot 2000
+basalt-bench --model Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv fp16 --ple-io ram --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 --quality-role assistant --quality-boot 2000
 ```
 
 ### Native GGUF `UD-IQ4_XS` (fused int8 v2 prefill and `Q4_K` decode tail)
@@ -319,16 +318,3 @@ basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_ass
 python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
   --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
 ```
-
-### NVFP4 MoE prefill below `sm_100` (per-row int8 `m16n8k32`)
-
-Below `sm_100` (`src/prefill/moe_fp4_ada.cuh`), NVFP4 MoE prompt chunks dequantize each expert's weights and each activation row to symmetric per-row int8 with one FP32 scale per row (`amax / 127`) and accumulate int32 on `m16n8k32` tensor cores, chunking experts within a 256 MiB weight scratch cap. Rows with tiny finite `amax < 1e-36` pre-scale by `2^64` before dividing so the reciprocal cannot overflow FP32; non-finite rows or underflowed scales flush to zero.
-
-Paired check over the 7 long conversations (`410..416`, `8,095–31,527` prompt tokens, `4,011` assistant rows — the only suite conversations reaching `FP4_MIN_TOKENS = 1024`) from [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) (`ref_qwen4_35b_assistant.safetensors`, `--kv int8`, `--expert-cache 3200`, `--max-context 32768`, comparing `7b1d1064f7` FP16 fallback against `moe-fp4-ada-int8-k32`):
-
-| Path | Scope | KLD mean | Top-1 | PPL |
-| --- | --- | ---: | ---: | ---: |
-| FP16 `m16n8k16` fallback (`7b1d1064f7`) | 7 long convs (4,011 rows) | 0.049419 | 94.59% | 1.1880 (ref 1.1515) |
-| Per-row int8 `m16n8k32` | 7 long convs (4,011 rows) | 0.048171 | 94.39% | 1.1855 (ref 1.1515) |
-
-Paired on the same rows: `dKLD = -0.001248` (naive SE `0.001571`), `dtop-1 = -0.199` percentage points. Conversation-bootstrap error bars from `tools/quality_suite/score.py` are not yet recorded for this slice. The 21-conversation `--smoke` slice (all prompts below `1,024` tokens) does not exercise `moe_fp4_ada.cuh` and stayed flat (`0.056410 ± 0.012559` vs `0.056998 ± 0.013139`).

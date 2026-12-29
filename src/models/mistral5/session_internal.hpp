@@ -17,8 +17,10 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/adapter/apply.hpp"
+#include "models/mistral5/draft_batch_collect.hpp"
 #include "models/mistral5/model.hpp"
-#include "models/mistral5/prompt_mark.hpp"
+#include "models/mistral5/places.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,15 +32,16 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 namespace basalt::models::mistral5 {
 
 constexpr int kStage = 4;   // pinned staging slots for a call's tokens and positions
+constexpr int kHistoryRows = 40;   // the MTP rows of the slots of one draft_batch, at most, in one call (the matvec parity test's widest window)
 /// The canonical prompt grid with other slots running (prefill_window_rows): a read's chunks end at multiples of it, the
 /// prompt path's widest chunk (PromptPath::kMaxChunk), so a prompt's chunks are the same alone and beside other slots.
 constexpr int kGridRows = 16384;
+constexpr int kAdaptedRows = 1024;   // the rows of a prompt chunk whose MLP goes at a time when an adapter changes it
 
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
@@ -69,14 +72,11 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     void* top_scr = nullptr;
-    int32_t* io = nullptr;                                      // tokens [R], positions [R]
+    int32_t* io = nullptr;                                      // tokens [R], positions [R]; with adapters each row's [R]
+    float *ad_z = nullptr, *ad_zr = nullptr;                    // with adapters: their steps' scratch, the routed branch's apart
 };
 
 struct PromptBuffers;
-/// Grouped gateless products for one window of staged prompt rows, their latents already in Q8_1 (xq_lat).
-void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
-                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
-
 /// Count a prompt chunk's scratch either disjoint for tier placement, or shared as allocated.
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
@@ -102,13 +102,15 @@ struct Drafts {
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
+class Session;
+
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
     float* lp = nullptr;          // row_logprobs' scratch for a session window
     Work w;
     float* logits = nullptr;      // [rows][V]
-    int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
+    int32_t* io_h = nullptr;      // pinned [kStage][3][rows]
     /// The slots' drafts in one chain (draft_batch), a row a slot, on w and the logits: each step's positions, tokens and
     /// picks [2 kMaxDrafts + 1][slots] (and their pinned staging), the first step's states, the block's rows, the picks' log
     /// probabilities [kMaxDrafts][slots][kLogprobStride].
@@ -116,11 +118,27 @@ struct BatchScratch {
         int32_t *io = nullptr, *io_h = nullptr;
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
+    /// The MTP caches' rows of the slots a draft_batch settles, gathered into one call: each slot's rows (their states
+    /// copied into dr.cat in order, their tokens and positions here) wait for history_flush.
+    struct History {
+        struct Item {
+            Session* s;
+            int row0, rows;
+        };
+        bool on = false;
+        int rows = 0, cap = 0;
+        std::vector<int32_t> tok, pos;
+        std::vector<Item> items;
+    } hist;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
+    uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
+    uint8_t* seg_of_h = nullptr;          // pinned [kStage][kBatchCap]
+    float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
+    float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
@@ -134,29 +152,6 @@ struct BatchScratch {
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
-
-/// Two streams exchanged for a scope, also when a launch throws in it.
-struct StreamSwap {
-    cudaStream_t &a, &b;
-    StreamSwap(cudaStream_t& x, cudaStream_t& y) : a(x), b(y) { std::swap(a, b); }
-    ~StreamSwap() { std::swap(a, b); }
-    StreamSwap(const StreamSwap&) = delete;
-    StreamSwap& operator=(const StreamSwap&) = delete;
-};
-
-/// The launches of a capture `gr` has begun. A throw ends the capture, on the thread that began it: the stream would record the
-/// launches after it instead of running them.
-template <class F>
-void record(core::CapturedGraph& gr, cudaStream_t st, F&& launches) {
-    try {
-        launches();
-    } catch (...) {
-        std::string ignored;
-        (void) gr.end(st, ignored);
-        (void) cudaGetLastError();
-        throw;
-    }
-}
 
 class Session;
 struct TpPrompt;
@@ -206,14 +201,16 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
     model::Result set_low_memory(bool low, int64_t& expert_slots) override;
+    model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     std::string info_words() const override;
+    bool disk_identity_extra(std::string& out) const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
-        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+        return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
@@ -228,8 +225,9 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    void between_requests() override;
+    void end_prompt() override;
     bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
-    bool checkpoints_inside() const override { return !m_.tp2(); }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
@@ -238,25 +236,44 @@ public:
     // a batch window runs its launches directly: its composition (each slot's rows and keys' bound) rarely repeats, and a
     // graph's capture and instantiation cost more than the launches it saves
     bool batch_captured() const override { return false; }
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
 
     // session_state.cpp: the cells from the model's KV pool, the conversation's state for checkpoints and swaps
     model::Result kv_back(int64_t positions) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens,
+                                   const ModelSession* const* idle = nullptr, int n_idle = 0) override;
     void kv_trim(int64_t positions) override;
+    bool idle_kept() const { return idle_kept_; }
+    void clear_idle_kept() { idle_kept_ = false; }
+    uint64_t idle_kept_pool_bytes() const { return idle_kept_ ? pk_.pool_held() : 0; }
+    uint64_t release_idle_kv_locked();
     void kv_room_take() override;
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
-    bool copies_cells() const override;
-    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
-    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
-    size_t cells_bytes(int64_t positions) const override { return (size_t) positions * (size_t) cs_; }
+    bool copies_cells() const override { return !m_.tp2() && kv_layers_.empty(); }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    size_t cells_bytes(int64_t positions) const override {
+        if (!kv_layers_.empty()) {
+            size_t row = (size_t) idx_cs_;
+            for (int64_t c : kv_layer_cs_) row += (size_t) c;
+            return (size_t) positions * row;
+        }
+        return (size_t) positions * (size_t) (cs_ + idx_cs_);
+    }
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
+    model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                  core::ConversationSegmentPool* pool) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }
 
@@ -272,11 +289,25 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
+    /// Every chunk still ends on the grid (prefill_chunk).
+    int prefill_alone_rows() const override;
+    /// A last piece that can ride in a pass comes in the call of the pass before it.
+    int prefill_alone_min_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
                                      const model::PrefillCallbacks&) override;
+    bool prefill_image_groups() const override;
+    model::Result prefill_image_group(const model::PrefillImageSpan* images, int n_images,
+                                      const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, n_images, callbacks, nullptr);
+    }
+    model::Result prefill_image_text_pair(const model::PrefillImageSpan* images, const model::PrefillTextSpan& text,
+                                          const model::PrefillCallbacks& callbacks) override {
+        return read_image_group(images, 2, callbacks, &text);
+    }
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -304,7 +335,6 @@ private:
         Session* s;
         int row0, rows;
         int64_t pos, keys;
-        bool prompt = false;   // a prompt's rows: --route-tail-skip leaves them exact
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
@@ -316,7 +346,7 @@ private:
     // session.cpp
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
-    bool settle_one(int64_t pos, std::string& err);   // settle() on one card
+    void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
@@ -326,44 +356,59 @@ private:
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
     /// `vhead`: the head in its two stages, exact only on the rows a greedy pick or a list of at most kSamplerNarrowMax reads
     /// (1), or those and every row within kVheadDepth of the best (2: min_p with no top_k).
-    /// `decode`: a decode window, whose routes --route-tail-skip may filter (a prompt's rows and the drafter's never are).
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0, bool decode = false);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead = 0);
     /// The last window's logits exact on every row: the whole head again over the rows' states after a two-stage one.
     bool ensure_exact_logits(std::string& err);
+    bool batch_logits_stale() const { return batch_logits_ != nullptr && batch_logits_gen_ != m_.batch_round_gen(); }
+    float* active_logits() const {
+        return (batch_logits_ != nullptr && batch_logits_gen_ == m_.batch_round_gen()) ? batch_logits_ : logits_;
+    }
     bool check(std::string& err);
+    /// An adapter of these rows changes `at` in the layer the body is in.
+    bool touched(const Work& w, At at) const;
+    /// The steps of the rows' adapters at the layer the body is in, behind what read `x`. `z`: w.ad_z, or w.ad_zr on the routed branch.
+    void adapt(const Work& w, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const float* x, int rows, float* z,
+               adapter::Num x_num = adapter::Num::F32);
+    /// A prompt chunk's MLP from w.xf with the steps on it, kAdaptedRows rows at a time.
+    void adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    /// `half` of a sliced pass's MoE block: 1 its choices and latents, 2 from the merge of the routed experts on.
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0, int half = 0);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int vhead = 0,
+              int64_t prompt_end = 0, const std::function<void(size_t)>& progress = {});
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
-    void keep_marked(float* to, const float* from, size_t bytes);
-    // The running state's regions. On one card a prompt pass leaves the buffers of a window's rows alone, so the state at
-    // the mark is kept there: `marked` names those.
-    void running_view(core::RunningState& st, bool marked) const;
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out, bool xq = false, int state = -1);
+              float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    /// `choose`: a prompt chunk's choices and latents only, its experts run with the pass's (PromptPath::experts_pass).
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool choose = false);
+    void experts_beside(Work& w, int rows);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
-    void drop_tail(int layer, int32_t* ids, float* weights, int rows);   // --route-tail-skip over the window's routes
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
+                                   const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
-    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int left, int64_t pos0, bool& windows, std::string& err);
-    bool prompt_end(std::string& err);
+    bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err,
+                      const model::PrefillCallbacks& callbacks, int base,
+                      const model::PrefillImageSpan* images = nullptr, int n_images = 0,
+                      const model::PrefillTextSpan* text = nullptr);
+    bool prompt_end(std::string& err, bool defer_peer = false);
+    bool can_resize() const;
+    bool sync_experts(std::string& err);
     void window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
                         bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
+    /// While a draft_batch settles its slots, a slot's history rows join the batch's one call (false: no room, run them now).
+    bool history_queue(int64_t pos0, int rows, const int32_t* next, const float* h);
+    bool history_flush(std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
@@ -397,7 +442,7 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false);
+                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
@@ -406,7 +451,7 @@ private:
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
-    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
@@ -430,6 +475,9 @@ private:
     float* r1_logits_dev1_ = nullptr;
     float* r0_logits_ = nullptr;             // striped head: the first card's [w_.R][its head rows]
     bool head_full_ = true;                  // false after a greedy head kept the second card's half: gathered when read
+    int adapter_ = adapter::Bank::kBase;     // the conversation's (set_adapter)
+    bool adapted_ = false;                   // the rows staged last have adapters
+    int layer_ = -1;                         // with adapters: the layer the body is in, by its mixer
     bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
     bool last_tp_greedy_ = false;            // the head's finish wrote the greedy picks into pick_
     void* vhead_scr_[2] = {};                // mx_vhead's scratch per card (zeroed once)
@@ -465,8 +513,14 @@ private:
     Work w_;                                  // a window's (the shared BatchScratch::solo)
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
-    int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    bool idle_kept_ = false;                  // kv_trim(0) kept fixed state and first cell granule mapped for reuse
+    int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    int64_t cs_ = 0;                          // the KV cell stride (single-array path)
+    uint8_t* cells_ = nullptr;                // the KV cells' range: position p's at cells_ + p * cs_
+    int64_t idx_cs_ = 0;                      // optional split indexer cell stride (0 when interleaved in cells_)
+    uint8_t* idx_cells_ = nullptr;            // optional split indexer cells' range in VRAM
+    std::vector<uint8_t*> kv_layers_;         // per-layer contiguous KV ranges in host NUMA VMM
+    std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
@@ -476,22 +530,17 @@ private:
     size_t gs_floats_ = 0;
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
-    bool drop_tail_ = false;   // the window being launched is a decode one under --route-tail-skip
-    struct DropTail {   // drop_tail_ for one window's launches
-        bool& on;
-        DropTail(bool& flag, bool value) : on(flag) { on = value; }
-        ~DropTail() { on = false; }
-        DropTail(const DropTail&) = delete;
-        DropTail& operator=(const DropTail&) = delete;
-    };
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct
     float* logits_ = nullptr;                // [w_.R][V]
+    float* batch_logits_ = nullptr;          // points into batch().logits while batch_logits_gen_ matches the current round
+    uint64_t batch_logits_gen_ = 0;
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
+    bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
@@ -502,18 +551,17 @@ private:
     std::vector<int32_t> hist_;
     bool stale_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
-    // the position inside the read in hand whose state is copied on the way (prefill_chunk only)
-    PromptMark mark_;
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
-    int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
+    int scan_fork_ = -1;
+    bool join_pending_ = false;
 };
 
 }  // namespace basalt::models::mistral5

@@ -1,28 +1,20 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/program/flag_rules.hpp"
 #include "basalt/protocol.hpp"
 #include "state.hpp"
 #include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
+
+#include <iostream>
+#include <sstream>
 
 namespace basalt::program::serve {
 
 // ---- what the watchdog prints before it stops a stalled engine
-struct MemSample {
-    unsigned long long faults = 0, rss_mib = 0, avail_mib = 0, commit_mib = 0;   // faults: hard
-};
-MemSample mem_sample() {
-    const basalt::platform::ProcessMemory p = basalt::platform::process_memory();
-    MemSample m;
-    m.faults = p.faults;
-    m.rss_mib = p.rss_mib;
-    m.avail_mib = p.avail_mib;
-    m.commit_mib = p.commit_mib;
-    return m;
-}
-
 // the stage the watchdog names: "<where> <detail>", and the prompt chunk a batched read is in
 std::string stage_text() {
     const basalt::core::Progress& p = basalt::core::progress();
@@ -57,12 +49,10 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         }
         if (auto fn = basalt::core::diag_pool_fn().load()) fn(f);
         if (auto fn = basalt::core::diag_verify_fn().load()) fn(f);
+        if (auto fn = basalt::core::diag_reads_fn().load()) fn(f);
         disk_wait_threads(f);
-        const MemSample m = mem_sample();
-        std::fprintf(f, "  memory: %llu MiB resident, %llu MiB %s, %llu MiB RAM available; %llu %s\n", m.rss_mib,
-                     m.commit_mib,
-                     "in swap", m.avail_mib, m.faults, "major page faults so far"
-        );
+        const auto m = basalt::platform::process_memory();
+        std::fputs(m.stall_line().c_str(), f);
         std::fflush(f);
     }
 }
@@ -181,13 +171,13 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });
     if (shed)
         basalt::log::info("basalt serve", "conversation cache: RAM admission short, shed %zu parked conversation%s (%zu handed to the disk tier) and retried (need %zu MiB plus %llu MiB floor)",
-                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) o.conversation_cache_min_free_mib);
+                          shed, shed == 1 ? "" : "s", handed, (size_t) (need >> 20), (unsigned long long) (why.floor >> 20));
     return capture_admit(need, floor, verdict);
 }
 
@@ -240,14 +230,37 @@ bool Runtime::admit_parking(uint64_t need, basalt::core::ConversationFloor floor
     return false;
 }
 
+// STOP belongs to the latest generation on the pipe, even when the command thread is still
+// finishing the previous one. Only STOP scans the queue, and a repeated stop has no extra effect.
+void Runtime::stop_request() {
+    std::lock_guard<std::mutex> lk(in_mu);
+    const auto queued = std::count_if(in_lines.begin(), in_lines.end(), is_request_line);
+    if (queued) {
+        const uint64_t target = requests_taken + (uint64_t) queued;
+        if (pending_stops.empty() || pending_stops.back() != target) pending_stops.push_back(target);
+    } else if (request_active) {
+        stop_req.store(true);
+    }
+}
+
+void Runtime::take_input(std::string& out) {
+    out = std::move(in_lines.front());
+    in_lines.pop_front();
+    if (!is_request_line(out)) return;
+    ++requests_taken;
+    request_active = true;
+    const bool stopped = !pending_stops.empty() && pending_stops.front() == requests_taken;
+    if (stopped) pending_stops.pop_front();
+    stop_req.store(stopped || stdin_lost.load());
+}
+
 bool Runtime::next_line(std::string& out) {
     const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_input(out);
     return true;
 }
 
@@ -259,8 +272,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (!came) return 0;
     if (in_lines.empty()) return -1;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_input(out);
     return 1;
 }
 
@@ -324,8 +336,7 @@ bool Runtime::halted() {
 bool Runtime::try_next_line(std::string& out) {
     std::lock_guard<std::mutex> lk(in_mu);
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    take_input(out);
     return true;
 }
 
@@ -361,6 +372,9 @@ int Runtime::init_protocol() {
     }
 
     gent_seq = 0;
+    requests_taken = 0;
+    request_active = false;
+    pending_stops.clear();
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
 
@@ -496,7 +510,7 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "STOP") { stop_request(); continue; }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
@@ -510,6 +524,14 @@ int Runtime::init_protocol() {
             }
             if (l.rfind("PROMPTI", 0) == 0) {
                 take_prompt_ids(l);
+                continue;
+            }
+            if (l.rfind("PHEAD ", 0) == 0) {
+                prompt_heads(l);
+                continue;
+            }
+            if (l.rfind("PFREE ", 0) == 0) {
+                prompt_free_input(l);
                 continue;
             }
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
@@ -538,9 +560,9 @@ int Runtime::init_protocol() {
             in_lines.push_back(l);
             in_cv.notify_one();
         }
+        std::lock_guard<std::mutex> lk(in_mu);
         stdin_lost.store(true);
         stop_req.store(true);
-        std::lock_guard<std::mutex> lk(in_mu);
         in_eof = true;
         in_cv.notify_one();
     });
@@ -569,8 +591,8 @@ void Runtime::note_free_vram() {
     if (free_mib >= floor) {
         basalt::log::info("basalt serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
     } else {
-        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). "
-                                    "With --expert-cache auto, try raising --vram-reserve-mib", (long long) free_mib, floor);
+        basalt::log::warn("basalt", "requests may stall with %lld MiB of VRAM free after loading (below the %d MiB floor). %s",
+                          (long long) free_mib, floor, low_vram_advice(o.batch).c_str());
     }
 }
 
@@ -616,9 +638,12 @@ int Runtime::announce() {
                 for (;;) {
                     std::this_thread::sleep_for(std::chrono::seconds(1));
                     const auto now = std::chrono::steady_clock::now();
+                    const bool busy = p.busy.load();   // BusyScope publishes the entry beat before setting busy
                     const uint64_t b = p.beats.load();
-                    if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
+                    if (!busy || b != last) { last = b; ticks_at = p.ticks.load(); since = now; continue; }
                     if (now - since < std::chrono::seconds(limit)) continue;
+                    basalt::platform::arm_hard_exit_deadline(basalt::core::kStallExit,
+                                                             basalt::core::kStallHardDeadlineMs);
                     basalt::log::error("basalt serve", "no progress for %d s during a request (%s) - stopping "
                                          "the engine so the server starts it again (--stall-seconds)",
                                  limit, stage_text().c_str());

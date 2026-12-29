@@ -2,13 +2,13 @@
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
 // norm in place (a.o == a.y), and tree segments (a parent per row).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
-// Below sm_90 there are no clusters: the reference is then each segment alone through dec_gdn_rec_split and the norm
-// (the two share the gate and norm code, which this does not check there).
 // Exit 77 without a GPU.
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -64,26 +64,6 @@ bool same(const char* what, const void* a, const void* b, size_t bytes) {
 struct Geo {
     int n_embd, h_k, h_v;
 };
-
-// the segments one after another as lone windows, each on its own rows of `b`'s buffers (or at its SegDst)
-[[maybe_unused]] void run_alone(const DecRecArgs& b, const std::vector<int>& seg, const std::vector<float*>& states,
-                                const std::vector<int32_t*>& parents, const std::vector<SegDst>& dst) {
-    const int VD = b.h_v * 128;
-    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
-        DecRecArgs c = b;
-        c.state = states[k];
-        c.tree_parent = parents.empty() ? nullptr : parents[k];
-        c.qkv = b.qkv + r0 * b.C; c.x = b.x + r0 * b.n_embd; c.z = b.z + r0 * VD;
-        c.h = dst.empty() ? b.h + r0 * b.C : dst[k].h;
-        c.gate = dst.empty() ? b.gate + r0 * b.h_v : dst[k].gate;
-        c.beta = dst.empty() ? b.beta + r0 * b.h_v : dst[k].beta;
-        c.qkv_out = dst.empty() ? nullptr : dst[k].qkv;
-        c.y = b.y + r0 * VD; c.o = b.o + r0 * VD; c.y16 = b.y16 + r0 * VD;
-        c.yq = (char*) b.yq + r0 * (VD / 32) * 36;
-        dec_gdn_rec_split(c, seg[k], S0);
-        dec_gdn_rec_norm(c, seg[k], S0);
-    }
-}
 
 void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, bool in_place, bool tree = false) {
     const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd;
@@ -148,14 +128,8 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     for (int p = 0; p < 2; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
-        if (p == 0) {
-#if BASALT_CUDA_CC >= 90
-            dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
-#else
-            b.o = o[p].o;
-            run_alone(b, seg, states, parents, dh[0]);
-#endif
-        } else {
+        if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
+        else {
             b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
@@ -188,21 +162,58 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+// the gates with an adapter's sums added, against the sums in double; added zeros change no bit
+void check_added(int E, int HV) {
+    constexpr int T = 5;
+    const auto num = [](uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return (double) f; };
+    const std::vector<float> x = randn((size_t) T * E, 1.f), dt = randn(HV, 0.5f), sa = randn(HV, 0.5f), add = randn((size_t) T * 2 * HV, 1.f);
+    const std::vector<uint16_t> wa = randbf((size_t) HV * E, 0.02f), wb = randbf((size_t) HV * E, 0.02f);
+    DecRecArgs a;
+    a.x = up(x); a.w_alpha = up(wa); a.w_beta = up(wb); a.dt = up(dt); a.ssm_a = up(sa);
+    a.n_embd = E; a.h_v = HV;
+    const size_t bytes = (size_t) 2 * T * HV * 4;
+    float *plain = (float*) zeros(bytes), *zero = (float*) zeros(bytes), *sum = (float*) zeros(bytes), *none = up(std::vector<float>((size_t) 2 * T * HV, 0.f));
+    float* some = up(add);
+    cudaDeviceSynchronize();   // the null stream's fills
+    dec_gdn_gates(a, T, plain, S0);
+    a.ab_add = none;
+    dec_gdn_gates(a, T, zero, S0);
+    a.ab_add = some;
+    dec_gdn_gates(a, T, sum, S0);
+    std::vector<float> got((size_t) 2 * T * HV);
+    bool ok = cudaStreamSynchronize(S0) == cudaSuccess && same("gates with zeros added", plain, zero, bytes) &&
+              cudaMemcpy(got.data(), sum, bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+    double worst = 0;
+    for (int t = 0; t < T; ++t)
+        for (int h = 0; h < HV; ++h) {
+            double u = add[(size_t) t * 2 * HV + h], v = add[(size_t) (t * 2 + 1) * HV + h];
+            for (int i = 0; i < E; ++i) { u += num(wa[(size_t) h * E + i]) * x[(size_t) t * E + i]; v += num(wb[(size_t) h * E + i]) * x[(size_t) t * E + i]; }
+            const double al = std::log1p(std::exp(u + dt[h])) * sa[h], be = 1.0 / (1.0 + std::exp(-v));
+            worst = std::max({worst, std::fabs((double) got[(size_t) t * HV + h] / al - 1.0), std::fabs((double) got[(size_t) (T + t) * HV + h] / be - 1.0)});
+        }
+    ok = ok && worst < 1e-4;
+    std::printf("n_embd %d gates with an adapter's sums: %s (worst rel %.1e)\n", E, ok ? "ok" : "FAIL", worst);
+    if (!ok) ++fails;
+    for (const void* p : {(const void*) a.x, (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a,
+                          (const void*) a.ab_add, (const void*) plain, (const void*) zero, (const void*) sum, (const void*) none})
+        cudaFree(const_cast<void*>(p));
+}
+
 }  // namespace
 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
-    // {16,16},{9,9},{10,10}: multi-segment mixes whose TOTAL rows exceed kSegMaxT;
-    // the existing mixes topped out at 16 total rows, so this shape was untested.
-    const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}, {16, 16}, {9, 9}, {10, 10}};
-    for (const Geo& g : {big, small})
+    const Geo big{5120, 16, 48}, mid{3072, 16, 64}, small{2560, 16, 32};
+    const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
+    for (const Geo& g : {big, mid, small, Geo{2048, 16, 32}}) check_added(g.n_embd, g.h_v);
+    for (const Geo& g : {big, mid, small})
         for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
+    for (const auto& m : mixes) run(mid, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

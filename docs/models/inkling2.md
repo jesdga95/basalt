@@ -46,10 +46,11 @@ the text model.
 
 ## Memory
 
-The main card's spilled experts need physical RAM at load. The GPU plan checks
-available RAM when known. On Ada the loader tries to pin the CPU expert arena
-and uses pageable RAM if pinning fails. There is no file-backed fallback.
-Freeing VRAM can reduce the spill.
+All experts spilled from the main card need physical RAM at load.
+There is no file-backed fallback for that allocation. The GPU plan checks the
+spill against available RAM when known. Basalt tries page-locked RAM first and
+falls back to 4 KiB-aligned pageable RAM if CUDA refuses pinning. Increasing a
+page file adds commit capacity, not physical RAM; freeing VRAM reduces the spill.
 
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
@@ -57,7 +58,7 @@ Freeing VRAM can reduce the spill.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
   with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
   normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
-  full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
+  full layer (4 KiB fp16 with `--kv fp16`, 2.06 KiB int8 with the others); the window layers' rings do not grow.
 - **What the plan charges beside the experts:** the card's spare (1 GiB, or `--vram-reserve-mib N`, less the image
   encoder's modules), each slot's own buffers, and what the slots share: 768 MiB for the prompt path and the kernels'
   books, the batch-width scratch (128 MiB at a window of 320 rows, scaled down to the rows a lone slot can hold), the
@@ -69,7 +70,7 @@ Freeing VRAM can reduce the spill.
   moves more fixed experts to RAM, retaining the requested context and elastic copies. Exhausted retries, a CUDA
   error or a cleanup failure refuse startup. Explicit expert caps and multi-card placement do not retry.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into host RAM, just enough,
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into RAM (page-locked, or pageable if pinning fails), just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows
   those experts need to mapped memory, then rings the CPU coordinator. The CPU pool (`--pool-workers`) runs those pairs
   while the card runs the rest. The card takes the CPU's rows only when the completion ticket matches the visit. Visits
@@ -135,20 +136,6 @@ Freeing VRAM can reduce the spill.
   engine with every expert on the card gives nothing back before the driver moves it. No `--vram-elastic` (Flash-Next's
   segmented cache) is needed or accepted. At `--max-context 1048576 --kv fp8` on an RTX 5090 with images on the card holds
   28.4 GB awake and 20 MiB asleep; the wake takes about 2 s and every token after it equals the one before.
-
-## Experimental ZHA on Ada
-
-Use `--kv zha --max-running 1 --spec 0` on a single GPU. This mode is opt-in. It disables
-automatic drafting and rejects an explicit drafting window or multiple slots. Choose a context
-that fits host RAM. For example, start with
-`basalt serve PACK --kv zha --max-context 65536 --max-running 1 --spec 0`.
-
-Global attention keeps its INT8 keys and values in mapped, pinned host RAM. The GPU keeps the
-sliding windows, a recent ring, and summaries of older chunks. Host storage for eight global visits
-is 18 KiB per token (1,152 MiB at 64K, 4.5 GiB at 256K), allocated at startup for the full
-configured context. Budget separately for the experts in RAM.
-The tradeoff is PCIe traffic and [approximate attention](../precision/inkling2.md#experimental-zha).
-A VRAM saving does not guarantee faster generation.
 
 ## Two cards
 
@@ -235,11 +222,10 @@ about 14,100, 13,300, 12,200 and 8,900 tok/s.
 On when the pack has the DSpark drafter. One block pass drafts up to seven tokens: three dense layers over the anchor and seven
 mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
 head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
-tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
-plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
-A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects
-more from it than from the block: a 2,405-token copy prompt decodes 13 % faster. The model takes no `--suffix-draft` flag, so the
-threshold stays 3.
+tokens per millisecond (`include/basalt/spec/draft_policy.hpp`). `--spec N` caps the window (default 16; 8, the last accepted
+token plus the block, with `--suffix-draft 0`). The target checks every draft. Turning drafting off with `--spec 1` frees VRAM and can [change expert placement and greedy output](../precision/inkling2.md#drafting).
+A window also takes a draft copied from an earlier repeat of at least `--suffix-draft` tokens (default 3) of the context when
+the policy expects more from it than from the block: a 2,405-token copy prompt decodes 13 % faster.
 
 ## Parallel slots
 
@@ -285,8 +271,8 @@ checkerboard (8 x 8 squares of 204 and 153), as the model saw in training; the m
   (`<invoke name="..."><parameter name="...">...</parameter></invoke>`, bare or inside `<tool_call><function_calls>`, with
   or without `string="true"`, or the same parameters under `<functions.name>`) or as a JSON object holding the name and
   the arguments (`{"name": "...", "arguments" | "args": {...}}`, bare or inside `<tool_call>`) when it names one of the
-  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), but the arguments it streamed
-  are closed into valid JSON.
+  request's tools. Tags quoted in code, or naming no tool of the request, stay text. A call cut off by `max_tokens` is not a call (the finish is `length`), and the arguments it streamed
+  stay open.
 
 ## Limits
 

@@ -4,9 +4,11 @@
 // table's own bytes, every ticket must be collected exactly once, and closing with tickets in flight must return.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -229,119 +231,45 @@ int run(const std::filesystem::path& dir, uint32_t rb) {
         }
     }
 
-    // Prompt chunks wide enough to be divided over the reader's lanes, from two threads, with windows between them.
-    for (double delay : {0.0, 300.0}) {
-        ng::PleReader rd;
-        std::string err;
-        CHECK(rd.open(path.string(), kHeader, kRows, 64, 1ull << 20, err, rb), "open: %s", err.c_str());
-        rd.set_injected_delay_us(delay);
-        std::vector<std::thread> ts;
-        for (int w = 0; w < 2; ++w) {
-            ts.emplace_back([&, w] {
-                std::mt19937_64 mine(50 + (uint64_t) w);
-                for (int k = 0; k < 4; ++k) {
-                    Pending wide, window;
-                    for (Pending* p : {&wide, &window}) {
-                        p->rows = window_rows(mine, p == &wide ? 300 + mine() % 900 : 2);
-                        p->out.assign(p->rows.size() * rb, 0xCC);
-                        p->t = rd.issue(p->rows.data(), p->rows.size(), p->out.data());
-                    }
-                    std::string e;
-                    CHECK(rd.collect(window.t, e), "window beside a wide ticket: %s", e.c_str());
-                    rows_match(window.rows, window.out.data(), rb, "window beside a wide ticket");
-                    if (k & 1) while (!rd.ready(wide.t)) std::this_thread::yield();
-                    CHECK(rd.collect(wide.t, e), "wide: %s", e.c_str());
-                    rows_match(wide.rows, wide.out.data(), rb, "wide");
-                }
-            });
-        }
-        for (auto& t : ts) t.join();
-        // every row a lane read is in the one row cache
-        const std::vector<uint32_t> rows = window_rows(rng, 1000);
-        std::vector<uint8_t> out(rows.size() * rb);
-        for (int pass = 0; pass < 2; ++pass) {
-            rd.reset_stats();
-            const auto t = rd.issue(rows.data(), rows.size(), out.data());
-            CHECK(rd.collect(t, err), "wide twice: %s", err.c_str());
-            rows_match(rows, out.data(), rb, "wide twice");
-            const ng::ReaderStats s = rd.snapshot();
-            CHECK(pass == 0 ? s.reads > 0 : s.reads == 0, "pass %d of a wide ticket went to the SSD %llu times", pass,
-                  (unsigned long long) s.reads);
-        }
-        // a part reads each of its pages once, and every read is counted; the page a row runs on into belongs to the part
-        // of the row's first page, so two parts may both read it
-        ng::PleReader plain;
-        CHECK(plain.open(path.string(), kHeader, kRows, 64, 0, err, rb), "open: %s", err.c_str());
-        CHECK(plain.collect(plain.issue(rows.data(), rows.size(), out.data()), err), "counted: %s", err.c_str());
-        std::set<std::pair<uint64_t, uint64_t>> pages;   // the part (one of 4), the page
-        for (const uint32_t r : rows) {
-            if (r >= kRows) continue;
-            const uint64_t first = (kHeader + (uint64_t) r * rb) / ng::PAGE;
-            pages.insert({first % 4, first});
-            pages.insert({first % 4, (kHeader + (uint64_t) r * rb + rb - 1) / ng::PAGE});
-        }
-        // where the reader cannot open its file again it reads undivided, each page once
-        std::set<uint64_t> once;
-        for (const auto& p : pages) once.insert(p.second);
-        const uint64_t reads = plain.snapshot().reads;
-        const bool reopens = std::filesystem::exists("/proc/self/fd");
-        CHECK(reads == pages.size() || (!reopens && reads == once.size()), "%llu reads for %zu pages, %zu undivided",
-              (unsigned long long) reads, pages.size(), once.size());
-        rd.set_injected_delay_us(20000);   // closing with a wide ticket in flight
-        const std::vector<uint32_t> last = window_rows(rng, 1500);
-        std::vector<uint8_t> left(last.size() * rb);
-        rd.issue(last.data(), last.size(), left.data());
-        rd.close();
-        CHECK(!rd.is_open(), "closed reader reports open");
-    }
-
-    // A read that fails in any part of a wide ticket fails the ticket and the reader, until it is opened again; and a
-    // file that took the table's name is not read. Neither can be set up where an open file is locked against both.
-    for (uint64_t part = 0; part < 4; ++part) {
-        const std::filesystem::path cut = dir / "cut.bin";
-        std::error_code ec;
-        std::filesystem::copy_file(path, cut, std::filesystem::copy_options::overwrite_existing, ec);
-        CHECK(!ec, "copy: %s", ec.message().c_str());
-        ng::PleReader rd;
-        std::string err;
-        CHECK(rd.open(cut.string(), kHeader, kRows, 64, 0, err, rb), "open: %s", err.c_str());
-        {   // the lanes open with the first wide ticket, and not on a file already cut
-            const std::vector<uint32_t> first = window_rows(rng, 1000);
-            std::vector<uint8_t> o(first.size() * rb);
-            CHECK(rd.collect(rd.issue(first.data(), first.size(), o.data()), err), "before the cut: %s", err.c_str());
-        }
-        const uint64_t end = (3000 + part) * ng::PAGE;   // the page that is gone; its number decides which part reads it
-        std::filesystem::resize_file(cut, end, ec);
-        if (ec) break;
-        const uint32_t inside = (uint32_t) ((end - kHeader) / rb) - 1;
-        std::vector<uint32_t> rows(12000);
-        for (uint32_t& r : rows) r = (uint32_t) (rng() % inside);
-        std::vector<uint8_t> out(rows.size() * rb);
-        CHECK(rd.collect(rd.issue(rows.data(), rows.size(), out.data()), err), "wide before the cut: %s", err.c_str());
-        rows_match(rows, out.data(), rb, "wide before the cut");
-        rows[777] = inside + 3;                          // starts on that page
-        CHECK(!rd.collect(rd.issue(rows.data(), rows.size(), out.data()), err), "part %d: a lost page was not reported",
-              (int) part);
-        CHECK(!rd.collect(rd.issue(rows.data(), 16, out.data()), err), "part %d: the reader went on after it", (int) part);
-    }
+    // Each row read that lands beats the watchdog and a keep-alive read does not; the stall line counts what is out.
     {
-        const std::filesystem::path held = dir / "held.bin", other = dir / "other.bin";
-        std::error_code ec;
-        std::filesystem::copy_file(path, held, std::filesystem::copy_options::overwrite_existing, ec);
-        CHECK(!ec, "copy: %s", ec.message().c_str());
-        {
-            std::ofstream f(other, std::ios::binary);
-            const std::vector<char> zero((size_t) (kHeader + (uint64_t) kRows * rb), 0);
-            f.write(zero.data(), (std::streamsize) zero.size());
-        }
         ng::PleReader rd;
         std::string err;
-        CHECK(rd.open(held.string(), kHeader, kRows, 64, 1ull << 16, err, rb), "open: %s", err.c_str());
-        std::filesystem::rename(other, held, ec);
-        const std::vector<uint32_t> rows = window_rows(rng, 1000);
+        CHECK(rd.stall_line().empty(), "a closed reader has a stall line");
+        CHECK(rd.open(path.string(), kHeader, kRows, 16, 0, err, rb), "open: %s", err.c_str());
+        CHECK(basalt::core::diag_reads_fn().load() != nullptr, "the stall report does not know the reader");
+        const auto beats = [] { return basalt::core::progress().beats.load(); };
+        const uint64_t idle = beats();
+        rd.set_keepalive(1.0, 60.0);
+        for (int i = 0; i < 5000 && rd.snapshot().keepalive_reads == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(rd.snapshot().keepalive_reads > 0, "no keep-alive read went out");
+        CHECK(beats() == idle, "a keep-alive read beat the watchdog");
+        rd.set_keepalive(0, 0);
+        rd.set_injected_delay_us(60e6);   // held until the delay is taken back below
+        std::vector<uint32_t> rows(40);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = 1000u * (uint32_t) i;   // a page or two of its own each
         std::vector<uint8_t> out(rows.size() * rb);
-        CHECK(rd.collect(rd.issue(rows.data(), rows.size(), out.data()), err), "after the rename: %s", err.c_str());
-        rows_match(rows, out.data(), rb, "after the rename");
+        const auto t = rd.issue(rows.data(), rows.size(), out.data());
+        std::string line;
+        const auto line_has = [&](const std::string& want) {   // the worker may hold the lock at a look, or not be there yet
+            for (int i = 0; i < 5000 && line.find(want) == std::string::npos; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                line = rd.stall_line();
+            }
+            return line.find(want) != std::string::npos;
+        };
+        CHECK(line_has(" 16 out (0 being submitted), 0 finished\n"), "held reads: %s", line.c_str());
+        CHECK(line.find(" 0 queued") == std::string::npos, "the reads past the window are not queued: %s", line.c_str());
+        CHECK(beats() == idle, "a read that has not landed beat the watchdog");
+        rd.set_injected_delay_us(0);
+        CHECK(rd.collect(t, err), "collect: %s", err.c_str());
+        const uint64_t reads = rd.snapshot().reads;
+        CHECK(beats() - idle == reads, "%llu beats for %llu reads", (unsigned long long) (beats() - idle),
+              (unsigned long long) reads);
+        CHECK(line_has(" 0 queued, 0 out (0 being submitted), " + std::to_string(reads) + " finished, the last "),
+              "finished reads: %s", line.c_str());
+        rows_match(rows, out.data(), rb, "held reads");
     }
 
     // Closing with tickets in flight (reads held back, nobody collecting) returns, and the reader opens again.

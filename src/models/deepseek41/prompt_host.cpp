@@ -1,6 +1,7 @@
 // src/models/deepseek41/prompt_host.cpp - see prompt_host.hpp.
 #include "models/deepseek41/prompt_host.hpp"
 
+#include "basalt/core/device_copy.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -9,6 +10,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +21,9 @@
 namespace basalt::models::deepseek41 {
 
 uint64_t staged_stride(const ExpertLayer& e) {
-    uint64_t unit = 1;
+    // Keep every staged expert slot (and its down_off) 16-byte aligned as well as a multiple of both block sizes,
+    // so 16-byte cp.async loads in gate_up never overlap concurrent down-weight H2D writes on mixed-format layers.
+    uint64_t unit = 16;
     auto take = [&](int t) {
         // EXL3 / STQ-Trellis types are outside ggml's type table (ggml_type_size == 0): align to 256 bytes.
         const uint64_t bs = (kernels::cpu::exl3_supported(t) || kernels::cpu::stq_pair_supported(t))
@@ -32,8 +36,7 @@ uint64_t staged_stride(const ExpertLayer& e) {
     return (e.blob_bytes + unit - 1) / unit * unit;
 }
 
-bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream, float* to) const {
-    if (!to) to = hrows;
+bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int32_t>& tokens, void* stream) const {
     const size_t count = tokens.size();
     if (count == 0) return true;
     if (count > (size_t) share_rows) return false;
@@ -41,7 +44,7 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
     std::vector<const void*> src(count);
     std::vector<size_t> bytes(count, n * sizeof(float));
     for (size_t i = 0; i < count; ++i) {
-        dst[i] = to + i * n;
+        dst[i] = hrows + i * n;
         src[i] = x + (size_t) tokens[i] * n;
     }
     cudaMemcpyAttributes attr{};
@@ -55,27 +58,26 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
-    for (uint8_t* p : stage)
-        if (p) cudaFreeHost(p);
-    if (act_pinned) cudaFreeHost(act);
-    else platform::free_aligned(act);
+    platform::free_aligned(act);
 }
 
 bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
+    bool has_stq = false;
     bool all_stq = !m.pack().experts.empty();
     for (const ExpertLayer& e : m.pack().experts) {
         slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-        all_stq = all_stq && layer_is_exl3(e);   // as PrefillFfnImpl::init counts them
+        const bool stq = layer_is_exl3(e);
+        has_stq |= stq;
+        all_stq &= stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    // The CPU takes at most as many rows as there are pinned experts, on an STQ pack up to kShareRows. Each distinct
-    // input serves at least one row.
-    share_rows = all_stq ? prefillp::kShareRows : std::min(g.n_expert, prefillp::kShareRows);
-    act_stride = all_stq ? n * sizeof(float) : (size_t) kernels::cpu::kNativeActBytes;
+    const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
+                                                        m.tiers().reproducible, m.tiers().pool_workers) &&
+                          !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -84,23 +86,34 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         pinned_ += bytes;
         return true;
     };
-    constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
+    constexpr unsigned kPortable = cudaHostAllocPortable;
     ring_pieces = pieces;
     bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
-    for (int i = 0; ok && i < (stage_cap == 1 ? prefillp::kStqStages : 2); ++i) ok = pin(stage[i], stage_cap * slot, kPortable);
-    if (all_stq) {
-        act_pinned = true;
-        ok = ok && pin(act, act_stride * (size_t) share_rows, kPortable);
-    } else {
-        act = ok ? (uint8_t*) platform::alloc_aligned(act_stride * (size_t) share_rows, 64) : nullptr;
-    }
+              pin(stage[0], stage_cap * slot, kPortable) &&
+              pin(stage[1], stage_cap * slot, kPortable);
+    // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
+    auto cpu_buffers = [&](int rows) {
+        if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
+            act = (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) rows, 64);
+            if (act) {
+                share_rows = rows;
+                return true;
+            }
+            cudaFreeHost(hrows);
+            hrows = nullptr;
+            pinned_ -= (size_t) rows * n * sizeof(float);
+        }
+        cudaGetLastError();
+        return false;
+    };
+    if (ok) ok = (wide_cpu && cpu_buffers(prefillp::kCpuShareRows)) ||
+                 cpu_buffers(std::min(g.n_expert, prefillp::kShareRows));
     if (!ok || !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + (act_pinned ? 0 : act_stride * (size_t) share_rows);
+    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

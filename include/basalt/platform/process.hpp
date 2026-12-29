@@ -79,6 +79,12 @@ void child_close(Child& c);
 /// still delivering `code` cleanly to the parent.
 [[noreturn]] void hard_exit(int code) noexcept;
 
+/// Arms a one-shot backup timer that calls `hard_exit(code)` after `timeout_ms` milliseconds on a detached thread
+/// that touches no locks, stdio streams, or GPU APIs. Subsequent calls after the first are no-ops. Guarantees an
+/// abrupt exit path still terminates the process if a diagnostic or GPU-release hook blocks inside a wedged driver
+/// call or lock.
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept;
+
 /// Names the child a stop signal should end (the run's engine), or says there is none.
 void set_stop_child(const Child& c);
 void clear_stop_child();
@@ -108,6 +114,10 @@ void set_env(const std::string& name, const std::string& value);
 /// returns the child's exit code. -1 when the child could not be started, with errno set: ENOENT for a program that
 /// is not there, EINVAL for an empty argv.
 int spawn_and_wait(const std::vector<std::string>& argv);
+
+/// Windows: runs `fn` when the console asks this process to end (Ctrl+C, Ctrl+Break, its window closed, a log-off or shut-down), before
+/// the system ends it - about 5 s at most. The process then ends as it would have. Elsewhere the system cleans up after a signal.
+void on_console_end(void (*fn)());
 
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
 /// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,

@@ -3,8 +3,8 @@
 // the head rounded to Q8_0 as it loads), the token embedding in mapped host memory. With the layer split the second card
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
-#include "basalt/kernels/zha.hpp"
 
+#include "basalt/kernels/zha.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -60,7 +60,7 @@ struct LayerWeights {
     int n_spill = 0;                         ///< experts in RAM (spill.hpp): the layer's last slots
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
     const int32_t* slot_full = nullptr;      ///< gpu-mode peer: slot_map with the second card's experts in their slots too (slot_map has -1 for them)
-    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (pinned), null without a spill
+    const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (page-locked or pageable fallback), null without a spill
     const float* msg_query = nullptr;        ///< core layers: [kStreams][n_embd]
     const uint16_t* ctrl_down[kStreams] = {};   ///< BF16 [gate_rank][2 n_embd]
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
@@ -79,7 +79,6 @@ public:
     model::PeerHooks* peer() const override { return peer_ ? const_cast<InklingModel*>(this) : nullptr; }
 
     const Pack& pack() const { return pack_; }
-    zha::Cache& hierarchy() const { return hierarchy_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint8_t* head() const { return head_; }              ///< Q8_0 [n_vocab][n_embd]
@@ -109,6 +108,8 @@ public:
     const core::SharedKvPool& kv_pool(int card) const { return kv_pool_[card]; }
     bool cache_int8() const { return int8_; }
     bool cache_nvfp4() const { return nvfp4_; }
+    /// The drafter's full layers keep int8 K/V beside every quantized target cache (fp16 only with --kv fp16).
+    bool drafter_int8() const { return fp8_ || int8_ || nvfp4_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
@@ -230,6 +231,7 @@ public:
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
@@ -300,7 +302,6 @@ private:
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
 
-    mutable zha::Cache hierarchy_;
     Pack pack_;
     model::ModelDesc desc_;
     std::vector<LayerWeights> layers_;
@@ -338,11 +339,11 @@ private:
     std::vector<Range> ranges_;
     std::vector<unsigned long long> staging_;   ///< granule-sized pieces (the driver maps whole allocations only)
     uint8_t* spill_host_ = nullptr;
-    void* spill_map_base_ = nullptr;
-    uint64_t spill_map_bytes_ = 0;
-    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's pinned arena (spill_host_ + its offset, null without a spill)
+    bool spill_host_pinned_ = false;
+    std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's host arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
+    mutable zha::Cache hierarchy_;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan
@@ -470,5 +471,11 @@ std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, in
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
 /// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions);
+
+/// Allocates host memory for Inkling 2's spilled experts: tries portable page-locked RAM first and falls back to
+/// 4 KiB aligned pageable RAM only on known pin refusals (e.g. WDDM/WSL2 pin ceiling); other CUDA errors are
+/// propagated via `err` without clearing the runtime error state. Paired with `free_spill_host`.
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error = 0);
+int free_spill_host(uint8_t*& ptr, bool& pinned);
 
 }  // namespace basalt::models::inkling2

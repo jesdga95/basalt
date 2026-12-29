@@ -20,10 +20,14 @@
 #include "basalt/core/model_format.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace basalt { struct VirtualGguf; }
+namespace basalt::platform { class OpenedFile; }
 
 namespace basalt::core {
 
@@ -34,9 +38,12 @@ struct FileRange {
     uint64_t offset = 0;
     uint64_t bytes = 0;
     std::shared_ptr<const std::vector<uint8_t>> held;   ///< the whole range's bytes, when read once up front
+    std::shared_ptr<const platform::OpenedFile> file;     ///< the open pack part whose offsets were checked
 
     FileRange() = default;
-    explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0) : path(std::move(p)), offset(off), bytes(n) {}
+    explicit FileRange(std::string p, uint64_t off = 0, uint64_t n = 0,
+                       std::shared_ptr<const platform::OpenedFile> f = {})
+        : path(std::move(p)), offset(off), bytes(n), file(std::move(f)) {}
 
     bool empty() const { return path.empty(); }
     /// Whether the file exists and, for a bounded range, holds the range.
@@ -79,7 +86,9 @@ struct Json {
 };
 
 /// Parses `text`.  False with `err` (and the position) on a syntax error.
-bool parse_json(const char* text, size_t n, Json& out, std::string& err);
+/// An optional filter keeps selected top-level object members. Every value is still validated.
+bool parse_json(const char* text, size_t n, Json& out, std::string& err,
+                const std::function<bool(const std::string&)>& keep = {});
 
 class ModelFile {
 public:
@@ -88,6 +97,7 @@ public:
         uint64_t offset = 0;
         uint64_t bytes = 0;
         std::string path;   ///< the part file that holds it; `offset` is inside that file
+        uint8_t part = 0;
     };
 
     /// Opens `path`, part 1 of the pack (the only part `--model` takes): checks the magic, the version, the size and
@@ -101,6 +111,8 @@ public:
     uint64_t pack_bytes() const { return pack_bytes_; }   ///< every part's size together
     /// Every part's path in order (one for a one-file pack).
     const std::vector<std::string>& part_paths() const { return part_paths_; }
+    /// The open first part, for readers that address a one-file pack directly.
+    std::shared_ptr<const platform::OpenedFile> file() const { return part_files_.empty() ? nullptr : part_files_.front(); }
     const std::vector<Section>& sections() const { return sections_; }
     const Section* find(const std::string& name) const;
     /// The section as a range of the file; an empty range when there is no such section.
@@ -112,13 +124,15 @@ public:
     const Json& meta() const { return meta_; }
 
     /// After load_meta: makes `GgufFile(path())` serve meta.gguf_kv and the tensors of the `gguf` section (read from the
-    /// part that holds it).
+    /// part that holds it) while a ModelFile owns the registration.
     bool register_gguf_view(std::string& err) const;
 
 private:
     std::string path_;
     uint64_t file_bytes_ = 0, pack_bytes_ = 0;
     std::vector<std::string> part_paths_;
+    std::vector<std::shared_ptr<const platform::OpenedFile>> part_files_;
+    mutable std::shared_ptr<const VirtualGguf> gguf_view_;
     std::vector<Section> sections_;
     Json meta_;
     bool meta_loaded_ = false;
@@ -179,6 +193,7 @@ struct HcFp8Copy {
     std::string path;
     uint32_t rows = 0, cols = 0;
     uint64_t codes = 0, scales = 0;
+    std::shared_ptr<const platform::OpenedFile> file;
 };
 /// Reads meta.hc_fp8 of `mf` into the process-wide table (empty when the pack has no section); false on a malformed
 /// record.

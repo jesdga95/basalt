@@ -20,13 +20,40 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
 
 # writable ggml_type ids, matching GGML_TYPES in gguf_reader.py
-TYPE_IDS = {"F32": 0, "F16": 1, "Q4_0": 2, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
+TYPE_IDS = {"F32": 0, "F16": 1, "Q4_0": 2, "Q2_K": 10, "Q3_K": 11, "Q5_K": 13, "Q6_K": 14, "Q8_0": 8, "Q1_0": 41, "Q2_0": 42, "NVFP4": 40, "IQ2_XXS": 16, "IQ1_S": 19, "IQ4_NL": 20,
             "MXFP4": 39, "BF16": 30, "Q4_K": 12, "F8_E4M3_RAW": 43, "MXFP8": 46,
             "IQ2_XS": 17, "IQ3_XXS": 18, "IQ3_S": 21, "IQ2_S": 22, "IQ4_XS": 23, "IQ1_M": 29}
 DEFAULT_ALIGNMENT = 32
 
 _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
              "bool": 7, "string": 8, "array": 9, "u64": 10, "i64": 11, "f64": 12}
+
+
+# ------------------------------------------------------------------ Q1_0 (128 values, fp16 scale + 16 sign bytes)
+def quantize_q1_0(w: np.ndarray) -> bytes:
+    """(n,) float32 -> concatenated 18-byte blocks. n must be a multiple of 128."""
+    w = np.asarray(w, dtype=np.float32).reshape(-1)
+    if w.size % 128:
+        raise ValueError(f"Q1_0 needs a multiple of 128 elements, got {w.size}")
+    blocks = w.reshape(-1, 128)
+    out = bytearray()
+    for b in blocks:
+        d = float(np.mean(np.abs(b)))
+        packed = np.packbits((b >= 0).astype(np.uint8), bitorder="little")
+        out += struct.pack("<e", d)
+        out += packed.tobytes()
+    return bytes(out)
+
+
+def dequantize_q1_0(raw: bytes) -> np.ndarray:
+    """Inverse of quantize_q1_0. Mirrors `dequantize_row_q1_0`."""
+    nblocks = len(raw) // 18
+    out = np.empty(nblocks * 128, dtype=np.float32)
+    for i in range(nblocks):
+        d = np.float32(struct.unpack_from("<e", raw, i * 18)[0])
+        bits = np.unpackbits(np.frombuffer(raw, dtype=np.uint8, count=16, offset=i * 18 + 2), bitorder="little")
+        out[i * 128:(i + 1) * 128] = np.where(bits != 0, d, -d)
+    return out
 
 
 # ------------------------------------------------------------------ Q2_0, per the Q2_0 contract

@@ -12,16 +12,16 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "prep.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <algorithm>
 
 #include <cmath>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::inkling2 {
 namespace {
@@ -43,7 +43,7 @@ static_assert(sizeof(Q81) == 36, "a q8_1 block is 36 bytes");
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("inkling2 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -838,7 +838,7 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
 }
 
 void check_rows(int rows, const char* what) {
-    if (rows > kBatchRows) throw std::runtime_error(std::string("inkling2 ") + what + ": more rows than a batch window");
+    if (rows > kBatchRows) basalt::throw_runtime("inkling2 %s: more rows than a batch window", what);
 }
 
 }  // namespace
@@ -847,7 +847,7 @@ void mix_norm(const MixNorm& a, int n_out, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "mix_norm");
     if (a.st.n < 1 || a.st.n > kMaxMix || n_out < 1 || (!a.mix_out && n_out > 3))
-        throw std::runtime_error("inkling2 mix_norm: states or outputs");
+        basalt::throw_runtime("inkling2 mix_norm: states or outputs");
     bk::launch_pdl(mix_norm_kernel, dim3((unsigned) (rows + (a.kv_k ? 1 : 0)), (unsigned) n_out), dim3(kThreads), 0, (cudaStream_t) stream,
                    a);
     check("mix_norm");
@@ -860,7 +860,7 @@ size_t ctrl_scratch_floats(int rank) {
 void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "controllers");
-    if (streams < 1 || streams > kMaxStreams || a.rank <= 0 || a.rank % 16) throw std::runtime_error("inkling2 controllers: streams or rank");
+    if (streams < 1 || streams > kMaxStreams || a.rank <= 0 || a.rank % 16) basalt::throw_runtime("inkling2 controllers: streams or rank");
     cudaStream_t s = (cudaStream_t) stream;
     const unsigned z = (unsigned) ((rows + kDecodeRows - 1) / kDecodeRows);
     const int up_rows = std::min(rows, kDecodeRows);
@@ -877,7 +877,7 @@ void controllers(const CtrlArgs& a, int streams, int rows, void* stream) {
             cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm);
             set_dev = dev;
         }
-        if (a.rank % O) throw std::runtime_error("inkling2 controllers: rank");
+        if (a.rank % O) basalt::throw_runtime("inkling2 controllers: rank");
         bk::launch_pdl(k, dim3((unsigned) (a.rank / O), (unsigned) streams, (unsigned) ((rows + RM - 1) / RM)), dim3(kDownWarps * 32), sm, s, a, rows);
     } else if (rows >= 9) bk::launch_pdl(ctrl_down_kernel<2, kDecodeRows>, dim3((unsigned) a.rank / 2, (unsigned) streams, z), dim3(kDownWarps * 32), 0, s, a, rows);
     else if (rows >= 5) bk::launch_pdl(ctrl_down_kernel<2, 8>, dim3((unsigned) a.rank / 2, (unsigned) streams, 1u), dim3(kDownWarps * 32), 0, s, a, rows);
@@ -901,7 +901,7 @@ void decode_prepare(const AttnPrep& a, int rows, void* stream) {
 void post_attn(const PostAttn& a, int rows, void* stream) {
     if (rows <= 0) return;
     check_rows(rows, "post_attn");
-    if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix) throw std::runtime_error("inkling2 post_attn: blocks");
+    if (a.n_blocks + (a.boundary ? 1 : 0) + 1 > kMaxMix) basalt::throw_runtime("inkling2 post_attn: blocks");
     bk::launch_pdl(post_attn_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
     check("post_attn");
 }

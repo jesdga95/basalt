@@ -59,6 +59,16 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             c.device = (int) d;
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
+            if (choice.mode == bp::GpuMode::Tensor && !o.gpu_plan) {
+                int major = 0, minor = 0;
+                if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, c.device) != cudaSuccess ||
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, c.device) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    major = minor = 0;
+                }
+                c.info.cc_major = major;
+                c.info.cc_minor = minor;
+            }
             c.label = bp::gpu_label(visible, i);
             if (read_free) {   // with what the start replaces counted free (--plan-reclaim-mib), up to the card's memory
                 const uint64_t free = basalt::core::card_free_bytes((int) d), add = bp::reclaim_of(o.plan_reclaim, i);

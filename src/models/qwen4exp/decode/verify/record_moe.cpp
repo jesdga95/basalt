@@ -2,6 +2,7 @@
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "read_ahead.hpp"
+#include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -14,7 +15,6 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/kernels/elementwise.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -70,6 +70,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
         native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                               v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+        adapt_experts(l, 0, L, gs, gn, p_dst, v_.hit_scratch_, dst_buf);
     };
     // the groups on tensor cores (kernels/moe_ffn.hpp; tile_type): every entry's bits are its own at any window size
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
@@ -86,26 +87,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
-    };
-    // the next GDN layer's commit (and later ones while this layer waits for the CPU), or, as a launch of its own beside
-    // this layer's combine, the next layer's weights into L2 while the combine waits: a launch before the experts would
-    // hold their SMs until then
-    auto fork_lazy = [&](int lz_blocks, bool read_ahead) {
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
-        if (!lz_next) return;
-        GdnLazyPf pf;
-        if (read_ahead) {
-            pf = read_ahead_list(wt, l + 1, is_qsa_layer(g, l + 1), v_.read_ahead_bytes_);
-            pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
-        }
-        cudaEventRecord(v_.lz_fork_, cs);
-        cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
-        gdn_commit_lazy(lazy_args, v_.commit_ctl_,
-                        lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                        v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, read_ahead ? &pf : nullptr,
-                        std::max(v_.solo_max_t(), T));
-        cudaEventRecord(v_.lz_join_, v_.lz_s_);
-        lz_open = true;
+        adapt_experts(l, tty, native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type), gs, gn, gd, h16, dst_buf);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(cur_step, 19);
@@ -115,9 +97,6 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         // layer's activation kind (as native_expert_act_rows)
         const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
-#if BASALT_CUDA_CC < 90
-        fork_lazy(v_.fin_blocks_, false);
-#endif
         if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
             PdlScope ps(pdl, true);   // the route's kernel finishes before the first tile launch; the tile kernels chain by PDL (moe_tile.cu)
@@ -129,15 +108,12 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (l - v_.lb_);
+                ga.landed = v_.dm_->landed + (step - step_lo);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
             dec_moe_glue(L, ga, v_.hit_scratch_, parts_out, (int) cap, cs);
-        } else if (v_.dm_->vram >= 0 && f.gu_act != basalt::kernels::cpu::kNativeActF32) {   // the persistent kernel reads q8_1 rows
-            v_.landed_glue_ = false;
-            dec_moe_vram(L, P, v_.nat_xq_, v_.dm_->vscr, parts_out, v_.dm_->vsync, cs, v_.dm_->vram,
-                         (int) cap);
+            adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
         } else {
             v_.landed_glue_ = false;
             if (v8_layer_descs != nullptr) {
@@ -147,6 +123,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             } else {
                 native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                       gx, v_.hit_scratch_, parts_out, cs);
+                adapt_experts(l, 0, L, P->start, P->counts, P->dst, v_.hit_scratch_, parts_out);
             }
         }
         stamp(cur_step, 20);
@@ -164,17 +141,17 @@ bool Verifier::WindowRecorder::post(int64_t step) {
     } else {
         if (v_.device_plan_) {   // skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(v_.m_flagA_, ring, v_.skip_, cs);
-            copy_i32_from_mapped_unless(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);
+            copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, v_.skip_, ring, cs);
         } else {
-            wait_flag_ge(v_.m_flagA_, ring, cs);                  // the pool published this group's GPU plan
-            copy_i32_from_mapped(pl, v_.m_plan_, v_.plan_i32_, cs);
+            wait_flag_ge(v_.m_flagA_, ring, cs, wait_abort_device_word());   // the pool published this group's GPU plan
+            copy_plan_from_mapped(pl, v_.m_plan_, v_.plan_i32_, nullptr, 0, cs);
         }
         stamp(cur_step, 19);
         if (tty != 0) tiles(p_ptr, p_start, p_counts, p_dst, p_tok, hit_out);
         else grouped(p_ptr, p_start, p_counts, 0, hit_out);
         stamp(cur_step, 20);
         if (v_.device_plan_) wait_flag_ge_or(v_.m_flagB_, ring, v_.skip_, cs);
-        else wait_flag_ge(v_.m_flagB_, ring, cs);                 // the PCIe groups are planned
+        else wait_flag_ge(v_.m_flagB_, ring, cs, wait_abort_device_word());   // the PCIe groups are planned
         {   // stage them with a copy kernel, then point at staging (timed in a batch window: the rate the copies reach beside the pool)
             const int64_t per = kStagingBlobs;
             uint8_t* stage = v_.staging_;
@@ -195,7 +172,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
                                      v_.skip_, ring, cs);
         } else {
-            wait_flag_ge(v_.m_flag_, ring, cs);               // the CPU's share is in the mapped rows
+            wait_flag_ge(v_.m_flag_, ring, cs, wait_abort_device_word());   // the CPU's share is in the mapped rows
             stamp(cur_step, 23);
             // only the CPU rows cross PCIe (p_dst[0, counts[1]) = the GPU's own rows)
             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
@@ -208,61 +185,28 @@ bool Verifier::WindowRecorder::post(int64_t step) {
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
     if (dm) {
-#if BASALT_CUDA_CC >= 90
         // the next GDN layer's commit (and later ones while this layer waits for the CPU), and the next layer's
         // projection weights into L2 while this layer's combine waits; forked after the routed experts and side
         // streams finish so its blocks do not hold SMs against the high-SMEM tile kernels, capped to half the
         // device so the next layer's fused read can still start via PDL
-        const bool lz_next = lazy && l + 1 < v_.le_ && (lazy_layer(l + 1) || is_qsa_layer(g, l + 1));
+        const bool lz_next = lazy && step + 1 < step_hi && (lazy_layer(step + 1) || is_qsa_layer(g, step_phys(step + 1)));
         if (lz_next) {
-            GdnLazyPf pf;
-            {
-                const LayerView nv(wt, l + 1);
-                const char* names_gdn[] = {"attn_qkv.weight", "attn_gate.weight", "ssm_out.weight"};
-                const char* names_qsa[] = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight",
-                                           "indexer.k_proj.weight", "attn_output.weight"};
-                const bool qsa = is_qsa_layer(g, l + 1);
-                const int nr = qsa ? 6 : 3;
-                int r = 0;
-                auto add = [&](const void* p, uint64_t b) {
-                    if (p == nullptr || (b & ~15ull) == 0) return;
-                    if (r == kLazyPfRanges) { note_fallback("lazy L2 prefetch list full: a range is left out", kLazyPfRanges, qsa ? 1 : 0); return; }
-                    pf.p[r] = p; pf.n[r++] = b & ~15ull;
-                };
-                for (int i = 0; i < nr; ++i) {
-                    const WeightRef* w = nv.get(qsa ? names_qsa[i] : names_gdn[i]);
-                    if (w == nullptr) continue;
-                    if (w->native_data != nullptr)
-                        add(w->native_data, (uint64_t) iq_row_bytes(w->native_type, w->ne0) * (uint64_t) w->ne1);
-                    else
-                        add(w->data, w->bytes);
-                }
-                // then the FFN read's matrices: its 8-bit copies (codes and scales are one range), the router and
-                // the shared expert's gate row
-                for (const char* nm : {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_up.weight"}) {
-                    const WeightRef* w = nv.get(nm);
-                    basalt::kernels::Hc8View hv;
-                    if (w != nullptr && basalt::kernels::hc8_view(w->data, hv)) add(hv.q, hv.bytes);
-                }
-                for (const char* nm : {"ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight"}) {
-                    const WeightRef* w = nv.get(nm);
-                    if (w != nullptr) add(w->data, w->bytes);
-                }
-                pf.ids = v_.ids_; pf.n_ids = n * (int) K; pf.n_expert = (int) g.n_expert; pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
-            }
+            const int64_t next_l = step_phys(step + 1);
+            GdnLazyPf pf = read_ahead_list(wt, next_l, is_qsa_layer(g, next_l), v_.read_ahead_bytes_);
+            pf.ids = v_.ids_;
+            pf.n_ids = n * (int) K;
+            pf.n_expert = (int) g.n_expert;
+            pf.ptab = v_.dm_->ptab0 + l * g.n_expert;
             cudaEventRecord(v_.lz_fork_, cs);
             cudaStreamWaitEvent(v_.lz_s_, v_.lz_fork_, 0);
             const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
-                            lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
+                            lazy_layer(step + 1) ? (int) (gdn_idx[(size_t) (step + 1)] - gdn_first) : 0,
                             v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,
                             std::max(v_.solo_max_t(), T));
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-#else
-        fork_lazy(v_.fin_blocks_, true);
-#endif
         // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);
         // one peer's done word also ends the poll, but with further peers only a release does (word 60).  Without
         // --wait-stats it also waits for the CPU pool's word itself, with no wait launch before it.
@@ -287,14 +231,14 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             PdlScope ptp(pdl);
             tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
         } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
-    } else if (step + 1 < step_hi && n <= comb_columns(step_phys(step + 1)) && !cvec().covers(l) && dec_hc && K <= 16) {
+    } else if (comb_next(step)) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
             PdlScope pc(pdl);   // after the experts' last kernel
-            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
+            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs, sh_gate_late ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {
@@ -306,10 +250,16 @@ bool Verifier::WindowRecorder::post(int64_t step) {
     return layer_tail(step);
 }
 
-// the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
+// the widest window whose combine layer l's first read forms once a token: the FP8 read's, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
-    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8CombineColumns : 1;
+}
+
+// a narrow window (comb_columns) without a control vector between the two
+bool Verifier::WindowRecorder::comb_next(int64_t step) const {
+    const int64_t l = step_phys(step);
+    return step + 1 < step_hi && T <= comb_columns(step_phys(step + 1)) && !steered(l) && dec_hc && K <= 16;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
@@ -321,20 +271,13 @@ void Verifier::WindowRecorder::flush_comb() {
 bool Verifier::WindowRecorder::layer_tail(int64_t step) {
     using namespace basalt::kernels;
     const int64_t l = step_phys(step);
-    const int n = T;
     if (step == step_hi - 1 && v_.le_ >= g.n_layers) {
         if (!fuse_head_gr) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
-            if (cvec().covers(l)) cvec_apply(Rt(0), l, n, HC * N, nullptr, 0, nullptr, 0, false, cs);
-            cur_pending = false;
-        } else {
-            cur_pending = true;
+            steer(l, false);
         }
-    } else if (cvec().covers(l)) {
-        cvec_apply(Rt(0), l, n, HC * N, v_.bo_, N, v_.inj2_, HC, true, cs);
-        cur_pending = false;
-    } else {
-        cur_pending = true;
+    } else if (steered(l)) {
+        steer(l, true);
     }
     return true;
 }
@@ -354,6 +297,8 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
     nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
     nsw.q8_1 = v_.xq_;
+    AdShared step{this, l, v_.mixed_, v_.sh_gate_, v_.sh_up_, v_.bo_, cs};
+    adapt_shared(step, nsw);
     try {
         PdlScope psh(false);
         native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);

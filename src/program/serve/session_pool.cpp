@@ -1,5 +1,7 @@
 // src/program/serve/session_pool.cpp - the session server over a KV pool: a conversation's cells leaving VRAM and coming
 // back, the yields, and the memory replies.
+#include "idle_yield_policy.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "session_runtime.hpp"
 
 namespace basalt::program::serve {
@@ -7,11 +9,13 @@ namespace basalt::program::serve {
 /// A checkpoint's or a parked conversation's running state back into the session.
 basalt::model::Result SessionRuntime::restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos) {
     basalt::core::RunningState rs;
+    if (const basalt::model::Result r = session().running_restore_begin(pos); !r.ok()) return r;
     if (const basalt::model::Result r = session().running_state(pos, false, rs); !r.ok()) return r;
     if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
     std::string e;
     const uint8_t* at = from.data() + rs.head.size();
-    if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+    if (!rs.regions.empty() && !ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e))
+        return {basalt::model::Status::Error, e};
     if (!rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
@@ -87,6 +91,10 @@ bool SessionRuntime::reserve_checkpoints() {
         pinned = bytes * (pool + 1);
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
+            basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
+                              "per slot can fill the pool and force later turns to reread context",
+                              check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
     if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
@@ -137,6 +145,17 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
     return idle;
 }
 
+uint64_t SessionRuntime::idle_kv_bytes(int slot) const {
+    const int idx = slot >= 0 ? slot : 0;
+    if (idx < 0 || (size_t) idx >= sessions_.size()) return 0;
+    uint64_t total = 0;
+    for (const basalt::model::ModelSession::CardKv& ck : sessions_[(size_t) idx]->kv_by_card()) total += ck.bytes;
+    if (total > 0) return total;
+    const size_t n_tok = slot >= 0 ? bs[(size_t) slot].ids.size() : live.size();
+    const size_t cell_b = sessions_[(size_t) idx]->cells_bytes((int64_t) n_tok);
+    return cell_b > 0 ? (uint64_t) cell_b : (uint64_t) n_tok;
+}
+
 /// Idle conversation `b` (a batch slot, -1: the solo session's) out of VRAM and its cells back to the pool: into the RAM
 /// tier within its budget when enabled and RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
 /// holds it, else dropped (a running request needs the room more than an idle one). A yield (`yield`: room a request
@@ -144,13 +163,13 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
 /// Written from the session outside a window, the batch slots decode beside the write (write_beside); `failed`, when
 /// given, is set when one of those windows failed (the conversation has left VRAM then, too).
-bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
+bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     const auto t0 = Clock::now();
     std::vector<int32_t>& ids = b >= 0 ? bs[(size_t) b].ids : live;
     std::vector<ImgKey>& imgs = b >= 0 ? bs[(size_t) b].imgs : live_imgs;
     std::vector<ConvCheckpoint>& cks = b >= 0 ? bs[(size_t) b].checks : checks;
-    const bool cvec = b >= 0 ? bs[(size_t) b].cvec : cvec_cached;
+    const uint64_t adapter = b >= 0 ? bs[(size_t) b].adapter : adapter_cached;
     const std::string who = b >= 0 ? "slot " + std::to_string(b) : std::string("the solo session");
     const int active = active_;
     set_active(b >= 0 ? b : 0);
@@ -161,23 +180,39 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
+    const bool disk_wants = keep && disk.enabled() && tokens >= disk_min_floor();
+    const bool can_stream = disk_wants && session().streams_cells();
+    const bool stream_first = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), can_stream, integrated_gpu);
+    const auto guard = guard_park_floor();
+    bool written = false, beside_failed = false, refused_before = false;
+    auto stream = [&] {
+        std::string se;
+        written = write_streamed(ids, imgs, cks, adapter, guard, "disk write", se, true,
+                                 in_window_ ? nullptr : &beside_failed, &refused_before);
+    };
+    bool stored = stream_first && disk_has(ids, imgs, cks, adapter);
+    if (stream_first && !stored) stream();
+    const bool try_ram = keep && !stored && (!stream_first ||
+        basalt::program::serve::idle_slot_asks_ram_after_stream(stream_first, written, refused_before));
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
-    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
-    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
-    const bool stream_park = park_prefers_stream();
-    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
+    // Only the final attempt explains a refusal. A tier miss short-circuits host admission.
+    std::optional<size_t> tier_charge;
     basalt::core::Admission ram_why;
-    bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
-        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
-    if (keep && !stream_park && !to_ram) {
+    bool to_ram = try_ram && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+    if (try_ram && !to_ram) {
         shed_park_pool();
-        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
+        to_ram = slot_park_fits(est, cks, merge_solo, 0, &tier_charge) &&
+                 capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
     }
+    bool capture_failed = false;
     size_t bytes = 0;
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
+        capture_failed = !capture(image, ids, imgs, {}, adapter, e);
+        if (!capture_failed && slot_park_fits(image.bytes(), cks, merge_solo, 0, &tier_charge)) {
             image.checkpoints = std::move(cks);
             if (merge_solo) {
                 merge_prefix_checkpoints(
@@ -195,7 +230,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                   (unsigned long long) ((lock.locked + lock.skipped) >> 20),
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
-                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+                if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -205,25 +240,18 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // RAM short and not on disk yet: written straight to the disk tier. A session that streams its cells writes it from
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
-    const basalt::core::ConversationFloor guard = guard_park_floor();
-    bool to_disk = false, written = false, beside_failed = false;
-    const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
-    if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
-        bool refused_before = false;
-        if (session().streams_cells()) {
-            std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
-                                     in_window_ ? nullptr : &beside_failed, &refused_before);
-        }
+    bool to_disk = false;
+    if (!stream_first && !to_ram && keep && disk.enabled()) stored = disk_has(ids, imgs, cks, adapter);
+    if (!to_ram && !stored && disk_wants) {
+        if (!stream_first && can_stream) stream();
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
         // the single way Basalt had before --conversation-cache-park-mode
-        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+        if (!written && (!can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
             disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
-            if (capture(image, ids, imgs, {}, cvec, e)) {
+            if (capture(image, ids, imgs, {}, adapter, e)) {
                 image.checkpoints = cks;
-                bytes = image.bytes();
                 to_disk = disk.put(std::move(image), disk_queue_cap());
             } else {
                 basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
@@ -234,19 +262,27 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const bool on_disk = stored || written || to_disk;
     if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
-        double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-        if (noted != since) {
-            const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
-            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
-                              "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
-                              est >> 20, (unsigned long long) (shown_floor >> 20), sessions_[0]->kv_pool_line().c_str());
+        const ParkRefusal kind =
+            park_refusal_retryable(try_ram, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+        if (note_park_refusal(b, since, kind)) {
+            std::string reason;
+            if (!try_ram) reason = "RAM not attempted";
+            else if (!ram_why) {
+                reason = "host admission refused: " + basalt::core::conversation_refusal(ram_why);
+                if (tier_charge) reason += "; RAM tier charge " + std::to_string(*tier_charge) + " bytes including checkpoints";
+            } else if (capture_failed) reason = "RAM capture failed";
+            else if (!tier_charge) reason = "checkpoint metadata allocation failed";
+            else reason = "RAM tier budget refused " + std::to_string(*tier_charge) + " bytes including checkpoints";
+            basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: %s; "
+                              "not saved to disk; %s", who.c_str(), (long long) tokens, reason.c_str(),
+                              sessions_[0]->kv_pool_line().c_str());
         }
-        noted = since;
         return false;
     }
     session().kv_trim(0);
     set_active(active);
+    clear_park_refusal(b);
     if (b >= 0) bs[(size_t) b].cached = false;
     else live_ok = false;
     ids.clear();
@@ -258,10 +294,20 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
                               (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
-    else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
-    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
+    else if (to_disk) std::snprintf(where, sizeof where, "queued for disk");
+    else if (stored) std::snprintf(where, sizeof where, "without a new disk save");
+    else std::snprintf(where, sizeof where, "%s", keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    // A write can run windows beside it. Only charge the requester if its decode still spans this park.
+    if (requester >= 0 && (size_t) requester < bs.size()) {
+        BSlot& sl = bs[(size_t) requester];
+        if (sl.active && sl.decode_timing && sl.t0 <= t0) {
+            sl.decode_timing->kv_park_ms += ms;
+            ++sl.decode_timing->kv_parks;
+        }
+    }
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
-                      (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                      (long long) tokens, where, ms,
                       sessions_[0]->kv_pool_line().c_str());
     if (to_ram || written || to_disk) report_conversations();
     return true;
@@ -305,7 +351,7 @@ bool SessionRuntime::release_partials(int b) {
 /// beside one's write failed (pool_park). `force_yield`: a preempted slot resumes (it needs the cells, not the experts'
 /// room): if the pool already backs it no idle conversation moves; otherwise eligible idle conversations leave one at a
 /// time, stopping as soon as the back fits, before the short path offers every idle conversation.
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield, int64_t prompt_tokens) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
     basalt::model::Result r;
@@ -318,7 +364,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             if (now - it.first < kParkAfterBusy && !idle_expired(it.second)) continue;
             if (park_refused(it.second) && !idle_expired(it.second)) continue;
             bool beside_failed = false;
-            if (pool_park(it.second, true, &beside_failed)) ++parked;
+            if (pool_park(it.second, true, &beside_failed, b)) ++parked;
             failed = beside_failed;
             if (failed) return {basalt::model::Status::Error, kBesideFailed};
             r = s.kv_back(positions);
@@ -334,7 +380,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
             basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM for a resume (%s)", parked,
                               parked == 1 ? "" : "s", s.kv_pool_line().c_str());
     } else {
-        const bool yielded = pool_yield(b, positions, solo, failed);
+        const bool yielded = pool_yield(b, positions, solo, failed, prompt_tokens);
         if (failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.ok() && yielded) s.kv_room_take();
@@ -353,7 +399,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         }
         noted = true;
         bool beside_failed = false;
-        pool_park(idle.second, false, &beside_failed);
+        pool_park(idle.second, false, &beside_failed, b);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
         if (r.status != basalt::model::Status::Refused) {
@@ -368,70 +414,118 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// is left to take, but not before it asked preempt_for: one starved slot must not park every longer admission in BWAIT.
 /// With no slot running, whose end would give room back, the reads that gave way (to this very request, it may be) leave
 /// VRAM like idle conversations: waiting for one could have two of them wait for each other.
-basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions) {
+basalt::model::Result SessionRuntime::pool_admit(int b, int64_t positions, int64_t prompt_tokens) {
     basalt::model::Result r{basalt::model::Status::Refused, "running slots wait for room"};
-    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0);
+    if (pool_waiting() == 0) r = pool_back(b, positions, b != 0, false, prompt_tokens);
     if (r.status == basalt::model::Status::Refused) r = preempt_for(b, positions, r);
-    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b)) r = pool_back(b, positions, b != 0);
+    if (r.status == basalt::model::Status::Refused && !batch_running() && release_partials(b))
+        r = pool_back(b, positions, b != 0, false, prompt_tokens);
     return r;
 }
 
-/// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), idle
+/// Before slot `b` backs `positions` positions: while the model's experts want room back (kv_room_wanted), ripe idle
 /// conversations other than b's leave VRAM, the longest idle first, so that cached KV never holds the card that the
-/// experts give up to running conversations - each to RAM or the disk tier: one neither keeps stays (pool_park's
-/// yield), since its next turn would read it all again, and is not offered again in that idle spell (park_refused).
-/// True when one left: the experts then take the room the back leaves. `failed`: a window beside a write failed
-/// (pool_park), and no other conversation leaves.
-bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed) {
-    // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp): until then
-    // the cells a back needs come from the expert cache, a few slots against moving the conversation out and back at its
-    // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time it goes
-    // before the expert cache, as the design says; one no tier keeps stays (pool_park's yield).
-    const double now = busy_now();
-    std::vector<std::pair<double, int>> idle;
-    for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
-    if (idle.empty()) return false;
+/// experts give up to running conversations. When `prompt_tokens` > 0 (a prompt admission) and keeping unripe idle
+/// conversations resident would degrade the prompt (prompt_preempt_wanted), the largest unripe idle conversations
+/// also leave VRAM losslessly ahead of the read. Each leaves to RAM or the disk tier: one neither keeps stays
+/// (pool_park's yield), noted for its idle spell (park_refused). True when one left: the experts then take the room
+/// the back leaves. `failed`: a window beside a write failed (pool_park), and no other conversation leaves.
+bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed, int64_t prompt_tokens) {
+    // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp), unless
+    // keeping it would degrade a cold prompt read (prompt_preempt_wanted): short warm turns stay untouched, while a
+    // heavy cold prompt reclaims idle KV before starting instead of shrinking the chunk or stalling mid-decode.
+    const auto raw = pool_idle(b, solo);
+    if (raw.empty()) return false;
+    std::vector<IdleYieldCandidate> candidates;
+    candidates.reserve(raw.size());
+    for (const auto& it : raw) {
+        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;   // (the solo session, -1, is slot 0's)
+        candidates.push_back({it.second, it.first, idle_kv_bytes(it.second), idle_expired(it.second), park_refused(it.second)});
+    }
+    const IdleYieldPlan plan = plan_idle_yield(candidates, busy_now(), kParkAfterBusy);
+    if (plan.ripe.empty() && (prompt_tokens <= 0 || plan.preempt.empty())) return false;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    int parked = 0;
-    for (const auto& it : idle) {
+    int parked_ripe = 0;
+    for (const int slot : plan.ripe) {
         if (s.kv_room_wanted(positions) == 0) break;
-        if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
-        if (pool_park(it.second, true, &beside_failed)) ++parked;
+        if (pool_park(slot, true, &beside_failed, b)) ++parked_ripe;
         failed = beside_failed;
         if (failed) break;
     }
-    if (parked > 0)
-        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked,
+    int parked_preempt = 0;
+    if (!failed && prompt_tokens > 0 && !plan.preempt.empty()) {
+        std::vector<const basalt::model::ModelSession*> rem;
+        rem.reserve(plan.preempt.size());
+        for (size_t i = 0; i < plan.preempt.size(); ++i) {
+            rem.clear();
+            for (size_t j = i; j < plan.preempt.size(); ++j)
+                rem.push_back(sessions_[(size_t) (plan.preempt[j] >= 0 ? plan.preempt[j] : 0)].get());
+            if (s.prompt_preempt_wanted(positions, prompt_tokens, rem.data(), (int) rem.size()) == 0) break;
+            bool beside_failed = false;
+            if (pool_park(plan.preempt[i], true, &beside_failed, b)) ++parked_preempt;
+            failed = beside_failed;
+            if (failed) break;
+        }
+    }
+    if (parked_ripe > 0)
+        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked_ripe,
                           s.kv_pool_line().c_str());
-    return parked > 0;
+    if (parked_preempt > 0)
+        basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM before a prompt of %lld tokens (%s)",
+                          parked_preempt, parked_preempt == 1 ? "" : "s", (long long) prompt_tokens,
+                          s.kv_pool_line().c_str());
+    return parked_ripe + parked_preempt > 0;
 }
 
 /// Before slot `b` reads `tokens` prompt tokens: while the read lacks room for buffers of its own (prompt_room_wanted),
-/// idle conversations other than b's leave VRAM, the longest idle first - a read without that room borrows the
-/// experts' and gives them back after it, which costs more than parking cached KV. As in pool_yield, one neither RAM
-/// nor the disk tier keeps stays (pool_park's yield): its next turn would read it all again. False when a window beside
-/// one's write failed (pool_park), and no other conversation leaves.
+/// ripe idle conversations other than b's leave VRAM, the longest idle first. When keeping unripe idle conversations
+/// would shrink the chunk or fall back to decode windows (prompt_preempt_wanted), the largest unripe idle conversations
+/// leave VRAM ahead of the read and experts reclaim the freed room. As in pool_yield, one neither RAM nor the disk
+/// tier keeps stays (pool_park's yield). False when a window beside one's write failed (pool_park).
 bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
+    const auto raw = pool_idle(b, b != 0);
+    if (raw.empty()) return true;
+    std::vector<IdleYieldCandidate> candidates;
+    candidates.reserve(raw.size());
+    for (const auto& it : raw) {
+        if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;   // (the solo session, -1, is slot 0's)
+        candidates.push_back({it.second, it.first, idle_kv_bytes(it.second), idle_expired(it.second), park_refused(it.second)});
+    }
+    const IdleYieldPlan plan = plan_idle_yield(candidates, busy_now(), kParkAfterBusy);
+    if (plan.ripe.empty() && plan.preempt.empty()) return true;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
-    if (s.prompt_room_wanted(tokens) == 0) return true;
     int parked = 0;
     bool ok = true;
-    for (const auto& it : pool_idle(b, b != 0)) {
-        // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
-        // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
-        // evicting for it cost the other session a restore at every turn)
-        if (!idle_expired(it.second) && (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy)) continue;
-        bool beside_failed = false;
-        const bool left = pool_park(it.second, true, &beside_failed);
-        ok = !beside_failed;
-        if (left) ++parked;
-        if (!ok || (left && s.prompt_room_wanted(tokens) == 0)) break;
+    if (!plan.ripe.empty() && s.prompt_room_wanted(tokens) > 0) {
+        for (const int slot : plan.ripe) {
+            bool beside_failed = false;
+            const bool left = pool_park(slot, true, &beside_failed);
+            ok = !beside_failed;
+            if (left) ++parked;
+            if (!ok || (left && s.prompt_room_wanted(tokens) == 0)) break;
+        }
     }
-    if (parked > 0)
-        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
-                          (long long) tokens, s.kv_pool_line().c_str());
+    int preempted = 0;
+    if (ok && tokens > 0 && !plan.preempt.empty()) {
+        std::vector<const basalt::model::ModelSession*> rem;
+        rem.reserve(plan.preempt.size());
+        for (size_t i = 0; i < plan.preempt.size(); ++i) {
+            rem.clear();
+            for (size_t j = i; j < plan.preempt.size(); ++j)
+                rem.push_back(sessions_[(size_t) (plan.preempt[j] >= 0 ? plan.preempt[j] : 0)].get());
+            if (s.prompt_preempt_wanted(0, tokens, rem.data(), (int) rem.size()) == 0) break;
+            bool beside_failed = false;
+            const bool left = pool_park(plan.preempt[i], true, &beside_failed);
+            ok = !beside_failed;
+            if (left) ++preempted;
+            if (!ok) break;
+        }
+    }
+    if (ok && preempted > 0) s.kv_room_take();
+    if (parked + preempted > 0)
+        basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)",
+                          parked + preempted, (long long) tokens, s.kv_pool_line().c_str());
     return ok;
 }
 
@@ -473,7 +567,7 @@ bool SessionRuntime::batch_running() const {
 
 /// --draft-log FILE, opened once.
 FILE* SessionRuntime::draft_log() {
-    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a");
     return f;
 }
 

@@ -285,10 +285,11 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 
 }  // namespace
 
-void hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    scratch_base(true);
+bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
+    if (!scratch_base(true)) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
+    return true;
 }
 
 bool hc_fp8_mix_has(const void* w) {
@@ -341,5 +342,7 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 }
 
 }  // namespace hc_fp8_mix_internal
+
+std::uint64_t hc_fp8_mix_scratch_bytes() { return (std::uint64_t) (kSlots * kSlotBytes); }
 
 }  // namespace basalt::kernels

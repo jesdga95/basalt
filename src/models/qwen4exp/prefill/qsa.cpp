@@ -78,7 +78,7 @@ bool Prefill::Run::Chunk::use_sparse_history(const core::QsaState& st, int64_t g
 
 // Decide staging mode once per upcoming QSA layer and launch full-history H2D behind intervening GDN layers.
 bool Prefill::Run::Chunk::stage_history(int64_t l) {
-    if (p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
+    if (grouped_stage_live || p0 == 0 || !m.history_copy || history_stage != HistoryStage::Undecided) return true;
     int64_t qsa_l = l;
     while (qsa_l < LE && !core::is_qsa_layer(g, qsa_l)) ++qsa_l;
     if (qsa_l == LE) return true;
@@ -131,6 +131,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    using basalt::models::qwen4exp::Proj;
+    const int64_t KVW = s.n_head_kv * s.head_dim;
     // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
     const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
     auto indexer_bf16 = [&]() {
@@ -148,6 +150,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err, i8::Epilogue::Store, nullptr)
                      : indexer_bf16()))
             return false;
+        adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
@@ -166,6 +169,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -175,6 +179,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // async bulk D2H to the host copy when page-aligned.
     const bool staged = st.kv_mode == 1;
     const bool disk_kv = staged && st.kv_disk != nullptr;
+    const basalt::kernels::KvHostPools& stage_pool =
+        (grouped_stages != nullptr && qsa_index >= grouped_qsa_base &&
+         qsa_index < grouped_qsa_base + grouped_qsa_count)
+            ? grouped_stages[qsa_index - grouped_qsa_base]
+            : m.stage;
     const HistoryStage mode = history_stage;
     history_stage = HistoryStage::Undecided;
     const bool sparse_history = staged && !disk_kv && mode == HistoryStage::Sparse;
@@ -184,23 +193,23 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // it.  --exp kv_stage_mode=1 reads all.
     static const bool disk_full = basalt::core::exp_flag("kv_stage_mode", 0) == 1;
     const int64_t disk_blocks = disk_kv ? p0 / s.page_size : 0;
-    const bool disk_selected = disk_blocks >= 3 * T && !disk_full &&
+    const bool disk_selected = !grouped_stage_live && disk_blocks >= 3 * T && !disk_full &&
                                (uint64_t) ((disk_blocks + 31) / 32) * sizeof(uint32_t) <= m.attn_bytes;
-    if (staged && m.history_busy) {
+    if (staged && !grouped_stage_live && m.history_busy) {
         if (cudaStreamWaitEvent(m.cs, m.history_done, 0) != cudaSuccess) {
             err = "prefill: waiting for history stream";
             return false;
         }
         m.history_busy = false;
     }
-    if (staged && mode != HistoryStage::AsyncFull && !sparse_history) {
+    if (staged && !grouped_stage_live && mode != HistoryStage::AsyncFull && !sparse_history) {
         if (disk_kv) {
-            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
+            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(stage_pool, m.ident_table),
                                              (p0 + s.page_size - 1) / s.page_size, m.cs, err,
                                              disk_selected ? disk_blocks : 0))
                 return false;
         } else if (p0 > 0) {
-            if (!basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+            if (!basalt::kernels::kv_stage_from_host(pools_of(stage_pool, m.ident_table), st.host,
                                                      core::qsa_kv_format(st),
                                                      (p0 + s.page_size - 1) / s.page_size, s, m.cs)) {
                 err = "prefill: staging KV history";
@@ -214,24 +223,18 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
-                                                host_w, staged ? &m.stage : nullptr);
+                                                host_w, staged ? &stage_pool : nullptr);
         else
             kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                      host_w, staged ? &stage_pool : nullptr, (int) s.n_head_kv);
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
-        const basalt::kernels::KvHostPools hk = basalt::kernels::kv_hybrid_k_host(st.host);
-        const basalt::kernels::KvHostPools hv = basalt::kernels::kv_hybrid_v_host(st.host);
-        const basalt::kernels::KvHostPools sk = staged ? basalt::kernels::kv_hybrid_k_host(m.stage)
-                                                       : basalt::kernels::KvHostPools{};
-        const basalt::kernels::KvHostPools sv = staged ? basalt::kernels::kv_hybrid_v_host(m.stage)
-                                                       : basalt::kernels::KvHostPools{};
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
-                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, st.host.present() ? &hk : nullptr,
-                  staged ? &sk : nullptr, (int) s.n_head_kv);
+                  st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
+                  staged ? &stage_pool : nullptr, (int) s.n_head_kv);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      st.host.present() ? &hv : nullptr, staged ? &sv : nullptr);
+                                      nullptr, staged ? &stage_pool : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
@@ -241,37 +244,72 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                             (disk_kv || bulk_d2h) ? nullptr : st.host.k_q80,
                                             (disk_kv || bulk_d2h) ? nullptr : st.host.v_q51,
-                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
+                                            staged ? stage_pool.k_q80 : nullptr, staged ? stage_pool.v_q51 : nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                          host_w, staged ? &m.stage : nullptr, st.kv_fp4);
+                                          host_w, staged ? &stage_pool : nullptr, st.kv_fp4);
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+                      host_w, staged ? &stage_pool : nullptr, (int) s.n_head_kv);
     }
     if (disk_kv) {
         const int64_t b0 = p0 / s.page_size;
         const int64_t b_complete = (p0 + T) / s.page_size;
-        if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
-            st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
-        else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
-            if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
-        }
-        if (b_complete > b0) {
-            // flush the blocks this chunk completed, [b0, b_complete), from the stage
-            basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
-            const int64_t row_off = b0 * s.n_head_kv * s.page_size;
-            src.k_q += row_off * s.head_dim;
-            src.v_q += row_off * s.head_dim;
-            src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-            src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
-            if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
-        }
-        if ((p0 + T) % s.page_size != 0) {
-            if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
-                                                     m.cs, err))
-                return false;
+        if (grouped_stage_live) {
+            if (b_complete > b0) {
+                const basalt::kernels::QsaAttnPools full_stage = pools_of(stage_pool, m.ident_table);
+                if (m.history_copy != nullptr && m.stage_append_done != nullptr && m.history_done != nullptr) {
+                    if (!st.kv_disk->begin_flush_from_stage(st.kv_disk_layer, full_stage, b0, b_complete - b0, m.cs,
+                                                            m.history_copy, m.stage_append_done, m.history_done, err))
+                        return false;
+                } else {
+                    basalt::kernels::QsaAttnPools src = full_stage;
+                    const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+                    if (st.kv_int8) {
+                        src.k_q += row_off * s.head_dim;
+                        src.v_q += row_off * s.head_dim;
+                        src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                        src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    } else {
+                        src.k_pool += row_off * s.head_dim;
+                        src.v_pool += row_off * s.head_dim;
+                    }
+                    if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err))
+                        return false;
+                }
+            }
+        } else {
+            const int64_t prev_fl = st.kv_disk->flushed_blocks(st.kv_disk_layer);
+            if (b0 < prev_fl)
+                st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
+            else if (b0 > prev_fl) {
+                if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
+                basalt::kernels::kv_disk_idx_q8p_quantize_range(
+                    st.idx_pooled, st.idx_pooled_stride, st.kv_disk->prefetch_dev(st.kv_disk_layer),
+                    prev_fl, b0, m.cs);
+            }
+            if (b_complete > b0) {
+                // flush the blocks this chunk completed, [b0, b_complete), from the stage
+                basalt::kernels::QsaAttnPools src = pools_of(stage_pool, m.ident_table);
+                const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+                if (st.kv_int8) {
+                    src.k_q += row_off * s.head_dim;
+                    src.v_q += row_off * s.head_dim;
+                    src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                    src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+                } else {
+                    // unquantized FP16 KV: the staging pools are raw fp16, no scales
+                    src.k_pool += row_off * s.head_dim;
+                    src.v_pool += row_off * s.head_dim;
+                }
+                if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
+            }
+            if ((p0 + T) % s.page_size != 0) {
+                if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(stage_pool, m.ident_table), b_complete,
+                                                         m.cs, err))
+                    return false;
+            }
         }
     } else if (bulk_d2h) {
         if (cudaEventRecord(m.stage_append_done, m.cs) != cudaSuccess ||
@@ -279,7 +317,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             err = "prefill: ordering host KV save";
             return false;
         }
-        if (!basalt::kernels::kv_save_to_host(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st),
+        if (!basalt::kernels::kv_save_to_host(pools_of(stage_pool, m.ident_table), st.host, core::qsa_kv_format(st),
                                               p0 / s.page_size, (p0 + T) / s.page_size, s, m.history_copy)) {
             err = "prefill: queueing host KV save";
             return false;
@@ -323,6 +361,13 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
               std::to_string(st.max_cells) + "): " + e.what();
         return false;
     }
+    if (st.kv_disk != nullptr && st.kv_disk_layer >= 0) {
+        const int64_t b0 = p0 / s.idx_block;
+        const int64_t b1 = (p0 + T) / s.idx_block;
+        if (b1 > b0)
+            basalt::kernels::kv_disk_idx_q8p_quantize_range(st.idx_pooled, st.idx_pooled_stride,
+                                                            st.kv_disk->prefetch_dev(st.kv_disk_layer), b0, b1, m.cs);
+    }
     // A call whose last query has two_pass::kMinBlocks blocks or more takes the two-pass scores (qsa_two_pass.hpp):
     // qsa_block_topk returns the cells it returns from the 3xTF32 row.  Its scratch is m.attn, which the attention below
     // writes and nothing reads before; the key norms are this layer's and chunk's (the appends above are complete).
@@ -341,7 +386,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
     int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
-    if (basalt::kernels::qsa_block_scores_bf16_ready(s)) {
+    const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
+    if (bf_ready) {
         const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
         // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
         constexpr int64_t kWindowScoreBytes = 24ll << 20;
@@ -357,6 +403,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
+        if (bf_ready && active > 16384 && IDXQ == 512 && IDXD == 128 && !tp_check &&
+            basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
+                                                m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
+                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
@@ -434,7 +484,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (sparse_history) {
         // Resident slots stay coherent with `st.host` (paths that overwrite `host` directly reset `page_table`).
         const basalt::kernels::QsaAttnPools res_pools = core::qsa_attn_pools(st);
-        if (!basalt::kernels::kv_stage_selected(pools_of(m.stage, m.ident_table), st.host, core::qsa_kv_format(st), s,
+        if (!basalt::kernels::kv_stage_selected(pools_of(stage_pool, m.ident_table), st.host, core::qsa_kv_format(st), s,
                                                 p0, T, m.cap, m.sel_ids, m.steps_dev,
                                                 reinterpret_cast<uint32_t*>(m.attn), m.cs,
                                                 res_pools.page_table != nullptr ? &res_pools : nullptr)) {
@@ -443,11 +493,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         }
     }
     if (disk_selected &&
-        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(m.stage, m.ident_table), core::qsa_attn_pools(st),
+        !st.kv_disk->stage_selected(st.kv_disk_layer, pools_of(stage_pool, m.ident_table), core::qsa_attn_pools(st),
                                     disk_blocks, T, m.cap, m.sel_ids, m.steps_dev, reinterpret_cast<uint32_t*>(m.attn),
                                     m.cs, err))
         return false;
-    basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+    basalt::kernels::QsaAttnPools pools = staged ? pools_of(stage_pool, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
@@ -501,6 +551,26 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
                     err, out_epi(), nullptr))
         return false;
+    adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
+    // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
+    // starts with hot blocks already resident instead of hitting a cold-start NVMe/PCIe miss wave.
+    if (staged && !st.kv_hybrid && c0 + T == run.n && st.map.ctl != nullptr &&
+        st.map.n_slots >= basalt::kernels::kKvStreamMinSlots && m.sel_scores != nullptr) {
+        const int64_t total_blocks = (p0 + T + s.page_size - 1) / s.page_size;
+        const bool stage_full = !sparse_history && !disk_selected;
+        // Under sparse history with unaligned p0, the boundary block p0 / page_size only receives its historical
+        // prefix cells if a cell < p0 was selected; exclude it so warm-seed never copies a half-staged block.
+        const int64_t skip_block = (sparse_history && (p0 % s.page_size) != 0) ? (p0 / s.page_size) : -1;
+        const int64_t b_append_lo = skip_block >= 0 ? (skip_block + 1) : (p0 / s.page_size);
+        const uint64_t scratch_bytes = (uint64_t) m.sel_batch * (uint64_t) m.max_blocks * sizeof(float);
+        if (!basalt::kernels::kv_stream_warm_seed(st.map, core::qsa_attn_pools(st), stage_pool, core::qsa_kv_format(st),
+                                                  m.sel_ids, m.steps_dev, T, m.cap, b_append_lo, total_blocks,
+                                                  skip_block, stage_full, s, reinterpret_cast<uint32_t*>(m.sel_scores),
+                                                  scratch_bytes, m.cs)) {
+            err = "prefill: warm-seeding streamed KV pool";
+            return false;
+        }
+    }
     ++qsa_index;
     return true;
 }

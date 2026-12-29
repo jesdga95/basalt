@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+from serve.adapted import base_of
 from serve.service_core import REQUESTS_SHOWN
 from serve.service_status import pool_kv
 
@@ -11,6 +12,11 @@ LIVE_ORDER = ("generating", "reading", "loading", "idle", "asleep", "unloaded") 
 
 class RouterStatus:
     """Router's reports: slot rows, metrics and the Prometheus snapshot; Router supplies the queue, pools and services."""
+
+    @property
+    def one_name(self) -> bool:
+        """One model and no adapter entry on it: a request need not name it."""
+        return not (self.multi or self.adapted or self.registry and any(s.adapted for s in self.registry.slots))
 
     def _slot_offsets(self, svc):
         offsets = {}
@@ -25,6 +31,7 @@ class RouterStatus:
         return [{**row, "id": offset + row["id"]} for row in rows]
 
     def slot_rows(self, svc):
+        svc = base_of(svc)
         if svc not in self.pools:
             return svc.slot_table()[0] if svc.loaded() else []
         return [row for replica, offset in self._slot_offsets(svc).items() if replica.loaded()
@@ -35,6 +42,7 @@ class RouterStatus:
         (the console, /metrics without a model): with several models loaded, the generation rate is all of theirs, and
         `live.models` and `loaded_requests` give each loaded model's own run and recent requests."""
         m = svc.metrics(include_slots=True) if include_slots else svc.metrics()
+        svc = base_of(svc)     # keep the requested name in engine.model, but use its base's pool and queue
         if svc in self.pools:
             replicas = [m, *(r.metrics(include_slots=True) if include_slots else r.metrics() for r in self.pools[svc][1:])]
             live = [r["live"] for r in replicas]
@@ -113,13 +121,14 @@ class RouterStatus:
 
     def prom_snapshot(self, svc) -> dict:
         """Prometheus snapshot for `svc`, summing engine-scoped counters across pooled replicas."""
+        svc = base_of(svc)
         snap = svc.prom_snapshot()
         if svc not in self.pools:
             return snap
         snaps = [snap, *(r.prom_snapshot() for r in self.pools[svc][1:])]
         lookups = [s["expert_lookups"] for s in snaps if isinstance(s.get("expert_lookups"), dict)]
         if lookups:
-            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "ram", "ssd")}
+            snap["expert_lookups"] = {k: sum(x.get(k, 0) for x in lookups) for k in ("vram", "peer", "bus", "ram", "ssd")}
         acc = [s["accept_pos"] for s in snaps if s.get("accept_pos")]
         if acc:
             n = max(len(x) for x in acc)

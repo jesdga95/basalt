@@ -223,6 +223,34 @@ void quantize_row_q8_1_ref(const float * GGML_RESTRICT x, block_q8_1 * GGML_REST
     }
 }
 
+void quantize_row_q1_0_ref(const float * GGML_RESTRICT x, block_q1_0 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK1_0;
+    assert(k % qk == 0);
+    const int nb = (int)(k / qk);
+    for (int i = 0; i < nb; i++) {
+        float sum_abs = 0.0f;
+        for (int j = 0; j < qk; j++) sum_abs += fabsf(x[i * qk + j]);
+        y[i].d = GGML_FP32_TO_FP16(sum_abs / qk);
+        memset(y[i].qs, 0, sizeof(y[i].qs));
+        for (int j = 0; j < qk; j++) {
+            if (x[i * qk + j] >= 0.0f) y[i].qs[j >> 3] |= (uint8_t)(1u << (j & 7));
+        }
+    }
+}
+
+void dequantize_row_q1_0(const block_q1_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK1_0;
+    assert(k % qk == 0);
+    const int nb = (int)(k / qk);
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        const float neg_d = -d;
+        for (int j = 0; j < qk; ++j) {
+            y[i * qk + j] = ((x[i].qs[j >> 3] >> (j & 7)) & 1) ? d : neg_d;
+        }
+    }
+}
+
 void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK2_0;
 
@@ -1683,6 +1711,7 @@ ggml_fp16_t ggml_fp32_to_fp16(float x) { return GGML_FP32_TO_FP16(x); }
 static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
 #define TYPE(id, name, blck, block, to, from) \
     [id] = {name, blck, sizeof(block), (ggml_to_float_t) (to), (ggml_from_float_t) (from)}
+    TYPE(GGML_TYPE_Q1_0, "q1_0", QK1_0, block_q1_0, dequantize_row_q1_0, quantize_row_q1_0_ref),
     TYPE(GGML_TYPE_Q2_0, "q2_0", QK2_0, block_q2_0, dequantize_row_q2_0, quantize_row_q2_0_ref),
     TYPE(GGML_TYPE_Q5_0, "q5_0", QK5_0, block_q5_0, dequantize_row_q5_0, quantize_row_q5_0_ref),
     TYPE(GGML_TYPE_Q5_1, "q5_1", QK5_1, block_q5_1, dequantize_row_q5_1, quantize_row_q5_1_ref),

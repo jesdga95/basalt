@@ -2,19 +2,20 @@
 #include "basalt/platform/process.hpp"
 
 #include "basalt/core/progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_WIN32)
@@ -56,6 +57,12 @@ namespace {
 #if defined(_WIN32)
 // Ctrl+C reaches the replacement too. Keep the launcher and its job alive while the child shuts down.
 BOOL WINAPI replacement_interrupt(DWORD event) { return event == CTRL_C_EVENT; }
+
+std::atomic<void (*)()> console_end_fn{nullptr};
+BOOL WINAPI console_end(DWORD) {
+    if (auto fn = console_end_fn.exchange(nullptr)) fn();
+    return FALSE;   // the default follows: the process ends
+}
 
 /// The command line CreateProcessW wants: UTF-16, in a buffer it is allowed to write into.
 std::vector<wchar_t> command_line(const std::vector<std::string>& argv) {
@@ -413,6 +420,20 @@ void child_close(Child& c) {
 #endif
 }
 
+void arm_hard_exit_deadline(int code, int timeout_ms) noexcept {
+    static std::atomic<bool> armed{false};
+    if (armed.exchange(true, std::memory_order_acq_rel)) return;
+    if (timeout_ms <= 0) hard_exit(code);
+    try {
+        std::thread([code, timeout_ms]() noexcept {
+            std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
+            hard_exit(code);
+        }).detach();
+    } catch (...) {
+        hard_exit(code);
+    }
+}
+
 namespace {
 Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
 
@@ -705,14 +726,26 @@ int spawn_and_wait(const std::vector<std::string>& argv) {
 #endif
 }
 
+void on_console_end(void (*fn)()) {
+#if defined(_WIN32)
+    console_end_fn.store(fn);
+    (void) SetConsoleCtrlHandler(console_end, TRUE);
+#else
+    (void) fn;
+#endif
+}
+
 int exec_replacing(const std::vector<std::string>& argv) {
     if (argv.empty()) { errno = EINVAL; return -1; }
 #if defined(_WIN32)
     // No exec here. The child runs in the process's place as far as the caller and its supervisor can see: this
     // process stays until the child ends, then ends with the child's exit code.
     const BOOL installed = SetConsoleCtrlHandler(replacement_interrupt, TRUE);
-    const int code = spawn_and_wait(argv);
-    if (code >= 0) std::exit(code);
+    // Only a missing handle means "not started": every int, -1 included, is an exit code a child can end with.
+    if (const HANDLE h = start(argv)) {
+        Child c{(int64_t) GetProcessId(h), h};
+        std::exit(child_wait(c, -1));
+    }
     if (installed) SetConsoleCtrlHandler(replacement_interrupt, FALSE);
     return -1;
 #else

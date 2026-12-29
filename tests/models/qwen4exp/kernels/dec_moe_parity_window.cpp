@@ -77,8 +77,6 @@ void window_checks(LayerCase& c, int T) {
     auto& d_parts = c.d_parts;
     auto& d_hit = c.d_hit;
     auto& d_ctr = c.d_ctr;
-    auto& d_vscr = c.d_vscr;
-    auto& d_vsync = c.d_vsync;
     auto& h_rings = c.h_rings;
     auto& h_x = c.h_x;
     auto& h_xq = c.h_xq;
@@ -610,6 +608,22 @@ void window_checks(LayerCase& c, int T) {
                                 "%.1f MB: %.0f vs %.0f GB/s)\n",
                                 T, ur, ug, ul, P.counts[0], mb, mb * 1e3 / ur, mb * 1e3 / ug);
                 }
+                // Many lanes repeat the same resident expert. Only the first column of each token survives.
+                int resident = 0;
+                while (resident < NE && !pt[resident]) ++resident;
+                if (resident < NE) {
+                    std::vector<int32_t> repeated(n, resident);
+                    ck(cudaMemcpy(d_ids, repeated.data(), n * 4, cudaMemcpyHostToDevice), "repeated ids");
+                    for (int rep = 0; rep < 3; ++rep)
+                        K::dec_moe_glue(L, ga, dv[0].scr, d_p4, n, s0);
+                    ck(cudaStreamSynchronize(s0), "repeated glue");
+                    K::DmPlan plan;
+                    ck(cudaMemcpy(&plan, d_plan, sizeof plan, cudaMemcpyDeviceToHost), "repeated plan");
+                    size_t errors = plan.counts[0] != 1 || plan.counts[1] != T || plan.ptr[0] != pt[resident];
+                    for (int t = 0; t < T; ++t) errors += plan.tok[t] != t || plan.dst[t] != t * KK;
+                    report("glue repeated expert", l, errors, (size_t) n);
+                    ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "restore ids");
+                }
                 cudaFree(d_pt); cudaFree(d_p4); cudaFree(d_pub);
             } else {
                 std::printf("  glue: skipped (DEC_GU2=2 not set or formats)\n");
@@ -759,31 +773,6 @@ void window_checks(LayerCase& c, int T) {
                 ck(cudaMemcpy(d_plan, &P, sizeof P, cudaMemcpyHostToDevice), "plan back");   // the checks below read it
             }
 
-            // The TMA kernel stages 8 gate/up or 32 down rows and holds up to 12 entries per group.
-            const bool tma_fits = BASALT_CUDA_CC >= 90 && T <= 12 && L.gu_row * 8 <= 11776 && L.d_row * 32 <= 11776;
-            // The fused VRAM call vs native_expert_grouped (d_parts2 holds the grouped rows).
-            if (peer_ok) {
-                float* d_p3 = dmal<float>((size_t) K::kDmCap * H);
-                ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0);
-                ck(cudaStreamSynchronize(s0), "vram");
-                const auto a3 = down(d_parts2, (size_t) n * H), b3 = down(d_p3, (size_t) n * H);
-                std::vector<int> rows;
-                for (int i = 0; i < n; ++i) if (kind[i] == 0) rows.push_back(i);
-                std::snprintf(what, sizeof what, "fused VRAM T=%d (%d groups)", T, P.counts[0]);
-                report(what, l, ndiff_rows(a3, b3, rows), rows.size() * H);
-                ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                for (int kind : {1, 2, 3}) {
-                    if (kind == 1 && !tma_fits) continue;
-                    ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                    K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
-                    ck(cudaStreamSynchronize(s0), "vram kind");
-                    const auto t3 = down(d_p3, (size_t) n * H);
-                    std::snprintf(what, sizeof what, "VRAM kind %d T=%d (%d groups)", kind, T, P.counts[0]);
-                    report(what, l, ndiff_rows(a3, t3, rows), rows.size() * H);
-                }
-                cudaFree(d_p3);
-            }
             if (bench && T == 3 && peer_ok) {
                 // eight copies of the blobs (past the L2), the route kernel pointing each call at the next one
                 uint8_t* big = dmal<uint8_t>(8 * blobs.size());
@@ -801,11 +790,6 @@ void window_checks(LayerCase& c, int T) {
                     K::native_expert_grouped(L, d_plan->ptr, d_plan->start, d_plan->counts, d_plan->dst, d_plan->tok,
                                              n, n, d_xq2, dv[0].scr, d_parts, s0);
                 }) - r0;
-                const double uf = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0); }) - r0;
-                const double ut = !tma_fits ? std::nan("") :
-                    time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 1); }) - r0;
-                const double u2 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 2, n); }) - r0;
-                const double u4 = time_us(s0, 200, [&] { route(); K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_parts, d_vsync, s0, 3, n); }) - r0;
                 auto phase = [&](int ph) {
                     K::native_expert_set_mode(-1, ph);
                     const double u = time_us(s0, 200, [&] {
@@ -822,9 +806,8 @@ void window_checks(LayerCase& c, int T) {
                             P.counts[0] * (double) (L.bytes - L.down_off) / udn / 1e3);
                 const double gb = P.counts[0] * (double) L.bytes / 1e3;
                 std::printf("  bench: VRAM share T=%d, %d groups (%d entries, %.1f MB), past the L2: route %.1f us | "
-                            "grouped %.1f us %.0f GB/s | fused %.1f us %.0f GB/s | TMA %.1f us %.0f GB/s | PF1 %.1f us %.0f GB/s | "
-                            "PF2 %.1f us %.0f GB/s\n",
-                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug, uf, gb / uf, ut, gb / ut, u2, gb / u2, u4, gb / u4);
+                            "grouped %.1f us %.0f GB/s\n",
+                            T, P.counts[0], P.counts[1], gb / 1e3, r0, ug, gb / ug);
                 cudaFree(big);
             }
 }

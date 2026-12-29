@@ -11,18 +11,24 @@
 <link rel="preload" href="fonts/geist-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/geist-mono-latin-wght.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="web/app.css">
+<link rel="stylesheet" href="web/buddy.css">
 <link rel="stylesheet" href="web/config.css">
 <link rel="stylesheet" href="web/rtl.css">
-<script src="web/i18n-en.js"></script>
-<script src="web/i18n-ar.js"></script>
-<script src="web/i18n-es.js"></script>
-<script src="web/i18n-fr.js"></script>
-<script src="web/i18n-hu.js"></script>
-<script src="web/i18n-it.js"></script>
-<script src="web/i18n-ko.js"></script>
-<script src="web/i18n-ru.js"></script>
-<script src="web/i18n-tr.js"></script>
-<script src="web/i18n-zh.js"></script>
+<script>
+// the language files: each dictionary loads when its language is picked (web/i18n.js)
+window.BASALT_LOCALE_FILES = {
+  en: { name: "English", src: "web/i18n-en.js" },
+  ar: { name: "العربية", src: "web/i18n-ar.js" },
+  es: { name: "Español", src: "web/i18n-es.js" },
+  fr: { name: "Français", src: "web/i18n-fr.js" },
+  hu: { name: "Magyar", src: "web/i18n-hu.js" },
+  it: { name: "Italiano", src: "web/i18n-it.js" },
+  ko: { name: "한국어", src: "web/i18n-ko.js" },
+  ru: { name: "Русский", src: "web/i18n-ru.js" },
+  tr: { name: "Türkçe", src: "web/i18n-tr.js" },
+  zh: { name: "中文", src: "web/i18n-zh.js" },
+};
+</script>
 <script src="web/i18n.js"></script>
 <script defer src="web/logs.js"></script>
 <script defer src="web/topbar.js"></script>
@@ -30,6 +36,8 @@
 <script defer src="web/bench.js"></script>
 <script defer src="web/lock.js"></script>
 <script defer src="web/marked.js"></script>
+<script defer src="web/buddy-art.js"></script>
+<script defer src="web/buddy.js"></script>
 <script defer src="web/chat.js"></script>
 <script defer src="web/config.js"></script>
 <script defer src="web/console-kit.js"></script>

@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
@@ -18,7 +19,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -225,12 +225,9 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t keep = file_cache_keep(usable, extra, pin, want, file_cache_);
-    uint64_t room =
+    const uint64_t keep = file_cache_keep(hm, ram_res, pin, extra, want, file_cache_);
+    const uint64_t room =
         ram_tier_room(usable, extra + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
-    if (pin && (platform::kBoundHostRegistration || platform::gpu_memory_pages()))
-        room = detail::pinned_arena_roof(room, platform::total_physical_memory(), complement_bytes_);
-    if (!room) return 0;
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -258,13 +255,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     const uint8_t* device = nullptr;
     bool pinned_ok = false;
     uint64_t locked = 0;
-    bool try_pin = pin;
-    if constexpr (platform::kBoundHostRegistration) {
-        uint64_t allowance = 0;
-        std::string why;
-        try_pin = pin && host_pin_budget(allowance, why) && total <= allowance;
-    }
-    if (try_pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
+    if (pin && cudaHostAlloc(&arena, (size_t) total, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess) {
         void* alias = nullptr;
         if (cudaHostGetDevicePointer(&alias, arena, 0) == cudaSuccess && alias != nullptr) {
             device = (const uint8_t*) alias;
@@ -278,11 +269,10 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     if (arena == nullptr) {
         arena = std::malloc((size_t) total);
         if (arena == nullptr) return 0;
-        if (pin && !platform::kBoundHostRegistration)
-            locked = basalt::platform::lock_resident(arena, total).locked_bytes;
+        if (pin) locked = basalt::platform::lock_resident(arena, total).locked_bytes;
     }
     LoadPlan top_plan;
-    const int top_file = fd_ >= 0 ? top_plan.file_fd(fd_) : top_plan.file(path_);
+    const int top_file = top_plan.file(path_, file_);
     for (size_t k = 0; k < pick.size(); ++k) {
         LoadItem it;
         it.file = top_file;

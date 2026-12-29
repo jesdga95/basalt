@@ -81,6 +81,22 @@ class MonitorTest(unittest.TestCase):
         self.assertEqual(rec["usage"], {"output_tokens": 3})
         mon.finish()
 
+    def test_timings_for_a_reply_without_a_timings_field_belong_to_this_request(self):
+        mon = _monitor()
+        rec = mon.begin("/v1/messages", {})
+        mon.note_timings({"predicted_per_second": 25})
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {"predicted_per_second": 25})
+
+    def test_error_without_generation_does_not_inherit_the_previous_rate(self):
+        mon = _monitor()
+        mon.svc.last_timings = {"predicted_per_second": 50}
+        rec = mon.begin("/v1/chat/completions", {"messages": []})
+        mon.json(400, {"error": {"message": "No messages provided."}})
+        mon.finish()
+        self.assertEqual(mon.detail(rec)["timings"], {})
+
     def test_json_reply_captures_body_usage_and_errors(self):
         mon = _monitor()
         rec = mon.begin("/v1/chat/completions", {"model": "test-model", "messages": []})
@@ -245,6 +261,41 @@ class MonitorTest(unittest.TestCase):
             httpd.server_close()
         self.assertEqual(resp.count(b"HTTP/1."), 1, resp)   # the bug sent a second 401 after the first
         self.assertIn(b"401", resp)
+
+    def test_http_detail_escapes_lone_surrogates_and_keeps_the_record(self):
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        request = {"model": "basalt", "messages": [
+            {"role": "user", "content": "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"}
+        ]}
+        record = svc.monitor.begin("/v1/chat/completions", request)
+        svc.monitor.finish()
+        httpd = serve(svc, port=0)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/monitor?id={record['id']}"
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                body = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_content_type(), "application/json")
+                self.assertEqual(int(response.headers["Content-Length"]), len(body))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertIn(b"high \\ud83d,", body)
+        self.assertIn(b"low \\udfff,", body)
+        self.assertIn("café 🚀".encode("utf-8"), body)
+        detail = json.loads(body.decode("utf-8"))
+        self.assertEqual(detail["input"], record["input"])
+        self.assertEqual(json.loads(detail["input"]), request)
 
     def test_clear_endpoint_needs_the_key(self):
         from pathlib import Path
@@ -559,6 +610,105 @@ class MonitorTest(unittest.TestCase):
         finally:
             sys.setswitchinterval(prev_interval)
         self.assertEqual(errors, [])
+
+
+class StreamedOutcome(unittest.TestCase):
+    """How the request list shows a streamed request that failed, finished or lost its client, on each API."""
+    BODIES = {"/v1/chat/completions": {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"},
+              "/v1/messages": {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+              "/v1/responses": {"input": "hi"}}
+
+    @classmethod
+    def setUpClass(cls):
+        import threading
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        class Engine(MockEngine):
+            error = None                                # raised after the first tokens
+            hold = False                                # wait for the client to leave after them
+            sent = threading.Event()                    # they are on their way to the client
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                yield from self.tok.encode("</think>\n\npartial")
+                self.sent.set()
+                if self.hold:
+                    self.left = cancel.wait(20)
+                if self.error is not None:
+                    raise self.error
+
+        tok = ByteTokenizer()
+        cls.engine = Engine(tok, "", max_context=4096)
+        root = Path(__file__).resolve().parents[2]
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def ask(self, path, error=None, hold=False):
+        """(the stream's text, the finished record); with `hold` the client leaves in the middle."""
+        import time
+        self.engine.sent.clear()
+        self.engine.error, self.engine.hold, self.engine.left = error, hold, False
+        self.svc.monitor.clear()
+        req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}{path}",
+                                     json.dumps({"model": "basalt", "stream": True, **self.BODIES[path]}).encode(),
+                                     {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            self.assertEqual(r.status, 200)
+            text = "" if hold else r.read().decode()
+            self.assertTrue(self.engine.sent.wait(20))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:              # the record closes just after the reply's last byte
+            rows = self.svc.monitor.snapshot()["requests"]
+            if rows and rows[0]["finished_at"] is not None:
+                return text, self.svc.monitor.snapshot(rows[0]["id"])
+            time.sleep(0.01)
+        self.fail("the request did not finish")
+
+    def test_a_stream_that_fails_is_an_error(self):
+        from serve.engine.errors import EngineDied, EngineError
+        endings = {
+            "/v1/chat/completions": 'data: {"error": {"type": "server_error", "message": "%s"}}\n\ndata: [DONE]\n\n',
+            "/v1/messages": 'event: error\ndata: {"type": "error", "error": {"type": "api_error", "message": "%s"}}\n\n'}
+        for error, status, message in (
+                (EngineDied("the engine ended"), 503, "the engine ended; the next request restarts it"),
+                (EngineError("a device wait timed out"), 500, "a device wait timed out")):
+            for path in self.BODIES:
+                with self.subTest(path=path, status=status):
+                    text, rec = self.ask(path, error)
+                    if path in endings:
+                        self.assertTrue(text.endswith("\n\n" + endings[path] % message), text[-400:])
+                    else:
+                        name, _, data = text.rstrip("\n").rpartition("\n\n")[2].partition("\ndata: ")
+                        self.assertEqual(name, "event: response.failed")
+                        self.assertNotIn("event: error", text)
+                        self.assertEqual(json.loads(data)["response"]["error"], {"code": "server_error", "message": message})
+                    self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("error", status, {"message": message}))
+                    self.assertIn("partial", rec["output"])      # the text sent before the failure stays
+                    self.assertIn(message, rec["response"])
+
+    def test_a_stream_that_finishes_is_completed(self):
+        for path in self.BODIES:
+            with self.subTest(path=path):
+                _, rec = self.ask(path)
+                self.assertIn("partial", rec["output"])
+                self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("completed", 200, None))
+
+    def test_a_client_that_leaves_is_no_error(self):
+        for path in self.BODIES:
+            with self.subTest(path=path):
+                _, rec = self.ask(path, hold=True)
+                self.assertTrue(self.engine.left)
+                self.assertEqual((rec["state"], rec["http_status"], rec["error"]), ("completed", 200, None))
 
 
 if __name__ == "__main__":

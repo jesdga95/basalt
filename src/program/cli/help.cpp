@@ -1,6 +1,6 @@
 #include "help.hpp"
 
-#include "basalt/log.hpp"
+#include "basalt/log_text.hpp"
 
 namespace basalt::program::cli {
 

@@ -78,7 +78,15 @@ __global__ void __launch_bounds__(kAdaNt) gemm_ada_kernel(const __grid_constant_
         for (int idx = tid; idx < W_CHUNKS; idx += kAdaNt) {
             const int r = idx / ROW_CHUNKS, c = (idx % ROW_CHUNKS) * 16;
             const int wr = row0 + r;
-            ada_cp16z(ws + ada_sw<Planes>(r, c), s.w + (int64_t) wr * p.k_cols + k0 + c, 16);
+            if constexpr (Planes) {
+                namespace plane = basalt::kernels::i8p;
+                // Gather the high six bits and low two bits into one 128-value tile before decoding.
+                const size_t off = c < plane::kTileHiBytes ? plane::nib_at(wr, k0 / 32) + c
+                                                           : plane::low_at(wr, k0 / 32) + c - plane::kTileHiBytes;
+                ada_cp16z(ws + ada_sw<true>(r, c), s.w + off, 16);
+            } else {
+                ada_cp16z(ws + ada_sw<false>(r, c), s.w + (int64_t) wr * p.k_cols + k0 + c, 16);
+            }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
@@ -177,8 +185,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
             basalt::log::error("basalt", "i8 gemm: mixed bit-plane and dense segments are unsupported on Ada");
             std::exit(1);
         }
-    if (planes && w_cols % 128 != 0) {
-        basalt::log::error("basalt", "i8 gemm: bit-plane columns (%lld) must be a multiple of 128", (long long) w_cols);
+    if (planes && w_cols != basalt::kernels::i8p::kIn) {
+        basalt::log::error("basalt", "i8 gemm: bit-plane columns (%lld) must be %d", (long long) w_cols, basalt::kernels::i8p::kIn);
         std::exit(1);
     }
     int64_t rows = 0;

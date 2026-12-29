@@ -1,7 +1,9 @@
 // src/models/inkling2/model_experts.cpp - Inkling 2's expert loading, split and peer placement, and the copies the cards hold.
 #include "models/inkling2/model_internal.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -44,7 +46,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -57,7 +58,59 @@ namespace {
 // with --vram-reserve-mib: what loads after the copies are placed (kernels at their first launch, the windows' graphs),
 // kept free beside the reserve until that much has loaded
 constexpr uint64_t kLateRoom = 256 * kMiB;
+
+bool is_pin_refusal(cudaError_t status) {
+    return status == cudaErrorMemoryAllocation || status == cudaErrorOperatingSystem ||
+           status == cudaErrorNotSupported;
+}
 }  // namespace
+
+bool alloc_spill_host(uint8_t*& ptr, bool& pinned, uint64_t bytes, std::string& err, int simulated_pin_error) {
+    ptr = nullptr;
+    pinned = false;
+    if (bytes == 0) return true;
+    const cudaError_t status = simulated_pin_error != 0
+                                   ? static_cast<cudaError_t>(simulated_pin_error)
+                                   : cudaHostAlloc((void**) &ptr, (size_t) bytes, cudaHostAllocPortable);
+    if (status == cudaSuccess) {
+        pinned = true;
+        return true;
+    }
+    if (!is_pin_refusal(status)) {
+        err = "cannot allocate " + std::to_string(bytes >> 20) +
+              " MiB of RAM for the experts that leave the card (" + core::cuda_error_text(status) + ")";
+        return false;
+    }
+    if (simulated_pin_error == 0) (void) cudaGetLastError();
+    std::string budget_note;
+    uint64_t limit = 0;
+    std::string note;
+    if (core::host_pin_budget(limit, note))
+        budget_note = " (estimated pin budget " + std::to_string(limit >> 20) + " MiB, " + note + ")";
+    ptr = static_cast<uint8_t*>(platform::alloc_aligned((size_t) bytes, 4096));
+    if (ptr != nullptr) {
+        basalt::log::warn("basalt inkling2",
+                          "cannot pin %llu MiB of RAM for spilled experts (%s)%s; falling back to pageable RAM",
+                          (unsigned long long) (bytes >> 20), core::cuda_error_text(status).c_str(),
+                          budget_note.c_str());
+        return true;
+    }
+    err = "cannot allocate " + std::to_string(bytes >> 20) +
+          " MiB of RAM for the experts that leave the card (pin failed: " + core::cuda_error_text(status) + ")" +
+          budget_note + platform::commit_headroom_note();
+    return false;
+}
+
+int free_spill_host(uint8_t*& ptr, bool& pinned) {
+    if (ptr == nullptr) {
+        pinned = false;
+        return (int) cudaSuccess;
+    }
+    const cudaError_t status = pinned ? cudaFreeHost(ptr) : (platform::free_aligned(ptr), cudaSuccess);
+    ptr = nullptr;
+    pinned = false;
+    return (int) status;
+}
 
 bool InklingModel::release_expert_ranges() {
     while (!ranges_.empty()) {
@@ -96,14 +149,11 @@ model::Result InklingModel::discard_start_experts(size_t first_buffer) {
         staging_.pop_back();
     }
     if (spill_host_) {
-        if (spill_map_base_) {
-            platform::free_region(spill_map_base_, spill_map_bytes_);
-            spill_map_base_ = nullptr;
-            spill_map_bytes_ = 0;
-        } else if (model::Result r = checked(cudaFreeHost(spill_host_), "cudaFreeHost"); !r.ok()) {
-            return r;
+        const bool was_pinned = spill_host_pinned_;
+        const cudaError_t st = (cudaError_t) free_spill_host(spill_host_, spill_host_pinned_);
+        if (was_pinned) {
+            if (model::Result r = checked(st, "cudaFreeHost"); !r.ok()) return r;
         }
-        spill_host_ = nullptr;
     }
     for (LayerWeights& w : layers_) {
         w.experts = nullptr;
@@ -141,19 +191,8 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess) {
-            cudaGetLastError();
-            platform::RegionBacking backing = platform::RegionBacking::NormalPages;
-            std::string note;
-            spill_host_ = static_cast<uint8_t*>(
-                platform::alloc_region(host, backing, note, "", 0, spill_map_base_, spill_map_bytes_));
-            if (!spill_host_)
-                return fail("cannot allocate " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
-                            (note.empty() ? "" : " (" + note + ")") + platform::commit_headroom_note());
-            basalt::log::warn("basalt inkling2",
-                              "experts in RAM: could not pin %llu MiB (using pageable RAM%s)",
-                              (unsigned long long) (host >> 20), note.empty() ? "" : (", " + note).c_str());
-        }
+        std::string spill_err;
+        if (!alloc_spill_host(spill_host_, spill_host_pinned_, host, spill_err)) return fail(spill_err);
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);

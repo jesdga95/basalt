@@ -38,9 +38,7 @@ rule in `meta.checkpoint.experts.repack`.
 `--splice PACK --ple-q iq4_nl --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the n-gram table of a pack built from the same
 checkpoint again with the converter's current rule: the table keeps its place in `gguf`, `meta` records the new rule, and every
 other section is copied byte for byte. `--ple-q q8_0` the same way builds the pack with its table as Q8_0 rows (about 10 GB larger,
-20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table. `--ple-q bf16`
-the same way keeps the table as BF16 rows, as stored and never requantized (about 19 GB larger than the Q8_0 table, 38.1 GiB of RAM
-with `--ple-io ram`); the engine reads BF16 rows on the host path.
+20.3 GiB of RAM with `--ple-io ram`); the other tensors of `gguf` keep their bytes and move with the larger table.
 
 `--splice PACK --experts-mxfp8 0-39 --checkpoint Qwen4-35B-A3B --out NEW.basalt` rounds the routed experts of the listed layers
 once from the checkpoint's BF16 weights to MXFP8 (type 46: per 32 values the UE8M0 scale that brings the largest magnitude within

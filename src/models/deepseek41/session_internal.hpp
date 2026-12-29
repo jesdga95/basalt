@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/deepseek41/first_token_experts.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
@@ -28,6 +29,7 @@
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include "basalt/adapter/apply.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
@@ -63,7 +65,7 @@ namespace session_detail {
 
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
-constexpr int kStqStepTailTokens = 128; // the same for STQ/EXL3 packs; DsModel::cpu_share() lowers it for a short prompt
+constexpr int kStqStepTailTokens = 128; // STQ/EXL3 packs use a wider decode-window tail threshold to avoid lending the VRAM tier
 
 constexpr int kMaxWindow = kMaxT;   // rows one session's decode window verifies
 
@@ -133,14 +135,15 @@ public:
         return true;
     }
 
+    uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
+    bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
+    void set_adapter(uint64_t id) override {
+        adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase;
+        for (int c = 0; c < nc_; ++c) op_[(size_t) c]->set_adapter(adapter_);
+    }
+
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     bool copy_drafts() const override { return max_window() > 1; }
-    /// --short-text-guard: a text's first token runs alone and a window ends where the text stops being short, so rows route
-    /// alike at any width.
-    int window_limit(int64_t pos) const override {
-        if (!m_.tiers().short_text_guard || pos >= kShortText) return 0;
-        return pos == 0 ? 1 : (int) (kShortText - pos);
-    }
     // session_decode.cpp
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) override;
@@ -185,11 +188,17 @@ public:
         return t;
     }
     ExpertCounts expert_counts() const override;
+    void between_requests() override;
+    void end_serving() override;
     std::vector<CardExperts> experts_by_card() const override;
     double off_card_expert_share() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    void cells_restored(int64_t positions);
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
@@ -208,6 +217,9 @@ public:
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+    }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
@@ -262,6 +274,9 @@ protected:
     bool batch_end(std::optional<cudaError_t> synced) override;
 public:
 private:
+    void save_profile(const char* why);
+    std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
+    int64_t saved_lookups_ = 0;
     // session_prompt.cpp
     bool make_prefill_fit(int tokens, std::string& err);
     uint64_t prefill_lend_bytes(int tokens) const;
@@ -271,9 +286,10 @@ private:
     // The caches' positions or the prompt workspaces found no room: refused, as kv_back refuses a short pool.
     model::Result prompt_no_room(const std::string& err) { return prompt_failed(err, model::Status::Refused); }
     model::Result positions_failed(const std::string& err);
-    void open_prompt_path(int n_tokens);
+    bool open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
+    void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
@@ -318,10 +334,12 @@ private:
             const bool ok = body();
             cudaGraph_t g = nullptr;
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
-            // no node priorities: with them, identical runs gave different logits on Ada (upstream #4044)
-            const cudaError_t ci = ok && ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
-            if (g) cudaGraphDestroy(g);
-            if (!ok) return false;
+            if (!ok || ce != cudaSuccess) {
+                if (g) cudaGraphDestroy(g);
+                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+            }
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            cudaGraphDestroy(g);
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
                 (void) cudaGetLastError();
                 exec = nullptr;
@@ -329,17 +347,18 @@ private:
                 basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
                 return body();
             }
-            if (ci != cudaSuccess) return fail(std::string("graph capture: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
     int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
@@ -405,6 +424,7 @@ private:
     DsModel& m_;
     const Geometry& g_;
     std::vector<cudaGraphExec_t> head_g_, tail_g_;
+    int adapter_ = adapter::Bank::kBase;  ///< the conversation's (set_adapter)
     // --short-text-guard: the captured heads read their router bias here, [layer] on its card (empty without the option)
     std::vector<float*> head_bias_;
     int head_guarded_ = -1;      // whether head_bias_ holds the guarded biases (-1: not filled yet)
@@ -443,7 +463,7 @@ private:
     float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
     float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
-    std::unique_ptr<Prefill> prefill_;
+    std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
@@ -455,12 +475,13 @@ private:
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
+    std::vector<std::pair<Session*, int64_t>> batch_cells_;
     int64_t replay_floor_ = 0;   ///< --prompt-replay: windows from layer replay_layer_ on start here at the earliest
     int replay_layer_ = 0;
     int64_t ring_top_ = 0;   ///< the furthest position written since the start or a restore, as far as the window rings remember
     bool may_go(int64_t pos) {
         ring_top_ = std::max(ring_top_, (int64_t) hist_.size());   // before a step back shortens what is held
-        return prefillp::may_resume(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
+        return prefillp::may_resume_floor(pos, ring_top_, whole_from_, replay_floor_, ring_top_ - (kWindowSlots - kWindow));
     }
     void set_replay_floor(int64_t floor) {
         if (floor == 0 && replay_floor_ > 0) whole_from_ = 0;   // back at the start, or restored: no replayed row is held
@@ -471,7 +492,7 @@ private:
         for (int c = 0; c < nc_; ++c)
             if (op_[(size_t) c]) op_[(size_t) c]->window_floor(floor, replay_layer_);
     }
-    static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;

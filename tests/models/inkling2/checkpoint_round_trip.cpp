@@ -2,7 +2,7 @@
 // restore_cells (positional full-attention caches) and running_state / running_restored (target SWA + conv rings and
 // the embedded DFlash 2 or DSpark drafter's context rings + window bounds).
 //
-// Saves a conversation both inside the 2048-cell window (at = 784) and past ring wraparound (at = 2304), clobbers the
+// Saves a conversation inside the window (784), at its boundary (2048) and after wraparound (2304), clobbers the
 // session with an unrelated shorter conversation from position 0, restores the parked conversation, and checks:
 //   1. re-saved running_state and save_cells match byte-for-byte, and mismatched KV vectors / corrupt heads are rejected;
 //   2. on DFlash 2 packs, draft_begin / draft_end immediately at the restored position (before any new tokens) yields
@@ -14,9 +14,14 @@
 // Needs an Inkling 2 pack (argument or BASALT_INKLING2_PACK) and a GPU; exits 77 without either.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/adapter.hpp"
 #include "models/inkling2/adapter.hpp"
+#include "models/inkling2/model.hpp"
+#include "../../common/session_copy.hpp"
+
+#include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -34,18 +39,6 @@ int failures = 0;
 void check(bool ok, const std::string& what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
     if (!ok) ++failures;
-}
-
-bool kv_equal(const std::vector<core::ConversationKv>& a, const std::vector<core::ConversationKv>& b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        const auto &x = a[i], &y = b[i];
-        if (x.format != y.format || x.cells != y.cells || x.heads != y.heads || x.head_dim != y.head_dim ||
-            x.page_size != y.page_size || x.k != y.k || x.v != y.v || x.k_scale != y.k_scale || x.v_scale != y.v_scale ||
-            x.pooled != y.pooled)
-            return false;
-    }
-    return true;
 }
 
 std::vector<int32_t> greedy(model::ModelSession& s, int32_t tok, int64_t pos, int n) {
@@ -152,7 +145,7 @@ void clobber_with_short_conversation(model::ModelSession& s) {
     (void) greedy(s, other.back(), p.n_tokens, 4);
 }
 
-void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
+void exercise_length(model::ModelSession& s, model::ModelSession& copy, int64_t vocab, int n_prompt, bool draft) {
     const int64_t at = (n_prompt - 1) + 8;
     const std::string tag = (draft ? " (drafter on, at=" : " (plain, at=") + std::to_string(at) + ")";
     const bool has_drafter = draft && s.max_window() > 1;
@@ -178,15 +171,38 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    // A short checkpoint copies only the occupied prefix of the window rings. running_bytes is capacity.
-    check(!state.empty() && state.size() <= s.running_bytes() && (at < 2048 || state.size() == s.running_bytes()),
-          "running state fits capacity and fills it after ring wrap" + tag);
+    // running_bytes() is the size with the window rings full; before they fill, a checkpoint holds only the cells used
+    if (at >= 2048) check(state.size() == s.running_bytes(), "the running state of full rings is running_bytes() long" + tag);
+    else check(state.size() < s.running_bytes(), "the running state of part-filled rings is below running_bytes()" + tag);
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
     size_t kv_payload = 0;
     for (const auto& k : kv) kv_payload += k.k.size() + k.v.size() + k.k_scale.size() + k.v_scale.size();
     check(kv_payload == s.cells_bytes(at), "save_cells payload matches cells_bytes()" + tag);
+
+    clobber_with_short_conversation(copy);
+    check(copy.copies_cells() && !copy.can_copy_cells_from(copy, at), "cell copy rejects its own session" + tag);
+    check(!copy.can_copy_cells_from(s, -1) && !copy.can_copy_cells_from(s, 4097), "cell copy rejects invalid bounds" + tag);
+    check(copy.can_copy_cells_from(s, at), "the checkpoint's cells can be copied" + tag);
+    const model::Result copied = copy.copy_cells_from(s, at);
+    check(copied.ok(), "positional cells copy to the other session: " + copied.message + tag);
+    if (copied.ok()) {
+        check(restore_running(copy, state, at) && copy.set_history(hist_a.data(), at).ok(),
+              "the copied session restores its rings, drafter and history" + tag);
+        check(save_running(copy, at) == state, "the copied checkpoint's bytes are identical" + tag);
+        std::vector<core::ConversationKv> copied_cells;
+        check(copy.save_cells(copied_cells, at).ok() && test::same_cells(kv, copied_cells),
+              "copied positional cells are byte-identical" + tag);
+        std::string err;
+        check(test::same_drafts(s, copy, anchor, at, err), "copied drafts and confidences are bit-identical: " + err + tag);
+        check(restore_running(s, state, at) && restore_running(copy, state, at), "both checkpoints restore after draft probes" + tag);
+        err.clear();
+        check(model::same_continuation(s, copy, anchor, at, 24, vocab, err),
+              "copied continuation tokens, logits and log probabilities are bit-identical: " + err + tag);
+        check(restore_running(s, state, at) && s.set_history(hist_a.data(), at).ok(),
+              "the original checkpoint restores after copy comparison" + tag);
+    }
 
     DraftOut ref_d0, ref_d1;
     if (has_drafter && head_bytes > 0) {
@@ -226,7 +242,7 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     check(save_running(s, at) == state, "re-saved running_state is byte-identical" + tag);
     std::vector<core::ConversationKv> kv_again;
-    check(s.save_cells(kv_again, at).ok() && kv_equal(kv, kv_again), "re-saved save_cells is byte-identical" + tag);
+    check(s.save_cells(kv_again, at).ok() && test::same_cells(kv, kv_again), "re-saved save_cells is byte-identical" + tag);
 
     if (has_drafter && head_bytes > 0) {
         const DraftOut got_d0 = draft_at(s, anchor, at, 7);
@@ -244,11 +260,12 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
     check(again == first, "greedy continuation is identical after restore" + tag);
 }
 
-void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draft, bool zha = false) {
+void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draft) {
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 4096;
-    if (zha) req.kv = "zha";
+    req.sessions = 2;
+    req.kv_floor = core::kKvFloorFull;   // both sessions hold a conversation at once
     req.draft = draft;
     req.spec = draft ? 8 : 0;
     model::Started started;
@@ -261,20 +278,68 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
         std::fprintf(stderr, "session: %s\n", e.message.c_str());
         std::exit(1);
     }
-    exercise_length(*s, 777, draft);
-    if (draft || zha) exercise_length(*s, 2297, draft);   // past the 2048-cell sliding window (ring wraparound)
+    model::ModelSession& copy = *started.sessions[1];
+    check(copy.prepare().ok(), "the second session prepares");
+    exercise_length(*s, copy, started.model->desc().n_vocab, 777, draft);
+    if (!draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2041, false);   // exactly at the sliding window
+    if (draft) exercise_length(*s, copy, started.model->desc().n_vocab, 2297, true);   // past the sliding window
+}
+
+void check_spill_host() {
+    constexpr uint64_t kBytes = 128ull * 1024;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (uint64_t i = 0; i < kBytes; ++i) src[i] = (uint8_t) ((i * 131 + 17) & 0xff);
+    uint8_t* dev = nullptr;
+    check(cudaMalloc((void**) &dev, kBytes) == cudaSuccess, "alloc GPU buffer for spill host round-trip");
+    if (!dev) return;
+    for (const int sim : {(int) cudaSuccess, (int) cudaErrorMemoryAllocation, (int) cudaErrorOperatingSystem}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(ok && host != nullptr,
+              std::string("alloc_spill_host succeeds (sim=") + std::to_string(sim) + "): " + err);
+        if (ok && host != nullptr) {
+            if (sim != 0)
+                check(!pinned && ((uintptr_t) host % 4096) == 0,
+                      "pageable spill host fallback is unpinned and 4 KiB aligned");
+            std::memcpy(host, src.data(), kBytes);
+            check(cudaMemcpyAsync(dev, host, kBytes, cudaMemcpyHostToDevice, nullptr) == cudaSuccess &&
+                      cudaStreamSynchronize(nullptr) == cudaSuccess &&
+                      cudaMemcpy(dst.data(), dev, kBytes, cudaMemcpyDeviceToHost) == cudaSuccess && dst == src,
+                  std::string("spill host H2D transfer preserves bytes (sim=") + std::to_string(sim) + ")");
+            const int st = models::inkling2::free_spill_host(host, pinned);
+            check(st == (int) cudaSuccess && host == nullptr && !pinned, "free_spill_host releases and clears state");
+        }
+    }
+    for (const int sim : {(int) cudaErrorInvalidValue, (int) cudaErrorNoDevice}) {
+        uint8_t* host = nullptr;
+        bool pinned = false;
+        std::string err;
+        const bool ok = models::inkling2::alloc_spill_host(host, pinned, kBytes, err, sim);
+        check(!ok && host == nullptr && !pinned && !err.empty(),
+              std::string("alloc_spill_host preserves non-pin failure (sim=") + std::to_string(sim) + ")");
+    }
+    (void) cudaFree(dev);
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+    int devices = 0;
+    if (argc > 1 && std::strcmp(argv[1], "--spill-host") == 0) {
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) return 77;
+        check_spill_host();
+        std::printf("%s\n", failures ? "FAILED" : "all ok");
+        return failures ? 1 : 0;
+    }
     const char* env = std::getenv("BASALT_INKLING2_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";
-    int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Inkling 2 pack (argument or BASALT_INKLING2_PACK) or no GPU\n");
         return 77;
     }
+    check_spill_host();
     core::ModelFile file;
     std::string err;
     if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
@@ -282,11 +347,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::inkling2::make_adapter();
-    if (argc > 2 && std::string(argv[2]) == "zha") round_trip(*a, pack, false, true);
-    else {
-        round_trip(*a, pack, false);
-        round_trip(*a, pack, true);
-    }
+    round_trip(*a, pack, false);
+    round_trip(*a, pack, true);
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

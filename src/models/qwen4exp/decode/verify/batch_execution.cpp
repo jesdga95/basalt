@@ -1,12 +1,15 @@
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
+#include "gdn_fold.hpp"
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -23,12 +26,16 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstring>
 #include <string>
 
 namespace basalt::core {
 using namespace verify_detail;
+
+bool Verifier::batch_tail(int R) const {
+    if (!tail_on() || !batch_dm_ || R > dm_rows_) return false;
+    return !(adapted_ && g_->adapters->experts() && dm_->pdev >= 0);
+}
 
 uint64_t Verifier::batch_graph_charge() const {
     const auto count = std::count_if(exec_bm_.begin(), exec_bm_.end(), [](const auto& entry) { return entry.second != nullptr; });
@@ -59,12 +66,17 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (basalt::kernels::wait_abort_code() != 0) { err = "verify: a device wait timed out in an earlier window; restart the engine"; return false; }
+    if (fold_ != nullptr && !fold_stage(slots, lens, S, err)) return false;   // the outstanding window dies first
     const ModelGeometry& g = *g_;
     for (int s = 0; s < S; ++s)
         if (pos0[s] < 0 || pos0[s] + (lens != nullptr ? lens[s] : 1) > slots_[(size_t) slots[s]]->max_cells) {
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    const auto adapter_of = [&](int slot) { return g.adapters != nullptr ? slot_ad_[(size_t) slot] : -1; };
+    adapted_ = adapter_of(slots[0]) >= 0;
+    for (int s = 1; s < S; ++s)
+        if ((adapter_of(slots[s]) >= 0) != adapted_) { err = "verify: a batch window of the base model's rows and an adapter's"; return false; }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
@@ -84,8 +96,6 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
@@ -104,6 +114,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             const int t = r0 + j;
             const int64_t pos = pos0[sg] + j;
             h_tok_[t] = tokens[t];
+            if (adapted_) h_ad_[t] = adapter_of(slots[sg]);
             qsa_step_fill(h_step_ + t * kStepCount, pos, s);
             const int32_t rope_pos = (int32_t) pos + ((size_t) slots[sg] < slot_rope_off_.size() ? slot_rope_off_[(size_t) slots[sg]] : 0);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
@@ -116,7 +127,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             }
             h_qseg_[t] = QsaSeg{slots[sg], r0, n, 0};
             SegRow& e = h_segb_[t];   // the state of layer 0 of the slot's session
-            e.gdn = (float*) ((uintptr_t) sx.gdn_state - (uintptr_t) sx.gdn_ord0 * gdn_floats * sizeof(float));
+            e.gdn = gdn_layer0(g, sx);
             e.row0 = r0; e.j = j; e.n = n; e.n_keep = n; e.slot = slots[sg]; e.pos = (int32_t) pos;
             e.tree_parent = nullptr;   // a chain, not a tree
             last_rows_[t] = slots[sg];
@@ -130,6 +141,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
         h_tok_[t] = 0;
+        if (adapted_) h_ad_[t] = -1;
         int32_t* st = h_step_ + t * kStepCount;
         st[kStepPos] = 0;
         st[kStepNKv] = 0;
@@ -251,12 +263,11 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         ++windows;
         ++tp_peer_->windows;
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
         return true;
     }
-    const bool dm = tail_on() && batch_dm_ && R <= dm_rows_;
+    const bool dm = batch_tail(R);
     if (dm && !dm_begin(err, nullptr)) return false;
     order_after_commit();
     if (wait_ev_ != nullptr) {
@@ -277,6 +288,13 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
+    // the fold's ticket is published at the launch; any failure from here leaves its slots indeterminate
+    struct FoldEnd {
+        Verifier* v;
+        bool ok = false;
+        ~FoldEnd() { if (v != nullptr) v->fold_window_end(ok); }
+    } fold_end{fold_ != nullptr ? this : nullptr};
+    if (fold_ != nullptr) fold_launched(rows, S);
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -306,10 +324,10 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return false;
                 }
             }
@@ -362,11 +380,12 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         return false;
     }
     if (!ar_plan_intact(err)) return false;
+    if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
+    fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
     if (le_ >= g.n_layers) {
         for (int t = 0; t < R; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
-        if (phase_.enabled) phase_.observe(reinterpret_cast<const int32_t*>(out), R);
         progress_at("decode");
         progress_beat();
     }
@@ -379,14 +398,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     return le_ >= g_->n_layers || next_ == nullptr || next_->run_slot_segs(rows, lens, S, tokens, pos, pool, next_user_, out, err);
 }
 
-bool Verifier::commit_slots(const int* n_keep, std::string& err) {
-    return commit_slots_begin(n_keep, err) && commit_slots_end(err);
+bool Verifier::commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep) {
+    return commit_slots_begin(n_keep, err, keep) && commit_slots_end(err);
 }
 
-bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
+bool Verifier::commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep) {
     if (!commit_flush(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    if (fold_ != nullptr && !fold_keep(n_keep, keep, err)) return false;   // the window's ticket, before any table write
     commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
     if (n_keep != nullptr) {
@@ -407,6 +427,7 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     // the tables, indexer and PLE commits go out on the window's stream, so the drafts behind them wait only for these;
     // the GDN commit follows on the commit stream and runs beside the drafts (commit_slots_end joins it)
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_cap_], cs_);
+    if (fold_ != nullptr) fold_commit_launched(n_keep, le == cudaSuccess);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
         err = std::string("verify: batch GDN commit fork: ") + cudaGetErrorString(cudaGetLastError());
@@ -438,6 +459,7 @@ bool Verifier::commit_slots_end(std::string& err) {
         commit_pending_ = false;
         if (cudaStreamWaitEvent(cs_, commit_done_, 0) != cudaSuccess) { err = "verify: batch commit join failed"; return false; }
         const cudaError_t se = cudaStreamSynchronize(cs_);
+        if (fold_ != nullptr) fold_commit_end(se == cudaSuccess);
         if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     }
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_end(err)) return false;
@@ -458,7 +480,7 @@ int Verifier::batch_head_keep(int S) const {
         if (bh_d_ != nullptr && sp.penalty_last_n > 0 &&
             (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
             return 0;
-        const bool greedy = phase_.active() ? (phase_.think_temperature <= 0.0f) : (sp.greedy || sp.temperature <= 0.0f);
+        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         if (greedy) {
             any_greedy = true;
         } else {
@@ -476,13 +498,12 @@ int Verifier::batch_head_keep(int S) const {
 bool Verifier::sample_rows(int S, std::string& err, bool sync) {
     // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
     std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
-    bool any = false, pen_any = false, exact = false;
+    bool pen_any = false, exact = false;
     for (int t = 0; t < S; ++t) {
         basalt::kernels::SamplerParams sp = slot_sp_[(size_t) last_rows_[t]];
         exact = exact || needs_exact_head(sp, (int) n_vocab_, !sp.greedy && sp.temperature > 0.0f);
 
         bind_batch_drawn_row(sp, t, h_segb_[t].j, h_segb_[t].n, tok_);
-        if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
 
         const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
         sp.counter = (uint64_t) last_pos_b_[t];   // Philox(seed, position): the solo window's draw for this position
@@ -491,23 +512,8 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
         rows[(size_t) t] = sp;
     }
     if (exact && !exact_head_rows(S, err)) return false;
-    const bool batched = basalt::kernels::sample_rows_supported(rows.data(), S, (int) n_vocab_, cs_);
-    if (batched) {
-        basalt::kernels::sample_rows_sorted(head_logits_, S, (int) n_vocab_, pen_any ? bh_d_ : nullptr,
-                                            pen_any ? bh_len_ : 0, rows.data(), m_out_, cs_);
-        any = true;
-    }
-    for (int t = 0; t < S; ++t) {
-        const basalt::kernels::SamplerParams& sp = rows[(size_t) t];
-        const bool pen = sp.penalty_last_n > 0;
-        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        if (greedy && !pen && sp.logit_bias == nullptr) continue;   // the recorded greedy pick stands
-        if (batched && !greedy) continue;
-        basalt::kernels::sample_tokens(head_logits_ + (size_t) t * (size_t) n_vocab_, 1, (int) n_vocab_,
-                                       pen ? bh_d_ + (size_t) t * (size_t) bh_len_ : nullptr, pen ? bh_len_ : 0, sp,
-                                       m_out_ + t, cs_);
-        any = true;
-    }
+    const bool any = basalt::models::qwen4exp::draw_slot_rows(head_logits_, (int) n_vocab_, rows, pen_any ? bh_d_ : nullptr,
+                                                              pen_any ? bh_len_ : 0, m_out_, cs_);
     if (any && sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
     return true;
 }

@@ -1,6 +1,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/start_refusal.hpp"
 #include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -28,9 +29,6 @@ bool in_range(const std::string& name) {
 bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    // The Qwen4 pack keeps BF16 attention keys and values in the dense arena, including with --compat-bf16.
-    // They have no quantized row for a native MMVQ override.
-    if (tensor.type == 30 && (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")
@@ -153,7 +151,7 @@ uint64_t NativeDense::slab_bytes(uint64_t plan_total) { return plan_total + kSla
 
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key, int64_t layer_lo, int64_t layer_hi, void* slab_at, uint64_t slab_cap,
-                       LoadPlan* into) {
+                       LoadPlan* into, LoadRole role) {
     auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
@@ -252,10 +250,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!basalt::kernels::native_mmvq_supported(tensor.type)) continue;
                 // the file keeps an unquantized key here, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
-                if (!ref.quantized() || tensor.shape.size() != 2 ||
+                const bool bf16_matrix = tensor.type == 30 && ref.kind == WeightKind::Bf16InF32;
+                if ((!ref.quantized() && !bf16_matrix) || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
-                    err = "native dense: incompatible matrix " + tensor.name; return false;
+                    err = "native dense: incompatible matrix " + tensor.name;
+                    // A retry cannot change the pack. An optional prompt split can still fall back.
+                    if (role == LoadRole::Required) err = refuse_settings(err);
+                    return false;
                 }
                 const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
                     tensor.type, (int) ref.ne0, (int) ref.ne1);
@@ -277,7 +279,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     return false;
                 }
                 LoadItem it;
-                it.file = file_plan.file(gguf.path());
+                it.file = file_plan.file(gguf.path(), gguf.file());
                 it.off = gguf.data_start() + tensor.offset;
                 it.bytes = bytes;
                 it.dev = where;

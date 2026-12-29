@@ -124,7 +124,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     const std::string& path = range.path;
     const uint64_t offset = range.offset, file_bytes = range.size();
     uint64_t whole = 0;
-    if (!platform::file_size(path, whole)) return fail("cannot open " + path);
+    if (range.file) whole = range.file->size();
+    else if (!platform::file_size(path, whole)) return fail("cannot open " + path);
     if (file_bytes < 32 || offset > whole || file_bytes > whole - offset || (uint64_t) (size_t) file_bytes != file_bytes)
         return fail("cannot read " + path);
     size_ = (size_t) file_bytes;
@@ -132,7 +133,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
     if (!map_only) {
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
-        const int dfd = platform::open_unbuffered(path);
+        const int dfd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(path);
         void* mem = nullptr;
         if (dfd >= 0 && offset % kAlign == 0 && size_ <= SIZE_MAX - (kAlign - 1))
             mem = basalt::platform::alloc_aligned((size_ + kAlign - 1) / kAlign * kAlign, kAlign);
@@ -154,7 +155,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         platform::MapOptions window;   // only the projector's bytes: a section of a pack must not map the whole pack
         window.offset = offset;
         window.bytes = file_bytes;
-        auto m = platform::MappedFile::open_ro(path, &why, window);
+        auto m = range.file ? platform::MappedFile::open_ro_fd(range.file->fd(), path, &why, window)
+                            : platform::MappedFile::open_ro(path, &why, window);
         if (!m) return fail("cannot map " + path);
         mapping_ = std::move(*m);
         map_ = const_cast<uint8_t*>(mapping_.data());

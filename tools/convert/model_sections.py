@@ -15,7 +15,6 @@ import pathlib
 import re
 import struct
 import sys
-import time
 import warnings
 from collections import deque
 from uuid import uuid4
@@ -30,8 +29,8 @@ import ggufq  # noqa: E402
 from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
-from quant_codecs import (IQ4_NL_TABLE, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
-                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q6_k, q8_0, round_bf16_f64)
+from quant_codecs import (IQ4_NL_TABLE, Q5K_BLOCK, Q5K_BYTES, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q5_k, q6_k, q8_0, round_bf16_f64)
 
 
 class ConvertError(Exception):
@@ -51,27 +50,39 @@ def stage_pack(out: pathlib.Path) -> tuple[pathlib.Path, ModelWriter]:
 
 
 def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
-    """Publish a complete pack atomically and respect --force even when another writer finished first."""
+    """Publish a complete pack atomically and respect --force even when another writer finished first. Any failure but
+    a refused overwrite leaves the finished pack under its staging name."""
     try:
-        if os.name == "nt":
-            # Windows scanners can keep a completed multi-GiB pack open without FILE_SHARE_DELETE.
-            move = os.replace if force else os.rename
-            for attempt in range(121):
-                try:
-                    move(partial, out)
-                    break
-                except OSError as e:
-                    if getattr(e, "winerror", None) != 32 or attempt == 120:
-                        raise
-                    time.sleep(0.5)
-        elif force:
+        if force:
             os.replace(partial, out)
+        elif os.name == "nt":
+            os.rename(partial, out)             # Windows refuses to replace an existing destination
         else:
-            os.link(partial, out)               # create the destination name only if it is still absent
-    except FileExistsError:
-        raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
-    finally:
-        partial.unlink(missing_ok=True)
+            try:
+                os.link(partial, out)           # create the destination name only if it is still absent
+            except FileExistsError:
+                raise
+            except OSError:                     # no hard links here, which filesystems report with different errors
+                _claim_and_move(partial, out)
+    except OSError as e:
+        # a rename over an existing file can report "exists" too: only a name that is really taken is a refusal
+        if isinstance(e, FileExistsError) and not force and os.path.lexists(out):
+            partial.unlink(missing_ok=True)
+            raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
+        raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
+    partial.unlink(missing_ok=True)
+
+
+def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:
+    """Claim the name with an exclusive create, then move the pack over the empty claim: two writers without --force
+    cannot both get the name, but a reader can see the empty file for a moment."""
+    open(out, "xb").close()
+    try:
+        os.replace(partial, out)
+    except BaseException:
+        if out.stat().st_size == 0:             # still the claim, not a pack that a writer with --force put there
+            out.unlink()
+        raise
 
 
 FLOAT = {"BF16", "F32", "F16"}
@@ -115,6 +126,31 @@ def check_split(files) -> None:
     if "general.architecture" not in meta0:
         raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                            "carries the metadata")
+    # An architecture-owned tensor may be supplied as a separate companion.
+    # Validate the backbone in its own split frame before accepting the table.
+    body = files[:-1]
+    companion = files[-1]
+    last = companion.metadata
+    c = meta0.get("split.count")
+    if c == n - 1 and last.get("split.count") == n and last.get("split.no") == n - 1:
+        arch = for_architecture(meta0["general.architecture"])
+        owned = set(arch.own_sections)
+        names = [t.name for t in companion.tensors]
+        if (not names or not set(names) <= owned or len(set(names)) != len(names)
+                or last.get("general.architecture", meta0["general.architecture"]) != meta0["general.architecture"]
+                or any(t.name in owned for g in body for t in g.tensors)):
+            raise ConvertError(f"{companion.path.name} is not an architecture-owned table companion")
+        if (any(g.metadata.get("split.count") != c or g.metadata.get("split.no") != i
+                for i, g in enumerate(body))):
+            raise ConvertError("inconsistent backbone split.count / split.no")
+        check_split(body)
+        body_total = meta0.get("split.tensors.count")
+        if body_total is not None and body_total != sum(len(g.tensors) for g in body):
+            raise ConvertError("inconsistent backbone split.tensors.count")
+        total = last.get("split.tensors.count")
+        if total is not None and total != sum(len(g.tensors) for g in files):
+            raise ConvertError(f"{companion.path.name}: inconsistent companion split.tensors.count")
+        return
     total = meta0.get("split.tensors.count")
     for i, g in enumerate(files):
         md = g.metadata
@@ -130,22 +166,15 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None, ignore_meta=()):
+    def __init__(self, paths, described=frozenset(), size_of=None):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
-            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says.
-            `ignore_meta`: metadata key prefixes (e.g. 'wisp') to skip with a warning instead of refusing."""
+            Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")
-        ignored_prefixes = {
-            part.strip().rstrip(".")
-            for raw in (ignore_meta or ())
-            for part in str(raw).split(",")
-            if part.strip().rstrip(".")
-        }
         arch = for_architecture(arch_name)
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \
             ({name for name, registered in REGISTRY.items() if registered is arch}) | \
@@ -157,7 +186,7 @@ class SourceModel:
             unknown_prefixes = set()
             for key in g.metadata:
                 prefix = key.split(".", 1)[0]
-                if prefix in allowed_prefixes or prefix in ignored_prefixes:
+                if prefix in allowed_prefixes:
                     continue
                 if prefix in foreign_arch_prefixes or prefix in UNSUPPORTED_META_PREFIXES:
                     unknown_keys.append(key)
@@ -171,10 +200,6 @@ class SourceModel:
                 warnings.warn(f"{p.name}: unrecognized GGUF metadata prefix {prefix!r} is preserved in gguf_kv "
                               "but is not interpreted by the converter", UserWarning, stacklevel=2)
                 warned_meta_prefixes.add(prefix)
-            ignored_keys = sorted(k for k in g.metadata if k.split(".", 1)[0] in ignored_prefixes and k.split(".", 1)[0] not in allowed_prefixes)
-            if ignored_keys:
-                shown = ", ".join(ignored_keys[:4]) + (f", and {len(ignored_keys) - 4} more" if len(ignored_keys) > 4 else "")
-                print(f"warning: {p.name}: ignoring GGUF metadata ({shown})", flush=True)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._handles: dict[pathlib.Path, object] = {}   # one raw read handle per shard, opened on first read
         self.where: dict[str, tuple] = {}
@@ -183,6 +208,12 @@ class SourceModel:
             for t in g.tensors:
                 if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
                     raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
+                # Some writers pad every GGUF shape to four axes. A pruned model can still have one expert:
+                # keep its axis on both the router matrix and the stacked expert weights.
+                if len(t.shape) == 4:
+                    rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
+                    while len(t.shape) > rank and t.shape[-1] == 1:
+                        t.shape.pop()
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)

@@ -1,23 +1,83 @@
-"""The raw routes: text completions, KoboldAI generate, tokenize, detokenize, templates and token counts."""
+"""The raw routes: text completions and the streaming-input session, KoboldAI generate, tokenize,
+detokenize, templates and token counts."""
 from __future__ import annotations
 
+import itertools
 import json
 import time
 import uuid
+from contextlib import closing
 
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, media_of
+from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
-from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
+from serve.protocol import StreamingInput
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens
+from serve.handler_body import BodyInputStream, _checked_max_tokens
+
+
+def stream_request(handler):
+    """POST /v1/completions/stream's first NDJSON line as the request object, and the generator of the lines
+    after it: the session (Service's run_stream) reads them as it runs, so the body is not read whole. BadBody
+    for a body that cannot be read; ValueError for a first line that is not a JSON object."""
+    lines = handler._body_lines()
+    first = next(lines, None)
+    if first is None:
+        raise ValueError("the request object is the body's first line")
+    try:
+        req = json.loads(first)
+    except ValueError:
+        raise ValueError("the request line is not valid JSON") from None
+    if not isinstance(req, dict):
+        raise ValueError("send a JSON object")
+    return req, lines
+
+
+def _chunks_of(lines):
+    """The body's lines after the request's as StreamingInputs: blank lines skipped, each one a {"prompt":
+    text} or {"prompt_tokens": [ids]} object, with its optional "sampling" overrides and "max_tokens" cap
+    (0 or -1: the rest of the context). ValueError for a line that is not one; the pump carries it to the
+    session, which ends with it."""
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            raise ValueError("an input line is not valid JSON") from None
+        if not isinstance(obj, dict):
+            raise ValueError("an input line is a JSON object")
+        has_text, has_ids = "prompt" in obj, "prompt_tokens" in obj
+        if has_text == has_ids:
+            raise ValueError('an input line carries "prompt" (text) or "prompt_tokens" (ids), exactly one')
+        prompt = obj["prompt"] if has_text else obj["prompt_tokens"]
+        if has_text:
+            if not isinstance(prompt, str):
+                raise ValueError("prompt: a string")
+        elif not isinstance(prompt, list) or not all(isinstance(t, int) and not isinstance(t, bool) for t in prompt):
+            raise ValueError("prompt_tokens: a list of token ids")
+        sampling = obj.get("sampling")
+        if sampling is not None and not isinstance(sampling, dict):
+            raise ValueError("sampling: a JSON object")
+        own = dict(sampling) if sampling else None
+        if obj.get("max_tokens") is not None:
+            own = {**(own or {}), "max_new": _checked_max_tokens(obj, "max_tokens")}
+        elif own and own.get("max_new") is not None:
+            try:
+                _checked_max_tokens(own, "max_new")
+            except ValueError:
+                raise ValueError("sampling.max_new: expected an integer >= -1") from None
+        yield StreamingInput(prompt, own)
 
 
 class RawRoutes:
-    """The Handler methods behind /v1/completions, the KoboldAI routes and the token routes."""
+    """The Handler methods behind /v1/completions, the streaming-input session, the KoboldAI routes and the
+    token routes."""
 
     def _request_grammar(self, req) -> dict | None:
         """The request's own `grammar` (GBNF text) or `grammar_schema` (a JSON schema) as the engine's grammar
@@ -54,6 +114,13 @@ class RawRoutes:
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
+    def _check_raw_sampling(self, s):
+        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) > float(hi):
+            raise ValueError("dynatemp_min must not exceed dynatemp_max")
+        checked_sampling(s)
+        self.svc.require_more_samplers(s)
+
     def _sampling_from_raw(self, req, kobold: bool) -> dict:
         """The raw APIs' sampling fields into the engine's sampling dict; checked_sampling validates it.
         `kobold` adds the KoboldCpp/Horde field names (rep_pen, max_length as max_tokens elsewhere...)."""
@@ -83,11 +150,7 @@ class RawRoutes:
                     temp = 1.0 if t is None else float(t)
                     s["dynatemp_min"] = max(0.0, temp - float(dr))
                     s["dynatemp_max"] = max(0.0, temp + float(dr))
-        lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
-        if _num(lo) and _num(hi) and float(lo) > float(hi):
-            raise ValueError("dynatemp_min must not exceed dynatemp_max")
-        checked_sampling(s)
-        self.svc.require_more_samplers(s)
+        self._check_raw_sampling(s)
         # koboldcpp's field is singular, the horde's plural; both name the same thing
         order = g("samplers_order")
         if order is None:
@@ -144,15 +207,16 @@ class RawRoutes:
 
         def pieces():
             text = []
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live, pin_session=self._pin_session()):
-                if kind == "piece":
-                    text.append(x)
-                    yield x, None
-                elif kind == "ping":
-                    yield None, None
-                elif kind == "done":
-                    yield None, (x, "".join(text))
+            with closing(self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
+                                          live=self.live, pin_session=self._pin_session())) as inference:
+                for kind, x in inference:
+                    if kind == "piece":
+                        text.append(x)
+                        yield x, None
+                    elif kind == "ping":
+                        yield None, None
+                    elif kind == "done":
+                        yield None, (x, "".join(text))
 
         def chunk(text_piece, finish=None):
             return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
@@ -168,7 +232,7 @@ class RawRoutes:
                     tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
-            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            body_text = prompt_text.body + full + prompt_text.tail if echo else full
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
@@ -176,11 +240,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
-        stream_gen = primed(pieces(), prompt_text)
-        self._sse()
-        head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
-        tail = suffix if echo and suffix else ""
+        raw_gen = pieces()
+        stream_gen = primed(raw_gen, prompt_text)
+        head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
+        tail = prompt_text.tail if echo else ""
         try:
+            self._sse()
             for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
@@ -198,7 +263,109 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
+
+    def _completions_stream(self, req, lines):
+        """POST /v1/completions/stream: a session whose input arrives as the body's lines - `req` is the first
+        one (do_POST read it), `lines` the generator of the lines after, pumped into an InputStream while the
+        session runs. Each chunk continues the session's context; the body's end ends the input."""
+        max_new = _checked_max_tokens(req, "max_tokens", "max_completion_tokens")
+        checked_n(req)                                    # a session completes one prompt, as /v1/completions
+        stop = req.get("stop")
+        stop_strings(req)                                 # a bad stop is a 400 before the stream begins
+        sampling = self._sampling_from_raw(req, kobold=False)
+        spec = self._request_grammar(req)
+        if spec is not None:
+            sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
+        if stop is not None:
+            sampling["stop"] = stop
+        sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+        stream = bool(req.get("stream", True))
+        self._open_live("strm-" + uuid.uuid4().hex[:24], req)
+        self._take_turn(stream, prompt="")
+        self.svc.load()
+        cancel = self._client_cancel()
+
+        def check_override(merged):
+            # Chunks pass their fields straight to the engine, including ones outside the raw request's subset.
+            if merged.get("samplers_order") is None and merged.get("sampler_order") is not None:
+                merged = {**merged, "samplers_order": merged["sampler_order"]}
+            try:
+                self._check_raw_sampling(merged)
+            except (ValueError, OverflowError) as exc:
+                field = str(exc).partition(":")[0]
+                where = f"sampling.{field}" if field.isidentifier() and field in merged else "sampling"
+                raise ValueError(f"{where}: invalid or disabled sampler in input chunk") from None
+
+        inp = BodyInputStream(lambda line: next(_chunks_of((line,))))
+        try:
+            self._start_body_feed(inp, (line for line in lines if line and not line.isspace()))
+            gen = self.svc.run_stream(inp, max_new, sampling, cancel, session=self._session_id(req),
+                                      live=self.live, pin_session=self._pin_session(),
+                                      check_override=check_override)
+            if stream:
+                self._stream_session(gen, cancel)
+            else:
+                self._json(200, self._session_answer(gen))
+        finally:
+            try:
+                self._stop_body_feed()
+            finally:
+                inp.cancel()                              # discard and close the pending input spool
+
+    def _stream_session(self, gen, cancel):
+        """The session as SSE: {"chunk": i, "text": ...} per piece, {"chunk": i, "done": ...} at each chunk's
+        end, {"done": ...} for the session, keep-alives while it waits. The first event is read before the
+        headers go out, so what the session finds wrong with the request is still answered as the request's
+        own error; once the headers have gone, do_POST's answers reach the client as error events."""
+        it = iter(gen)
+        try:
+            first = next(it)
+        except StopIteration:
+            first = None                                  # run_stream always ends with its done: unreachable
+        index = 0                                         # the chunk the pieces being written belong to
+        try:
+            for kind, x in (itertools.chain((first,), it) if first is not None else it):
+                if not self.sse_open:
+                    self._sse()
+                if kind == "ping":
+                    self.wfile.write(b": keep-alive\n\n")
+                elif kind == "piece":
+                    self.wfile.write(b"data: " + json.dumps({"chunk": index, "text": x}).encode() + b"\n\n")
+                elif kind == "chunk":
+                    i, done = x
+                    self.wfile.write(b"data: " + json.dumps({"chunk": i, "done": done}).encode() + b"\n\n")
+                    index = i + 1
+                elif kind == "done":
+                    self.wfile.write(b"data: " + json.dumps({"done": x}).encode() + b"\n\ndata: [DONE]\n\n")
+                self.wfile.flush()
+        except OSError:
+            cancel.set()                                  # the client left mid-session: the engine hears STOP
+
+    def _session_answer(self, gen):
+        """The whole session as one JSON object ("stream": false): each chunk's text and done, the session's
+        text, its totals."""
+        chunks, parts, done = [], [], None
+        for kind, x in gen:
+            if kind == "piece":
+                parts.append(x)
+            elif kind == "chunk":
+                i, d = x
+                chunks.append({"chunk": i, "text": "".join(parts), **{k: d[k] for k in
+                                                          ("finish", "completion_tokens", "prompt_tokens",
+                                                           "reused") if k in d}})
+                parts = []
+            elif kind == "done":
+                done = x
+        prompt = (done or {}).get("prompt_tokens", 0)
+        total = (done or {}).get("completion_tokens", 0)
+        return {"id": self.live.id, "object": "completion.session", "created": int(time.time()),
+                "model": self.svc.model, "text": "".join(c["text"] for c in chunks), "chunks": chunks,
+                "usage": {"prompt_tokens": prompt, "completion_tokens": total, "total_tokens": prompt + total}}
 
     def _kobold_generate(self, req):
         """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
@@ -256,13 +423,11 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
-        stream_gen = primed(
-            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
-            prompt_text,
-        )
-        self._sse()
+        raw_gen = self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                                   session=self._session_id(req), live=self.live, pin_session=self._pin_session())
+        stream_gen = primed(raw_gen, prompt_text)
         try:
+            self._sse()
             for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
@@ -276,7 +441,11 @@ class RawRoutes:
                 self.wfile.flush()
         except OSError:
             cancel.set()
-            stream_gen.close()
+        finally:
+            try:
+                stream_gen.close()
+            finally:
+                raw_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -286,7 +455,7 @@ class RawRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""
@@ -303,18 +472,20 @@ class RawRoutes:
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        tools, _, _ = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
+        kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
         prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
         self._json(200, {"prompt": prompt})
 
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
         messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
-        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        tools, _, force = self.svc.chat_tools(req.get("tool_choice"), tools, req.get("tools"))
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
+        kw, _ = self._session_date_kw(kw, req, self._session_id(req), pin=False)
         if media := media_of(messages):
             self._take_turn()
             count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)

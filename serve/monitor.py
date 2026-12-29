@@ -17,6 +17,7 @@ CHARS = 131072                 # per field (input, output, reasoning, response, 
 TOOLS = 128                    # offered tools kept per request
 TOOL_PARAMS = 64               # parameters kept per tool
 TOOL_TEXT = 240                # characters of a tool's or parameter's description, one line
+TOOL_PREVIEW = 2048           # last characters of an unfinished call, on a live detail poll only
 TOOL_CALLS = 64                # tool calls kept per request
 
 
@@ -191,12 +192,35 @@ class Monitor:
                 record["_bufs"] = None
                 record["_slots"].clear()
 
+    def watch_tool(self, turn, read):
+        """Keep a reader for this turn only. The preview never becomes a captured API event."""
+        record = getattr(self.trace, "record", None)
+        if record is None:
+            return
+
+        def stop():
+            with self.lock:
+                record.pop("_pending_tool", None)
+
+        with self.lock:
+            record["_pending_tool"] = read
+        turn.callback(stop)
+
+    def note_timings(self, timings):
+        """Remember this request's figures for replies that do not include timings."""
+        record = getattr(self.trace, "record", None)
+        if record is not None and timings:
+            with self.lock:
+                if not record["timings"]:
+                    record["timings"] = dict(timings)
+
     def finish(self):
         """Close this request's record; safe to call more than once."""
         record = getattr(self.trace, "record", None)
         if record is None:
             return
         with self.lock:
+            record.pop("_pending_tool", None)
             self._flush(record, final=True)
             if record.get("_cleared") and record in self.records:
                 self.records.remove(record)
@@ -204,13 +228,9 @@ class Monitor:
                 record["finished_at"] = time.time()
                 record["wallclock_s"] = round(time.perf_counter() - record["_clock"], 3)
                 if record["http_status"] is None and record["state"] != "error":
-                    record["http_status"] = 200          # SSE replies never go through _json
+                    record["http_status"] = 200          # a stream that did not fail never goes through _json
                 if record["state"] != "error":
                     record["state"] = "completed"
-                if not record["timings"]:
-                    last = getattr(self.svc, "last_timings", None)
-                    if isinstance(last, dict):
-                        record["timings"] = dict(last)
         self.trace.record = None
 
     # ------------------------------------------------------------------ capture
@@ -390,6 +410,11 @@ class Monitor:
     @staticmethod
     def _detail(record: dict) -> dict:
         out = {key: value for key, value in record.items() if not key.startswith("_")}
+        read = record.get("_pending_tool")
+        if read and record["finished_at"] is None and not record["error"]:
+            pending = read(TOOL_PREVIEW)
+            if pending:
+                out["pending_tool_call"] = {**pending, "name": pending["name"][:TOOL_TEXT]}
         bufs = record.get("_bufs")
         if bufs is not None:
             out["output"] = bufs["output"].text()

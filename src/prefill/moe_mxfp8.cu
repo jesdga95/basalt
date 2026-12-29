@@ -623,12 +623,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                     bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
                     v = (unsigned) scales[0] | ((unsigned) scales[32] << 8) | ((unsigned) scales[64] << 16) |
                         ((unsigned) scales[96] << 24);
-                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
                     const uint8_t* p = bs + sr * kB4CmRowStride;
                     bp[r] = p + 4;
                     v = *reinterpret_cast<const uint32_t*>(p);
-                    v &= ~__vcmpeq4(v, 0xffffffffu);
                 } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51 (padded to 16B stride kB4RowStride)
                     const uint8_t* p = bs + sr * kB4RowStride + pad;
                     bp[r] = p;

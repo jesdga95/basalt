@@ -70,7 +70,11 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
-  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  request with at most half as much to read as the read has left. A waiting prompt counts with the tokens it still has to
+  read: the server asks the engine what an idle slot or a conversation in RAM holds of it (`LEFT`), also between two
+  chunks of a read, and counts it in full until the answer comes. A read gives way until the reads that passed it, each
+  counted as at least 2048 tokens, add up to its own length, and not in its last two chunks. Longer requests wait for a
+  read that gave way to finish, leaving free slots available to shorter requests.
   When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
   again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
@@ -133,10 +137,11 @@ These are the limits a model states today, and why:
 | Hy4-flash | windows of 8 rows a slot up to 64 (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
 | Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
 | Qwen3.8-Flash-Next | up to 16 rows per batch slot or 32 rows in a solo window | the device planner has 256 entries (`kDmCap`), enough for 25 rows at ten experts per token. The kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
-| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | while other slots decode, prompt chunks of 8192 rows: beside the windows on one card with every expert and the K/V resident, room for the read's own buffers, every kernel loaded at the start (`CUDA_MODULE_LOADING=EAGER`, set unless `--drafter` names an MTP drafter or the environment says otherwise), no MTP drafter, no adapter on the request and no picture in it or in what its slot keeps (`Engine::read_beside_ok`, asked at every chunk; no chunk of a longer read under 2048 rows (`prefill_running_min_rows`), and only a read under 1024 rows stays one part); else between windows (`prefill_beside_rows` past its grid); a read of two chunks or less stays one part (`prefill_between_min_rows`); an alone read on one card with every expert resident and room for its own prompt buffers goes in parts of 65536 rows (`prefill_alone_rows`), none under 16384 (`prefill_alone_min_rows`); other alone reads stay one part | the prompt path lends the expert cache's tail and the CPU pool, which the windows use, so a chunk gives the borrowed slots back at its end; a read of 16K stalls the slots about as long as a split read's longest stall; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time |
 | Qwen4-35B-A3B | same slot limits as Flash-Next. At eight experts per token, the device can plan 32 rows | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, `--kv` k8v4 or streamed fp16 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8, K8V5, NVFP4 (resident or streamed) or resident FP16 K/V; k8v4 and streamed FP16 have no such kernel, so their rounds are one window a slot, not one window for the round |
-| Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic` or a context the elastic base covers | no pool: `--max-running N` slots, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B with `--kv-resident` and an elastic pool | active slots have a fixed GPU K/V window and grow the pooled index as needed | the first session owns the shared RoPE table. An extra slot gives its window back when its conversation leaves VRAM |
+| Qwen3.8-Flash-Next and Qwen4-35B-A3B without an elastic pool | sessions allocate their GPU state up front | applies to disk streaming (one conversation), tensor mode, `--vram-elastic`, a context within the base or a device without CUDA VMM |
 
 `--diag-batch-check`'s mixed-step check (a read beside a round) runs only for a model that reads beside windows. A lone slot
 takes the solo loop's lookup rules (a long match taking the window, no drafter pass behind a reliable match) for every model:
@@ -155,26 +160,35 @@ A step holds two classes of rows, and each class keeps one arithmetic whatever t
 A kernel never picks its arithmetic by row count when that would change a row's bits: the dense stack's routed experts run
 grouped FP4 products for prompt rows and W4A16 tensor-core products for decode rows at any count. Gemma 4 reads a prompt in
 pieces of the grid in one call or one call a piece: a piece of a decode window's rows (16) runs decode windows, a longer one
-the prompt path. One exception: on sm_89 the size of a prompt chunk decides whether its NVFP4 experts are FP16 or E4M3
-products ([activations](../precision/qwen4-35b-a3b.md#activations)).
+the prompt path.
 
 ## Reading beside decode windows
 
 A batch admission reads its prompt one grid chunk at a time on a worker thread while the serving thread runs the other
 slots' rounds. The model's `prefill_chunk` makes its card current itself (`PrefillRequest::beside` says windows run beside
 it) and shares no scratch, stream or session with decode windows. The step policy is vLLM's chunked prefill: after each
-round of `rows` rows the chunk may read `model::step_tokens(rows)` = 2048 less those rows of prompt tokens' worth of its
-layers (`model/beside.hpp`), then the next round runs. A read gives way at a chunk boundary to a much shorter waiting
-request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The chunk runs at the greatest stream priority and the windows at the lowest; the chunk holds its next layers
+round of `rows` rows the chunk may read the model's `beside_step_tokens` (2048 by default; a Muse Glimmer STQ pack asks for
+256) less those rows (with a positive floor so wide batches never stall prefill) of prompt tokens' worth of its layers
+(`model/beside.hpp`), then the next round runs; slice cost scales with prefix depth (`model::beside_slice_cost`), credit
+refills are capped per step, and the serving thread caps its wait between decode rounds relative to its measured round time.
+A read gives way at a chunk boundary to a much shorter waiting
+request when the server asks (`BYIELD`): its slot keeps the part read, and the same request goes on from there. The windows
+run at the greatest stream priority and the chunk at the lowest; the chunk holds its next layers
 while a round's drafts run (`beside_yield`), so short launches never queue behind its long blocks. The rounds go on whatever
 waits in the engine's queue behind the read (the next request's command is taken once the read is done either way). A model
-spends the budget between slices of its layers with `model::beside_take`; Gemma 4's short pieces beside windows run on a
+spends the budget between slices of its layers with `model::beside_take`; one that returns false from `prefill_beside_paced` is not
+held, and the stream priorities alone share the card. Work of a chunk that touches state the windows use is posted to the
+serving thread (`beside_service`), and nothing on the chunk's thread may wait for the whole device: a solo window's kernels
+wait on the host, so such a wait would never return. Gemma 4's short pieces beside windows run on a
 side scratch of their own. A model that cannot read
 beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusive. A chunk shorter than the model's
 `prefill_beside_rows` (one it reads as decode windows, on the windows' own scratch) is read on the serving thread between
 rounds, as is every chunk of a model that returns more rows than its grid (`PrefillRequest::between` says the windows run
 between its chunks). Those windows too go on whatever waits behind the read. A model keeps a read beside running slots
-whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read.
+whole when it is shorter than `prefill_between_min_rows` (0 by default), decided once a read. A model that
+states `prefill_running_min_rows` (0 by default) has no chunk that short beside running slots unless the read is, and its cuts
+lie multiples of 256 rows from the read's start: Qwen4-35B-A3B's prompt attention computes 8 neighboring rows of a chunk
+together, and a cut inside such a group would change the bits of the rows after it.
 
 With no slot running, an admission reads in parts of `prefill_alone_rows`, and can give way to a shorter request between two.
 A first or last part shorter than `prefill_alone_min_rows` (0 by default) is read with its neighbor: Qwen3.8-Flash-Next and

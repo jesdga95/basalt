@@ -63,13 +63,12 @@ struct MmqPlan {
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
 constexpr int64_t FP4_MIN_TOKENS = 1024;
-// The peer card takes the rows of routed-only chunks up to this size, no more: past it a slower peer's share binds the
-// chunk.
-constexpr int64_t kPeerSlowRows = 2559;
-// An NVFP4 pack on a peer without FP4 tensor cores (sm_89): the peer computes its experts with MMQ's integer
-// per-16-scale dot, and past this size its share binds the chunk.  On an RTX 5090 with an RTX 4080 peer the share is
-// x1.26 at 256 tokens, x1.13 at 512, x1.00 at 768 and x0.85 at 1,000 against the main card alone.
-constexpr int64_t kPeerNoFp4Rows = 767;
+// Launch row cap for PeerShare's intermediate buffers on the peer card: capping per-launch rows bounds peer scratch
+// VRAM even when T_max spans all routed-only chunk sizes up to kStreamAllMinPeer - 1.
+constexpr int64_t kPeerLaunchRowsMax = 1024;
+// Longest chunk size for which prompt-split defers to CUDA0 + PeerShare instead of splitting layers across cards
+// (kept below kSplitMinChunk so layer-split prompt pipelining is unchanged).
+constexpr int64_t kPeerSplitDeferMax = 2559;
 constexpr size_t al256(size_t v) { return (v + 255) & ~(size_t) 255; }
 
 struct Fp4Ptrs {
@@ -81,8 +80,8 @@ struct Fp4FusedPtrs {
     uint8_t *a4x, *a4h;
     float *gsx, *gsh;
     void* grp;
-    int32_t *tile_off, *blk_off, *blk_gate;
-    void* map;
+    int32_t *tile_off = nullptr, *blk_off = nullptr, *blk_gate = nullptr;
+    void* map = nullptr;
 };
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 

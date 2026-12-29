@@ -20,7 +20,9 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/shared_ram.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
 #include <atomic>
@@ -28,7 +30,6 @@
 #include <functional>
 #include <cstddef>
 #include <condition_variable>
-#include <chrono>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -338,6 +339,8 @@ public:
     bool repin_finish(std::string& err);
     /// Backed primaries in the lend region (the suffix may have victim-quota holes).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// Lent slots the victim quota left unbacked on purpose.
+    int64_t quota_reserved_slots() const { return complement_quota_reserved_; }
     /// Highest slot the victim quota left unbacked, plus one (0 without a reserve): elastic-KV reclaim
     /// must not shrink the cache below this, or regrow cannot restore the reserved victims.
     int64_t quota_floor_slots() const { return complement_quota_hi_; }
@@ -449,7 +452,7 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// Blobs touched, for the driver to report.  With `h = 0` this is `48 * k` per token and the number is only
     /// interesting once Phase 3 makes it not so.
-    int64_t reads() const override { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
 
 private:
     struct AdviseWorker;
@@ -530,7 +533,6 @@ private:
         double reg_s = 0;
         bool pinned_ok = false;
         std::string note;
-        bool pin = false;
         std::chrono::steady_clock::time_point pin_t0{};
         double alloc_s = 0;
         uint64_t read_bytes = 0;
@@ -559,9 +561,9 @@ private:
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, capacity bytes) of free places
     std::unordered_map<uint64_t, uint64_t> spare_cap_;        // offset -> true slot capacity while taken or landed
     std::atomic<int64_t> file_reads_{0};
-    int64_t reads_ = 0;
-    int fd_ = -1;
-    std::string path_;   ///< the mapped file, which the bulk reads open unbuffered
+    std::atomic<int64_t> reads_{0};
+    std::shared_ptr<const platform::OpenedFile> file_;
+    std::string path_;   ///< the mapped file's path for diagnostics
 };
 
 // ================================ THE RESIDENT ARENA ================================
@@ -590,7 +592,7 @@ public:
     int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     const uint8_t* resident_blob(int64_t layer, int64_t expert) const override;
-    int64_t reads() const { return reads_; }
+    int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     void prefetch(int64_t layer, int64_t expert) override;
@@ -604,6 +606,7 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    basalt::kernels::cpu::ExpertLayout layout_;
     void* arena_ = nullptr;          ///< the PinnedArena, owned
     platform::MappedFile map_;       ///< the arena file, mapped read-only (not the PinnedArena)
     std::vector<const uint8_t*> dev_slice_;   ///< device alias of each registered slice (or of the whole range)
@@ -611,7 +614,7 @@ private:
     const uint8_t* base_ = nullptr;
     int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
-    int64_t reads_ = 0;
+    std::atomic<int64_t> reads_{0};
     std::string note_;
     std::string ram_warning_;
     double gib_per_s_ = 0.0;

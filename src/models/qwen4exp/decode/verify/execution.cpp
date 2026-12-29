@@ -1,5 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
@@ -24,7 +26,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -141,6 +142,10 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
     }
+    if (ss_->adapter >= 0) {   // the window's rows, and the segment they are to an adapted recurrence
+        std::fill_n(h_ad_, T, ss_->adapter);
+        h_segf_[0] = SegRow{gdn_layer0(g, *ss_), 0, 0, T, T, 0, (int32_t) pos0, nullptr};
+    }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
     *(volatile uint32_t*) (h_flag_ + 8) = 0;
@@ -241,7 +246,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || (T > solo_max_t() && T != series_rows_)) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || (T > solo_max_t(*ss_) && (T != series_rows_ || ss_->adapter >= 0))) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -387,11 +392,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -415,6 +420,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
@@ -472,18 +478,18 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return -1;
                 }
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
-                const bool drained = release_gpu_waits(5000);
-                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
+                const cudaError_t release_status = release_gpu_waits(5000);
+                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(release_status) + peer_released();
                 return -1;
             }
             return 0;

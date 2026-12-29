@@ -6,6 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -51,6 +52,7 @@ class MistralGGUFTest(unittest.TestCase):
                  (19, 16), (16, 16), (10, 11), (11, 12), (12, 14)]
         g = SimpleNamespace(latent=256, ff_exp=256, n_expert=2, moe=list(range(0, 2 * len(pairs), 2)), mtp=None)
         src = G.Source.__new__(G.Source)
+        src.used = set()
         src.block, src.tensors = [i for i in range(len(pairs)) for _ in range(2)], {}
         expected = bytearray()
         with tempfile.TemporaryDirectory() as d:
@@ -77,9 +79,17 @@ class MistralGGUFTest(unittest.TestCase):
 
     @T.needs_regex
     def test_converts_a_gguf(self):
+        self.converts(drafter=0)
+
+    @T.needs_regex
+    def test_converts_a_gguf_with_the_drafter_as_its_last_block(self):
+        self.converts(drafter=1)
+
+    def converts(self, drafter):
         prm = T.params() | {"hybrid_layer_pattern": "ME*EM-"}   # a GGUF block is a mixer and the MLP after it
         g = M.Geometry(prm)
         src = G.Source.__new__(G.Source)
+        src.used = set()
         src.block, asked = [0, 0, 1, 1, 2, 2], {}
 
         def need(name, shape):
@@ -107,6 +117,10 @@ class MistralGGUFTest(unittest.TestCase):
                 "ssm.group_count": g.gdp_heads, "ssm.conv_kernel": g.gdp_conv, "hyper_connection.count": 3,
                 "router_bias_space": "score",
             }.items():
+                if drafter and key == "block_count":
+                    value += drafter
+                elif drafter and isinstance(value, list):
+                    value = [*value, 7]
                 w.add("nemochonk." + key, value, "array:u32" if isinstance(value, list) else "u32" if isinstance(value, int) else None)
             w.add("tokenizer.ggml.tokens", M.model_kv(ck, g, "mini", True)["tokenizer.ggml.tokens"], "array:string")
             src_x = {}
@@ -126,6 +140,9 @@ class MistralGGUFTest(unittest.TestCase):
                     data = rng.integers(0, 100, g.n_expert * rows * G.R.row_bytes("MXFP4", cols), dtype=np.uint8)
                     experts[b, role] = data.reshape(g.n_expert, -1)
                     w.add_raw(f"blk.{b}.ffn_{role}_exps.weight", [cols, rows, g.n_expert], "MXFP4", data.tobytes())
+            if drafter:
+                w.add("nemochonk.nextn_predict_layers", drafter, "u32")
+                w.add_raw("blk.3.attn_q.weight", [4, 2], "F32", bytes(32))
             w.write(gguf)
             r = subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--gguf", str(gguf), "--hf-dir",
                                 str(hf), "--out", str(out), "--workers", "2"], capture_output=True, text=True, check=False, timeout=60)
@@ -162,6 +179,109 @@ class MistralGGUFTest(unittest.TestCase):
             np.testing.assert_allclose(np.frombuffer(stored(reads[0]), "<f4"), np.log(0.25 / 0.75), rtol=1e-5)
             self.assertIn("gguf", meta["checkpoint"])
             self.assertEqual([s["path"] for s in meta["sources"]], ["mtp.safetensors", "vision.safetensors", "mini.gguf"])
+
+    def test_direct_sidecars_and_text_only(self):
+        prm = T.params() | {"hybrid_layer_pattern": "ME*EM-"}
+        g = M.Geometry(prm)
+        with tempfile.TemporaryDirectory() as tmp:
+            base, mtp, vision = [Path(tmp) / (n + ".gguf") for n in ("main", "mtp", "vision")]
+            writers = [GGUFWriter() for _ in range(3)]
+            for w, arch in zip(writers, ("nemochonk", "nemochonk", "clip")):
+                w.add("general.architecture", arch)
+            writers[0].add("general.file_type", 23, "u32")
+            for key, value in {
+                "block_count": 3, "embedding_length": 128, "expert_count": 4, "expert_used_count": 2,
+                "moe_latent_size": 64, "attention.head_count": 2, "attention.head_count_kv": [0, 1, 0],
+                "expert_feed_forward_length": [128, 128, 0], "feed_forward_length": [0, 0, 128],
+                "ssm.group_count": 2, "ssm.conv_kernel": 4, "hyper_connection.count": 3, "router_bias_space": "score",
+            }.items():
+                writers[0].add("nemochonk." + key, value, "array:u32" if isinstance(value, list) else
+                               "u32" if isinstance(value, int) else None)
+
+            def record(i):
+                def need(name, shape):
+                    kind = "F32"
+                    if "_exps." in name:
+                        kind = "MXFP4"
+                    elif i == 1 and len(shape) == 2 and not name.endswith(("gate_inp.weight", "indexer.proj.weight")):
+                        kind = "Q8_0"
+                    elif i == 2 and len(shape) == 2 and name != "mm.patch_merger.weight":
+                        kind = "BF16"
+                    value = {"attn_q": 1, "attn_k": 2, "attn_v": 3}.get(name.split(".")[-2], 4)
+                    if kind == "MXFP4":
+                        data = bytes([5 if "_up_" in name else 6]) * (int(np.prod(shape)) // 32 * 17)
+                    else:
+                        x = np.full(shape, value, dtype="<f4")
+                        data = (G.R.f32_to_bf16(x).tobytes() if kind == "BF16" else
+                                M.S.q8_0(x) if kind == "Q8_0" else x.tobytes())
+                    writers[i].add_raw(name, list(reversed(shape)), kind, data)
+                    return "", 0, TensorInfo(name, list(reversed(shape)), 39 if kind == "MXFP4" else 0, kind, 0)
+                return SimpleNamespace(need=need, block=[0, 0, 1, 1, 2, 2])
+
+            main, draft, proj = map(record, range(3))
+            G.Plan(T.Recorder(prm), g, True, main, draft, proj)
+            G.Experts(None, g, main, draft)
+            for name in ("token_embd.weight", "output.weight"):
+                draft.need(name, [g.vocab, g.n_embd])
+            proj.need("v.token_embd.img_break", [g.n_embd])
+            for writer, path in zip(writers, (base, mtp, vision)):
+                writer.write(path)
+
+            with patch.object(G, "nano_params", return_value=prm), patch.object(G, "nano_tokenizer", return_value={}):
+                ck, plan, experts, _, kv = G.direct([base], vision, mtp, None)
+                self.assertEqual(ck.files, [base, vision, mtp])
+                self.assertEqual(kv["general.file_type"], 23)
+                self.assertEqual(kv["mistral5.nextn_depth"], 3)
+                self.assertEqual(kv["mistral5.vision.block_count"], 2)
+                self.assertEqual(experts.layers[-1][1:3], (39, 39))
+                blob = M._job(list(experts.jobs())[-1])
+                half = g.ff_exp * g.latent // 32 * 17
+                self.assertEqual(blob, (bytes([5]) * half + bytes([6]) * half) * g.n_expert)
+                jobs = {name: fn for name, _, _, fn, _ in plan.items}
+                def read(name):
+                    return b"".join(M._job(job) for job in plan.mx_jobs(jobs[name]))
+                qkv = np.repeat([1, 2, 3], 128 * 128).astype("<f4")
+                self.assertEqual(read("v.blk.0.attn_qkv"), G.R.f32_to_bf16(qkv).tobytes())
+                self.assertEqual(len(read("mtp.eh_proj")), M.Plan.type_bytes("MXFP8", [128, 256]))
+                self.assertEqual(read("mtp.idx_kw")[-14 * 128 * 2:], bytes(14 * 128 * 2))
+                with self.assertRaisesRegex(M.S.ConvertError, "expected clip"):
+                    G.direct([base], mtp, vision, None)
+                with self.assertRaisesRegex(M.S.ConvertError, "missing GGUF tensor"):
+                    G.direct([base], vision, base, None)
+
+            text = {k: v for k, v in prm.items() if k not in ("vision_encoder", "mtp")}
+            with patch.object(G, "nano_params", return_value=text), patch.object(G, "nano_tokenizer", return_value={}):
+                _, plan, experts, _, kv = G.direct([base], None, None, None)
+                self.assertEqual(len(experts.layers), 2)
+                self.assertFalse(any(item[0].startswith(("v.", "mtp.")) for item in plan.items))
+                self.assertEqual(kv["mistral5.nextn_predict_layers"], 0)
+
+    def test_bad_direct_inputs(self):
+        with self.assertRaisesRegex(M.S.ConvertError, "tokenizer.ggml.pre"):
+            G.nano_tokenizer({"tokenizer.ggml.model": "gpt2"})
+        bad = SimpleNamespace(tensors={"blk.40.ffn_up_exps.weight": ("", 0, SimpleNamespace(type_name="Q8_0"))})
+        with self.assertRaisesRegex(M.S.ConvertError, "expected MXFP4"):
+            G.check_sidecars(None, bad, None, None)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "invalid.gguf"
+            path.write_bytes(b"GGUF")
+            with self.assertRaisesRegex(M.S.ConvertError, "invalid GGUF header"):
+                G.Source([path])
+            w = GGUFWriter()
+            w.add("general.architecture", "nemochonk")
+            w.add_raw("output.weight", [2, 4], "F32", bytes(32))
+            w.write(path)
+            with self.assertRaisesRegex(M.S.ConvertError, "GGUF shape"):
+                G.Source([path]).need("output.weight", [2, 4])
+            with self.assertRaisesRegex(M.S.ConvertError, "vocab_size"):
+                G.direct([path], None, None, None)
+
+    def test_capability_and_cli(self):
+        here = Path(__file__).parent
+        caps = json.loads((here / "gguf_capabilities.json").read_text())
+        self.assertEqual(caps["nemochonk"], dict(mmproj=True, drafter=True, needs_hf_dir=False))
+        self.assertRegex((here / "convert.py").read_text(encoding="utf-8"),
+                         r"convert.py --gguf NEMOCHONK\S* --mmproj \S+ --drafter \S+ --out")
 
     def test_components(self):
         with tempfile.TemporaryDirectory() as d:
@@ -226,6 +346,7 @@ class MistralGGUFTest(unittest.TestCase):
     def test_unsupported_expert(self):
         g = SimpleNamespace(latent=256, ff_exp=256, n_expert=2, moe=[0], mtp=None)
         src = G.Source.__new__(G.Source)
+        src.used = set()
         name = "blk.0.ffn_up_exps.weight"
         src.block, src.tensors = [0], {name: ("", 0, TensorInfo(name, [256, 256, 2], 0, "F32", 0))}
         with self.assertRaisesRegex(M.S.ConvertError, "unsupported expert type F32"):

@@ -1,5 +1,9 @@
 #include "native_expert_parity.hpp"
 
+#include <fstream>
+#include <sstream>
+#include <random>
+
 namespace native_expert_parity_test {
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.

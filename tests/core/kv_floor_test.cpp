@@ -1,9 +1,10 @@
 // The --kv-pool floor's sizing and refusal (core/kv_floor.hpp, CPU only): the room a floor may take beside what the start
 // places after it (the expert tier's least), the refusal's numbers, and the count it names: that count fits every card's room
 // (so a run with it starts) and one more does not; a floor is never cut to fewer slots; a first slot that maps differently
-// is sized by its own pages.
+// is sized by its own pages. And Gemma 4's context refusal (models/gemma4/context_refusal.hpp).
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/models/gemma4/context_refusal.hpp"
 
 #include <cstdio>
 #include <string>
@@ -123,13 +124,30 @@ int main() {
         const uint64_t room = p.bytes(kKvFloorFull) - 100 * kMiB;
         const int64_t n = p.fit(room);
         check(n > 32768 && n < 4 * 32768 && p.bytes(n) <= room && p.bytes(n + 1) > room, "the count that fits, and one more does not");
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", p, room}});
+        const std::vector<KvFloorCard> cards{{"m", p, room}};
+        const std::string e = kv_floor_refusal(kKvFloorFull, cards);
         check(has(e, "m: --kv-pool full (4x32768) needs ") && has(e, "limit is --kv-pool " + std::to_string((long long) n)), "the refusal names it");
-        check(kv_floor_refusal(n, {{"m", p, room}}).empty() && !kv_floor_refusal(n + 1, {{"m", p, room}}).empty(),
+        check(kv_floor_refusal(n, cards).empty() && !kv_floor_refusal(n + 1, cards).empty(),
               "the count named starts, one more is refused");
         check(p.fit(first(1) - 1) == 0 && p.fit(p.bytes(kKvFloorFull)) == 4 * 32768, "the ends: nothing fits, everything fits");
         check(kv_pool_context_refusal("m", p, first(32768)).empty() && !kv_pool_context_refusal("m", p, first(32768) - 1).empty(),
               "a start's one conversation is the first slot's");
+    }
+    {   // Gemma 4's context refusal: the reserve inside the need is named, narrower KV modes are suggested only when narrower
+        using namespace basalt::models::gemma4;
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 3000 * kMiB, KvType::F4) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 3000 MiB available after weights. Lower --max-context",
+              "nvfp4: the reserve is named and no narrower KV is suggested");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 3000 * kMiB, KvType::F8) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 3000 MiB available after weights. Lower --max-context or use --kv nvfp4",
+              "fp8: the reserve is named and nvfp4 is suggested");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 2523 * kMiB, KvType::F16) ==
+                  "--max-context 8192 needs 4080 MiB (2560 MiB of it VRAM reserve), 2523 MiB available after weights. Free VRAM or use a smaller pack",
+              "a smaller context cannot recover the reserve");
+        check(context_refusal(8192, 4080 * kMiB, 2560 * kMiB, 3000 * kMiB, KvType::F16).find("or use --kv fp8 or --kv nvfp4") != std::string::npos,
+              "fp16: fp8 or nvfp4 is suggested when there is room");
+        check(basalt::models::context_room_refusal(128000, 3125 * kMiB, 0, 1).find("<1 MiB available after weights") != std::string::npos,
+              "a fraction of a MiB is not zero");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;

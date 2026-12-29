@@ -14,8 +14,7 @@ Numerics changes: report these next to the previous build's, with the paired err
 
 ## Lossy routing flags
 
-Two opt-in flags on the mixture-of-experts models trade accuracy for fewer experts that no GPU holds (Mistral 5 Nano
-takes only `--route-tail-skip`, on one card). Each one given is named in
+Two opt-in flags on every mixture-of-experts model trade accuracy for fewer experts that no GPU holds. Each one given is named in
 the start's one lossy warning, `--serve` reports it (`INFO lossy=`), `basalt-bench` marks the run LOSSY and `--community`
 refuses it.
 
@@ -28,12 +27,12 @@ refuses it.
   model normalises them. LAMBDA is in (0, 16]; the flag alone is each model's own default (0.5 on Flash-Next, 0.1 on
   DeepSeek, 0.01 on Hy4, 0.05 on ERNIE-5.5), since the scores' scales differ.
 
-"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing (Mistral 5 Nano's MTP block is not filtered either), and off when
-every expert is held by a GPU (nothing to skip). DeepSeek, Hy4 and Mistral 5 Nano read which experts are held at the start of each decode window,
+"Held" means a main-card slot or a second card's. Both flags are off for prompts and for the drafters' own routing, and off when
+every expert is held by a GPU (nothing to skip). DeepSeek and Hy4 read which experts are held at the start of each decode window,
 so a copy that lands during a window counts from the next one. Routing then follows placement, and placement follows history, so
 the same prompt can give different text on different runs. Their final `TIER` lines count what `--route-tail-skip` dropped.
 Each model's page has the measured cost and speed: [Flash-Next](qwen38-flash-next.md#lossy-routing-flags),
-[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags), [Mistral 5 Nano](mistral5.md#route-tail-skip).
+[DeepSeek](deepseek41.md#lossy-routing-flags), [Hy4-flash](hy4-flash.md#lossy-routing-flags).
 
 ## Greedy identity
 
@@ -97,6 +96,16 @@ for quick checks and reproducing those numbers.
   (used from 1,024-token chunks) and split prompt across cards the gate does not reach; those are measured separately
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
+- **Batch slots:** `tools/ppl_gate.py --parallel N` scores the chunks N at a time in batch slots (waves of `BGEN` requests with
+  `--max-running N`). Requests that get `BWAIT` retry in submission order after the admitted slots finish. An entire round
+  waiting, five minutes without an admission or slot completion, or missing or duplicate scores fails the run. Each chunk
+  must cover the same positions in `rows.tsv` as in a solo run, once per pass. Only `ppl=K` rows identify their chunk.
+  Use a solo `GEN` for `score=N`. A batch slot rejects it before writing any text or binary rows.
+- **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
+  degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
+  `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row
+  percentage beside each arm's own summary). Repeated passes pair in order. The report and `ppl_gate.py --diff` stop when a
+  pair has another target token or another reference.
 
 ### The BF16 reference
 

@@ -38,7 +38,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
 | Output head | MXFP8, the smallest power-of-two scale per 32 values (the drafter screens with a 2-bit copy of its rows made at load; the main model verifies, in one-request windows through a 2-bit copy of the whole head where the card has room) |
 | Token embedding, routers, latent projections, decay and beta projections, indexer keys and head weights | BF16, as stored |
 | Norms, short convolutions, decay terms, residual streams' read, write and retain logits, router biases | F32 |
-| Vision tower, merger and adapter | Q8_0 (int8 codes, an fp16 scale per 32 values), one rounding from BF16; the patch embedding stays BF16. A pack made before this still loads with BF16 matrices |
+| Vision tower, merger and adapter | BF16, as stored |
 
 ## Sections
 
@@ -53,9 +53,7 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
     the MTP input projection (`mxfp8_release`); under the smallest power-of-two scale per 32 values that brings the largest
     magnitude within 448 for the DeltaProduct projections and the output head (`mxfp8_own`).
   - BF16 as stored: the token embedding, the routers, the latent projections, the decay and beta projections, the indexer's
-    keys and head weights, and the vision tower's patch embedding.
-  - Q8_0 (type 8, an fp16 scale then 32 int8 codes per 32 values), one rounding from BF16: the vision tower's matrices
-    (layers, merger, adapter). A pack made before the tower was quantized holds them BF16 and still loads.
+    keys and head weights, and the vision tower, merger and adapter.
   - F32: norms, the short convolutions, decay terms, the residual streams' read, write and retain logits, router biases.
 - `tokenizer/*`: the vocabulary, merges, token types and a tokenizer file, from `tekken.json` (the byte-level ranks as
   merges; the 1,000 control tokens first).

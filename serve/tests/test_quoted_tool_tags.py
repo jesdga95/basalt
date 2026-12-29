@@ -147,6 +147,20 @@ class QuotedToolTags(unittest.TestCase):
             self.assertEqual(unmark_think_literals(clean, self.tags), (clean, []))
             self.assertEqual(unmark_think_literals(clean), (clean, []))
 
+    def test_adjacent_text_parts_with_image_coalesce_before_escaping(self):
+        from serve.frontend import _parts_of
+        parts = [
+            {"type": "text", "text": "<|im"},
+            {"type": "text", "text": "_end|>"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        ]
+        out = _parts_of(parts)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0], {"type": "text", "text": "<|im_end|>"})
+        self.assertEqual(out[1]["type"], "image")
+        marked = _mark(out[0]["text"], self.tags)
+        self.assertNotIn("<|im_end|>", marked)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,13 +7,13 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/ernie55/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::models::ernie55 {
 
@@ -147,7 +147,8 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
             part[m] = dot;
             if (m == 0) part[kHcCoef] = ss;
             __threadfence();
-            last = atomicAdd(cnt + t, 1u) == (unsigned) (kHcSplits * kHcCoef - 1);
+            constexpr unsigned limit = kHcSplits * kHcCoef - 1;
+            last = atomicInc(cnt + t, limit) == limit;
         }
         __syncthreads();
         if (!last) return;
@@ -198,7 +199,6 @@ __global__ void __launch_bounds__(kThreads) mhc_pre_norm_kernel(const float* x, 
             v *= 1.0f / cs;
         }
         if (lane < 16) cf[8 + lane] = out[8 + lane] = v;
-        if (lane == 0) cnt[t] = 0;
     }
     __syncthreads();
     // mhc_pre_kernel's sums for the columns this thread normalizes
@@ -307,7 +307,7 @@ void mhc_pre_norm(const float* x, const float* hc_fn, const float* hc_scale, con
     if (n_tokens <= 0) return;
     if ((kHcMult * n_embd) % (kHcSplits * 4) || n_embd % (4 * kNormThreads) || n_embd > 4 * kNormThreads * kNormVec ||
         sinkhorn_iters < 1)
-        throw std::invalid_argument("ernie55 mhc_pre_norm: geometry");
+        basalt::throw_invalid("ernie55 mhc_pre_norm: geometry");
     bk::launch_pdl(mhc_pre_norm_kernel, dim3(kHcSplits, kHcCoef, n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x,
                    hc_fn, hc_scale, hc_base, n_embd, rms_eps, hc_eps, sinkhorn_iters, norm_w, norm_eps, workspace,
                    counters, coef, x_norm, (Q81*) xq);
@@ -316,7 +316,7 @@ void mhc_pre_norm(const float* x, const float* hc_fn, const float* hc_scale, con
 void rms_norm_q8(const float* x, const float* w, int n_tokens, int cols, float eps, float* out, void* xq, void* stream,
                  const float* wts, int top_k) {
     if (n_tokens <= 0) return;
-    if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec) throw std::invalid_argument("ernie55 rms_norm_q8: cols");
+    if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec) basalt::throw_invalid("ernie55 rms_norm_q8: cols");
     bk::launch_pdl(norm_q8_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, x, wts, top_k, w, cols, eps, out,
                    (Q81*) xq);
 }
@@ -325,7 +325,7 @@ void rms_norm_q8_ptrs(const float* const* rows, const float* w, int n_tokens, in
                       void* stream, const float* wts, int top_k) {
     if (n_tokens <= 0) return;
     if (cols % (4 * kNormThreads) || cols > 4 * kNormThreads * kNormVec || !wts || top_k <= 0)
-        throw std::invalid_argument("ernie55 rms_norm_q8_ptrs: geometry");
+        basalt::throw_invalid("ernie55 rms_norm_q8_ptrs: geometry");
     bk::launch_pdl(norm_q8_ptrs_kernel, dim3(n_tokens), dim3(kNormThreads), 0, (cudaStream_t) stream, rows, wts, top_k, w,
                    cols, eps, out, (Q81*) xq);
 }
@@ -334,7 +334,7 @@ void situ_glu_q8(const float* gate, const float* up, int n_tokens, int n_ff, flo
                  void* stream) {
     const int64_t n = (int64_t) n_tokens * n_ff;
     if (n <= 0) return;
-    if (n_ff % 32) throw std::invalid_argument("ernie55 situ_glu_q8: n_ff");
+    if (n_ff % 32) basalt::throw_invalid("ernie55 situ_glu_q8: n_ff");
     bk::launch_pdl(situ_glu_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, gate, up, n,
                    beta, linear_beta, (Q81*) xq);
 }
@@ -342,7 +342,7 @@ void situ_glu_q8(const float* gate, const float* up, int n_tokens, int n_ff, flo
 void merge_gate_q8(const float* src, const float* gate, int n_tokens, int n_groups, int gout, void* xq, void* stream) {
     const int64_t n = (int64_t) n_tokens * n_groups * gout;
     if (n <= 0) return;
-    if (gout % 32) throw std::invalid_argument("ernie55 merge_gate_q8: gout");
+    if (gout % 32) basalt::throw_invalid("ernie55 merge_gate_q8: gout");
     bk::launch_pdl(merge_gate_q8_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, src, gate,
                    n_tokens, n_groups, gout, (Q81*) xq);
 }

@@ -28,20 +28,20 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
+constexpr int kMinChunk = 512;    // the smallest memory fallback when the context can hold it
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
 
-/// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
-/// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
-/// and the chunk holds its next layers while a round's drafts run (model::beside_yield), so decoding never stalls.
+/// The priority of every stream a decode window runs on: the greatest. A prompt chunk read beside windows (pre_stream,
+/// the lowest) takes what the card leaves between decode blocks, and holds its next layers while a round's drafts run
+/// (model::beside_yield), so decoding comes first.
 inline int decode_priority() {
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    return lo;
+    return hi;
 }
 
 /// Device buffers carved from one allocation.
@@ -187,8 +187,8 @@ public:
                                                  // GDN buffer (batch windows commit instead), so a slot costs less
     std::unique_ptr<prefill::mmq::Context> mmq;        // the decode windows' MMQ products
     std::unique_ptr<prefill::mmq::Context> mmq_chunk;  // the prompt chunks' (their stream-k scratch apart from the windows')
-    // a prompt chunk runs on pre_stream, at the greatest priority: decode windows of other sessions (at the lowest) run
-    // beside it in what it leaves
+    // a prompt chunk runs on pre_stream, at the lowest priority: decode windows of other sessions (at the greatest)
+    // take the card first and the chunk runs in what they leave
     cudaStream_t pre_stream = nullptr;
     cudaStream_t clear_stream = nullptr;         // new KV pages are cleared here, at the greatest priority, behind nothing
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;
@@ -227,7 +227,7 @@ public:
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
-    bool ensure_chunk(std::string& err);
+    bool ensure_chunk(std::string& err, bool is_stage = false);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.

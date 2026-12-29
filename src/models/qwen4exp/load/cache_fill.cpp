@@ -2,13 +2,14 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "pin_plan.hpp"
 #include "split_budget.hpp"
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
@@ -87,8 +88,10 @@ int cache_fill(Context& context) {
     // arena mode was checked against the RAM above).
     // what the verify window's splits (the head by vocabulary, the GDN mixer by key head) load on the peer after its
     // expert tier is filled, when the GDN mixer split is taken; without it the head's peer rows fit in what the tier
-    // leaves free
+    // leaves free.  The splits load with the device-planned MoE tail: a pack whose formats keep that tail off
+    // (EXL3/STQ beside a peer) never loads them, so the peer reserves them no room
     auto peer_split_bytes = [&](int dev0) -> int64_t {
+        if (!peer_moe_tail_ok()) return 0;
         const int64_t gs = basalt::core::Verifier::gs_peer_bytes(wt, g, dev0, o.peer_device);
         if (gs == 0) return 0;
         const int64_t hs = native_head.weights() != nullptr
@@ -121,12 +124,12 @@ int cache_fill(Context& context) {
         (void) cudaGetLastError();
         return room;
     };
-    if (model_bytes > 0 && o.mmap_experts) {
+    const bool tp_moe = context.tp != nullptr && context.tp->active;
+    if (check_file_tier_ssd_warning(model_bytes, o.mmap_experts, tp_moe)) {
         const auto free_ram = basalt::core::conversation_available_memory();
         if (free_ram) {
             uint64_t cache_bytes_now = 0;
-            const bool tp_moe = context.tp != nullptr && context.tp->active;
-    if (!tp_moe && !profile.empty() && srcp != nullptr) {
+            if (!profile.empty() && srcp != nullptr) {
                 const int64_t n = xcache.per_layer_admission()
                                       ? (int64_t) profile.size()
                                       : std::min<int64_t>((int64_t) profile.size(), xcache.slots());
@@ -158,7 +161,6 @@ int cache_fill(Context& context) {
             }
         }
     }
-    const bool tp_moe = context.tp != nullptr && context.tp->active;
     if (!tp_moe && !profile.empty() && srcp != nullptr) {
         // per layer, a full layer skips only its own pairs - each layer takes its hottest experts until its range is
         // full
@@ -263,8 +265,8 @@ int cache_fill(Context& context) {
             if (!o.serve) return 0;
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
-            if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
+            if (stage_batch_slots > 0)   // a later stage of a layer split: no GDN fold (Verifier::fold_rule)
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows, false);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
@@ -308,7 +310,7 @@ int cache_fill(Context& context) {
         if (kv_floor > 0) {
             int64_t tail = 0;
             auto add = [&](const basalt::core::SessionState& s) {
-                tail += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+                tail += (int64_t) basalt::core::session_kv_grow_bytes(s, s.max_cells);
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())

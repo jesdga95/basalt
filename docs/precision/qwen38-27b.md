@@ -103,6 +103,12 @@ and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
 
 `gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a
 16,672-token prompt (`tools/gpu_identity.py` against `--gpu 0`): the second card runs the main card's kernels on the same rows.
+With `--kv nvfp4` a cell is 1,152 B in its own layout (512 bytes of K's E2M1 codes, 512 of V's and a 64-byte
+E4M3 scale block each), and the prompt split hands cells back in that layout. On a 5090 and 5060 Ti,
+`qwen35_prompt_split_test` matched the single-card state byte for byte and all 24 greedy tokens after a
+29,999-token read, including a restart after 8,192 tokens, with drafting on and off. At 32,768 context,
+`tools/gpu_identity.py` matched all 943 tokens against one card in each of `peer` and `split` with NVFP4 KV
+and `--spec 16` (300 each for conversation, struct and prose and 43 after the long prompt).
 
 ## Context past 262,144
 
@@ -124,8 +130,8 @@ Past the trained length, a passphrase hidden at 10%, 50% and 90% of a 380,541-to
 
 ## Sampling with drafts
 
-With DFlash 2, a sampled request (temperature above 0, `top_k` 1 to 64) that gives no `seed` drafts by speculative
-sampling. The block drafter draws each draft from its own distribution q, the softmax of its selector's scores over its 16 candidates at the
+A sampled request (temperature above 0, `top_k` 1 to 64) that gives no `seed` drafts by speculative sampling. The block
+drafter draws each draft from its own distribution q, the softmax of its selector's scores over its 16 candidates at the
 request's temperature, on a Philox stream of its own. The window keeps draft d with probability min(1, p(d) / q(d)), p the
 target row's distribution after the sampler chain, and at the first draft it does not keep it draws the token from
 max(p - q, 0), renormalized; a window whose drafts are all kept draws its last token from p. Every token then has p's
@@ -142,9 +148,9 @@ plain rule, which is exact too.
 
 UBTree uses the same target weights. Its branching verifier computes the recurrent state through ancestor contributions,
 which reorders floating-point operations relative to a linear window. Greedy output can consequently differ from plain
-decoding. A proposal with at least seven eighths of its nodes on one path keeps that path and, alone in its window, uses
-ordinary causal verification. Sampled requests keep the plain rule: the sampler draws at every node, and a branch is
-kept where that draw picks it.
+decoding. A proposal with at least seven eighths of its nodes on one path keeps that path and uses ordinary causal
+verification. Sampled requests use causal chains, keeping random draws indexed by token position. Narrow lists without a
+seed use the rejection sampler described above, with 64 selector candidates.
 
 On 100 fixed wikitext chunks (25,500 scored rows, int8 KV), T=3 teacher-forced windows routed through the ancestry kernels
 against the same rows with linear verification:

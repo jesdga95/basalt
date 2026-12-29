@@ -41,7 +41,7 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
   budget with `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`. The budget limits
   worker buffers (at least `64M`), with interpreter and metadata overhead additional. On Windows the option also
   caps the process working set. Packs converted from the special BF16 source format use a separate verifier and
-  require omitting `--max-ram`.
+  require omitting `--max-ram`. They need `--hf-dir` when the GGUF lacked tensors that came from the checkpoint.
 
 ## Build a pack from a GGUF
 
@@ -54,10 +54,6 @@ python3 tools/convert/convert.py --gguf MODEL-00001-of-0000N.gguf --mmproj MMPRO
 without the official tuned drafter is slower than the official file. `--mmproj` takes the projector as llama.cpp's converter
 writes it: a model whose encoder reads its matrices as BF16 or F32 (qwen4exp) gets them rewritten on the way into the pack
 (`pack_vision.projector_target_type`), so an F16 projector is not a problem.
-
-For `qwen4exp` models, `per_layer_token_embd.weight` keeps the GGUF's tensor type; the engine accepts `IQ4_NL`, `Q4_0`, `Q4_1`, `Q5_0`,
-`Q5_1`, `Q8_0`, `BF16` and `EXL3R_<K>`. `convert.py` refuses other source types up front; `--splice PACK --ple-q iq4_nl|q8_0|bf16 --checkpoint DIR --out NEW.basalt`
-replaces a pack's n-gram table from the BF16 checkpoint (`bf16` keeps the table as stored, never requantized).
 
 Each pack's sections, inputs and converter command are on the page for its model.
 

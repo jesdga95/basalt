@@ -18,6 +18,13 @@ bool Session::all_layers_zero_copy() const {
     return true;
 }
 
+bool Session::all_card_layers_exl3() const {
+    if (tier_n_c_ <= 0) return false;
+    for (int l = tier_lo_c_; l < tier_lo_c_ + tier_n_c_; ++l)
+        if (!layer_is_exl3(m_.pack().experts[(size_t) l])) return false;
+    return true;
+}
+
 size_t Session::expert_past() const {
     namespace mmq = basalt::prefill::mmq;
     size_t past = 16;
@@ -39,7 +46,8 @@ int Session::ring_target_cap(int R) const {
 bool Session::ring_open(int want_cap, bool allow_shrink) {
     const size_t past = expert_past();
     int cap = std::clamp(want_cap > 0 ? want_cap : g_.n_expert, kRingMinExperts, g_.n_expert);
-    if (cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
+    // a paging driver grants a ring the card cannot hold, so its room is read first (vram_fits)
+    if (!vram_fits(expert_ring_bytes(cap)) || cudaMalloc((void**) &ring_, expert_ring_bytes(cap)) != cudaSuccess) {
         cudaGetLastError();
         ring_ = nullptr;
         if (!allow_shrink) return false;
@@ -50,7 +58,7 @@ bool Session::ring_open(int want_cap, bool allow_shrink) {
         int fit = (int) ((free_b - floor - past) / (2 * stride_));
         fit = std::min(fit, cap) / kStageExperts * kStageExperts;
         while (fit >= kRingMinExperts) {
-            if (cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
+            if (vram_fits(expert_ring_bytes(fit)) && cudaMalloc((void**) &ring_, expert_ring_bytes(fit)) == cudaSuccess) {
                 cap = fit;
                 break;
             }
@@ -158,8 +166,11 @@ void Session::ring_close() {
 
 // The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
 bool Session::ring_copy(int tl) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path (moe_prompt_stq): the ring never copies them
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;
     const int slot = tl & 1;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
+    const size_t stage_stride = el.stage_stride();
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
     std::vector<int32_t>& pos = ring_pos_[slot];
     pos.assign((size_t) g_.n_expert, -1);
@@ -180,7 +191,7 @@ bool Session::ring_copy(int tl) {
             ++e;
             continue;
         }
-        uint8_t* dst = base + stride_ * (size_t) p;
+        uint8_t* dst = base + stage_stride * (size_t) p;
         if (src.pinned) {
             int n = 1;
             ptrdiff_t gap = 0;
@@ -195,7 +206,7 @@ bool Session::ring_copy(int tl) {
                 ++n;
             }
             if (n > 1) {
-                cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpy2DAsync(dst, stage_stride, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
             } else {
                 cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
             }
@@ -233,7 +244,8 @@ bool Session::file_open(std::string& err) {
             return false;
         }
     }
-    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err)) {
+    // The pack is also opened through the file cache on m_.fd() and in the expert tier.
+    if (!file_reads_.is_open() && !file_reads_.open(m_.path(), m_.fd(), err, platform::FileCache::BypassOnLinux)) {
         file_close();
         return false;
     }
@@ -257,37 +269,59 @@ void Session::file_close() {
     }
 }
 
+// The card whose device is current on this thread (the ring's thread and the main one may be on different cards).
+int Session::file_card() const {
+    int dev = m_.device();
+    cudaGetDevice(&dev);
+    return split_ && dev == m_.card_device(1) ? 1 : 0;
+}
+
+// The buffer the next batch is read into, once its prior copies have landed, with `card`'s event for the new ones made; -1
+// with `err`. The caller holds file_mu_ from here until the batch's copies are fenced (file_fence).
+int Session::file_buffer(int card, std::string& err) {
+    const int h = file_next_;
+    file_next_ ^= 1;
+    for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
+        if (!file_copied_[c][h]) continue;
+        const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
+        if (se != cudaSuccess) {
+            cudaGetLastError();
+            err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
+            return -1;
+        }
+    }
+    if (!file_copied_[card][h] &&
+        cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot create the event for experts read from the pack";
+        return -1;
+    }
+    return h;
+}
+
+// Buffer `h` is free again once the copies queued on `s` so far have landed.
+bool Session::file_fence(int card, int h, cudaStream_t s, std::string& err) {
+    const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
+    if (re == cudaSuccess) return true;
+    cudaGetLastError();
+    err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
+    return false;
+}
+
 // `to` holds (expert, device destination) pairs of tier layer tl.
 bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>& to, cudaStream_t s, std::string& err) {
     std::lock_guard<std::mutex> g(file_mu_);
     if (!file_open(err)) return false;
     const double t0 = now_ms();
-    int dev = m_.device();
-    cudaGetDevice(&dev);
-    const int card = split_ && dev == m_.card_device(1) ? 1 : 0;
+    const int card = file_card();
     const int l = tl + tier_lo_c_;
     const ExpertLayer& el = m_.pack().experts[(size_t) l];
     const uint64_t base = m_.pack().experts_range.offset + el.offset;
     std::vector<core::FileReads::Blob> blobs;
     for (size_t b0 = 0; b0 < to.size(); b0 += kStageExperts) {
         const size_t n = std::min<size_t>(kStageExperts, to.size() - b0);
-        const int h = file_next_;
-        file_next_ ^= 1;
-        for (int c = 0; c < 2; ++c) {   // the buffer's prior copies have landed on either card
-            if (!file_copied_[c][h]) continue;
-            const cudaError_t se = cudaEventSynchronize(file_copied_[c][h]);
-            if (se != cudaSuccess) {
-                cudaGetLastError();
-                err = std::string("waiting for pack-read copy event failed: ") + cudaGetErrorString(se);
-                return false;
-            }
-        }
-        if (!file_copied_[card][h] &&
-            cudaEventCreateWithFlags(&file_copied_[card][h], cudaEventDisableTiming) != cudaSuccess) {
-            cudaGetLastError();
-            err = "cannot create the event for experts read from the pack";
-            return false;
-        }
+        const int h = file_buffer(card, err);
+        if (h < 0) return false;
         blobs.clear();
         for (size_t i = 0; i < n; ++i)
             blobs.push_back({base + (uint64_t) to[b0 + i].first * el.blob_bytes, el.blob_bytes, file_host_[h] + stride_ * i});
@@ -304,12 +338,7 @@ bool Session::copy_from_file(int tl, const std::vector<std::pair<int, uint8_t*>>
                 return false;
             }
         }
-        const cudaError_t re = cudaEventRecord(file_copied_[card][h], s);
-        if (re != cudaSuccess) {
-            cudaGetLastError();
-            err = std::string("recording pack-read copy event failed: ") + cudaGetErrorString(re);
-            return false;
-        }
+        if (!file_fence(card, h, s, err)) return false;
     }
     n_stage_file_ += (int64_t) to.size();
     t_file_ms_ = t_file_ms_ + (now_ms() - t0);
@@ -341,6 +370,11 @@ void Session::ring_start(int tl, int R) {
 
 // Layer `tl`'s experts are in their slot (waits for the worker thread that issued the copy); false when they could not be.
 bool Session::ring_ready(int tl, int R) {
+    // an EXL3/STQ layer's experts run staged or fused on their own path: the ring's slot layout (one stride per expert)
+    // does not fit their per-expert sizes
+    if (!ring_ || !tier_ || R < kRingRows || tl >= tier_n_c_ ||
+        layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)]))
+        return false;
     const int slot = tl & 1;
     if (ring_layer_[slot] != tl) ring_start(tl, R);
     std::unique_lock<std::mutex> lk(ring_m_);
@@ -353,6 +387,7 @@ void Session::ring_ahead(int l, int R) {
     if (!ring_ || !tier_ || R < kRingRows) return;
     const int target = l < tier_lo_c_ ? 0 : l - tier_lo_c_ + 1;
     if (target >= tier_n_c_) return;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (target + tier_lo_c_)])) return;   // STQ layers do not ring (ring_ready)
     if (ring_layer_[target & 1] != target) ring_start(target, R);
 }
 
@@ -370,6 +405,7 @@ prefill::CpuBusRates Session::cpu_rates() {
 bool Session::plan_cpu(int tl, int R, const std::vector<int32_t>& by_off, const std::vector<int32_t>& by_pairs, std::vector<int>& used, CpuShare& s, std::string& err) {
     const int K = g_.n_used, L = g_.n_latent;
     if (!tier_ || !tier_->pool() || R > kRingRows) return true;
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;   // an STQ layer's rows run on the card (moe_prompt_stq)
     int bus = 0;
     for (int e : used) {
         const core::ExpertTier::Source src = tier_->locate(tl, e);
@@ -471,12 +507,12 @@ prefill::PeerShare::Layer Session::share_layer(int tl) const {
     sl.gu_type = el.gu_type;
     sl.d_type = el.d_type;
     sl.blob_bytes = el.blob_bytes;
-    sl.stride = sl.gu_stride = sl.d_stride = stride_;
+    sl.stride = sl.gu_stride = sl.d_stride = el.stage_stride();
     sl.down_off = lay.down_off;
     const int F = g_.n_ff_exp;
     const float limit = g_.clamp_exp[(size_t) l];
     const bool fp4 = el.gu_type == kTypeNvfp4;
-    const size_t stride = stride_, tail = (size_t) el.blob_bytes - 16;
+    const size_t stride = sl.stride, tail = (size_t) el.blob_bytes - 16;
     sl.act = [=](const float* gu, float* h, const prefill::PeerShare::Launch& x, void* stream) {
         const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
         swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);
@@ -521,9 +557,10 @@ std::vector<uint8_t> Session::plan_away(int tl, const std::vector<int32_t>& by_o
 // A ringed chunk of R rows routes to every expert: the plan takes an even share of the rows each, before the routing, so the ring
 // copy leaves the second card's experts out.
 void Session::prepare_away(int tl, int R) {
-    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (away_.size() != (size_t) tier_n_c_) away_.assign((size_t) tier_n_c_, {});
     away_[(size_t) tl].clear();
+    if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return;   // an STQ layer does not ring (ring_ready)
+    prefill::PeerShare* share = tier_ ? tier_->share_for(tl) : nullptr;
     if (!share) return;
     away_[(size_t) tl] = away_of(tl, std::vector<int64_t>((size_t) g_.n_expert, std::max<int64_t>(1, (int64_t) R * g_.n_used / g_.n_expert)), R);
 }

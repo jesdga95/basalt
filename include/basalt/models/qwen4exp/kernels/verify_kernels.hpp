@@ -18,7 +18,6 @@
 
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/kernels/gdn_window.hpp"
-#include "basalt/kernels/sampler.hpp"
 
 namespace basalt::kernels {
 
@@ -97,8 +96,7 @@ void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, i
 /// tier: once *stop holds stop_value with bit 31 (the combine waits for the CPU pool) or bit 30 (for the peers' rows)
 /// and while it still does, if the layer has entries off CUDA0 at all (ids against ptab, that layer's CUDA0 blob table).
 /// The launch waits a bounded time for the combine to start that wait; past it, it reads nothing ahead.
-// record_window fills up to six projections, the two hyper-connection reads' three 8-bit copies each and two router
-// rows; it warns once when a layer has more ranges than this
+// Three attention HC matrices, up to six projections, three FFN HC matrices and two router rows.
 constexpr int kLazyPfRanges = 14;
 struct GdnLazyPf {
     const void* p[kLazyPfRanges] = {};   ///< byte ranges (16-byte multiples) in the order they are used; empty ones last
@@ -130,6 +128,7 @@ struct GdnCommitSeg {
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
+    int conv_only = 0;         // every segment's commit is its conv history alone (the state's rows go to gdn_fold_stash)
 };
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32, int max_n = kVerifySegMaxT);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
@@ -175,11 +174,12 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    uint32_t* tally = nullptr);
-/// wait_flag_ge that also returns when *skip == value (device memory).
+/// wait_flag_ge with the abort word (its wait has an end) that also returns when *skip == value (device memory).
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
-/// copy_i32_from_mapped unless *skip == value.
-void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
-                                 void* stream);
+/// The host's expert plan (counts, blob pointers, rows) into device memory, unless *skip == value (`skip` may be null). Once a
+/// bounded wait has given up, zeros: no groups, so nothing follows a pointer the host had not finished writing.
+void copy_plan_from_mapped(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                           void* stream);
 /// copy_from_mapped, or zeros when *skip == value (n a multiple of 4, 16-byte aligned).
 void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const uint32_t* skip, uint32_t value,
                               void* stream);
@@ -231,9 +231,10 @@ void dense_steps(const int32_t* cells, int n, int32_t* steps, void* stream);
 /// A sliding attention window: for `n` step records (kStepCount ints each, n_kv at [1]) the selection becomes the
 /// last `window` cells: ids[q * ids_stride + j] = max(0, n_kv - window) + j and the record's width = the count.
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream);
-/// Mean across the `hc` hyper-connection streams of `R` ([n_tok, hc, n_embd]) into strided `dst` (row stride `dst_ld`).
-void hc_mean_f32_strided(const float* R, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok, void* stream);
-void hc_mean_bf16_to_f32_strided(const uint16_t* Rb, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok,
-                                 void* stream);
+/// `n` bytes of mapped host memory into device memory.
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
+/// A draft block's `n` ids and chances into mapped host memory, then *seq_src to `done` once they are visible to the host.
+void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
+                         const uint32_t* seq_src, void* stream);
 
 }  // namespace basalt::kernels

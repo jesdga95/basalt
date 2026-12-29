@@ -5,18 +5,23 @@
 #include "../serve/session_engine.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
-#include "basalt/core/diag.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/diag_names.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/shipped_profile.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/model/gpu_check.hpp"
+#include "basalt/model/session_check.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/process.hpp"
@@ -24,7 +29,6 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/protocol.hpp"
 #include <cuda_runtime.h>
-#include <chrono>
 #include <cstdio>
 
 #include <atomic>
@@ -187,7 +191,7 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
 int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_t>& prompt, int64_t max_new,
                             const std::vector<int64_t>& stop_ids, const std::vector<std::string>& images,
                             const std::vector<int64_t>& image_at, const std::vector<int64_t>& oracle, bool teacher,
-                     const basalt::kernels::SamplerParams& sampling, bool short_text_guard) {
+                     const basalt::kernels::SamplerParams& sampling) {
     if (prompt.empty()) {
         basalt::log::error("basalt generate", "empty prompt: supply --tokens or --tokens-file");
         return 2;
@@ -263,17 +267,16 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
     while (!stop && made < max_new) {
         const auto w0 = Clock::now();
         int n_draft = 0;
-        const int limit = short_text_guard ? sess->window_limit(pos) : 0, most = (limit > 0 ? std::min(cap, limit) : cap) - 1;   // drafts
         if (!oracle.empty()) {
-            while (n_draft < most && made + n_draft < (int64_t) oracle.size()) {
+            while (n_draft < cap - 1 && made + n_draft < (int64_t) oracle.size()) {
                 drafts[(size_t) n_draft] = (int32_t) oracle[(size_t) (made + n_draft)];
                 ++n_draft;
             }
-        } else if (most > 0) {
-            basalt::model::Result dres = sess->draft_begin(next, pos, most);
-            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), most, n_draft, {});   // a fixed window verifies every draft
-            if (dres.ok() && !basalt::core::diagnostics().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
-                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a")) {
+        } else if (cap > 1) {
+            basalt::model::Result dres = sess->draft_begin(next, pos, cap - 1);
+            if (dres.ok()) dres = sess->draft_end(drafts.data(), conf.data(), cap - 1, n_draft, {});   // a fixed window verifies every draft
+            if (dres.ok() && !basalt::core::diagnostic_names().draft_log.empty()) {   // --draft-log: the position, the anchor and the drafts of each window
+                if (std::FILE* f = basalt::platform::open_file_utf8(basalt::core::diagnostic_names().draft_log, "a")) {
                     std::fprintf(f, "D %lld %d", (long long) pos, next);
                     for (int i = 0; i < n_draft; ++i) std::fprintf(f, " %d/%.3f", drafts[(size_t) i], (double) conf[(size_t) i]);
                     std::fputc('\n', f);
@@ -293,6 +296,7 @@ int adapter_generate(basalt::model::ModelSession* sess, const std::vector<int64_
         dr.tokens = window.data();
         dr.n_tokens = T;
         dr.pos = pos;
+        dr.output_remaining = max_new - made;
         dr.sampling = &window_sp;
         window_sp.counter = (uint64_t) made;   // row 0 draws token number `made`, so a seed gives one text at any window
         (T > 1 ? dr.row_tokens : dr.next_token) = rows.data();
@@ -388,27 +392,17 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
-    if (o.lptune) {
-        lreq.lptune_strength = o.lptune_strength;
-        lreq.lptune_file = o.lptune_file;
-    }
-    const std::string key = basalt::core::pack_profile_key(model_file.meta(), adapter.default_full_attention_interval(),
-                                                          adapter.block_count_has_nextn());
-    const bool own_profile = o.expert_profile.empty() && adapter.shipped_profile_by_default();
-    {   // what the engine ships for this pack must be there, the main one only where the start reads it
-        const std::string miss = basalt::core::missing_shipped_profile(
-            basalt::platform::install_root() + "/data/profiles",
-            basalt::core::profiles_read(adapter.shipped_profiles(key), key, own_profile));
-        if (!miss.empty()) {
-            err = miss;
-            return false;
-        }
-    }
-    if (own_profile) {   // the engine's own for this model, when it ships one
-        const std::string prof = basalt::platform::install_root() + "/data/profiles/" + key + ".prof";
+    if (o.serve && !o.expert_profile_save.empty()) {
+        if (!basalt::core::check_profile_save_path(o.expert_profile_save, o.model, err)) return false;
+        lreq.expert_profile_save = o.expert_profile_save;
+        lreq.expert_profile_save_min = o.expert_profile_save_min;
         uint64_t bytes = 0;
-        if (!key.empty() && basalt::platform::file_size(prof, bytes) && bytes > 0) lreq.expert_profile = prof;
+        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
+            lreq.expert_profile = o.expert_profile_save;
     }
+    if (!basalt::model::resolve_shipped_profile(model_file.meta(), adapter, basalt::platform::install_root() + "/data/profiles",
+                                                lreq.expert_profile, err))
+        return false;
     lreq.expert_cache = o.expert_cache;
     lreq.resident_budget = o.resident_budget;
     lreq.pool_workers = o.pool_workers;
@@ -418,8 +412,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.peer_reserve_given = o.peer_reserve_given;
     lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
-    lreq.prompt_replay = o.prompt_replay;
-    lreq.short_text_guard = o.short_text_guard;
+    lreq.prompt_cache_every = o.prompt_cache_every;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
     lreq.spec = o.spec;
@@ -427,16 +420,21 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.drafter_device = o.drafter_device;
     lreq.profile_dir = basalt::platform::install_root() + "/data/profiles";
     lreq.draft_experts = o.draft_experts;
-    lreq.draft_follow = !o.reproducible;
     lreq.diag_tier_frozen = o.diag_tier_frozen;
+    lreq.reproducible = o.reproducible;
+    lreq.kv_host_vmm = o.kv_host_vmm;
+    lreq.kv_host_vmm_auto = o.kv_host_vmm_auto;
+    lreq.mmap_experts = o.mmap_experts;
     lreq.kv = o.kv;
-    lreq.ablate_file = o.ablate_file;
+    lreq.adapters = o.adapters;
     lreq.ple_io = o.ple_io;
+    lreq.ple_row_cache = o.engram_cache_rows;
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
     lreq.kv_floor = o.kv_floor;
     lreq.diag_rows = o.diag_rows;
+    lreq.ablate_file = o.ablate_file;
     return true;
 }
 
@@ -452,6 +450,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
     ask.kv = o.kv.empty() ? basalt::model::kv_default(adapter.kv_formats()) : o.kv;
     ask.context = o.max_context;
     ask.host_available = basalt::platform::available_memory();
+    ask.host_pinnable = basalt::platform::known_pinnable_memory();
     for (const basalt::model::GpuCards::Card& c : o.gpus.cards) {
         basalt::model::CardRoom r;
         r.device = c.device;
@@ -528,6 +527,13 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (!r.ok()) return fatal_start_error(r.message);
             std::printf("%s", bc.summary().c_str());
             if (bc.failed()) return 1;
+            basalt::model::SessionCopyCheck copy;
+            const basalt::model::Result cr = basalt::model::check_session_copy(
+                ss.data(), (int) ss.size(), prompt, (int) std::max<int64_t>(o.max_new, 4), started.model->desc().n_vocab,
+                {basalt::core::running_copy_out, basalt::core::running_copy_in}, copy);
+            std::printf("%s", copy.report.c_str());
+            if (!cr.ok()) return fatal_start_error(cr.message);
+            std::printf("%s", copy.summary().c_str());
             // a prompt read beside decode windows: neither changes the other's bits (a model whose grid chunks read between the
             // rounds, not beside them, has no such step)
             if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
@@ -571,8 +577,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         sampler.draw_drafts = false;   // the reply follows the seed at any window (sampler.hpp)
         if (sampler.greedy) basalt::log::info("basalt generate", "sampling greedy");
         else basalt::log::info("basalt generate", "sampling temperature=%g top_k=%d top_p=%g seed=%llu", (double) sampler.temperature, sampler.top_k, (double) sampler.top_p, (unsigned long long) sampler.seed);
-        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler,
-                                o.short_text_guard);
+        return adapter_generate(started.sessions.front().get(), o.tokens, o.max_new, stop, o.images, o.image_at, oracle, o.diag_teacher, sampler);
     } catch (const std::bad_alloc&) {
         return fatal_start_error("out of memory: the host refused an allocation" + basalt::platform::commit_headroom_note());
     } catch (const std::exception& e) {

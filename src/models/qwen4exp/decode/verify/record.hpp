@@ -1,18 +1,20 @@
 #pragma once
 
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
-#include <cstdlib>
-#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -24,16 +26,37 @@ struct Verifier::WindowRecorder {
     bool run();
     bool inputs();
     bool ple_fork();
-    bool pre(int64_t step);
+    bool pre(int64_t l);
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
-    bool post(int64_t step);
+    bool post(int64_t l);
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
-    bool layer_tail(int64_t step);                    // after the layer's output: the last layer's write, a control vector
+    bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();
+    /// An adapted window's step at layer l: `x`, `in` wide, through the factors of each place onto its output rows. The places
+    /// share x and are launched as one; without factors at any of them nothing is. `region`: the stream's scratch.
+    struct AdStep { basalt::models::qwen4exp::Proj at; float* y; int64_t ld; };
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region, cudaStream_t on, int t0 = 0,
+               int rows = 0);
+    bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    bool touched_gdn(int64_t l) const;   // one of the DeltaNet's projections
+    /// The residual streams change after layer l (a vector's layer), so its write is not left to the next read.
+    bool steered(int64_t l) const { return touched(l, basalt::models::qwen4exp::Proj::Stream); }
+    /// What changes them; `write`: the layer's own write first.
+    void steer(int64_t l, bool write);
+    bool touched_place(int place) const;
+    void adapt_embedding();   // emb_ [T][N]
+    void adapt_head();        // head_logits_ from head_mixed_
+    /// The routed experts of one launch: the plan it ran and the scratch and rows it wrote. `tile`: the tile kernels' type, 0 the
+    /// grouped ones, whose layout is `L`.
+    void adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start, const int32_t* groups,
+                       const int32_t* dst, void* scratch, float* down);
+    /// The same around the shared expert's (a dense model's feed-forward's) products, given to `nw`, which `step` outlives.
+    struct AdShared { WindowRecorder* r; int64_t l; const float* x; float *gate, *up, *out; cudaStream_t on; };
+    void adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw);
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
-    void stamp(int64_t step, int i) const {
-        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (step * kProfPer + i), cs);
+    void stamp(int64_t l, int i) const {
+        if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
     bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
     int64_t step_phys(int64_t step) const {
@@ -45,6 +68,8 @@ struct Verifier::WindowRecorder {
     int T;
     cudaStream_t cs;
     std::string& err;
+    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
+    bool cur_pending = false;
     const ModelGeometry& g = *v_.g_;
     const WeightTable& wt = *v_.wt_;
     SessionState& ss = *v_.ss_;
@@ -58,7 +83,7 @@ struct Verifier::WindowRecorder {
     const int64_t HS = (int64_t) kernels::NG_HIST * kernels::ple_hc_dim();
     const int64_t TS = (s.idx_block - 1) * ID;
     const bool ple_on = ss.ple.ready() && v_.ple_stage();
-    const bool dm = v_.tail_on() && T <= v_.dm_rows_ && (!v_.batch_rec_ || v_.batch_dm_);   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
+    const bool dm = v_.batch_rec_ ? v_.batch_tail(T) : v_.tail_on() && T <= v_.dm_rows_;   // the device-planned tail (one group; a window wider than the tail holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
     // (the fused read is built for Flash-Next's widths only)
@@ -66,15 +91,10 @@ struct Verifier::WindowRecorder {
     const bool dec_hc = kernels::hc_fused_supported() && !g.dense() &&
                         (basalt::models::qwen4exp::shape_is_flash() ||
                          basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
-    // on sm_89 (no PDL), fusing the router (+ glue) into the FFN read on 512-expert Flash-Next delays
-    // shared_expert fork; both HC reads remain fused under dec_hc, while dec_hc_ffn gates only the fused router.
-    const bool dec_hc_ffn = dec_hc && [] (int64_t ne) {
-        if (const char* e = std::getenv("BASALT_HC_FFN")) return e[0] != '0';
-        return (BASALT_CUDA_CC >= 90) || (ne != 512);
-    }(NE);
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
+    const bool adapted = v_.batch_rec_ ? v_.adapted_ : ss.adapter >= 0;
     // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
 
@@ -84,8 +104,6 @@ struct Verifier::WindowRecorder {
     const int32_t* pos_i = nullptr;
     std::vector<int64_t> gdn_idx, qsa_idx;
     int64_t gdn_first = -1;
-    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
-    bool cur_pending = false;
     bool lazy = false;
     kernels::GdnCommitLayers lazy_args{};
     bool lz_open = false;   // a lazy launch not joined yet
@@ -96,6 +114,9 @@ struct Verifier::WindowRecorder {
     void flush_comb();
     int comb_columns(int64_t l) const;
     bool sh_read = false;   // the FFN read gave the shared expert its gate and q8_1 rows; post's combine gates it
+    bool sh_gate_late = false;   // post's one-launch combine applies the shared expert's gate (sh_g_, the router's extra row)
+    bool comb_next(int64_t l) const;   // the next layer's first read forms layer l's combine
+    bool pf_open = false;   // an async disk prefetch for the next QSA layer is live on qs_[2]
     kernels::DmRouteArgs glue_ring;   // the ring's work for post's gate/up launch
 
     bool fuse_head_gr = false;

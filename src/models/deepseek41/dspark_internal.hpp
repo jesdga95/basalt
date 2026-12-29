@@ -23,6 +23,9 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
@@ -30,11 +33,7 @@
 
 #include <algorithm>
 #include <cstring>
-#include <condition_variable>
-#include <mutex>
-#include <thread>
 #include <stdexcept>
-#include <system_error>
 
 namespace basalt::models::deepseek41 {
 
@@ -135,29 +134,27 @@ struct DsparkDrafter::Impl {
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
-    // Experts that follow the text (a drafter that keeps fewer than all of them): every expert's router row stays on the card
-    // and routes each block a second time over all of them; what that asks for and the card does not hold takes the place
-    // of the kept expert asked for least, read from the pack between two blocks. A stage's slot r then holds expert
-    // slot_expert[r]: its three matrices, its router row and its bias.
-    bool adapt = false;     // follow() runs; false from a failure on
+    bool adapt = false;
     float *router_full[kStages] = {}, *router_bias_full[kStages] = {};
-    int32_t* h_want = nullptr;                            // the full routers' picks [kStages][want_stride]
-    int want_stride = 0;                                  // a stage's ints in h_want: the largest batch's rows x kUsed
+    int32_t* h_want = nullptr;
+    int want_stride = 0;
     std::vector<int> slot_expert[kStages], expert_slot[kStages];
-    std::vector<float> want[kStages];                     // per expert: its picks, older blocks fading
-    uint64_t exp_off[kStages][3] = {};                    // file offsets of a stage's gate, up and down expert tensors
-    size_t exp_one = 0;                                   // bytes of one expert's matrix
+    std::vector<float> want[kStages];
+    uint64_t exp_off[kStages][3] = {};
+    size_t exp_one = 0;
     int pack_fd = -1;
-    // An expert on its way in: a thread reads its three matrices from the pack into one of two page-locked buffers (the
-    // other may still be the source of the copies of the move before), and the next block's end queues the copies.
     uint8_t* move_buf[2] = {};
     std::thread mover;
     std::mutex move_mu;
     std::condition_variable move_cv;
     bool move_quit = false, move_failed = false;
-    int read_l = -1, read_e = -1, read_b = 0;     // asked of the thread (read_l < 0: none)
-    int ready_l = -1, ready_e = -1, ready_b = 0;  // read, waiting for a block's end (ready_l < 0: none)
+    int read_l = -1, read_e = -1, read_b = 0;
+    int ready_l = -1, ready_e = -1, ready_b = 0;
     uint64_t swaps = 0, want_total = 0, want_held = 0;
+    void route_full(int l, int rows);
+    void follow(const int* n_out, int slots);
+    void move_reads();
+    void stop_following(const char* why);
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
@@ -185,7 +182,6 @@ struct DsparkDrafter::Impl {
     std::string kept_note;
     uint64_t bytes_taken = 0;
     int64_t blocks = 0;
-    int graph_pause = 0;   // kGraphPause
     double ms_body = 0, ms_head = 0;
 
     explicit Impl(const DsModel& m) : main(m) {}
@@ -207,10 +203,6 @@ struct DsparkDrafter::Impl {
     static void after(cudaStream_t from, cudaStream_t to, cudaEvent_t ev);
     // dspark_run.cpp
     void run_body();
-    void route_full(int l, int rows);
-    void follow(const int* n_out, int slots);
-    void move_reads();
-    void stop_following(const char* why);
     void run_head(int n, bool draw_stochastic);
     void run_stage_pre_attn_batch(int S, int l);
     void run_stage_post_ffn_batch(int S, int l);
@@ -221,11 +213,6 @@ struct DsparkDrafter::Impl {
     // Captures `body` into `exec` once, then launches the instance.
     template <class F>
     bool launch(cudaGraphExec_t& exec, F&& body, std::string& err) {
-        if (!exec && graph_pause > 0) {
-            --graph_pause;
-            body();
-            return true;
-        }
         if (!exec) {
             if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                 err = "dspark: cannot begin a graph capture";
@@ -236,10 +223,9 @@ struct DsparkDrafter::Impl {
             const cudaError_t ce = cudaStreamEndCapture(st, &g);
             const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, g, 0) : ce;
             if (g) cudaGraphDestroy(g);
-            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+            if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
                 (void) cudaGetLastError();
                 exec = nullptr;
-                graph_pause = kGraphPause;
                 body();
                 return true;
             }

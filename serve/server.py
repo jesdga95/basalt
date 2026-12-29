@@ -49,6 +49,7 @@ from serve.config_text import ConfigText
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.adapted import adapted_services  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -334,7 +335,9 @@ def drop_sidecar_vision(cfg: dict) -> None:
 
 def engine_echo(engine):
     """The tail callback that repeats the engine log's warnings and errors (and the indented lines of an error's
-    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business."""
+    report) in the server window once the engine is ready; what it wrote while loading is the load bars' business.
+    `engine` may be a callable returning the engines that currently own the log: several model entries can share one
+    log file while the one tail thread keeps following it."""
     level = LevelReader()
     in_err_block = False
 
@@ -349,7 +352,13 @@ def engine_echo(engine):
         else:
             in_err_block = False
             echo = lvl == WARN
-        if echo and getattr(engine, "known_ctx", 0) > 0 and not engine.loading and end_pos > getattr(engine, "log_ready_pos", 0):
+        if not echo:
+            return
+        current = engine() if callable(engine) else engine
+        engines = current if isinstance(current, tuple) else (current,)
+        # known_ctx survives an unload, so an old writer can otherwise echo the next writer's startup lines.
+        if any(getattr(e, "known_ctx", 0) > 0 and not getattr(e, "loading", False)
+               and not getattr(e, "unloaded", False) and end_pos > getattr(e, "log_ready_pos", 0) for e in engines):
             out = getattr(sys.stdout, "_stream", sys.stdout)
             out.write(text.rstrip() + "\n")
             out.flush()
@@ -371,6 +380,26 @@ def debug_trace_words(debug: bool, known, margs: list[str]) -> list[str]:
     if not debug or known is None or "--trace-ring" not in known:
         return []
     return [] if any(w == "--trace-ring" or w.startswith("--trace-ring=") for w in margs) else ["--trace-ring"]
+
+
+# log files already followed by a tail thread, and the engines currently owning each; several model entries can
+# share one model log file
+_TAILED_LOGS: set = set()
+_LOG_ENGINES: dict = {}
+_LOG_LOCK = threading.Lock()
+
+
+def _log_key(path: str) -> str:
+    # log paths come from one cache_root per server process; stay lexical so a symlink retarget does not look like a
+    # new log to the tail while it is already following the same path
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _track_log_engine(key: str, engine) -> None:
+    """Record `engine` as a writer of the log at `key`. The tuple is replaced whole under the lock, so the tail
+    thread's snapshot never changes under it and concurrent builds cannot drop the other's engine."""
+    with _LOG_LOCK:
+        _LOG_ENGINES[key] = tuple(e for e in _LOG_ENGINES.get(key, ()) if e is not engine) + (engine,)
 
 
 def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
@@ -465,11 +494,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words, log=cfg.get("log"), env=env, lazy=True)
         if cfg.get("log"):                              # follow the engine's log file
-            print(f"[server] engine log: {cfg['log']}", flush=True)
-            echo_engine_line = engine_echo(engine)
-            threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
-                             kwargs={"on_line": echo_engine_line,
-                                     "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
+            log_key = _log_key(cfg["log"])
+            with _LOG_LOCK:
+                follow = log_key not in _TAILED_LOGS  # entries may share one model log: follow it once
+                if follow:
+                    _TAILED_LOGS.add(log_key)
+            if follow:
+                print(f"[server] engine log: {cfg['log']}", flush=True)
+                echo_engine_line = engine_echo(lambda key=log_key: _LOG_ENGINES.get(key, ()))
+                threading.Thread(target=tail_file, args=(logs, cfg["log"], "eng"),
+                                 kwargs={"on_line": echo_engine_line,
+                                         "skip": lambda line: load_progress(line) is not None}, daemon=True).start()
         else:
             ProcessEngine.stderr_sink = lambda line: logs.add("eng", line)
         if isinstance(vision, EngineVision):
@@ -497,6 +532,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
@@ -514,6 +550,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                                   "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
+    if not a.mock_engine and cfg.get("log"):
+        _track_log_engine(_log_key(cfg["log"]), engine)
     return svc
 
 
@@ -606,9 +644,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
@@ -691,15 +732,16 @@ def main() -> int:
         print(tagged("images", f"from other machines{' and this one' if image_sources.remote_only else ''}: "
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
-    registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
-                          Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine))
+    registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
+                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
                          for m, _, file_engine, cli_engine in settings])
     shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
+    from serve.engine import modelfile
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread,
+                    session_dates_path=modelfile.cache_root() / "session-dates.json")
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -787,11 +829,19 @@ def main() -> int:
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
+                try:
+                    registry.check_name(i, s.model)
+                    adapted = adapted_services(s, m, cfgs[i])
+                except ValueError as e:
+                    raise ModelError(str(e)) from None
                 for replica in replicas[1:]:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
-                    tp = totals_path_for_model(tp, s.model)
+                    try:
+                        tp = totals_path_for_model(tp, s.model)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
                     if tp in totals_owner:
                         raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
                                          "rename one of them")
@@ -814,7 +864,7 @@ def main() -> int:
                 replica.start_idle_unload(unloader=lambda idle_for=None, r=replica: router.unload(r, idle_for=idle_for))
                 replica.start_idle_sleep(announce=not shared_sleep, name=s.model if multi else None)
                 replica.on_loaded = announcer(replica, m)
-            router.add_service(s, i, pool)
+            router.add_service(s, i, pool, adapted)
         services = list(router.services)
         if not services:
             return no_models()

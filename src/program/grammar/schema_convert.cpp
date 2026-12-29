@@ -2,7 +2,7 @@
 #include "schema_convert_internal.hpp"
 #include "basalt/log.hpp"
 
-#include <atomic>
+#include <sstream>
 
 namespace basalt::program::grammar {
 
@@ -94,13 +94,22 @@ std::string SchemaConverter::Impl::excl_prim(const std::string& name) {
 
 std::string SchemaConverter::Impl::add_rule(const std::string& name, const std::string& rule) {
     std::string esc_name = sanitize(name);
-    if (rules.find(esc_name) == rules.end() || rules[esc_name] == rule) {
+    if (rules.find(esc_name) == rules.end()) {
+        grammar_bytes_ += esc_name.size() + rule.size() + 6;
+        if (rules.size() + 1 > kMaxGrammarRules || grammar_bytes_ > kMaxGrammarBytes)
+            throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
         rules[esc_name] = rule;
         return esc_name;
     }
+    if (rules[esc_name] == rule) return esc_name;
     int i = 0;
     while (rules.find(esc_name + std::to_string(i)) != rules.end() && rules[esc_name + std::to_string(i)] != rule) i++;
     std::string key = esc_name + std::to_string(i);
+    if (rules.find(key) == rules.end()) {
+        grammar_bytes_ += key.size() + rule.size() + 6;
+        if (rules.size() + 1 > kMaxGrammarRules || grammar_bytes_ > kMaxGrammarBytes)
+            throw std::invalid_argument("JSON schema produces a grammar exceeding the size limit");
+    }
     rules[key] = rule;
     return key;
 }
@@ -219,14 +228,14 @@ void SchemaConverter::set_excluded_string_tag(const std::string& tag) {
     impl_->set_excluded_string_tag(tag);
 }
 
+void SchemaConverter::set_max_permute(size_t n) { impl_->max_permute = n; }
+
 void SchemaConverter::check_errors() {
     if (!impl_->errors.empty()) {
         throw std::invalid_argument("JSON schema conversion failed:\n" + join(impl_->errors, "\n"));
     }
-    // The fallback is conservative: this converter matches JSON source spellings, not decoded string
-    // values. Warn once per process, not once per request, and never log request text.
-    static std::atomic<bool> warned{false};
-    if (impl_->skipped_pattern && !warned.exchange(true, std::memory_order_relaxed)) {
+    // Warn once for the whole grammar without logging request text.
+    if (impl_->skipped_pattern) {
         basalt::log::warn("basalt grammar", "unsupported JSON Schema pattern, accepting any string for affected fields");
     }
 }

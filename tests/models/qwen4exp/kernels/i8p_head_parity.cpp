@@ -124,7 +124,6 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
         const size_t d = differ(down(y, (size_t) T * n), ref);
         exact_d += d;
         if (d != 0) fail("i8p_head vs int8 rows", T, -1, (long) d);
-        if (T > TM) continue;
         CK(cudaMemset(y, 0xff, (size_t) T * ids.size() * 4));
         i8p_head_rows(h.planes, K, n, idd, (int) ids.size(), key, T, y, s);
         CK(cudaStreamSynchronize(s));
@@ -135,6 +134,7 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
                 dr += std::memcmp(&got[(size_t) t * ids.size() + i], &ref[(size_t) t * n + std::max(ids[i], 0)], 4) != 0;
         rows_d += dr;
         if (dr != 0) fail("i8p_head_rows vs int8 rows", T, -1, (long) dr);
+        if (T > TM) continue;
         for (int keep : {1, 2, 5, 20, 64, 0})
             for (int rep = 0; rep < 2; ++rep) {
                 CK(cudaMemcpyAsync(kd, &keep, 4, cudaMemcpyHostToDevice, s));
@@ -169,9 +169,48 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
                 }
             }
     }
-    std::printf("n_out %d: i8p_head T 1..%d values that differ from the int8 rows: %zu; i8p_head_rows (%zu rows, T 1..%d): "
+    for (int T : {65, 144}) {
+        w8a8_quantize(x, key, K, T, s);
+        reference(h, key, T, yr, s);
+        CK(cudaStreamSynchronize(s));
+        const std::vector<float> ref = down(yr, (size_t) T * n);
+        i8p_head(h.planes, K, n, key, T, y, s);
+        CK(cudaStreamSynchronize(s));
+        const size_t d = differ(down(y, (size_t) T * n), ref);
+        exact_d += d;
+        if (d != 0) fail("i8p_head wide vs int8 rows", T, -1, (long) d);
+    }
+    for (int T : {12, 64, 144}) {
+        w8a8_quantize(x, key, K, T, s);
+        const void* act = w8a8_act(key, K, T);
+        // Epilogue::Add parity (bit-exact vs int8 rows)
+        CK(cudaMemsetAsync(yr, 0x3f, (size_t) T * n * 4, s));
+        CK(cudaMemsetAsync(y, 0x3f, (size_t) T * n * 4, s));
+        const i8::Segment seg_ref{h.plane, n, yr, n, nullptr, false};
+        const i8::Segment seg_pl{h.planes, n, y, n, nullptr, true};
+        i8::gemm_segmented(&seg_ref, 1, K, act, T, i8::Epilogue::Add, s);
+        i8::gemm_segmented(&seg_pl, 1, K, act, T, i8::Epilogue::Add, s);
+        CK(cudaStreamSynchronize(s));
+        const size_t da = differ(down(y, (size_t) T * n), down(yr, (size_t) T * n));
+        exact_d += da;
+        if (da != 0) fail("i8_planes Add vs int8 rows", T, -1, (long) da);
+        // Epilogue::StoreBF16 parity (bit-exact vs int8 rows)
+        CK(cudaMemsetAsync(yr, 0, (size_t) T * n * 2, s));
+        CK(cudaMemsetAsync(y, 0, (size_t) T * n * 2, s));
+        i8::gemm_segmented(&seg_ref, 1, K, act, T, i8::Epilogue::StoreBF16, s);
+        i8::gemm_segmented(&seg_pl, 1, K, act, T, i8::Epilogue::StoreBF16, s);
+        CK(cudaStreamSynchronize(s));
+        std::vector<uint16_t> br((size_t) T * n), bp((size_t) T * n);
+        CK(cudaMemcpy(br.data(), yr, br.size() * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(bp.data(), y, bp.size() * 2, cudaMemcpyDeviceToHost));
+        size_t db = 0;
+        for (size_t i = 0; i < br.size(); ++i) db += br[i] != bp[i];
+        exact_d += db;
+        if (db != 0) fail("i8_planes StoreBF16 vs int8 rows", T, -1, (long) db);
+    }
+    std::printf("n_out %d: i8p_head T 1..%d,65,144 (+Add/StoreBF16) values that differ from the int8 rows: %zu; i8p_head_rows (%zu rows, T 1..%d): "
                 "%zu; i8p_vhead: exact entries a column %.1f (mean over k 1..64)\n",
-                n, TW, exact_d, ids.size(), TM, rows_d, columns ? (double) listed / (double) columns : 0.0);
+                n, TW, exact_d, ids.size(), TW, rows_d, columns ? (double) listed / (double) columns : 0.0);
     CK(cudaFree(idd));
 }
 
@@ -243,7 +282,7 @@ int main(int argc, char** argv) {
     for (int seed = 1; seed <= seeds && !bench; ++seed) {
         std::mt19937 rng(seed);
         Head h = make_head(n_out, rng);
-        std::vector<float> xs((size_t) TW * K);
+        std::vector<float> xs((size_t) TB * K);
         std::normal_distribution<float> nd(0.0f, 1.0f);
         for (size_t i = 0; i < xs.size(); ++i) xs[i] = nd(rng) * (i % 211 == 0 ? 20.0f : 1.0f);
         CK(cudaMemcpy(x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));

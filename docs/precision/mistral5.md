@@ -13,7 +13,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Attention, shared experts, dense MLPs, the indexer's queries, the MTP input projection | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values) under the scales the release stores, rounded once from BF16 |
 | DeltaProduct projections, output head | MXFP8 with the smallest power-of-two scale per 32 values that brings the largest magnitude within 448, rounded once from BF16 |
 | Routers, latent projections, decay and beta projections, the indexer's keys and head weights, token embedding | BF16 as stored |
-| Vision tower matrices (layers, merger, adapter) | Q8_0 (int8 codes, an fp16 scale per 32 values), one rounding from BF16; the patch embedding stays BF16 |
+| Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
 | Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
@@ -22,10 +22,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
   scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
-  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  With all experts backed by RAM on one card (including mixed-home single-GPU tiers where GPU homes and RAM together
+  hold the layer with no file tier) and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
   reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
   A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
   either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
+  This also applies when automatic placement moves work to temporary GPU copies during a reply.
+  Copying the drafter's RAM experts can change its proposals. The target still verifies every token.
 - **Output head in decode:** a greedy pick or a list of at most 64 tokens, on one card or a tensor pair, reads two stages.
   Every row is scored from a 2-bit copy, then the rows within 4 logits of the position's 64th best approximate score are
   scored exactly, with the whole head's bits; the other rows keep their approximate logits. The margin is measured, not
@@ -37,21 +40,20 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   synthetic rows the copy put one 9.3 further below the best than it is, its own error and the best row's together. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
-  values); the experts run grouped by expert against their MXFP4 bytes in place, with the same MXFP8 activations, except for the few pairs
-  of a short read that the CPU computes ([Routed reads](#routed-reads)). Below compute
-  capability 10.0 each 32 inputs of an expert's product sum in FP16, the weights halved so that no sum can overflow, and those
-  sums add up in FP32: within 2.3e-4 of the summed magnitudes of a double reference. A read of 32 rows or
-  fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
-  a row's dots together, the steps' coupling from the rows' inner products), so a prompt's states and a window's differ in the last
-  FP32 bits; both are within 1e-6 of an FP64 reference.
-- **System prompt's checkpoint:** On one card, a text prompt with more than 128 tokens to read up to the system prompt's end is not
-  split there: the checkpoint keeps the state the pass computed up to that row, and the first chat's logits do not depend on it.
-  Other reads, and all with `--reproducible`, are split at that row. A chat that resumes runs its own rows in other passes than a
-  full read, so its state and logits are rounded differently. Measured RTX 4090, KLD against the full read from the top 20:
-  with 13 further rows 0.0066, where a split read gives 0.0015 (46 chats); with 493 or more 0.0086 against 0.0088, no
-  difference measured (166 chats).
+  values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. The fused
+  squared-ReLU MXFP8 epilogue uses `tanh.approx.f32` (matching the SwiGLU softcap epilogue, within 1 E4M3 ulp of FP32
+  `tanhf` followed by `quantize_tokens`). In a routed
+  read ([the model page](../models/mistral5.md#prompt-and-decode)) the experts the CPU computes read q8_1 activations from the
+  FP32 latent rows as in decode, so their pairs round as decoded rows do. Which reads are routed ones depends on measured
+  times, as the split of the experts does. Short reads run as decode windows, how short depends on the placement
+  ([the model page](../models/mistral5.md#prompt-and-decode)). A prompt chunk's DeltaProduct scan sums a row's dot products of
+  the state in a different order from a window's scan (all of a row's dots together, the steps' coupling from the rows' inner
+  products), so a prompt's states and a window's differ in the last FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
-  itself reads the FP8 key and value rows.
+  itself reads the FP8 key and value rows. Above 262,144 visible keys, eligible groups of 128 prompt
+  queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
+  Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
+  A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
   `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
   If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
@@ -60,22 +62,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
-  With `--route-tail-skip` this does not hold: what a decode window drops depends on all its rows, drafted ones included
-  ([below](#route-tail-skip)).
-- **Vision:** the encoder's matrices are Q8_0 in the pack and decoded to BF16 when a layer is staged on the card; the
-  activations are BF16 with FP32 accumulation, so the products read BF16 values of the Q8_0 weights. The encoder's
-  page-locked host copy (`host_bytes` in `vision.cpp`) is 1,777,876,992 B (1.656 GiB) for a Q8_0 pack and 3,341,893,632 B
-  (3.112 GiB) for a pack made before the matrices were quantized, which still loads (its matrices are BF16 as stored). The
-  device region a picture borrows rises from 0.853 GiB (BF16) to 0.878 GiB (Q8_0): the staging is still BF16 and the
-  packed bytes are decoded through one raw buffer. Against one common float32 reference of the tower (the BF16 pack's
-  weights), over three pictures: the BF16 pack's rows' cosine averages 0.9961 to 0.9986 and its relative L2 error is 0.036
-  to 0.109; the Q8_0 pack's averages 0.9960 to 0.9972 and 0.068 to 0.086. The two packs' own rows differ by 0.081 to
-  0.116 relative L2 and mean cosine 0.994 to 0.997. `tools/mistral5_vision_parity.py` scores a pack against `--ref-pack`'s
-  weights and compares two runs' rows with `--pair`, so both packs are held against the same reference. Single rows of
-  small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision). The quality
-  suite scores text only and refuses a request with an image, so no KLD, top-1 or PPL number is quoted for the image
-  path; the end-to-end check is the picture gate (`tools/mistral5_vision_gate.py`), which asks the same pictures of both
-  packs and saves both answers for `--compare`.
+- **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
+  same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
+  the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
+  Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
 
 ## Quality against the reference
 
@@ -102,94 +92,17 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
-card in the same way as the main card's.
+`--kv int8` and a second card (`--gpu-mode peer`) are not in the table above; the peer's experts are the same bits and compute
+on the card in the same way as the main card's.
 
-## Expert profile
-
-`--expert-profile data/profiles/mistral5-72x512.prof` (**changes output**, off by default) starts with the experts on the card
-that 28 held-out prompts used most, instead of the file's own order. The weights are the same, but the card and the CPU round an
-expert's products differently, so another placement gives other output. The whole suite on an 8 GB RTX 4070 laptop, paired with
-two runs without the profile:
-
-| | with the profile | without | without, second run |
-|---|---:|---:|---:|
-| Mean KLD | 0.005907 ± 0.000158 | 0.005868 ± 0.000156 | 0.005860 ± 0.000155 |
-| KLD increase with it, paired | | +0.000039 ± 0.000018 | +0.000047 ± 0.000017 |
-| Top-1 agreement | 97.316 ± 0.062 % | 97.328 ± 0.060 % | 97.325 ± 0.061 % |
-| PPL ratio | 1.005204 ± 0.000201 | 1.005204 ± 0.000193 | 1.005164 ± 0.000188 |
-
-The two runs without it differ by 0.000008 ± 0.000019.
-
-## Routed reads
-
-A read of at most 2,048 rows, one chunk a pass, on one card with MXFP4 experts copies in only the experts its rows chose
-([Prompt and decode](../models/mistral5.md#prompt-and-decode)). An expert off the card that at most eight of a layer's pairs chose
-runs on the CPU, with a decode window's arithmetic, so which experts sit on the card moves the rounding of these reads, as it does
-in decode. Without that share the reads give the same bits as copying every expert.
-Scored against the decode windows over the last 256 rows of 40 texts of 600 to 2,040 tokens (code, documentation, logs; `sm_89`,
-24 GB, ± one standard error):
-
-| | every expert | routed | paired difference |
-|---|---:|---:|---:|
-| Mean KLD | 0.00560 | 0.00557 | −0.00003 ± 0.00011 |
-| Top-1 agreement | 96.71 % | 96.67 % | |
-
-## Tight staging
-
-With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
-in chunks where a smaller staging fits (and the pack has MXFP4 experts or there is a second card); the default reads it in
-16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
-says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
-suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop:
-
-| | default | `--prompt-tight-staging` |
-|---|---:|---:|
-| Mean KLD | 0.00483 ± 0.00040 | 0.00612 ± 0.00062 |
-| Top-1 agreement | 97.84 ± 0.15 % | 97.55 ± 0.19 % |
-| PPL ratio | 1.0044 ± 0.0006 | 1.0062 ± 0.0007 |
-
-Paired, with the flag against without: mean KLD +0.00129 ± 0.00027, top-1 −0.29 ± 0.08 points.
-
-## Route tail skip
-
-`--route-tail-skip [R]` (**changes output**, off by default, one card) drops an expert no GPU holds when no row of a decode
-window ranks it among its top R ([what it does](quality.md#lossy-routing-flags)). On the same reference, assistant rows, the two
-change columns paired with the flag off on the same rows (the off row is this comparison's own run):
-
-| R | KLD mean | Top-1 | PPL ratio | KLD increase | Top-1 change, points | Entries dropped |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| off | 0.00605 ± 0.00016 | 97.32% | 1.0053 | | | 0 |
-| 9 | 0.00658 ± 0.00017 | 97.19% | 1.0058 | +0.00055 ± 0.00004 | -0.13 ± 0.02 | 1.2% |
-| 8 | 0.00748 ± 0.00019 | 97.04% | 1.0069 | +0.00142 ± 0.00005 | -0.28 ± 0.02 | 2.6% |
-| 6 | 0.01071 ± 0.00028 | 96.49% | 1.0105 | +0.00465 ± 0.00016 | -0.83 ± 0.03 | 5.6% |
-| 4 | 0.01793 ± 0.00051 | 95.57% | 1.0196 | +0.01187 ± 0.00042 | -1.75 ± 0.05 | 9.1% |
-| 2 | 0.03959 ± 0.00124 | 93.67% | 1.0431 | +0.03354 ± 0.00121 | -3.65 ± 0.09 | 13.8% |
-
-What is dropped depends on which experts the card holds and on how wide the windows are, so on the drafter and the context
-length, not only on R. The suite scores without a drafter; serving runs with one, at R = 4, dropped 13.4% to 14.1% of all
-entries against 9.1% here, so the cost there can be higher than this table's. The R = 9 row, the flag alone, is a later run
-against its own flag-off arm (mean KLD 0.00603).
-
-A card that holds fewer experts drops far more at the same R, and loses far more for it. On an 8 GB card, which holds 18 of
-512 experts a layer (the table's card held 189), a slice of 21 conversations (26,133 rows) scored mean KLD 0.0054 with the
-flag off, 0.0103 at R = 8, 0.024 at R = 6 and 0.057 at R = 4, dropping 8%, 18% and 30% of all entries, for a decode gain of
-1.06x, 1.17x and 1.24x. That build also had a change to prompt reads that is not in this version; reads are never filtered.
-The table's card held to 173 a layer (`--expert-cache 5017`) loses a little more at each R: against 0.0060 off, mean KLD 0.0077,
-0.0112 and 0.0194 at R = 8, 6 and 4, top-1 -0.32, -0.90 and -1.91 points, dropping 2.9%, 6.3% and 10.0%.
-
-Decode against the flag off (`basalt-bench -t conv,struct,prose -r 2 --seed 1`, which drafts; 191 of 512 experts a layer on the
-card; each setting run twice in mirrored order):
-
-| R | conv | struct | prose | Entries dropped |
-| --- | ---: | ---: | ---: | ---: |
-| 9 | 1.04x | 0.99x | 1.01x | 1.1% |
-| 8 | 1.08x | 1.01x | 1.03x | 2.6% |
-| 6 | 1.16x | 1.02x | 1.09x | 6.0% |
-| 4 | 1.27x | 1.05x | 1.14x | 11.0% |
-| 2 | 1.30x | 1.11x | 1.17x | 18.5% |
-
-R = 9, the flag alone, gains nothing to speak of. Prompt reads are unchanged (timed at R = 4).
+The prompt row path's 1,024-row cutoff was scored paired on the full suite against the build with the 320-row cutoff, both on
+unfrozen high-residency peer placement (the eligible window path; promotions active) with `--kv fp8` and the same reference:
+mean KLD 0.005995 ± 0.000160 against 0.006046 ± 0.000157 (paired A-B
++0.000051 ± 0.000019), top-1 agreement 97.3030 ± 0.0609% against 97.3034 ± 0.0601% (paired difference +0.0004 ± 0.0097
+percentage points), PPL ratio 1.00534 ± 0.000208 against 1.00543 ± 0.000202. KLD is lower and top-1 is the same within the
+paired error bar. This scoring covers the changed-output path on unfrozen high-residency peer placement; single card, tensor
+mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
+output does not change.
 
 ## Tensor mode
 
@@ -233,6 +146,105 @@ top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard erro
 The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
 The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
 changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
+
+### Sparse column-major `W_down` for VRAM homes
+
+With fixed mixed homes (`150` VRAM / `362` RAM per layer, `--diag-tier-frozen`, FP8 KV, `--spec 0`, RTX 5090 at 475 W,
+CUDA 13.3, 417 conversations / 491,059 scored assistant rows against `ref_mistral5_nano_assistant.safetensors`,
+2,000 conversation bootstrap resamples), permuting the VRAM homes to the column-major layout lets them use
+`mxfp4_down_sparse.cuh` instead of the row-major dense kernel:
+
+| Metric | Row-major dense (`main`) | Column-major sparse (VRAM homes) | Paired delta |
+| --- | ---: | ---: | ---: |
+| Mean KLD | 0.00599909 ± 0.00015932 | 0.00600937 ± 0.00015746 | +0.00001028 ± 0.00002352 |
+| Top-1 agreement | 97.32089% ± 0.05968% | 97.30582% ± 0.05940% | −0.01507 ± 0.01874 pp |
+| PPL / BF16 | 1.005266 ± 0.000186 | 1.005458 ± 0.000200 | +0.01909 ± 0.01061% relative |
+
+KLD and top-1 match within noise; relative PPL increases by about 1.8 standard errors. Because
+`mxfp4_down_sparse.cuh` accumulates full 32-element blocks in `int32` across contiguous group order (while the dense
+kernel reduces 16-element half-blocks in lane-interleaved order), this is not bitwise equivalent and greedy output can
+diverge on mixed homes (4 of 6 prompts diverged at `150/362`; copies-only `512` RAM / `150` copies matched all 747
+tokens). Pinned ABBA decode latency at 475 W (ms/window): conversation `7.343 → 5.778`, structured `9.908 → 7.340`,
+prose `5.813 → 4.362`.
+
+### Approximate tanh in the squared ReLU, and weighted copy slots beside the homes
+
+These runs also read prompts with a chunk-16 tensor-core DeltaProduct scan, which is not part of this path: they bound the
+approximate tanh, the fused prompt kernels and the copy slots together with it. Scored across all 417 conversations (`493,592` raw rows, `491,059` scored assistant rows, zero target exclusions for
+PPL, `--max-context 36864 --prompt-cache 0 --spec 0 --kv fp8`, `score_top=256`, `ppl_t=16`, `2,000` paired conversation
+bootstrap resamples against `ref_mistral5_nano_assistant.safetensors` SHA-256
+`d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76` on `Mistral-5-Nano-Preview-MXFP4.basalt` SHA-256
+`a4112e8130f4ac34979a4e3b41ef93327786e5cb85a8ccc64d8a25a653fcc200`, RTX 5090 32 GB, Linux `sm_120`):
+
+- **Active mixed-home placement** (`3ee1e4fb6` vs `0e9bbfa64`, CUDA 13.4; both arms `233` VRAM homes + `279` RAM
+  experts per layer; baseline `532` uniform copy slots (`252/layer`, `86.80%` decode hit rate) → candidate `1,484`
+  weighted copy slots (`286/layer [241..397 weighted]`, `27` prompt `ext_` loans of `1.80 GiB`, `94.00%` decode hit
+  rate); missing reference IDs bounded by row minimum `2,735,457` / `2,737,586`; prompt `2,529.8 → 3,342.5 tok/s`,
+  decode `457.2 → 553.9 tok/s`):
+
+| Metric (mixed-home, 491,059 assistant rows, 417 convs) | Baseline (`3ee1e4fb6`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | `0.006007 ± 0.000161` | `0.006026 ± 0.000159` | `+0.000019 ± 0.000022` (`+0.86σ`) |
+| Top-1 agreement | `97.3013% ± 0.0600%` | `97.3030% ± 0.0598%` | `+0.0016 ± 0.0203 pp` (`+0.08σ`) |
+| PPL / BF16 | `1.005422 ± 0.000200` | `1.005322 ± 0.000197` | `PPL(B)/PPL(A) = 0.999900 ± 0.000095` |
+
+- **Copies-only placement** (`381f15bc4` vs `0e9bbfa64`, CUDA 13.3, 475 W; both arms `512` RAM homes + `285` GPU copies
+  per layer; missing reference IDs bounded by row minimum `2,738,150` / `2,739,599`):
+
+| Metric (copies-only, 491,059 assistant rows, 417 convs) | Baseline (`381f15bc4`) | Candidate (`0e9bbfa64`) | Paired delta (`B − A`) |
+| --- | ---: | ---: | ---: |
+| Mean KLD | `0.006033` | `0.006027` | `−0.000006 ± 0.000014` |
+| Top-1 agreement | `97.2889%` | `97.3066%` | `+0.0177 ± 0.0112 pp` |
+| PPL / BF16 | `1.005416 ± 0.000205` | `1.005387 ± 0.000203` | `PPL(B)/PPL(A) = 0.999971 ± 0.000055` |
+
+All paired deltas are within noise on both active mixed-home and copies-only placements. On a pinned fixed-placement
+control (`--diag-tier-frozen --expert-cache 6272`, `224` VRAM + `288` RAM, 21 smoke conversations / `26,133` assistant
+rows), decode scoring is bit-exact (`Δ KLD = 0.000000`, `Δ top-1 = 0.0000 pp`, `PPL(B)/PPL(A) = 1.000000`,
+`max|Δlogp| = 0`).
+
+### Chunk-16 tensor-core GDP prompt scan
+
+Built for `sm_120a`/`sm_121a` (`BASALT_CUDA_ARCH_A`) and runtime-gated on `major >= 9` and `>= 77,632` B opt-in shared
+memory, `PromptPath` runs the chunk-16 BF16 tensor-core WY scan (`gdp_scan_tc_prompt`) in place of `gdp_gram` plus the
+FP32 `gdp_scan_prompt` kernel when opt-in shared memory and strip scratch are available. Because the WY scan accumulates
+in BF16 on the tensor cores rather than FP32, outputs are not bitwise identical to the FP32 scan. Scored on the full
+417-conversation quality suite (`max-context 36000`, `491,059` assistant rows, `0` rows outside top-K, against
+`ref_mistral5_nano_assistant.safetensors`, SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`,
+2,000 conversation bootstrap resamples), comparing `main` `79c7003ce` (A, including `#4624` and `#4697`) against the
+combined `#4624 + #4626` merge `f2332a25f` (B). Engine flags: `--gpu 0,1,2 --gpu-mode peer --peer-reserve-mib 600,600
+--kv fp8 --spec 4 --diag-tier-frozen --prompt-cache 0 --ppl-t 32 --top 256`, with pinned placement of `275` main copies
+(`24.82 GiB`), `403` second-card experts (`4,437` on RTX 5080, `153` per layer across `29` layers; `7,250` on RTX 3090,
+`250` per layer across `29` layers), `109` RAM, `0` file, and `0.0%` CPU lookups. Power limits: RTX 5090 at 500 W,
+RTX 5080 at 280 W, and RTX 3090 at 280 W with its FP16 Tensor Core rate unlocked. In this `sm_120` build, `gdp_scan_tc`
+compiles as `sm_120a` and runs exclusively on the lead RTX 5090 (the RTX 3090 peer is `sm_86`).
+
+Over all `417` conversations (`491,059` assistant rows), Arm A scores KLD `0.006018 ± 0.000157`, top-1
+`97.3123 ± 0.0599%`, and PPL/ref `1.005340 ± 0.000206`; Arm B scores KLD `0.006023 ± 0.000157`, top-1
+`97.3138 ± 0.0605%`, and PPL/ref `1.005355 ± 0.000208`. All `393/393` non-dispatched conversations (`390` non-triggered
+and `3` fallback-only) are byte-identical, while all `24/24` dispatched conversations differ as expected:
+
+| Subset | Convs (rows) | Byte check | KLD `B - A` (SE, 95% CI) | top-1 `B - A` pp (SE, 95% CI) | `PPL_B / PPL_A` (95% CI) |
+| --- | --- | --- | --- | --- | --- |
+| All `417` | `417` (`491,059`) | `24` diff / `393` id | `+0.000006 ± 0.000009` (`[-0.000010, +0.000025]`) | `+0.001425 ± 0.004899` (`[-0.008328, +0.010733]`) | `1.000015` (`[0.999946, 1.000078]`) |
+| Dispatched (`20` short + `4` long, `800` dispatches) | `24` (`37,482`) | `24/24` diff | `+0.000075 ± 0.000116` (`[-0.000147, +0.000298]`) | `+0.018676 ± 0.063862` (`[-0.100797, +0.153190]`) | `1.000192` (`[0.999360, 1.001033]`) |
+| Short dispatched (`<410`) | `20` (`31,825`) | `20/20` diff | `+0.000077 ± 0.000134` (`[-0.000180, +0.000350]`) | `+0.003142 ± 0.071943` (`[-0.132610, +0.148174]`) | `1.000028` (`[0.999090, 1.000956]`) |
+| Long all (`410..416`) | `7` (`12,530`) | `4` diff / `3` id | `+0.000027 ± 0.000107` (`[-0.000192, +0.000218]`) | `+0.047885 ± 0.073642` (`[-0.072823, +0.210065]`) | `1.000503` (`[0.999826, 1.001462]`) |
+| Long dispatched (`410..413`) | `4` (`5,657`) | `4/4` diff | `+0.000060 ± 0.000229` (`[-0.000435, +0.000423]`) | `+0.106063 ± 0.155774` (`[-0.153092, +0.460059]`) | `1.001115` (`[0.999670, 1.002474]`) |
+| Fallback-only (`414..416`, `192` fallbacks) | `3` (`6,873`) | `3/3` id | `+0.000000` | `+0.000000` | `1.000000` |
+| Non-triggered (`prefill_n <= 320`) | `390` (`446,704`) | `390/390` id | `+0.000000` | `+0.000000` | `1.000000` |
+
+Every 95% CI spans zero across all subsets. In this combined run, `scan_fork` ran on the 20 short triggered conversations
+(`152..228`, `35 MiB` owned `scan_fork` plus `15 MiB / 32` chunks owned `gdp_scan_tc`) and did not run on `410..416`.
+On `410..413`, `gdp_scan_tc` took `62 MiB / 128` chunks owned (`4/7` dispatched, updating the earlier standalone 5-of-7
+split). On `414`, `415`, and `416` (`prefill_n` `24,539`, `28,505`, and `31,051`), `plan_gdp_tc()` returned
+`GdpTcMode::None` because `protect == false` blocked loan-tail use (leaving `145 MiB` of the loan tail unused by TC)
+and spare owned VRAM above `free_floor() + kMargin` was below the `62.3 MiB` (`128`-chunk) strip requirement, so
+`414..416` fell back cleanly to the FP32 scan and stayed byte-identical. Merge `3506daee6` of `main` `769c099dd`
+leaves the kernels, planner, headers, and tests identical (moving `PromptPath::gdp_input()` into `prompt_gdp_tc.cpp`
+and masking `loan_pool` inside `alloc_gdp_tc_buf()`), merge `0dabb3534` of `7700800c5` only trims one blank line
+and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` moves `PromptPath::gdp_input()` into
+`prompt_products.cpp` (removing the duplicate copy from `prompt_gdp_tc.cpp`); the routed-read path from `769c099dd`
+stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
 
 ## Reproduce
 

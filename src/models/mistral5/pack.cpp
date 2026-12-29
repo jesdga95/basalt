@@ -3,6 +3,7 @@
 
 #include "basalt/model/pack_json.hpp"
 
+#include <algorithm>
 #include <sstream>
 
 namespace basalt::models::mistral5 {
@@ -26,18 +27,21 @@ bool expert_type(int t) {
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
     blocks.clear();
     n_moe = 0;
+    int mixers = 0;
     for (size_t i = 0; i < pattern.size(); ++i) {
         const char c = pattern[i];
         Block b;
         b.layer = (int) i;
         if (c == 'M' || c == '*') {
             b.kind = c == 'M' ? Kind::Gdp : Kind::Sdsa;
+            b.mixer = mixers++;
             if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
                 b.moe = n_moe++;
                 ++i;
             }
         } else if (c == '-') {
             b.kind = Kind::Mlp;
+            b.mixer = std::max(mixers - 1, 0);
         } else {
             err = std::string("layer pattern: sublayer ") + std::to_string(i) + " is '" + c + "' (M, *, - or E after a mixer)";
             return false;
@@ -197,6 +201,16 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     return true;
+}
+
+bool expert_type(int t) {
+    switch (t) {
+        case 8: case 10: case 11: case 12: case 13: case 14:  // Q8_0 and K-quants
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:  // IQ
+        case 39:  // MXFP4
+            return true;
+        default: return false;
+    }
 }
 
 }  // namespace basalt::models::mistral5

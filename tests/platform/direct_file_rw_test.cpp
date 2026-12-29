@@ -1,11 +1,10 @@
 // tests/platform/direct_file_rw_test.cpp - tests DirectFile::create_rw, write_all, read_all, and mixed async reads.
-#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -153,6 +152,18 @@ int main() {
     }
     check(async_ok, "parallel async reads match across low+high offsets");
 
+    // A thread that has waited and now runs without blocking must not keep another thread's completions from it.
+    std::atomic<int> second{-1};
+    std::thread waiter([&] {
+        std::string werr;
+        Completion c{};
+        const bool ok = f.submit(0, rbuf.ptr, page, 1, werr) && f.wait(&c, 1, 2000) == 1 && c.ok && c.tag == 1;
+        second.store(ok ? 1 : 0, std::memory_order_release);
+    });
+    while (second.load(std::memory_order_acquire) < 0) basalt::platform::cpu_relax();
+    waiter.join();
+    check(second.load() == 1, "a wait completes while an earlier waiter spins");
+
     // 3. Overwrite existing pages with write_all, verify via both async submit/wait and sync read_all.
     for (size_t i = 2; i < 6; ++i) fill_page(wbuf.ptr + i * page, page, 5000 + i);
     check(f.write_all(2ull * page, wbuf.ptr + 2 * page, 4ull * page, err), "overwrite pages 2..5");
@@ -284,48 +295,6 @@ int main() {
     Completion tc{};
     check(tr.wait(&tc, 1, 5000) == 1 && tc.tag == 99 && tc.bytes == 0, "truncated page returns 0-byte EOF completion");
     tr.close();
-
-    // 9. Cross-thread wait handoff under user-mode spin: once the calling thread has reaped a completion via
-    // wait(), a pure user-mode spin on that thread must not block a dedicated worker thread from reaping the
-    // next async read completion on the same DirectFile (guards Windows IOCP NumberOfConcurrentThreads).
-    const std::string spin_path = temp_dir() + "/basalt-direct-rw-spin-" + std::to_string((long long) process_id()) + ".bin";
-    remove_file(spin_path);
-    DirectFile sf;
-    check(sf.create_rw_exclusive(spin_path, err, 2), "create exclusive file for cross-thread spin test");
-    fill_page(wbuf.ptr, page, 901);
-    fill_page(wbuf.ptr + page, page, 902);
-    check(sf.write_all(0, wbuf.ptr, 2ull * page, err), "write two pages for cross-thread spin test");
-    std::memset(rbuf.ptr, 0, 2 * page);
-    check(sf.submit(0, rbuf.ptr, page, 1, err), "main thread submits page 0");
-    Completion mc{};
-    check(sf.wait(&mc, 1, 5000) == 1 && mc.ok && mc.tag == 1 && mc.bytes == page &&
-              verify_page(rbuf.ptr, page, 901),
-          "main thread reaps page 0 completion");
-
-    std::atomic<bool> spin_ready{false};
-    std::atomic<bool> worker_done{false};
-    bool worker_ok = false;
-    std::thread io_worker([&] {
-        while (!spin_ready.load(std::memory_order_acquire)) basalt::platform::cpu_relax();
-        std::string werr;
-        if (sf.submit(page, rbuf.ptr + page, page, 2, werr)) {
-            Completion wc{};
-            const int wn = sf.wait(&wc, 1, 400);
-            worker_ok = (wn == 1 && wc.ok && wc.tag == 2 && wc.bytes == page &&
-                         verify_page(rbuf.ptr + page, page, 902));
-        }
-        worker_done.store(true, std::memory_order_release);
-    });
-    spin_ready.store(true, std::memory_order_release);
-    const auto spin_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    while (!worker_done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < spin_deadline) {
-        basalt::platform::cpu_relax();
-    }
-    const bool done_during_spin = worker_done.load(std::memory_order_acquire);
-    io_worker.join();
-    check(done_during_spin && worker_ok, "worker thread reaps completion while prior wait() caller spins in user mode");
-    sf.close();
-    check(remove_file(spin_path), "cleanup spin temp file");
 
     check(remove_file(path), "cleanup temp file");
     std::printf("direct_file_rw: %s\n", failures ? "FAILED" : "ok");

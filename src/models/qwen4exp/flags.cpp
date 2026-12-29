@@ -1,13 +1,12 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
-#include "basalt/platform/file.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,11 +28,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     basalt::core::Diag& diag = basalt::core::diagnostics();
     const std::string text = value.text != nullptr ? value.text : "";
     switch (row.id) {
-    case Flag::prompt_cache_every: o.prompt_cache_every = value.number; break;
     case Flag::dump_residual: o.dump_residual = text; break;
     case Flag::dump_mixed: o.dump_mixed = text; break;
     case Flag::dump_routing: o.dump_routing = text; break;
-    case Flag::lora: o.lora_path = text; break;
     case Flag::ple_row_cache: o.ple_row_cache = value.number; break;
     case Flag::ple_inflight: o.ple_inflight = (int) value.number; break;
     case Flag::ple_delay_us: o.ple_delay_us = value.real; break;
@@ -61,7 +58,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         break;
     }
     case Flag::vram_elastic: o.vram_elastic = true; break;
-    case Flag::release_vram_commit: o.release_vram_commit = true; break;
     case Flag::vram_segment_mib: o.vram_segment_mib = value.number; break;
     case Flag::prefill_until: o.prefill_until = value.number; break;
     case Flag::dump_final_r: o.dump_final_r = text; break;
@@ -88,6 +84,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::release_vram_commit: o.release_vram_commit = true; break;
     case Flag::lptune: o.lptune = true; break;
     case Flag::lptune_file: o.lptune_file = text; break;
     case Flag::lptune_strength:
@@ -99,43 +96,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
         o.lptune_strength_given = true;
         o.lptune_strength = (float) value.real;
         break;
-    case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
-    case Flag::control_vector_scaled: {
-        // FILE:SCALE, comma-separated; the LAST colon splits
-        std::stringstream list(args.next(row.name));
-        std::string item;
-        while (std::getline(list, item, ',')) {
-            const size_t colon = item.rfind(':');
-            char* end = nullptr;
-            const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
-            if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                basalt::log::error("basalt", "--control-vector-scaled: expected FILE:SCALE, got '%s'", item.c_str());
-                { code = 2; return true; }
-            }
-            o.cvec_files.push_back({item.substr(0, colon), sc});
-        }
-        break;
-    }
-    case Flag::control_vector_layer_range: {
-        model::FlagValue first, last;
-        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, first, code)) return true;
-        if (!model::read_number(row.name, args.next(row.name), model::FlagKind::Int, last, code)) return true;
-        o.cvec_first = (int) first.number;
-        o.cvec_last = (int) last.number;
-        break;
-    }
-    case Flag::cvec_mode: o.cvec_mode = text == "project" ? 0 : 1; break;   // add
-    case Flag::cvec_dir: {
-        const std::string d = args.next(row.name);
-        if (d == "per-layer") o.cvec_single = -1;
-        else if (d.rfind("single:", 0) == 0) {
-            model::FlagValue layer;
-            if (!model::read_number(row.name, d.c_str() + 7, model::FlagKind::Int, layer, code)) return true;
-            o.cvec_single = (int) layer.number;
-        }
-        else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
-        break;
-    }
+    case Flag::ablate: o.ablate_file = text; break;
     case Flag::loop: o.loop_path = text; break;
     case Flag::loop_depth: o.loop_depth = value.number; break;
     case Flag::loopcd_ref: o.loopcd_ref = text; break;
@@ -145,10 +106,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
-    case Flag::expert_profile_save: o.expert_profile_save = text; break;
-    case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
-    case Flag::mmap_experts: o.mmap_experts = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
@@ -170,8 +128,8 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostic_names().exp_case = kv.substr(eq + 1);   // a path, not a number
+            else basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
         break;
     }
@@ -188,40 +146,6 @@ const model::KvFormats& kv_formats() {
 std::optional<int> finish_flags(Options& o) {
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
-    if (!o.lptune && (o.lptune_strength_given || !o.lptune_file.empty())) {
-        basalt::log::error("basalt", "--lptune-file and --lptune-strength require --lptune");
-        return 2;
-    }
-    if (o.lptune) {
-        if ((!o.serve && !o.gpu_plan) || o.diag_batch_check) {
-            basalt::log::error("basalt", "LPTune requires basalt serve");
-            return 2;
-        }
-        // Never turn state from a generated continuation into a later native prompt.
-        o.prefill_only_cache = true;
-        if (o.batch > 1) {
-            basalt::log::error("basalt", "LPTune prompt caching requires a single slot");
-            return 2;
-        }
-        o.batch = 1;
-        o.conversation_cache_mib = 0;
-        o.conversation_cache_disk_mib = 0;
-        o.conversation_cache_dir.clear();
-        if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
-    }
-    if (!o.ablate_file.empty()) {
-        uint64_t bytes = 0;
-        if (!basalt::platform::file_size(o.ablate_file, bytes) || bytes == 0) {
-            basalt::log::error("basalt generate", "--ablate %s: cannot read the bank file", o.ablate_file.c_str());
-            return 2;
-        }
-        // the bank rides the control vector's tables (kernels/cvec.hpp), and a second load replaces the first:
-        // one set of direction tables serves the residual stream, so the two never load together
-        if (!o.cvec_files.empty()) {
-            basalt::log::error("basalt generate", "--ablate and --control-vector cannot be given together: the bank and the vector share one set of direction tables; pick one");
-            return 2;
-        }
-    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

@@ -21,6 +21,7 @@
 #include "basalt/vision/mmproj.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 
 namespace basalt::dense {
@@ -161,7 +162,11 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
-size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
+int prompt_chunk_rows(const Geometry& g, int64_t context, int limit = kChunk) {
+    return g.moe_experts == 0 && context > 0 ? (int) std::min<int64_t>(context, limit) : limit;
+}
+
+size_t chunk_bytes(const Geometry& g, size_t T) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
@@ -196,10 +201,7 @@ namespace {
 // a cell of one attention layer, K and V: fp16 (format 0), int8 codes with their fp16 scales (1), NVFP4 codes with their
 // E4M3 scales (2), or K8V5's rotated Q8_0 K and Q5_1 V blocks (3)
 uint64_t cell_bytes(const Geometry& g, int kv) {
-    const uint64_t hd = (uint64_t) g.head_dim;
-    if (kv == 3) return (uint64_t) g.n_kv * (kernels::kv8_key_bytes(hd) + kernels::kv8_value_bytes(hd));
-    return kv == 0 ? (uint64_t) g.n_kv * hd * 2 * 2
-                   : (uint64_t) g.n_kv * (kernels::kv_code_bytes(hd, kv == 2) + kernels::kv_scale_bytes(hd, kv == 2)) * 2;
+    return kv_cell_bytes(g, kv);
 }
 }  // namespace
 
@@ -207,10 +209,13 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
-    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
-    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+uint64_t shared_bytes(const Geometry& g, const Options& o, bool multi_gpu) {
+    const int64_t context = o.max_context;
+    const int kv = o.kv_format();
+    const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (context - resident_cells(context, o.kv_resident)) * cell_bytes(g, kv) : 0;
+    const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) context * cell_bytes(g, 1) : 0;
+    const int rows = multi_gpu ? kMinChunk : prompt_chunk_rows(g, context, kMinChunk);
+    return window_bytes(g, BlockDrafter{}, context, window_rows(o.sessions)) + chunk_bytes(g, rows) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -254,7 +259,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     }
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
-    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = shared_bytes(g, o, true);
     const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
     s.fixed.assign((size_t) std::max(n_cards, 2), later);
     s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
@@ -319,7 +324,7 @@ bool Model::ready_products(std::string& err) {
     mmq_chunk = std::make_unique<prefill::mmq::Context>();
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
-    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&pre_stream, cudaStreamNonBlocking, lo) != cudaSuccess ||
         cudaStreamCreateWithPriority(&clear_stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_in, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pre_out, cudaEventDisableTiming) != cudaSuccess) {
@@ -357,27 +362,32 @@ bool Model::ready_products(std::string& err) {
     return true;
 }
 
-bool Model::ensure_chunk(std::string& err) {
+bool Model::ensure_chunk(std::string& err, bool is_stage) {
     if (chunk_ready) return true;
     const Geometry& gg = g;
-    // The full chunk, or on one card short of memory a smaller one, halved while its workspaces do not fit or leave less
-    // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
-    int rows = kChunk;
+    // Layer and prompt splits size their hand-offs by kChunk. On one card, try only rows the context can hold,
+    // then smaller standard widths if the workspaces do not fit or leave kChunkHeadroom for the decode graphs.
+    const bool fixed_chunk = is_stage || split || prompt_split;
+    const int max_rows = fixed_chunk ? kChunk : prompt_chunk_rows(gg, o.max_context);
+    int rows = max_rows;
     for (;;) {
         const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
-        const bool fixed = split || prompt_split || rows <= kMinChunk;
+        const bool fixed = fixed_chunk || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
         if (fixed) {
             err = o.arch + ": out of device memory for the prompt workspaces";
+            if (is_stage) err += " on the receiving card (try a smaller share with --gpu-share)";
             return false;
         }
         pre_arena.reserve(0);
-        rows /= 2;
+        rows = (int) std::bit_floor((unsigned) (rows - 1));
     }
-    if (rows < kChunk)
+    if (rows < max_rows)
         basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (the device is short of memory for %d)", o.arch.c_str(),
-                          rows, kChunk);
+                          rows, max_rows);
+    else if (rows < kChunk)
+        basalt::log::info("basalt dense", "%s: prompt chunks of %d tokens (context limit)", o.arch.c_str(), rows);
     chunk = rows;
     const size_t T = (size_t) rows, H = (size_t) gg.n_embd, AQ = (size_t) gg.n_head * gg.head_dim, C = (size_t) gg.conv_channels();
     const size_t VD = (size_t) gg.value_width(), HV = (size_t) gg.gdn_v_heads, KV = (size_t) gg.n_kv * gg.head_dim;
@@ -499,7 +509,8 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     const int rows = window_rows(o.sessions);
     // one allocation each (the arenas and the cell buffers), as the start makes them
     const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
-    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) +
+                 one(chunk_bytes(g, prompt_chunk_rows(g, o.max_context)));
     if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
         b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
@@ -523,7 +534,8 @@ uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); 
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const int rows = m.split || m.prompt_split ? kChunk : prompt_chunk_rows(m.g, m.o.max_context);
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, rows));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -762,8 +774,10 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         // the prompt chunks' VRAM copy of one layer's far cells, laid out as a session's far buffers
         const size_t cells = (size_t) (o.max_context - kept) * g.n_kv * g.head_dim;
         void* p = nullptr;
+        int lo = 0, hi = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi);
         if (cudaMalloc(&p, (size_t) (o.max_context - kept) * cell_bytes(g, o.kv_format())) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&m->stage_side, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&m->stage_side, cudaStreamNonBlocking, lo) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_free, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&m->stage_ready, cudaEventDisableTiming) != cudaSuccess) {
             if (p) cudaFree(p);

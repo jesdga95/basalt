@@ -19,7 +19,8 @@ namespace basalt::kernels {
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
-                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel) {
+                    void* stream, const float* u_scale, const float* c_scale, float* pairs, const SelectorRows& sel,
+                    const CandidateDraw* draw_dev) {
     if (n <= 0) return;
     if (top <= 0 || top > 64 || rank <= 0 || rank % 32 || rank > 1024) {
         basalt::log::error("basalt", "candidate_path: %d candidates of rank %d", top, rank);
@@ -29,11 +30,15 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     if (pairs != nullptr && n <= 65535) {   // the positions are the pair launch's grid height
         launch_pdl(candidate_pairs_kernel<false>, dim3((unsigned) top, (unsigned) n), dim3((unsigned) (std::min(top, 32) * 32)), 0, st,
                    lp_rows, stride, top, h, pred, succ, rank, anchor, pairs, sel, u_scale, c_scale);
-        launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs, ids,
-                   conf, draw, u_scale, c_scale);
+        if (draw_dev != nullptr)
+            launch_pdl(candidate_walk_dev_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n,
+                       (const float*) pairs, ids, conf, draw_dev, u_scale, c_scale);
+        else
+            launch_pdl(candidate_walk_kernel, dim3(1), dim3(kWalkThreads), 0, st, lp_rows, stride, top, anchor, n, (const float*) pairs,
+                       ids, conf, draw, u_scale, c_scale);
     } else {
         candidate_path_kernel<<<1, rank, 0, st>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw,
-                                                  u_scale, c_scale, 0, 0, 0, 0, sel);
+                                                  u_scale, c_scale, 0, 0, 0, 0, sel, draw_dev);
     }
     check("candidate_path");
 }

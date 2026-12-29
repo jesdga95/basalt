@@ -2,6 +2,7 @@
 // block-scaled FP8 sliced-AR stream_step_fp8_halves and rms_norm_fp8_halves_kshard).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 #include "q8_1_put.cuh"
 
@@ -13,8 +14,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -23,7 +22,7 @@ namespace bk = basalt::kernels;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("mistral5 %s: %s", what, cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -496,8 +495,7 @@ void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
                 if (const cudaError_t e =
                         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
                     e != cudaSuccess)
-                    throw std::runtime_error(std::string("mistral5 gdp_scan_prompt_tp2 smem: ") +
-                                             cudaGetErrorString(e));
+                    basalt::throw_runtime("mistral5 gdp_scan_prompt_tp2 smem: %s", cudaGetErrorString(e));
                 if constexpr (kWarpSlot >= 0 && LanesRow == 8) {
                     if (dev_ok) g_gdp_scan_tp2_smem[dev][n][kWarpSlot].store((int) smem, std::memory_order_release);
                 }
@@ -511,7 +509,7 @@ void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, cons
         case 2: go(gdp_scan_prompt_tp2_kernel<2, BlkWarps, LanesRow>, 2); break;
         case 3: go(gdp_scan_prompt_tp2_kernel<3, BlkWarps, LanesRow>, 3); break;
         case 4: go(gdp_scan_prompt_tp2_kernel<4, BlkWarps, LanesRow>, 4); break;
-        default: throw std::runtime_error("mistral5 gdp_scan_prompt_tp2: 1 to 4 Householder steps");
+        default: basalt::throw_runtime("mistral5 gdp_scan_prompt_tp2: 1 to 4 Householder steps");
     }
 }
 
@@ -542,7 +540,7 @@ void stream_step_fp8_halves(float* streams, const uint8_t* lo_codes, const uint8
     if (rows <= 0) return;
     if (width % (kSplit * 32) != 0 || width > kSplit * kStepThreads * kPer || n_reads < 0 || n_reads > 2 || !write ||
         !lo_codes || !lo_scales || !hi_codes || !hi_scales) {
-        throw std::runtime_error("mistral5 stream_step_fp8_halves: width, reads or update");
+        basalt::throw_runtime("mistral5 stream_step_fp8_halves: width, reads or update");
     }
     bool any_q = false;
     PfStreamRead pr[2];
@@ -568,7 +566,7 @@ void rms_norm_fp8_halves_kshard(const uint8_t* lo_codes, const uint8_t* lo_scale
                                 uint16_t* out_bf16, void* stream) {
     if (rows <= 0) return;
     if (width <= 0 || width % 64 != 0 || !lo_codes || !lo_scales || !hi_codes || !hi_scales || !norm || !out_bf16) {
-        throw std::runtime_error("mistral5 rms_norm_fp8_halves_kshard: invalid arguments");
+        basalt::throw_runtime("mistral5 rms_norm_fp8_halves_kshard: invalid arguments");
     }
     bk::launch_pdl(rms_norm_fp8_halves_kshard_kernel, dim3((unsigned) rows), dim3(kRowThreads), 0,
                    (cudaStream_t) stream, lo_codes, lo_scales, hi_codes, hi_scales, norm, width, rank, eps, out_bf16);
@@ -913,7 +911,7 @@ __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, co
 void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias,
                       float eps, int rows, int heads, float head_scale, uint8_t* packed, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_pack: heads must be 0..4");
+    if (heads < 0 || heads > 4) basalt::throw_runtime("mistral5 idx_prepare_pack: heads must be 0..4");
     bk::launch_pdl(idx_prepare_pack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw,
                    k_norm, k_bias, eps, heads, head_scale, packed);
     check("idx_prepare_pack");
@@ -922,7 +920,7 @@ void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const floa
 void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
                         float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
-    if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
+    if (heads < 0 || heads > 4) basalt::throw_runtime("mistral5 idx_prepare_unpack: heads must be 0..4");
     const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
     bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
                    heads, c.idx, cs, qf, qw);
@@ -960,7 +958,7 @@ void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, co
 void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows,
                          const GdpShape& s, void* act, void* stream) {
     if (rows <= 0 || s.heads <= 0) return;
-    if (!x || !gate || !w || !act) throw std::runtime_error("mistral5 gdp_gate_norm_mxfp8: null pointer");
+    if (!x || !gate || !w || !act) basalt::throw_runtime("mistral5 gdp_gate_norm_mxfp8: null pointer");
     const int64_t cols = (int64_t) s.heads * kGdpV;
     uint8_t* codes = static_cast<uint8_t*>(act);
     uint8_t* scales = codes + (((size_t) rows * (size_t) cols + 15) & ~(size_t) 15);

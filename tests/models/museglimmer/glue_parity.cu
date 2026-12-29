@@ -264,66 +264,29 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
-}  // namespace
-
-void ablate_parity(int rows, std::mt19937& g) {
-    constexpr int E = 6656;
-    const size_t n = (size_t) rows * E;
-    std::vector<float> y = rnd(n, g, 1.f), dir = rnd(E, g, 1.f);
-    double nrm = 0.0;
-    for (float v : dir) nrm += (double) v * (double) v;
-    nrm = std::sqrt(nrm);
-    for (float& v : dir) v = (float) ((double) v / nrm);
-
-    float* dd = up(dir);
-    for (float scale : {1.0f, 0.5f}) {
-        float* dy = up(y);
-        mg::ablate_sublayer(dy, dd, scale, rows, E, nullptr);
-        std::vector<float> got(n);
-        cudaMemcpy(got.data(), dy, n * sizeof(float), cudaMemcpyDeviceToHost);
-        double max_err = 0.0, max_dot = 0.0;
-        bool non_finite = false;
-        for (int r = 0; r < rows; ++r) {
-            double dot = 0.0;
-            for (int i = 0; i < E; ++i) dot += (double) y[(size_t) r * E + i] * (double) dir[i];
-            double post_dot = 0.0;
-            for (int i = 0; i < E; ++i) {
-                const float gval = got[(size_t) r * E + i];
-                if (!std::isfinite(gval)) {
-                    non_finite = true;
-                    continue;
-                }
-                const double ref = (double) y[(size_t) r * E + i] - (double) scale * dot * (double) dir[i];
-                max_err = std::max(max_err, std::fabs((double) gval - ref));
-                post_dot += (double) gval * (double) dir[i];
-            }
-            max_dot = std::max(max_dot, std::fabs(post_dot));
-        }
-        if (non_finite || !(max_err < 1e-4) || (scale == 1.0f && !(max_dot < 1e-3))) {
-            std::printf("FAIL: ablate_sublayer rows=%d scale=%.1f max_err=%.3e max_dot=%.3e\n", rows, scale, max_err, max_dot);
-            ++fails;
-        }
-        // row independence: last row run alone must match batch output bit-for-bit
-        if (rows > 1) {
-            std::vector<float> last(y.begin() + (size_t) (rows - 1) * E, y.end());
-            float* d1 = up(last);
-            mg::ablate_sublayer(d1, dd, scale, 1, E, nullptr);
-            ok("ablate_sublayer row alone", rows, dy + (size_t) (rows - 1) * E, d1, (size_t) E * sizeof(float));
-            cudaFree(d1);
-        }
-        cudaFree(dy);
-    }
-    // no-op checks: scale=0 and dir=nullptr leave y bit-identical
-    float* dy = up(y);
-    float* dref = up(y);
-    mg::ablate_sublayer(dy, dd, 0.0f, rows, E, nullptr);
-    ok("ablate_sublayer scale=0 noop", rows, dref, dy, n * sizeof(float));
-    mg::ablate_sublayer(dy, nullptr, 1.0f, rows, E, nullptr);
-    ok("ablate_sublayer null dir noop", rows, dref, dy, n * sizeof(float));
-    cudaFree(dy);
-    cudaFree(dref);
-    cudaFree(dd);
+__global__ void ref_softcap(const float* x, int ld, int n, float mult, float cap, float* y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[blockIdx.y * n + i] = cap * tanhf(x[blockIdx.y * ld + i] * mult * (1.0f / cap));
 }
+
+void softcap(int rows, int n, int ld, int offset, std::mt19937& g) {
+    std::normal_distribution<float> dist(0.f, 32.f);
+    std::vector<float> x((size_t) rows * ld + offset);
+    for (auto& v : x) v = dist(g);
+    float *dx = up(x), *ref = up(x), *dst = up(x);
+    constexpr float mult = 0.673f, cap = 30.f;
+    ref_softcap<<<dim3((n + 255) / 256, rows), 256>>>(dx + offset, ld, n, mult, cap, ref);
+    mg::softcap_rows(dx + offset, ld, rows, n, mult, cap, dst + offset, nullptr);
+    ok("softcap", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    for (int t = 0; t < rows; ++t)
+        mg::softcap_rows(dx + offset + t * ld, ld, 1, n, mult, cap, dst + offset + t * n, nullptr);
+    ok("softcap single rows", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    cudaFree(dx);
+    cudaFree(ref);
+    cudaFree(dst);
+}
+
+}  // namespace
 
 int main() {
     int n = 0;
@@ -332,11 +295,15 @@ int main() {
         return 77;
     }
     std::mt19937 g(7);
-    for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) { glue(rows, g); ablate_parity(rows, g); }
+    for (int rows : {1, 2, 3, 5, 8, 15, 16, 17, 64, 2048}) glue(rows, g);
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
+    softcap(16, 202048, 202240, 0, g);
+    softcap(3, 777, 789, 0, g);
+    softcap(5, 1024, 1025, 0, g);
+    softcap(2, 1024, 1024, 1, g);
     merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));

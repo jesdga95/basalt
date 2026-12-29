@@ -10,11 +10,10 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
 - **Decode is A16:** every product takes the release's NVFP4 weights against bf16 activations. Teacher-forced on eight chat
   prompts, the engine's decode matches an fp32 reference of the same weights and activations to mean KLD 0.00007 (top-1
   99.6%; the misses are near-ties).
-- **The prompt path runs W4A4** (W8A8 on compute capability 8.x, [below](#the-prompt-path))**:** the MLP's activations
-  rounded to NVFP4 with the release's static input scales (the release's recipe), the attention projections' with
-  per-token scales; the embedding stays A16 and the prompt path runs no head. Reading the attention's projections in 4
-  bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about half again as fast
-  ([guide](../models/museglimmer.md#arithmetic)).
+- **The prompt path runs W4A4:** the MLP's activations rounded to NVFP4 with the release's static input scales (the
+  release's recipe), the attention projections' with per-token scales; the embedding stays A16 and the prompt path runs no
+  head. Reading the attention's projections in 4 bits costs 0.008 KLD on the rows after a prompt and reads a 16K prompt about
+  half again as fast ([guide](../models/museglimmer.md#arithmetic)).
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode): mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)); an 8-bit pack of the BF16 model scores 0.0084 and 97.19% ([8-bit packs](#8-bit-packs)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
@@ -54,14 +53,6 @@ Eight prompts: the first 101 tokens through the prompt path, then the next 601 r
 | MLP and attention W4A4 (per-token scales) | 0.0297 / 91.4% | 0.090 / 85.7% | 0.181 / 80.0% |
 
 Rounding the attention's projections too moves the rows after the prompt three to four times as far.
-
-On compute capability 8.x the products run W8A8 on the int8 tensor cores: each weight is its NVFP4 value rounded to a step of
-its row's largest magnitude / 127, and the activations (MLP and attention, no static scales) are rounded the same way per token.
-A product's rms error against the exact one is 0.14 to 0.44 times the W4A4 product's. Over quality suite v2, each conversation of
-up to 8,000 tokens read as one prompt up to its last 256 scored rows (349,041 tokens) and those rows scored by decode, 410
-conversations and 96,879 rows, `--kv int8`, `--spec 0`, against BF16 and paired with the W4A4 products such a card ran before:
-mean KLD 0.04061 against 0.04151 (-0.00090, 95% -0.00136 to -0.00044), top-1 94.38% against 94.35% (+0.03 points, -0.07 to
-+0.12), NLL -0.0025 (-0.0033 to -0.0017).
 
 ## KV cache
 
@@ -110,10 +101,6 @@ unchanged:
   batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
 - **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
   accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
-  Below `sm_120`, which lacks that instruction, they run on FP16 activations with FP16 sums per 128
-  inputs: mean KLD 0.0327 against 0.0325 with FP32 sums on an `sm_86` card, paired difference +0.0001 (95% -0.0004 to
-  +0.0007; the 3.50 bpw pack, `--kv int8`, 800 rows of 100 conversations whose whole context was read as a prompt). The
-  table below is of the `sm_120` path.
 
 Measured over the full [quality suite v2](quality-suite.md) (`417` conversations, `322,164` assistant rows, same BF16
 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main),
@@ -148,7 +135,7 @@ is recommended for serving).
 Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 
 ```sh
-basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality --quality-ref ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
+basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
 
 ## 8-bit packs

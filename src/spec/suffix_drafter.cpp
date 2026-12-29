@@ -3,7 +3,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <utility>
 
 namespace basalt::spec {
 
@@ -28,6 +32,7 @@ SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_token
 
 void SuffixDrafter::reset() {
     hist_.clear();
+    older_.clear();
     for (const uint32_t d : dirty_) (d & kLongBit ? long_ : table_)[d & ~kLongBit] = Slot{};   // only what was filled
     dirty_.clear();
     used_[0] = used_[1] = 0;
@@ -136,9 +141,16 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
 
 void SuffixDrafter::push(Slot* s, size_t end) {
     if (s == nullptr) return;
-    for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
-    s->pos[0] = (uint32_t) end;
-    if (s->n < WAYS) ++s->n;
+    if (s->latest) {
+        if (!s->older) {
+            older_.emplace_back();
+            s->older = (uint32_t) older_.size();
+        }
+        auto& prev = older_[s->older - 1].pos;
+        for (int w = WAYS - 2; w > 0; --w) prev[w] = prev[w - 1];
+        prev[0] = s->latest;
+    }
+    s->latest = (uint32_t) end;
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
@@ -171,8 +183,10 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     int best_len = 0;
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;                         // the current suffix itself
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
@@ -202,7 +216,8 @@ const SuffixDrafter::Slot* SuffixDrafter::find_slot_ro(const std::vector<Slot>& 
     return nullptr;
 }
 
-int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out) const {
+int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out,
+                                 size_t* source_out) const {
     if (match_out) *match_out = 0;
     const size_t base_n = hist_.size(), tot = base_n + extra_n;
     if (tot < 4 || max_k <= 0) return 0;
@@ -228,6 +243,7 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
                    at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
             if (len >= min_match_) {
                 if (match_out) *match_out = len;
+                if (source_out) *source_out = pos;
                 int k = 0;
                 for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
                 return k;
@@ -256,8 +272,10 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     for (const Slot* s : slots) {
         if (s == nullptr) continue;
-        for (int w = 0; w < s->n; ++w) {
-            const size_t p = s->pos[w];
+        const uint32_t* prev = s->older ? older_[s->older - 1].pos : nullptr;
+        for (int w = 0; w < (prev ? WAYS : 1); ++w) {
+            const size_t p = w ? prev[w - 1] : s->latest;
+            if (!p) break;
             if (p >= cur) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && at(p - (size_t) len) == at(cur - (size_t) len)) ++len;
@@ -266,28 +284,48 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     }
     if (best_len < min_match_) return 0;
     if (match_out) *match_out = best_len;
+    if (source_out) *source_out = best_end + 1;
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
     return k;
 }
 
 // Look for a repeated layout in committed output. At least half the positions must be identical in
-// three successive blocks. Others can repeat over a longer cycle or advance in equal
-// integer steps. Stop at the first unknown piece, including a tokenizer boundary.
+// three successive blocks. Others can repeat over a longer cycle, advance in equal
+// steps or follow a list in the prompt. Stop at the first unknown piece.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
-                                  const std::function<int32_t(std::string_view)>& piece) const {
+                                  const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers, int* two_out) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
     constexpr int max_cycle = 4;
     const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
     const int32_t* end = hist_.data() + hist_.size();
     if (bytes(end[-1]).empty()) return 0;
-    auto number = [&](int32_t token, uint32_t& value) {
-        const std::string_view s = bytes(token);
-        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+    auto number = [](std::string_view s, uint32_t& value) {
+        if (s.empty() || s.front() < '0' || s.front() > '9' || (s.size() > 1 && s.front() == '0')) return false;
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    // Scan the prompt tail at most once per window. Control tokens separate lists.
+    auto following = [&](const int32_t* col, int stride) -> int32_t {
+        const size_t stop = hist_.size() - generated;
+        int32_t x = -1, y = -1, z = -1, next = -1;
+        for (size_t i = stop - std::min<size_t>(stop, 2048); i < stop; ++i) {
+            const int32_t id = hist_[i];
+            const auto s = bytes(id);
+            if (s.empty()) { x = y = z = -1; continue; }
+            uint32_t value;
+            if (!number(s, value)) continue;
+            if (x == col[-2 * stride] && y == col[-stride] && z == col[0]) {
+                if (next >= 0 && next != id) return -1;
+                next = id;
+            }
+            x = y;
+            y = z;
+            z = id;
+        }
+        return next;
     };
     // Some tokenizers split every decimal digit. Advance a fixed-width counter
     // as one number so a carry can change a previously constant column.
@@ -360,19 +398,233 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             }
             if (id < 0) {
                 uint32_t a, b, c;
-                if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
+                if (!number(bytes(col[0]), a) || !number(bytes(col[-stride]), b) || !number(bytes(col[-2 * stride]), c)) break;
                 const int64_t step = (int64_t) a - b;
-                if (step != (int64_t) b - c) break;
-                const int64_t next = a + step * (1 + k / stride);
-                if (next < 0 || next > UINT32_MAX) break;
-                char digits[10];
-                const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
-                id = piece({digits, (size_t) (r.ptr - digits)});
+                if (step != (int64_t) b - c) {
+                    if (!prompt_numbers || generated >= hist_.size() || k >= stride ||
+                        stride < LONG_ORDER || stride - changes < 6) break;
+                    prompt_numbers = false;
+                    id = following(col, stride);
+                } else {
+                    const int64_t next = a + step * (1 + k / stride);
+                    if (next < 0 || next > UINT32_MAX) break;
+                    char digits[10];
+                    const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
+                    id = piece({digits, (size_t) (r.ptr - digits)});
+                }
             }
             if (id < 0 || bytes(id).empty()) break;
             out[k] = id;
         }
-        if (k >= LONG_ORDER) return k;
+        if (k < LONG_ORDER) continue;
+        if (two_out != nullptr) *two_out = 2 * stride;
+        return k;
+    }
+    return 0;
+}
+
+int SuffixDrafter::propose_list(size_t generated, int cap, int32_t* out, const int32_t* drafts, int count, int window,
+                                const std::function<std::string_view(int32_t)>& bytes,
+                                const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers) const {
+    if (cap < LONG_ORDER) return 0;
+    // propose() knows better where the last two rows are copied from before the reply and went on differently there, or for
+    // longer. One row proves no copy: a reply that leaves out or edits rows of its prompt matches one at a time. Nor does a
+    // place the drafts contradict, nor one of several with these rows where another goes on as the proposal does.
+    std::vector<int32_t> there((size_t) cap);
+    size_t source = 0;
+    const int known = propose_after(nullptr, 0, cap, there.data(), nullptr, &source);
+    const size_t end = hist_.size(), begin = end - std::min(generated, end);
+    const bool quotes = known > 0 && source < begin && (count <= 0 || there[0] == drafts[0]);
+    const auto copies = [&](int k, std::ptrdiff_t two) {
+        if (!quotes || (k >= known && std::equal(there.begin(), there.begin() + known, out))) return false;
+        const std::ptrdiff_t back = (std::ptrdiff_t) source;
+        constexpr std::ptrdiff_t reach = 4096;   // bound the search independently of context length: past it the lookup drafts
+        if (back < two) return false;
+        // read from the end: rows of one token repeated nearly match at every start
+        const auto rows_end = [&](auto p) { return std::equal(hist_.rbegin(), hist_.rbegin() + two, std::make_reverse_iterator(p)); };
+        const auto at = hist_.begin() + back;
+        if (!rows_end(at)) return false;
+        const int both = std::min(k, known), same = (int) (std::mismatch(out, out + both, there.begin()).first - out);
+        if (same == both) return true;
+        const auto to = at + std::min((std::ptrdiff_t) begin - back, reach);
+        for (auto p = at - std::min(back, reach) + two; to - p > same; ++p)
+            if (rows_end(p) && std::equal(out, out + same + 1, p)) return false;
+        return true;
+    };
+    const auto stands = [&](int k, int two) {
+        if (k <= 0 || (count > 0 && out[0] != drafts[0]) || (k < window && std::equal(out, out + k, drafts))) return false;
+        return !copies(k, two);
+    };
+    int two = 0;
+    int k = propose_rows(generated, cap, out, bytes, piece, &two);
+    if (!stands(k, two)) k = 0;
+    if (k == cap) return k;
+    std::vector<int32_t> rows(out, out + k);
+    const int m = propose_series(generated, cap, out, bytes, piece, prompt_numbers, &two);
+    if (m > k && stands(m, two)) return m;
+    std::copy(rows.begin(), rows.end(), out);
+    return k;
+}
+
+int SuffixDrafter::propose_rows(size_t generated, int cap, int32_t* out,
+                                const std::function<std::string_view(int32_t)>& bytes,
+                                const std::function<int32_t(std::string_view)>& piece, int* two_out) const {
+    constexpr size_t most_tokens = 4096;   // bound the search independently of context length
+    constexpr int max_stride = 512, max_cycle = 8, max_run = 256;
+    constexpr int most_digits = 18;   // a wider number is read past, never continued
+    constexpr int64_t max_sum = 8'000'000'000'000'000'000;   // with a value of that many digits still an int64_t
+    const size_t span = std::min({generated, hist_.size(), most_tokens});
+    if (cap < LONG_ORDER || span < 3 * LONG_ORDER || piece("10") >= 0) return 0;
+    int32_t digit_id[10];
+    for (int d = 0; d < 10; ++d) {
+        const char c = (char) ('0' + d);
+        if ((digit_id[d] = piece({&c, 1})) < 0) return 0;
+    }
+    const auto [lo, hi] = std::minmax_element(digit_id, digit_id + 10);
+    const int32_t first = *lo, last = *hi;
+    auto digit = [&](int32_t id) {
+        if (id < first || id > last) return -1;
+        for (int d = 0; d < 10; ++d) if (digit_id[d] == id) return d;
+        return -1;
+    };
+    // The reply as items: a token, or a whole number however many digits it has, so that a row keeps its length when a
+    // counter gains one. Leading zeros count into the width a number is written with.
+    struct Item { int32_t id; int32_t width; int64_t value; bool padded; };
+    constexpr int32_t kNumber = -1;
+    std::vector<Item> items;
+    items.reserve(span);
+    for (size_t i = hist_.size() - span; i < hist_.size();) {
+        int d = digit(hist_[i]);
+        if (hist_[i] < 0) return 0;
+        if (d < 0) { items.push_back({hist_[i++], 0, 0, false}); continue; }
+        Item number{kNumber, 0, 0, d == 0};
+        for (; d >= 0; d = ++i < hist_.size() ? digit(hist_[i]) : -1) {
+            if (++number.width <= most_digits) number.value = 10 * number.value + d;
+        }
+        number.padded &= number.width > 1;
+        items.push_back(number);
+    }
+    // The search may have begun inside a number, and the tail may end inside one: that one is matched as a prefix.
+    const Item tail = items.back();
+    if (tail.id == kNumber) items.pop_back();
+    const int n = (int) items.size();
+    const Item* end = items.data() + n;
+    auto alike = [](const Item& a, const Item& b) { return a.id == b.id; };
+    auto same = [](const Item& a, const Item& b) {
+        return a.id == b.id && a.value == b.value && a.width == b.width && a.width <= most_digits;
+    };
+    // The rows back to where a column last left its course, and to the time before; 0 for a time that is not found.
+    auto turns = [&](const Item* col, int stride, int seen, auto&& stays) {
+        int turn = 0, earlier = 0;
+        for (int r = 1; r < std::min(seen, max_run) && earlier == 0; ++r)
+            if (!stays(col[-(r - 1) * stride], col[-r * stride])) (turn == 0 ? turn : earlier) = r;
+        return std::pair{turn, earlier};
+    };
+    const int32_t dot = piece("."), comma = piece(",");
+    // 1,900 and 0.9 are two numbers here. What follows them when the second gains or loses a digit depends on what the
+    // separator means, so a proposal ends there.
+    auto fraction = [&](const Item* a) {
+        return a - items.data() >= 2 && a[-2].id == kNumber && a[-1].id >= 0 && (a[-1].id == dot || a[-1].id == comma);
+    };
+    // The shortest row that says enough decides. Among all its multiples some would find three numbers in equal steps by
+    // chance.
+    for (int stride = 2; stride <= std::min(n / 2, max_stride); ++stride) {
+        int odd = 0;
+        for (int i = 1; i <= std::min(stride, 4); ++i) odd += !alike(end[-i], end[-i - stride]);
+        if (odd > 1) continue;
+        for (int i = 5; i <= stride && odd <= stride / 3; ++i) odd += !alike(end[-i], end[-i - stride]);
+        if (odd > std::max(1, stride / 3)) continue;
+        // Two rows are evidence for a cell that repeats only where all of a long one agrees. A counter always needs three.
+        const bool twice = odd == 0 && stride >= 2 * LONG_ORDER;
+        int k = 0;
+        for (int j = 0; k < cap; ++j) {
+            const Item* col = end - stride + j % stride;
+            const int ahead = 1 + j / stride, seen = (int) (col - items.data()) / stride + 1;
+            // How many rows back the column repeats itself. A cycle shows itself twice and in four rows at least: a column
+            // of few values in no order looks like one sooner.
+            int c = 0;
+            for (int m = 1; m <= max_cycle && c == 0; ++m) {
+                const int count = m > 1 ? m + std::max(m, 4) : twice ? std::min(3, seen) : 3;
+                if (count > seen || count < 2) break;
+                int i = m;
+                while (i < count && same(col[-i * stride], col[(m - i) * stride])) ++i;
+                if (i == count) c = m;
+            }
+            // The same three times in a row says little in a column that changed shortly before.
+            for (int i = 3; c == 1 && i < std::min(seen, 9); ++i) if (!same(col[-i * stride], *col)) c = -1;
+            if (c < 0) break;
+            // A value that stood for a run of rows before this one ends where that run did.
+            if (c == 1) {
+                const auto [turn, earlier] = turns(col, stride, seen, same);
+                if (earlier > 0 && turn <= earlier - turn && turn + ahead > earlier - turn) break;
+            }
+            int64_t value = -1;
+            int width = 1;
+            bool counted = false;
+            if (c > 0) {
+                const Item& from = col[((ahead - 1) % c + 1 - c) * stride];
+                if (from.id != kNumber) {
+                    if ((j == 0 && tail.id == kNumber) || bytes(from.id).empty()) break;
+                    out[k++] = from.id;
+                    continue;
+                }
+                value = from.value;
+                width = from.width;
+            } else {
+                if (col->id != kNumber) break;
+                // equal steps over the last three rows, and in at least half of the last eight: small numbers in no
+                // order take three equal steps by chance
+                int steps = 0, equal = 0;
+                int64_t step = 0;
+                for (const Item* a = col; steps < std::min(seen - 1, 8); a -= stride, ++steps) {
+                    if (a->id != kNumber || a[-stride].id != kNumber || a->width > most_digits || a[-stride].width > most_digits) break;
+                    const int64_t d = a->value - a[-stride].value;
+                    if (steps == 0) step = d;
+                    if (d == step) ++equal;
+                    else if (steps < 2) break;
+                }
+                if (steps < 2 || 2 * equal < steps || std::abs(step) > max_sum / ahead) break;
+                // Where the counter began again before, it will after the same number: one such place says that it ends
+                // there, a second alike says where it goes on.
+                const auto [turn, earlier] = turns(col, stride, seen, [&](const Item& to, const Item& from) {
+                    return to.id == kNumber && from.id == kNumber && to.value - from.value == step;
+                });
+                const int64_t left = turn > 0 ? col[-turn * stride].value - col->value : 0;
+                if (turn > 0 && step != 0 && left % step == 0 && left / step >= 0 && ahead > left / step) {
+                    const int run = earlier - turn;
+                    if (earlier == 0 || !same(col[-turn * stride], col[-earlier * stride]) ||
+                        !same(col[(1 - turn) * stride], col[(1 - earlier) * stride])) break;
+                    const Item& again = col[((ahead - 1) % run + 1 - run) * stride];
+                    value = again.value;
+                    width = again.width;
+                } else {
+                    value = col->value + step * ahead;
+                    if (col->padded) width = col->width;
+                    counted = true;
+                }
+            }
+            if (value < 0 || width > most_digits) break;
+            char digits[most_digits + 2];
+            char* p = digits + sizeof digits;
+            for (int i = 0; value > 0 || i < width; ++i, value /= 10) *--p = (char) ('0' + value % 10);
+            int length = (int) (digits + sizeof digits - p);
+            if (counted && length != col->width && fraction(col)) break;
+            if (j == 0 && tail.id == kNumber) {   // the digits already written must begin the number
+                int64_t begun = 0;
+                if (tail.width > length) break;
+                for (int i = 0; i < tail.width; ++i) begun = 10 * begun + (p[i] - '0');
+                if (begun != tail.value) break;
+                p += tail.width;
+                length -= tail.width;
+            }
+            for (int i = 0; i < length && k < cap; ++i) out[k++] = digit_id[p[i] - '0'];
+        }
+        if (k < LONG_ORDER) continue;
+        if (two_out != nullptr) {
+            *two_out = 0;
+            for (int i = 1; i <= 2 * stride; ++i) *two_out += std::max(end[-i].width, 1);
+        }
+        return k;
     }
     return 0;
 }

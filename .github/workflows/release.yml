@@ -54,6 +54,10 @@ jobs:
 
   build:
     needs: changelog
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -115,6 +119,24 @@ jobs:
 
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+
+      # The attestation names the run's commit as the source. A rebuild started from main with an older tag builds another
+      # one, so its archives go out without an attestation; start it with `--ref <tag>` to get one.
+      - name: Compare the built commit with the run's
+        id: source
+        run: |
+          built=$(git rev-parse HEAD)
+          if [ "$built" = "$GITHUB_SHA" ]; then
+            echo "attest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::built $built, but the run is on $GITHUB_SHA: no provenance attestation (start the rebuild with --ref $TAG)"
+          fi
+
+      - name: Attest build provenance
+        if: steps.source.outputs.attest == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

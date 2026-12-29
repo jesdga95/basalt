@@ -2,12 +2,15 @@
 `reasoning_content`, the answer in `content`, one or several `[TOOL_CALLS]name[ARGS]{json}` calls as `tool_calls` whole and
 streamed, the tool results of a follow-up turn in the prompt, tool_choice, and the effort mapping."""
 import json
+import threading
 import unittest
 import urllib.error
 import urllib.request
 from unittest import mock
 
-from serve.api import logprobs
+from serve.api import logprobs, responses
+from serve.api.anthropic import anthropic_collect
+from serve.api.openai import openai_chunks, openai_collect
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
@@ -32,16 +35,17 @@ ANSWER = "[THINK]Easy.[/THINK]It is 4."
 
 
 class Base(unittest.TestCase):
-    def serve(self, *scripts):
-        tok = Tok()
+    def service(self, *scripts):
+        self.tok = tok = Tok()
         self.engine = MockEngine(tok, "x", max_context=8192)
         self.engine.scripts = [tok.encode(s + EOS, parse_special=True) for s in scripts]
         self.engine.script = self.engine.scripts[0]
         dialect = Mistral5()
-        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
-        self.httpd = serve(svc, port=0)
+        return Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+
+    def serve(self, *scripts):
+        self.httpd = serve(self.service(*scripts), port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.tok = tok
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
 
@@ -109,6 +113,77 @@ class Replies(Base):
                         self.assertNotIn("logprobs", json.dumps(events[i]))
                         self.assertNotIn("get_weather", json.dumps(events[i]))
                         self.assertNotIn("Paris", json.dumps(events[i]))
+
+    def test_pending_tool_call_only_in_live_monitor_detail(self):
+        header = "[TOOL_CALLS]get_weather[ARGS]"
+        start = '{"city":"Paris'
+        prefix = start.ljust(2048, "x") + "["  # A literal bracket crosses the preview limit.
+        raw = prefix + ' and Dublin"}'
+        cut = len(Tok().encode(header + prefix + " and", parse_special=True))
+
+        def check(case, script, cap):
+            svc = self.service(header + script)
+            req = {"messages": self.MSG, "tools": TOOLS, "stream": True, "max_tokens": cap}
+            messages, tools, kw = svc.dialect.openai_to_messages(req)
+            ids, thinking, limit = svc.prepare(messages, tools, kw, cap)
+            monitor = svc.monitor
+            rid = monitor.begin("/v1/chat/completions", req)["id"]
+            chunks, previews = [], []
+            checkpoints = {len(self.tok.encode(header + text, parse_special=True)) for text in (start, prefix)}
+            run = self.engine.generate
+
+            def watched(*args, **kwargs):
+                for i, token in enumerate(run(*args, **kwargs)):
+                    if i in checkpoints:  # The previous token has reached the parser, before the next arrives.
+                        detail = monitor.snapshot(rid)
+                        self.assertEqual(detail["tool_calls"], [])
+                        self.assertNotIn("pending_tool_call", monitor.snapshot()["requests"][0])
+                        self.assertNotIn("tool_calls", json.dumps(chunks))
+                        previews.append(detail.get("pending_tool_call"))
+                    yield token
+
+            self.engine.generate = watched
+            stream = openai_chunks(svc, req, ids, thinking, tools, limit, threading.Event())
+            chunks.extend(monitor.capture(stream, "openai"))
+            self.assertNotIn("pending_tool_call", monitor.snapshot(rid))
+            monitor.finish()
+            final = monitor.snapshot(rid)
+            self.assertNotIn("pending_tool_call", final)
+            self.assertNotIn("pending_tool_call", json.dumps(chunks))
+            choice = openai_collect(chunks)["choices"][0]
+            if case == "valid":
+                self.assertEqual(choice["message"]["tool_calls"][0]["function"], {"name": "get_weather", "arguments": raw})
+                self.assertEqual([c["arguments"] for c in final["tool_calls"]], [raw])
+            else:
+                self.assertNotIn("tool_calls", json.dumps(chunks))
+                self.assertEqual(final["tool_calls"], [])
+                self.assertEqual(final["output"], header + script if case == "malformed" else "")
+            self.assertEqual(previews, [{"name": "get_weather", "arguments": text[-2048:],
+                                         "truncated": len(text) > 2048, "unvalidated": True} for text in (start, prefix)])
+
+        for case, script, cap in (("valid", raw, 4096), ("malformed", prefix, 4096), ("capped", raw, cut)):
+            with self.subTest(case=case):
+                check(case, script, cap)
+
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_cancel_hides_the_preview_before_the_generator_closes(self):
+        svc = self.service(ONE)
+        req = {"messages": self.MSG, "tools": TOOLS, "stream": True}
+        messages, tools, kw = svc.dialect.openai_to_messages(req)
+        ids, thinking, limit = svc.prepare(messages, tools, kw, 200)
+        rid = svc.monitor.begin("/v1/chat/completions", req)["id"]
+        cancel = threading.Event()
+        stream = svc.run(ids, thinking, tools, limit, req, cancel)
+        for kind, _ in stream:
+            if kind == "ping" and "pending_tool_call" in svc.monitor.snapshot(rid):
+                break
+        else:
+            self.fail("no live tool preview")
+        cancel.set()
+        self.assertNotIn("pending_tool_call", svc.monitor.snapshot(rid))
+        stream.close()
+        svc.monitor.finish()
+        self.assertEqual(svc.monitor.snapshot(rid)["tool_calls"], [])
 
     def test_malformed_arguments_are_only_text_even_in_a_stream(self):
         # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.
@@ -191,6 +266,23 @@ class Replies(Base):
                 _, content, calls, finish = self.streamed({"messages": self.MSG, "tools": TOOLS, "max_tokens": cap})
                 self.assertEqual((content, calls, finish), ("", [], "length"))
 
+    def test_required_call_logprobs_keep_the_next_opener_with_its_call(self):
+        # The prompt supplies the first opener. Only the second is a generated token.
+        second = "[TOOL_CALLS]time[ARGS]{}"
+        for first in ("time[ARGS]{}", "time[ARGS]{bad}"):
+            with self.subTest(first=first):
+                self.serve(first + second)
+                run = self.engine.generate
+                self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                        for t in run(*a, **k))
+                body = {"messages": self.MSG, "tools": TOOLS, "tool_choice": "required", "logprobs": True,
+                        "chat_template_kwargs": {"enable_thinking": False}}
+                choice = self.post(body)["choices"][0]
+                probs = choice["logprobs"]
+                content = "".join(e["token"] for e in probs["content"])
+                calls = ["".join(e["token"] for e in group["content"]) for group in probs["tool_calls"]]
+                self.assertEqual((content, calls), (first, [second]) if "bad" in first else ("", [first, second]))
+
     def test_a_dropped_call_leaves_no_logprobs(self):
         reply = '[THINK]ok[/THINK]Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
         for cap in (18, 30, 200):
@@ -247,10 +339,141 @@ class Replies(Base):
                 self.assertFalse(c["message"].get("content"))
                 self.assertTrue(self.prompt().endswith(ends), self.prompt()[-60:])
 
-    def test_tool_choice_none_offers_no_tools(self):
+    def test_tool_choice_none_keeps_declarations_and_disables_calls_at_the_end(self):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
-        self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("[AVAILABLE_TOOLS]", self.prompt())
+        self.assertIn("Do not call tools", self.prompt().split("[/INST]")[-1])
+
+    def test_a_call_with_no_tools_offered_is_text_where_it_is_written(self):
+        call = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        thinking, answer = "plan" + call, "Look:\n" + call + "\n" + call + "\nDone."
+        for offer in ({}, {"tools": []}, {"tools": TOOLS, "tool_choice": "none"}):
+            with self.subTest(offer=offer):
+                self.serve(f"[THINK]{thinking}[/THINK]{answer}")
+                body = {"messages": self.MSG, **offer}
+                c = self.post(body)["choices"][0]
+                self.assertEqual((c["message"]["reasoning_content"], c["message"]["content"], c["finish_reason"]),
+                                 (thinking, answer, "stop"))
+                self.assertFalse(c["message"].get("tool_calls"))
+                self.assertEqual(self.streamed(body), (thinking, answer, [], "stop"))
+
+
+class NamedToolReplies(Base):
+    WEATHER = '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+    TIME = '[TOOL_CALLS]time[ARGS]{}'
+    APIS = ("/v1/messages", "/v1/chat/completions", "/v1/responses")
+
+    def service(self, *scripts):
+        service = super().service(*scripts)
+        service.grammar = service.grammar_engine = False
+        return service
+
+    def request(self, path, name=None, stream=False):
+        if path == "/v1/responses":
+            tools = [{"type": "function", **tool["function"]} for tool in TOOLS]
+            choice = {"type": "function", "name": name} if name else "required"
+            return {"input": Replies.MSG[0]["content"], "max_output_tokens": 200,
+                    "tools": tools, "tool_choice": choice, "stream": stream}
+        if path == "/v1/messages":
+            tools = [{"name": fn["name"], "input_schema": fn["parameters"]} for fn in (t["function"] for t in TOOLS)]
+            choice = {"type": "tool", "name": name} if name else {"type": "any"}
+        else:
+            tools = TOOLS
+            choice = {"type": "function", "function": {"name": name}} if name else "required"
+        return {"messages": Replies.MSG, "tools": tools, "tool_choice": choice, "stream": stream}
+
+    def outcome(self, path, name, stream):
+        body = self.request(path, name, stream)
+        reply = self.post(body, stream=stream, path=path)
+        if stream:
+            frames = [json.loads(line[6:]) for line in reply.splitlines() if line.startswith("data: {")]
+            if path == "/v1/messages":
+                blocks = [frame["content_block"] for frame in frames if frame["type"] == "content_block_start"]
+                wire_names = [block["name"] for block in blocks if block["type"] == "tool_use"]
+                reply = anthropic_collect((frame["type"], frame) for frame in frames)
+            elif path == "/v1/responses":
+                items = [frame["item"] for frame in frames if frame["type"] == "response.output_item.added"]
+                wire_names = [item["name"] for item in items if item["type"] == "function_call"]
+                self.assertEqual(frames[-1]["type"], "response.completed")
+                reply = responses.collect(frames)
+            else:
+                deltas = [frame["choices"][0]["delta"] for frame in frames]
+                functions = [call["function"] for delta in deltas for call in delta.get("tool_calls") or []]
+                wire_names = [function["name"] for function in functions if function.get("name")]
+                reply = openai_collect(frames)
+        if path == "/v1/messages":
+            blocks = reply["content"]
+            text = "".join(block["text"] for block in blocks if block["type"] == "text")
+            reasoning = "".join(block["thinking"] for block in blocks if block["type"] == "thinking")
+            calls = [(block["name"], block["input"]) for block in blocks if block["type"] == "tool_use"]
+            self.assertEqual(reply["stop_reason"], "tool_use" if calls else "end_turn")
+        elif path == "/v1/responses":
+            self.assertEqual(reply["status"], "completed")
+            output = reply["output"]
+
+            def pieces(kind):
+                return "".join(part["text"] for item in output if item["type"] == kind for part in item["content"])
+
+            text, reasoning = pieces("message"), pieces("reasoning")
+            calls = [(item["name"], json.loads(item["arguments"])) for item in output if item["type"] == "function_call"]
+        else:
+            choice = reply["choices"][0]
+            message = choice["message"]
+            text = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or ""
+            calls = [(fn["name"], json.loads(fn["arguments"]))
+                     for fn in (c["function"] for c in message.get("tool_calls") or [])]
+            self.assertEqual(choice["finish_reason"], "tool_calls" if calls else "stop")
+        if stream:
+            self.assertEqual(wire_names, [name for name, _ in calls])
+        return text, reasoning, calls
+
+    def test_named_choice_rejects_other_native_tool(self):
+        weather = [("get_weather", {"city": "Paris"})]
+        for path in self.APIS:
+            for stream in (False, True):
+                cases = ((self.TIME, []), (self.WEATHER + self.TIME, weather), (self.TIME + self.WEATHER, weather))
+                for script, calls in cases:
+                    with self.subTest(path=path, stream=stream, script=script):
+                        self.serve(script)
+                        self.assertEqual(self.outcome(path, "get_weather", stream), (self.TIME, "", calls))
+                        self.assertEqual(len(self.engine.requests), 1)
+                        offered = self.prompt().split("[AVAILABLE_TOOLS]", 1)[1].split("[/AVAILABLE_TOOLS]", 1)[0]
+                        self.assertEqual({tool["function"]["name"] for tool in json.loads(offered)}, {"get_weather", "time"})
+
+    def test_native_and_continued_calls_keep_their_requested_choice(self):
+        weather = [("get_weather", {"city": "Paris"})]
+        arguments = '{"city": "Paris"}'
+        cases = (
+            ("get_weather", (self.WEATHER,), "", "", weather),
+            (None, (self.TIME,), "", "", [("time", {})]),
+            ("get_weather", ("[THINK]Check the city.[/THINK]", arguments), "", "Check the city.", weather),
+            ("get_weather", ("X", arguments), "X", "", weather),
+        )
+        for path in self.APIS:
+            for stream in (False, True):
+                for name, scripts, text, thought, calls in cases:
+                    with self.subTest(path=path, stream=stream, name=name, scripts=scripts):
+                        self.serve(*scripts)
+                        self.assertEqual(self.outcome(path, name, stream), (text, thought, calls))
+                        self.assertEqual(len(self.engine.requests), len(scripts))
+                        if len(scripts) > 1:
+                            self.assertTrue(self.prompt().endswith("[TOOL_CALLS]get_weather[ARGS]"))
+
+    def test_missing_or_unknown_named_tool_is_still_a_request_error(self):
+        self.serve(self.WEATHER)
+        for path in self.APIS:
+            missing = self.request(path, "get_weather")
+            missing["tools"] = []
+            unknown = self.request(path, "other")
+            for request in (missing, unknown):
+                with self.subTest(path=path, choice=request["tool_choice"], tools=bool(request["tools"])):
+                    with self.assertRaises(urllib.error.HTTPError) as caught:
+                        self.post(request, path=path)
+                    self.assertEqual(caught.exception.code, 400)
+                    self.assertIn("tool_choice", caught.exception.read().decode())
+        self.assertEqual(self.engine.requests, [])
 
 
 class Effort(Base):
@@ -322,6 +545,59 @@ class Format(Base):
                 with self.assertRaises(urllib.error.HTTPError) as e:
                     self.to(path, body)
                 self.assertEqual(e.exception.code, 400)
+
+
+class PreserveReasoning(Base):
+    def rendered_prompt(self, body):
+        before = len(self.engine.requests)
+        text = self.post(body, path="/apply-template")["prompt"]
+        self.assertEqual(len(self.engine.requests), before)
+        reply = self.post(body)["choices"][0]["message"]
+        self.assertEqual(reply["reasoning_content"], "Easy.")
+        self.assertEqual(self.prompt(), text)
+        return text
+
+    def test_opt_out_keeps_only_the_current_assistant_group(self):
+        self.serve(ANSWER)
+        user = {"role": "user", "content": "Look up the weather and the time."}
+        first = {"role": "assistant", "content": "Checking weather.", "reasoning_content": "History-one.",
+                 "tool_calls": [{"id": "weather", "type": "function", "function": {
+                     "name": "get_weather", "arguments": '{"city":"Paris"}'}}]}
+        second = {"role": "assistant", "content": None, "reasoning": "History-two.",
+                  "tool_calls": [{"id": "clock", "type": "function", "function": {"name": "time", "arguments": "{}"}}]}
+        weather = {"role": "tool", "tool_call_id": "weather", "content": "Sunny."}
+        clock = {"role": "tool", "tool_call_id": "clock", "content": "Noon."}
+        history = [user, first, weather, second, clock]
+        tail = [{"role": "assistant", "content": "Good", "reasoning": "Current-one."},
+                {"role": "assistant", "content": "weather.", "reasoning_content": "Current-two."}]
+        plain = [user, {"role": "assistant", "content": "First answer.", "reasoning": "Earlier."},
+                 {"role": "user", "content": "Go on."}]
+        old = ("History-one.", "History-two.")
+        current = ("Current-one.", "Current-two.")
+        cases = (
+            ("tool_results", history, old, ()),
+            ("assistant_prefill", history + tail, old, current),
+            ("pending_call", history[:-1], old[:1], old[1:]),
+            ("late_system", history + tail + [{"role": "system", "content": "Report the results."}], old + current, ()),
+            ("plain_turn", plain, ("Earlier.",), ()),
+            ("plain_prefill", plain + tail, ("Earlier.",), current),
+        )
+        for label, messages, earlier, active in cases:
+            for effort in ("high", "max"):
+                with self.subTest(label=label, effort=effort):
+                    body = {"messages": messages, "tools": TOOLS, "reasoning_effort": effort}
+                    default = self.rendered_prompt(body)
+                    keep = self.rendered_prompt({**body, "chat_template_kwargs": {"preserve_reasoning": True}})
+                    drop = self.rendered_prompt({**body, "chat_template_kwargs": {"preserve_reasoning": False}})
+                    self.assertEqual(default, keep)
+                    for thought in (*earlier, *active):
+                        self.assertEqual(default.count(f"[THINK]{thought}[/THINK]"), 1)
+                    without_history = [
+                        {key: value for key, value in m.items()
+                         if key not in ("reasoning", "reasoning_content") or value not in earlier}
+                        for m in messages
+                    ]
+                    self.assertEqual(drop, self.rendered_prompt({**body, "messages": without_history}))
 
 
 class Prompt(unittest.TestCase):

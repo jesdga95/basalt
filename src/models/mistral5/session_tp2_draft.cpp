@@ -12,9 +12,9 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <algorithm>
-#include <chrono>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -79,7 +79,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         cudaStreamWaitEvent(side, fork_ev, 0);
         {
             const bk::PdlScope pdl(true, true);
-            moe_local_tp2(rank, w, mt.moe, 1, side);
+            moe_local_tp2(rank, w, mt.moe, 1, w.ids, side);
         }
         cudaEventRecord(join_ev, side);
 
@@ -143,7 +143,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     cudaStreamWaitEvent(side, fork_ev, 0);
     {
         const bk::PdlScope pdl(true, true);
-        moe_local_tp2(rank, w, mt.moe, rows, side);
+        moe_local_tp2(rank, w, mt.moe, rows, w.ids, side);
     }
     cudaEventRecord(join_ev, side);
     bk::rms_norm_rows(x, mt.attn_norm, rows, E, eps, w.xa, st);
@@ -210,7 +210,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
             try {
                 const bk::PdlScope pdl(true, true);
                 if (!gr.begin(st, er)) return false;
-                record(gr, st, [&] { draft_chain_tp2(rank, steps, keys); });
+                draft_chain_tp2(rank, steps, keys);
                 return gr.end(st, er, core::CapturedGraph::Priority::Captured);
             } catch (const std::exception& e) { er = e.what(); return false; }
         };

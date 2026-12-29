@@ -468,6 +468,10 @@ def tekken_bpe(tekken: dict) -> tuple[list[bytes], list[tuple[int, int]]]:
     cfg = tekken["config"]
     n_vocab = int(cfg["default_vocab_size"]) - int(cfg["default_num_special_tokens"])
     toks = [base64.b64decode(v["token_bytes"]) for v in tekken["vocab"][:n_vocab]]
+    return ranked_bpe(toks)
+
+
+def ranked_bpe(toks):
     rank = {t: i for i, t in enumerate(toks)}
     if len(rank) != len(toks):
         raise S.ConvertError("tekken.json: duplicate token bytes")
@@ -525,7 +529,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
     return kv
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
+def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool, tokenizer=None) -> dict:
     prm = ck.params
     A = ARCH + "."
     moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
@@ -583,7 +587,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
             A + "vision.image_break_token_id": int(ve["image_break_token_id"]),
             A + "vision.image_end_token_id": int(ve["image_end_token_id"]),
         })
-    kv.update(tokenizer_kv(ck))
+    kv.update(tokenizer_kv(ck) if tokenizer is None else tokenizer)
     return kv
 
 
@@ -596,7 +600,10 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
     try:
         if gguf_paths:
             import mistral5_gguf as G
-            ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+            if a.hf_dir:
+                ck, plan, experts, name, kv = G.prepare(gguf_paths, pathlib.Path(a.hf_dir), vision, a.name)
+            else:
+                ck, plan, experts, name, kv = G.direct(gguf_paths, a.mmproj, a.drafter, a.name)
         else:
             ck = Checkpoint(a.checkpoint)
             g = Geometry(ck.params)
@@ -656,7 +663,7 @@ def build(a, Job, fingerprint, die, gguf_paths=None) -> None:
                 "tensors": tens,
                 "license": {"name": "Mistral 5 Ecosystem Open-Weight License"},
                 "params": ck.params,
-                "checkpoint": {
+                "checkpoint": ck.provenance if gguf_paths and not a.hf_dir else {
                     "dir": ck.dir.name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),

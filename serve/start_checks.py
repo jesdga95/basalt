@@ -18,6 +18,9 @@ def model_file_problems(settings) -> list[str]:
     for i, (m, *_rest) in enumerate(settings):
         if not m.model or not m.engine_bin or (m.mock_engine and m.config):
             continue
+        out += [f"adapter of {alias!r}: file not found: {file}"
+                for alias, files in ((m.alias or Path(m.model).name, m.adapter_files), *((e.alias, e.files) for e, _ in m.adapters))
+                for file in files if not os.path.exists(file)]
         if m.config:
             who = f"model '{m.alias}'" if m.alias else f"models[{i}]"
             where = f' (the "model" key in {Path(m.config).name})'

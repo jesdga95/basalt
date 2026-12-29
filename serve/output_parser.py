@@ -11,10 +11,9 @@ from serve.tool_calls import (CALL_END, CALL_START, FUNC_START, PARAM_END, THINK
 
 class JsonPrefix:
     """A JSON value read as it streams. `safe` is the length of the longest prefix read so far that text appended after
-    it closes into valid JSON without inventing a key or a value, and `closer` is that text: a point inside a string
-    (not inside an escape), after a whole value, or right after an opening bracket. A dangling key, colon or comma and a
-    number or literal not yet ended are not such points, so a value cut off there loses them (vLLM #53739). The value's
-    own end is the last point: what follows it is not the value's."""
+    it closes into valid JSON without inventing a key or a value: a point inside a string (not inside an escape), after a
+    whole value, or right after an opening bracket. A dangling key, colon or comma and a number or literal not yet ended
+    are not such points. The value's own end is the last point: what follows it is not the value's."""
 
     _PLAIN = re.compile(r'[^"\\]*')
     _WORD = re.compile(r"[0-9A-Za-z.+-]*")
@@ -27,15 +26,10 @@ class JsonPrefix:
         self.hex = 0                    # digits of a \u escape read
         self.pos = 0                    # characters read
         self.safe = 0
-        self.closer = ""
-
-    def _mark(self, at: int, open_string: bool = False) -> None:
-        self.safe = at
-        self.closer = ('"' if open_string else "") + "".join("}" if c == "{" else "]" for c in reversed(self.stack))
 
     def _after_value(self, at: int) -> None:
         self.state = "after" if self.stack else "end"
-        self._mark(at)
+        self.safe = at
 
     def feed(self, text: str) -> None:
         base, i, n = self.pos, 0, len(text)
@@ -47,7 +41,7 @@ class JsonPrefix:
                 if j > i:
                     i = j
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 elif c == '"':
                     i += 1
                     if self.key:
@@ -67,7 +61,7 @@ class JsonPrefix:
                     continue
                 self.state = "string"
                 if not self.key:
-                    self._mark(base + i, True)
+                    self.safe = base + i
                 continue
             if st == "unicode":
                 if c not in "0123456789abcdefABCDEF":
@@ -78,7 +72,7 @@ class JsonPrefix:
                 if self.hex == 4:
                     self.state = "string"
                     if not self.key:
-                        self._mark(base + i, True)
+                        self.safe = base + i
                 continue
             if st == "word":
                 j = self._WORD.match(text, i).end()
@@ -101,10 +95,10 @@ class JsonPrefix:
                 elif c in "{[":
                     self.stack.append(c)
                     self.state = "first_key" if c == "{" else "first_value"
-                    self._mark(base + i + 1)
+                    self.safe = base + i + 1
                 elif c == '"':
                     self.state, self.key = "string", False
-                    self._mark(base + i + 1, True)
+                    self.safe = base + i + 1
                 elif c in "-0123456789tfn":
                     self.state, self.word = "word", ""
                     continue
@@ -295,7 +289,8 @@ def ends_in_a_quote(parser) -> bool:
     quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
     From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
     inside the quote is the text the model writes about, not the end of its turn. An apostrophe inside a word is no
-    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one."""
+    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one. Nor is a single or
+    double quote right after a digit: it is a measure (`6'9"`)."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
@@ -303,8 +298,8 @@ def ends_in_a_quote(parser) -> bool:
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
     before = line[-2:-1]
-    if quote != "`" and before in (".", "!", "?"):
-        return False                                          # it closes the sentence's quote
+    if quote != "`" and (before in (".", "!", "?") or before.isdigit()):
+        return False                                          # it closes the sentence's quote, or marks a measure
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
         return False                                          # it closes a quote an earlier line opened
@@ -328,6 +323,7 @@ class OutputParser(CodeTracker):
         self.think_open = False      # a call ended the thinking before its `</think>`
         self.rtail = ""              # the last reasoning characters sent (the mention check's context)
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.openers = (self.call_open,) if self.schemas else ()    # no tools offered: a call is text as written
         # stream_tools: also report a call while it is written ("tool_start", "tool_args" pieces) before "tool_call"
         self.stream_tools = stream_tools
         self._reset_track()          # code fence, current line, backtick runs, indented-block state, double quotes
@@ -358,6 +354,7 @@ class OutputParser(CodeTracker):
         self.sdeclared = {}
         self.spname = ""
         self.svstart = 0
+        self.pscan = [0, -1]         # _param_end_info's, for the value being read
         self._call_parts = []
         self._call_has_end = False
         self._call_check = False
@@ -433,6 +430,7 @@ class OutputParser(CodeTracker):
                     self.sfirst = False
                     self.sp += b + 1
                     self.spname = pname
+                    self.pscan = [0, -1]
                     after_hdr = stripped[b + 1:]
                     text, null = _text_kinds(self.sdeclared.get(pname))
                     if text and not null:
@@ -489,7 +487,8 @@ class OutputParser(CodeTracker):
                     self.sval_started = True
                     self.svstart = self.sp
                 end, wait_tags = (_param_end_info(buf[self.svstart:], final=final, name=self.spname,
-                                                  close=self.call_close, opener=self.call_open)
+                                                  close=self.call_close, opener=self.call_open,
+                                                  scan=None if final else self.pscan)
                                   if PARAM_END in rest else (-1, False))
                 end = end - (self.sp - self.svstart) if end >= 0 else end
                 if end >= 0:
@@ -503,8 +502,13 @@ class OutputParser(CodeTracker):
                     self._param_wait_tags = False
                     self._scan_tail = buf[self.sp:]
                     continue
-                # an undecided </parameter> is held from its start
-                safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
+                # Keep the close for the boundary check above, but never emit a call end token as
+                # argument text if it arrived before </parameter>. The complete call excludes it too.
+                if final and self.by_id and rest.endswith(self.call_close):
+                    safe = len(rest) - len(self.call_close)
+                else:
+                    # an undecided </parameter> is held from its start
+                    safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
                 if safe > 0 and rest[safe - 1] == "\n":   # maybe the newline before </parameter>
                     safe -= 1
                 if safe > 0:
@@ -524,7 +528,8 @@ class OutputParser(CodeTracker):
                 prop = self.sdeclared.get(self.spname)
                 keep_reopen = _may_reopen(prop, rest)
                 end, wait_tags = (_param_end_info(rest, final=final, name=self.spname if keep_reopen else None,
-                                                  close=self.call_close, opener=self.call_open)
+                                                  close=self.call_close, opener=self.call_open,
+                                                  scan=None if final else self.pscan)
                                   if PARAM_END in rest else (-1, False))
                 if end < 0:
                     if not final:
@@ -559,7 +564,12 @@ class OutputParser(CodeTracker):
         if self.ss == "str":
             tail += '"'
         elif self.ss == "raw":
-            tail += json.dumps(self.buf[self.sp:].strip("\n"))
+            rest = self.buf[self.sp:]
+            if self.by_id:
+                value = rest.removesuffix(self.call_close).rstrip().removeprefix("\n")
+                tail += json.dumps(_decode_param(value, self.sdeclared.get(self.spname)))
+            else:
+                tail += json.dumps(rest.strip("\n"))
         tail += "}"
         out.append(Event("tool_args", tail, call=self.scall))
         self.ss = "done"
@@ -684,7 +694,7 @@ class OutputParser(CodeTracker):
                         return out
                     self.buf, self.lead = stripped, False
                 i = self.buf.find(self.think_close)
-                c = self.buf.find(self.call_open)
+                c = self.buf.find(self.call_open) if self.openers else -1
                 if 0 <= c and (i < 0 or c < i):
                     # A call the model wrote inside its thinking ends the thinking, as Qwen's own parsers take one:
                     # at the start of a line, outside code, with the `\n<function=` behind it. A tag the thinking
@@ -707,7 +717,7 @@ class OutputParser(CodeTracker):
                     self._open_call(c)
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (self.think_close, self.call_open))
+                    keep = self._hold(self.buf, (self.think_close, *self.openers))
                     if len(self.buf) > keep:
                         out.append(self._reasoning(self.buf[:len(self.buf) - keep]))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -738,10 +748,10 @@ class OutputParser(CodeTracker):
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
-                i = self.buf.find(self.call_open)
+                i = self.buf.find(self.call_open) if self.openers else -1
                 if i < 0:
                     # hold a partial tag and the newlines before it: a following tool call drops them
-                    j = len(self.buf) - self._hold(self.buf, (self.call_open,))
+                    j = len(self.buf) - self._hold(self.buf, self.openers)
                     while self.trim_newlines and j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
@@ -796,7 +806,7 @@ class OutputParser(CodeTracker):
                 self._buf = self._buf[i + len(self.call_close):]
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
-                    call = parse_tool_call(body, self.schemas.get(name))
+                    call = parse_tool_call(body, self.schemas.get(name), self.call_close, self.call_open)
                 except ValueError:
                     out.append(Event("reasoning" if self.think_open else "content", self.call_open + body + self.call_close))
                     self._reset_scan()
@@ -816,7 +826,8 @@ class OutputParser(CodeTracker):
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
                 try:
-                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name))
+                    call = parse_tool_call(self.buf, self.schemas.get(self.scall.name), self.call_close,
+                                           self.call_open)
                     call.id = self.scall.id
                 except ValueError:
                     call = self.scall

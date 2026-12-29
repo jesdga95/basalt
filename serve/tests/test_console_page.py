@@ -349,6 +349,10 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     control("v1/load", "B"); out.loadPending = state().pending && state().pending.path;
     settle(models("unloaded", "loading")); out.loadCleared = !state().pending;
     out.posts = posts.slice();
+    const failed = id => power([{ id, status: { value: "failed", error: "not enough free VRAM" } }]);
+    out.failedNoState = failed("A");                          // no state frame yet
+    BTBar.update({ live: idle, models: [], startup: { state: "ready", failed: [{ model: "B", error: "no such file" }] } });
+    out.failedLoad = failed("A"); out.refusedAtStart = failed("B");
     return out;
   };`, ctx);
 ctx.run(() => answer, posts).then(o => process.stdout.write(JSON.stringify(o)));
@@ -377,6 +381,9 @@ class LoadControls(unittest.TestCase):
         self.assertEqual(o["loadPending"], "v1/load")
         self.assertTrue(o["loadCleared"])                                # loading: the load bar takes over
         self.assertEqual(o["posts"], ["v1/unload", "v1/unload", "v1/load"])
+        for k in ("failedNoState", "failedLoad"):                        # a load that failed can be tried again
+            self.assertEqual((o[k]["act"], o[k]["off"], o[k]["title"]), ("rload", False, "Load"), k)
+        self.assertTrue(o["refusedAtStart"]["off"])                      # refused by the start-up checks: stays off
 
     def test_asleep_and_parked_models(self):
         script = r"""
@@ -478,7 +485,7 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   const handlers = {}, hdr = { innerHTML: "", addEventListener(k, f) { handlers[k] = f; }, contains: () => false, querySelector: () => null, querySelectorAll: () => [] };
   const click = dataset => handlers.click({ target: { closest: () => ({ dataset, getAttribute: () => null, disabled: false }), }, });
   // the open model menu: each row's label (name, status word) and its icons as "action [on|check] go|off"
-  const rowsOf = h => h.split('<div class="mi md"').slice(1).map(r => ({
+  const rowsOf = h => h.split(/<div class="mi md\\b/).slice(1).map(r => ({
     label: (r.match(/aria-label="([^"]*)"/) || [])[1],
     icons: [...r.matchAll(/<button type="button" class="([^"]*)" data-k="[^"]*" data-act="([\\w-]+)" data-id="[^"]*"( aria-disabled="true")?/g)]
       .map(m => [m[2], m[1].split(" ").includes("on") ? "on" : "", m[3] ? "off" : "go"].filter(Boolean).join(" ")),
@@ -543,6 +550,16 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
   out.idleAsleepRows = rowsOf(hdr.innerHTML);
   click({ act: "rwake", id: "A" });                            // asleep in its own process: wake names it
   out.posts = posts.slice();
+  BTBar.update({ live: idle, engine: { model: "A" }, models: [
+    { id: "A", status: { value: "loaded" }, asleep: false },
+    { id: "A pi", parent: "A", status: { value: "loaded" }, asleep: false },
+    { id: "B pi", parent: "B", status: { value: "unloaded" }, asleep: false },
+  ] });
+  click({ dd: "model" });
+  out.adapterRows = rowsOf(hdr.innerHTML);                     // an adapter row has an adapter label instead of power/sleep icons
+  out.adapterNames = hdr.innerHTML.split('<span class="nm"><span>').slice(1).map(s => s.split("</span>")[0]);
+  out.adapterBadges = hdr.innerHTML.split(/<div class="mi md\\b/).slice(1).map(s => (s.match(/<span class="ad[^"]*">adapter<\\/span>/) || [null])[0]);
+  out.adapterSub = hdr.innerHTML.split(/<div class="mi md/).slice(1).map(s => s.startsWith(' sub"'));
   globalThis.out = out;
   })();`, Object.assign(ctx, { posts, copied }));
 ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { console.error(e); process.exit(1); });
@@ -562,6 +579,7 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["copied"], ["B"])
         self.assertEqual(o["postsAfterCopy"], 0)
         self.assertIn('class="tx ok" data-k="rcopy:B"', o["copiedMarkup"])
+        self.assertIn('data-act="rcopy" data-id="B" title="B, Copy model name"', o["copiedMarkup"])
         self.assertIn('<span class="fx cp">Copied</span>', o["copiedMarkup"])
         self.assertEqual(o["postsAfterParkedClick"], [{"path": "v1/load", "body": {"model": "A"}}])
         self.assertTrue(o["pendingWhileAsleep"])
@@ -584,6 +602,14 @@ ctx.done.then(() => process.stdout.write(JSON.stringify(ctx.out)), e => { consol
         self.assertEqual(o["posts"], [{"path": "v1/load", "body": {"model": "A"}}, {"path": "v1/load", "body": {"model": "A"}},
                                       {"path": "sleep", "body": {"model": "B"}},
                                       {"path": "v1/unload", "body": {"model": "B"}}, {"path": "wake", "body": {"model": "A"}}])
+        self.assertEqual(o["adapterRows"], [
+            {"label": "A, Loaded", "icons": ["rcopy go", "unrow on go", "rsleep go"]},
+            {"label": "A pi (adapter), Loaded", "icons": ["rcopy go"]},
+            {"label": "B pi (adapter), Load", "icons": ["rcopy go"]},
+        ])
+        self.assertEqual(o["adapterNames"], ["A", "A pi", "B pi"])
+        self.assertEqual(o["adapterBadges"], [None, '<span class="ad on">adapter</span>', '<span class="ad">adapter</span>'])
+        self.assertEqual(o["adapterSub"], [False, True, True])
 
 
 class LogStreamAndLevels(unittest.TestCase):
@@ -857,10 +883,15 @@ const inputs = { "#p-in": { value: "2.5", focus() {}, placeholder: "" }, "#p-out
   "#p-cw": { value: "", placeholder: "" }, "#p-ch": { value: "0.5", placeholder: "" } };
 const form = { onsubmit: null };
 const msgEl = { textContent: "", className: "" };
-const resetBtn = { textContent: "", setAttribute() {}, classList: { contains: () => false, add() {}, remove() {} } };
+let armed = false;
+const resetBtn = { textContent: "", setAttribute() {},
+  classList: { contains: () => armed, add() { armed = true; }, remove() { armed = false; } } };
 const dlg = {
   id: "", className: "", innerHTML: "",
-  addEventListener() {}, showModal() { dlgState.shown++; }, close() { dlgState.closed++; },
+  addEventListener(name, fn) { this["on" + name] = fn; },
+  showModal() { this.open = true; dlgState.shown++; },
+  close() { this.open = false; dlgState.closed++; this.onclose(); },
+  querySelectorAll: sel => sel === "input" ? Object.values(inputs) : [resetBtn],
 };
 ctx.document.body = { append(x) { created.push(x); } };
 ctx.document.createElement = tag => tag === "dialog" ? dlg : el();
@@ -878,7 +909,7 @@ ctx.fetch = async (path, opts) => {
 };
 vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "topbar.js"), "utf8") + "\n" + fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("app.js")).replace(/app\.js$/, "lock.js"), "utf8") + "\n" + unwrapApp(process.argv[2]) + `
   globalThis.run = async () => {
-    openPricing();
+    openPricing("A", { requests: 12 });
     let prevented = false;
     inputs["#p-in"].value = "3.25";
     inputs["#p-out"].value = "12.5";
@@ -886,8 +917,38 @@ vm.runInNewContext(fs.readFileSync(process.argv.slice(2).find(p => p.endsWith("a
     inputs["#p-ch"].value = "0.75";
     form.onsubmit({ preventDefault() { prevented = true; } });
     for (let i = 0; i < 10; i++) await Promise.resolve();
-    return { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts };
-  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState }));
+    const saved = { html: dlg.innerHTML, shown: dlgState.shown, closed: dlgState.closed, prevented, posts: [...posts] };
+    openPricing("A", { requests: 12 });
+    const send = fetch;
+    let release;
+    fetch = (...args) => new Promise(resolve => { release = () => resolve(send(...args)); });
+    const first = savePricing();
+    dlg.close();
+    openPricing("B", { requests: 45 });
+    inputs["#p-in"].value = "21";
+    const blocked = resetBtn.disabled;
+    fetch = send;
+    await savePricing();
+    release();
+    await first;
+    const reopened = [dlg.open, inputs["#p-in"].value, blocked, resetBtn.disabled];
+    resetTotals();
+    await resetTotals();
+    const later = posts.slice(1).map(p => [p.path, p.body.model]);
+    const stale = [];
+    for (const ok of [true, false]) {
+      fetch = () => new Promise(resolve => { release = () => resolve({ ok, json: async () => ({ error: { message: "old" } }) }); });
+      resetTotals();
+      const pending = resetTotals();
+      dlg.close();
+      openPricing("C", { requests: 18 });
+      dlg.onclose();     // delayed close from the previous opening
+      release();
+      await pending;
+      stale.push([pricing.model, lastTotals.requests, msgEl.textContent, resetBtn.disabled]);
+    }
+    return { ...saved, reopened, later, stale };
+  };`, Object.assign(ctx, { inputs, form, dlg, posts, dlgState, resetBtn, msgEl }));
 ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
 """
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
@@ -900,11 +961,15 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
         self.assertIn('<button type="submit" class="price-save"', o["html"])
         self.assertNotIn('<button type="button" class="price-save"', o["html"])
         self.assertTrue(o["prevented"])
+        self.assertEqual(o["stale"], [["C", 18, "", False]] * 2)
+        self.assertEqual(o["reopened"], [True, "21", True, False])
+        self.assertEqual(o["later"], [["api/pricing", "A"], ["api/totals-reset", "B"]])
         self.assertEqual((o["shown"], o["closed"]), (1, 1))
         self.assertEqual(o["posts"], [{
             "path": "api/pricing",
             "method": "POST",
             "body": {
+                "model": "A",
                 "cost_input_per_million": 3.25,
                 "cost_output_per_million": 12.5,
                 "cost_cache_write_per_million": None,

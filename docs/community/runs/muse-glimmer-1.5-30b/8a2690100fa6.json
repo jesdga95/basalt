@@ -1,0 +1,38 @@
+{
+  "submitter": "Octane",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Workstation Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 49.9,
+      "sm_mhz": 2857,
+      "mem_mhz": 13565
+    }
+  ],
+  "ram_gib": 256,
+  "cpu": "13th Gen Intel Core i9-13900KS, 24 cores",
+  "ram_gbps": 88.1,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 16174.0,
+  "prefill_64k_tps": 13471.0,
+  "decode_tps": 1044.5,
+  "decode_conv_tps": 360.4,
+  "decode_struct_tps": 2296.6,
+  "decode_prose_tps": 257.5,
+  "accept_conv_pct": 22.5,
+  "accept_struct_pct": 96.2,
+  "accept_prose_pct": 13.9,
+  "draft_len_conv": 14.9,
+  "draft_len_struct": 33.7,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8"
+}

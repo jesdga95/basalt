@@ -1,18 +1,21 @@
 // src/kernels/cuda/elementwise.cu - the glue kernels.  See the header for why each exists.
+#include "basalt/kernels/host_wait.cuh"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/doorbell.cuh"
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <stdexcept>
 #include "basalt/log.hpp"
+#include "basalt/throw.hpp"
 
 namespace basalt::kernels {
 namespace {
@@ -206,9 +209,8 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, const uint32_t
     check_launch("doorbell_wait");
 }
 
-__global__ void wait_word_kernel(const volatile uint32_t* word, uint32_t value) {
-    while (*word != value) spin_pause();
-    __threadfence_system();
+__global__ void wait_word_kernel(const uint32_t* word, uint32_t value) {
+    doorbell_spin(word, value, nullptr, 1);
 }
 
 void wait_word(const uint32_t* word, uint32_t value, void* stream) {
@@ -216,13 +218,14 @@ void wait_word(const uint32_t* word, uint32_t value, void* stream) {
     check_launch("wait_word");
 }
 
-__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value) {
-    while (*flag < value) spin_pause();
+__global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t value, unsigned long long* abort) {
+    if (abort != nullptr) host_wait([&] { return *flag >= value; }, abort, 1u);
+    else while (*flag < value) spin_pause();
     __threadfence_system();
 }
 
-void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
-    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value);
+void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream, unsigned long long* abort) {
+    wait_flag_ge_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, abort);
     check_launch("wait_flag_ge");
 }
 
@@ -277,13 +280,27 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     }
 }
 namespace {
-__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
-                                    int64_t w4, const int32_t* __restrict__ count) {
-    const int64_t r = blockIdx.x;
+__device__ __forceinline__ void scatter_rows_stage(const float4* __restrict__ src, float4* dst,
+                                                   const int32_t* __restrict__ rows, int64_t w4,
+                                                   const int32_t* __restrict__ count, int64_t r) {
     if (count && r >= *count) return;
     const float4* s = src + r * w4;
     float4* d = dst + (int64_t) rows[r] * w4;
     for (int64_t i = threadIdx.x; i < w4; i += blockDim.x) d[i] = s[i];
+}
+__device__ __forceinline__ void signal_word_if_nonzero_stage(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    const uint32_t val = *val_ptr;
+    if (val != 0u) {
+        __threadfence_system();
+        doorbell_store_release(dst, val);
+    }
+}
+__global__ void scatter_rows_kernel(const float4* __restrict__ src, float4* dst, const int32_t* __restrict__ rows,
+                                    int64_t w4, const int32_t* __restrict__ count) {
+    scatter_rows_stage(src, dst, rows, w4, count, blockIdx.x);
+}
+__global__ void signal_word_if_nonzero_kernel(uint32_t* dst, const uint32_t* __restrict__ val_ptr) {
+    signal_word_if_nonzero_stage(dst, val_ptr);
 }
 }  // namespace
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream,
@@ -295,6 +312,16 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4,
                                                                          count);
+    check_launch("scatter_rows_f32");
+}
+void signal_word_if_nonzero(uint32_t* dst, const uint32_t* val_ptr, void* stream) {
+    if (dst == nullptr || val_ptr == nullptr) return;
+    if (((uintptr_t) dst & 3) != 0 || ((uintptr_t) val_ptr & 3) != 0) {
+        basalt::log::error("basalt", "signal_word_if_nonzero: pointers must be 4-byte aligned");
+        std::exit(1);
+    }
+    signal_word_if_nonzero_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(dst, val_ptr);
+    check_launch("signal_word_if_nonzero");
 }
 void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream) {
     if (n <= 0) return;
@@ -386,6 +413,41 @@ void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t col
     copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
     check_launch("copy_2d_to_mapped");
+}
+
+__global__ void copy_2d_f32_to_bf16_kernel(uint2* __restrict__ dst, const float4* __restrict__ src,
+                                           int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        const float4 v = src[i];
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const unsigned*>(&a);
+        u.y = *reinterpret_cast<const unsigned*>(&b);
+        dst[r * dst_ld4 + c4] = u;
+    }
+}
+
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 7) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_f32_to_bf16: cols and dst_ld must be multiples of 4 and pointers aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    launch_pdl(copy_2d_f32_to_bf16_kernel, dim3((unsigned) blocks), dim3(256), 0, (cudaStream_t) stream,
+               (uint2*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_f32_to_bf16");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
@@ -480,7 +542,7 @@ __global__ void copy_i32_segs_from_mapped_kernel(MappedSegs s) {
 }
 
 void copy_i32_segs_from_mapped(const MappedSegs& s, void* stream) {
-    if (s.count < 1 || s.count > kMappedSegs) throw std::invalid_argument("copy_i32_segs_from_mapped: 1 to 6 segments");
+    if (s.count < 1 || s.count > kMappedSegs) basalt::throw_invalid("copy_i32_segs_from_mapped: 1 to 6 segments");
     int64_t n = 0;
     for (int k = 0; k < s.count; ++k) n += s.n[k];
     if (n <= 0) return;

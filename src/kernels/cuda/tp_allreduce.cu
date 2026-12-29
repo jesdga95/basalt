@@ -6,12 +6,12 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +25,7 @@ using namespace tp_detail;
 // Single-block PUSH FP32 All-Reduce (keeps up to 8 float4 per thread in registers for small decode payloads).
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restrict__ out,
+tp_allreduce_f32_1blk_kernel(const float* in_local, float* out,
                              float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
                              int n_elems, int stride, int rank,
                              uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
@@ -62,12 +62,13 @@ tp_allreduce_f32_1blk_kernel(const float* __restrict__ in_local, float* __restri
     // Single resident CTA: trigger PDL before spinning on the peer so downstream kernels (e.g., HC FP8 mix) can
     // stage constant weights during the PCIe wait; they still block at pdl_wait() before reading `out`.
     pdl_launch_dependents();
+    bool ok = true;
     if (tid == 0) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     }
-    __syncthreads();
+    if (__syncthreads_or(!ok)) return;
 
     r_idx = 0;
     for (int i = tid; i < n_vec; i += kThreads) {
@@ -108,11 +109,13 @@ tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, 
     }
     __syncwarp();
     pdl_launch_dependents();
+    bool ok = true;
     if (tid == 0) {
         __threadfence_system();
         st_release_sys_u64(peer_sig, ep);
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     }
+    if (!__all_sync(0xffffffffu, ok)) return;
     __syncwarp();
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
@@ -126,7 +129,7 @@ tp_allmax_f32_kernel(float* __restrict__ buf, float* __restrict__ my_recv_base, 
 // Multi-block PUSH FP32 All-Reduce for larger payloads (and PDL-enabled small payloads with register caching).
 template <int kThreads>
 __global__ void __launch_bounds__(kThreads)
-tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restrict__ out,
+tp_allreduce_f32_multi_kernel(const float* in_local, float* out,
                               float* __restrict__ my_recv_base, float* __restrict__ peer_recv_base,
                               int n_elems, int stride, int rank,
                               uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
@@ -159,24 +162,23 @@ tp_allreduce_f32_multi_kernel(const float* __restrict__ in_local, float* __restr
     }
 
     __syncthreads();
+    bool ok = true;
     if (tid == 0) {
-        __threadfence_system();
-        const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
-        if (arrived == (uint32_t) gridDim.x) {
-            *arrive_cnt = 0u;
+        if (last_arrival(arrive_cnt, gridDim.x)) {
             *my_epoch = ep;
             st_release_sys_u64(peer_sig, ep);
-            spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
-            st_release_gpu_u64(local_ready, ep);
+            ok = spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+            if (ok) st_release_gpu_u64(local_ready, ep);
         } else {
-            spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
-            // every block acquires the peer's flag at system scope itself before it reads the inbox (a gpu-scope
-            // relay through local_ready does not order this block's reads of a host-memory inbox)
-            (void) ld_acquire_sys_u64(my_sig);
+            // Only a successful wait releases local_ready. Keep the system
+            // acquire for the mapped inbox without testing the epoch twice.
+            ok = spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+            if (ok) (void) ld_acquire_sys_u64(my_sig);
         }
     }
-    __syncthreads();
+    const bool failed = __syncthreads_or(!ok);
     pdl_launch_dependents();
+    if (failed) return;
 
     r_idx = 0;
     for (int i = gtid; i < n_vec; i += gstride) {
@@ -363,6 +365,10 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
     return true;
 }
 
+static size_t word_bytes(const TpSync& s) {
+    return (size_t) TpSync::kSlots * (size_t) (s.max_f32_elems / 4) * sizeof(uint64_t);
+}
+
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }
 
 // The pair's buffers.  Both links: the abort and timeout words in mapped host memory, each rank's counters
@@ -371,9 +377,13 @@ const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "ho
 // VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
 // dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32) {
+                   std::string& err, bool sliced_f32, bool packed, bool words) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
+    if (max_f32_elems < 0 || (max_f32_elems & 3) != 0) {
+        err = "tp_sync_alloc: FP32 inbox capacity must be a nonnegative multiple of four";
+        return false;
+    }
     if (dev0 < 0 || dev1 < 0) {
         err = "tp_sync_alloc: requires two CUDA devices";
         return false;
@@ -385,16 +395,17 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     const size_t f32_bytes = max_f32_elems > 0 ? up((size_t) TpSync::kSlots * (size_t) max_f32_elems * sizeof(float)) : 0;
     // Each rank only receives its own half of every row (h = row_elems / 2), packed contiguously [rows][h].
     const size_t sl_half_elems = prompt ? (size_t) (sliced_elems / 2) : 0;
-    const size_t sl_bytes = prompt ? up(sl_half_elems * sizeof(float)) : 0;
-    const size_t ag_bytes = prompt && !sliced_f32 ? up(sl_half_elems * sizeof(uint16_t)) : 0;
-    const size_t ag_f32_bytes = prompt && sliced_f32 ? up(sl_half_elems * sizeof(float)) : 0;
+    // (a packed pair: the peer's whole partial, 25/16 bytes an element as tp_row_bytes counts them, and nothing gathered)
+    const size_t sl_bytes = !prompt ? 0 : up(packed ? (size_t) sliced_elems * 25 / 16 : sl_half_elems * sizeof(float));
+    const size_t ag_bytes = prompt && !packed && !sliced_f32 ? up(sl_half_elems * sizeof(uint16_t)) : 0;
+    const size_t ag_f32_bytes = prompt && !packed && sliced_f32 ? up(sl_half_elems * sizeof(float)) : 0;
     const size_t topk_bytes = head ? up((size_t) TpSync::kSlots * TpSync::kHeadMaxT * TpSync::kHeadSub * TpSync::kHeadMaxK *
                                         sizeof(uint64_t)) : 0;
     // [abort][timeout][sig0][sig1][hsig0][hsig1] 256 B each; with host memory then inbox 0, inbox 1, rank 0's top-k,
     // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`)
-    const size_t words = 6 * 256;
+    const size_t flag_bytes = 6 * 256;
     const size_t total =
-        words + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
+        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
     uint8_t* h = nullptr;
     {
         const basalt::core::OnDevice on(dev0);
@@ -405,8 +416,8 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         }
     }
     std::memset(h, 0, total);
-    uint8_t* const f32_h[2] = {h + words, h + words + f32_bytes};
-    uint8_t* const topk_h = h + words + 2 * f32_bytes;
+    uint8_t* const f32_h[2] = {h + flag_bytes, h + flag_bytes + f32_bytes};
+    uint8_t* const topk_h = h + flag_bytes + 2 * f32_bytes;
     uint8_t* const sl_h[2] = {topk_h + topk_bytes, topk_h + topk_bytes + sl_bytes};
     uint8_t* const ag_h[2] = {sl_h[1] + sl_bytes, sl_h[1] + sl_bytes + ag_bytes};
     uint8_t* const ag32_h[2] = {ag_h[1] + ag_bytes, ag_h[1] + ag_bytes + ag_f32_bytes};
@@ -444,14 +455,14 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             s.head_sig = static_cast<uint64_t*>(dp(h + (4 + r) * 256));
             if (max_f32_elems > 0) s.my_recv_f32 = static_cast<float*>(dp(f32_h[r]));
             if (prompt) s.my_recv_sl = static_cast<float*>(dp(sl_h[r]));
-            if (prompt && !sliced_f32) s.my_recv_ag = static_cast<uint16_t*>(dp(ag_h[r]));
-            if (prompt && sliced_f32) {   // the BF16 view aliases the FP32 all-gather area
+            if (ag_bytes > 0) s.my_recv_ag = static_cast<uint16_t*>(dp(ag_h[r]));
+            if (ag_f32_bytes > 0) {   // the BF16 view aliases the FP32 all-gather area
                 s.my_recv_ag_f32 = static_cast<float*>(dp(ag32_h[r]));
                 s.my_recv_ag = reinterpret_cast<uint16_t*>(s.my_recv_ag_f32);
             }
             // the sums read the peer's partial from VRAM: a kernel reading host memory holds its SMs for the link's
             // latency, a copy holds none
-            if (prompt) ok = ok && cudaMalloc(&s.sl_stage, (size_t) sliced_elems / 2 * sizeof(float)) == cudaSuccess;
+            if (prompt) ok = ok && cudaMalloc(&s.sl_stage, sl_bytes) == cudaSuccess;
             if (head && r == 0) s.my_head_topk = static_cast<uint64_t*>(dp(topk_h));
         } else {
             ok = ok && cudaMalloc(&s.my_sig, sizeof(uint64_t)) == cudaSuccess &&
@@ -460,10 +471,13 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
                  cudaMemset(s.head_sig, 0, sizeof(uint64_t)) == cudaSuccess;
             if (ok && max_f32_elems > 0)
                 ok = cudaMalloc(&s.my_recv_f32, f32_bytes) == cudaSuccess && cudaMemset(s.my_recv_f32, 0, f32_bytes) == cudaSuccess;
+            if (ok && words && max_f32_elems > 0)
+                ok = cudaMalloc(&s.my_words, word_bytes(s)) == cudaSuccess &&
+                     cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;   // kWordEmpty
             if (ok && prompt) {
                 ok = cudaMalloc(&s.my_recv_sl, sl_bytes) == cudaSuccess;
-                if (ok && !sliced_f32) ok = cudaMalloc(&s.my_recv_ag, ag_bytes) == cudaSuccess;
-                if (ok && sliced_f32) {
+                if (ok && ag_bytes > 0) ok = cudaMalloc(&s.my_recv_ag, ag_bytes) == cudaSuccess;
+                if (ok && ag_f32_bytes > 0) {
                     ok = cudaMalloc(&s.my_recv_ag_f32, ag_f32_bytes) == cudaSuccess;
                     s.my_recv_ag = reinterpret_cast<uint16_t*>(s.my_recv_ag_f32);
                 }
@@ -483,6 +497,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
              cudaMemset(s.local_ready, 0, sizeof(uint64_t)) == cudaSuccess &&
              cudaMemset(s.head_epoch, 0, sizeof(uint64_t)) == cudaSuccess &&
              cudaMemset(s.head_arrive, 0, sizeof(uint32_t)) == cudaSuccess;
+        if (ok && prompt && packed) ok = cudaMalloc(&s.sl_send, sl_bytes) == cudaSuccess;
         if (ok && prompt) {   // the sliced all-reduce: its copy stream and events
             const auto event = [&](void*& slot_ev) {
                 cudaEvent_t ev = nullptr;
@@ -530,6 +545,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         pair[r].peer_dev = devs[1 - r];
         pair[r].peer_sig = pair[1 - r].my_sig;
         pair[r].peer_recv_f32 = pair[1 - r].my_recv_f32;
+        pair[r].peer_words = pair[1 - r].my_words;
         pair[r].peer_recv_sl = pair[1 - r].my_recv_sl;
         pair[r].peer_recv_ag = pair[1 - r].my_recv_ag;
         pair[r].peer_recv_ag_f32 = pair[1 - r].my_recv_ag_f32;
@@ -567,12 +583,14 @@ void tp_sync_free(TpSync pair[2]) {
                 if (pair[r].my_sig) cudaFree(pair[r].my_sig);
                 if (pair[r].head_sig) cudaFree(pair[r].head_sig);
                 if (pair[r].my_recv_f32) cudaFree(pair[r].my_recv_f32);
+                if (pair[r].my_words) cudaFree(pair[r].my_words);
                 if (pair[r].my_recv_sl) cudaFree(pair[r].my_recv_sl);
                 if (pair[r].my_recv_ag_f32) cudaFree(pair[r].my_recv_ag_f32);   // my_recv_ag aliases it
                 else if (pair[r].my_recv_ag) cudaFree(pair[r].my_recv_ag);
                 if (pair[r].my_head_topk) cudaFree(pair[r].my_head_topk);
             }
             if (pair[r].sl_stage) cudaFree(pair[r].sl_stage);
+            if (pair[r].sl_send) cudaFree(pair[r].sl_send);
             if (pair[r].my_epoch) cudaFree(pair[r].my_epoch);
             if (pair[r].arrive_cnt) cudaFree(pair[r].arrive_cnt);
             if (pair[r].local_ready) cudaFree(pair[r].local_ready);
@@ -623,14 +641,21 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
            std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(wait_ms))
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     if (d->done.exchange(2) == 0) {
-        err = "the cards did not finish within " + std::to_string(wait_ms) + " ms after an all-reduce timed out";
+        err = "the cards did not finish within " + std::to_string(wait_ms) + " ms during all-reduce recovery";
         return false;
     }
     const cudaError_t e0 = d->e[0], e1 = d->e[1];
     delete d;
     if (e0 != cudaSuccess || e1 != cudaSuccess) {
-        err = std::string("a card failed after an all-reduce timed out: ") +
-              cudaGetErrorString(e0 != cudaSuccess ? e0 : e1);
+        err = "device synchronization failed during all-reduce recovery:";
+        if (e0 != cudaSuccess) {
+            err += " rank 0: ";
+            err += cudaGetErrorString(e0);
+        }
+        if (e1 != cudaSuccess) {
+            err += e0 != cudaSuccess ? "; rank 1: " : " rank 1: ";
+            err += cudaGetErrorString(e1);
+        }
         return false;
     }
     bool ok = true;
@@ -649,6 +674,7 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
                                        sizeof(uint64_t) : 0);
         zero(s.my_sig, sizeof(uint64_t));
         zero(s.head_sig, sizeof(uint64_t));
+        if (s.my_words != nullptr) ok = ok && cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;
         ok = ok && cudaDeviceSynchronize() == cudaSuccess;
         s.sl_epoch = 0;
     }

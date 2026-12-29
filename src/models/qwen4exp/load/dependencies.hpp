@@ -9,13 +9,12 @@
 #include "../../../program/cli/tokens.hpp"
 #include "../../../program/cli/gpu.hpp"
 #include "../cli/report.hpp"
-#include "../cli/control_vectors.hpp"
-#include "../cli/refusal.hpp"
 #include "../measure/dump_set.hpp"
 #include "../measure/gpu_modes.hpp"
 #include "../serve/loans.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/guard.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/draft_cum.hpp"
@@ -80,7 +79,6 @@
 #include "basalt/program/ppl_gate.hpp"
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -95,10 +93,7 @@
 #include <cuda_runtime.h>
 
 #include <array>
-#include <chrono>
 #include <algorithm>
-#include <iostream>
-#include <future>
 #include <thread>
 #include <atomic>
 #include <condition_variable>
@@ -114,12 +109,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <random>
-#include <filesystem>
 #include <functional>
-#include <fstream>
 #include <iterator>
-#include <sstream>
 #include <string>
 #include <set>
 #include <tuple>

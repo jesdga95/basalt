@@ -93,9 +93,17 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Hy4Model>(); }
 
+    std::string profile_key_override(const core::Json& meta, const std::string& base_key) const override {
+        if (base_key != "hy4flash-42x512") return base_key;
+        const core::Json* hc = meta.get("hf_config");
+        const core::Json* rank = hc ? hc->get("dfly_logit_correction_rank") : nullptr;
+        if (rank && rank->is_number() && rank->i64() == 128) return "hy41flash-42x512";
+        return base_key;
+    }
+
     // the routing order of the experts: decode routing over prose, code, conversation, structured output and agent turns
     std::vector<std::string> shipped_profiles(const std::string& key) const override {
-        if (key != "hy4flash-42x512") return {};
+        if (key != "hy4flash-42x512" && key != "hy41flash-42x512") return {};
         return {key + ".prof"};
     }
 
@@ -124,9 +132,9 @@ public:
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
     void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { Hy4Model::plan_memory(ask, out); }
 
-    // --kv (the sparse layers' latent rows, fp16 by default, fp8 or f32), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
+    // --kv (the sparse layers' latent rows, fp16 by default), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"f32"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8", true}, {"nvfp4", true}, {"f32"}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt hy4flash")) return code;

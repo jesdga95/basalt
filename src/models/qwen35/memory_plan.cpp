@@ -15,9 +15,8 @@ namespace basalt::models::qwen35 {
 // keeping its margin and the main card its reserve; no KV pool
 static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, const dense::Geometry& g, dense::Options o,
                        const dense::BlockDrafter& bd, model::MemoryPlan& p) {
-    if (o.kv_fp4 || o.kv_k8v5) {
-        p.why = std::string("gpu-mode split: --kv ") + (o.kv_fp4 ? "nvfp4" : "k8v5") +
-                " keeps every cell on the main card, and the layer cut moves fp16 and int8 cells; use one card (gpu 0) or --kv int8";
+    if (o.kv_k8v5) {
+        p.why = "gpu-mode split: --kv k8v5 keeps every cell on the main card, and the layer cut moves fp16, int8 and nvfp4 cells; use one card (gpu 0) or --kv int8";
         return;
     }
     o.kv_pool = false;
@@ -34,7 +33,7 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
         kv.layer_token.push_back((slots * dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident) - at) / 1024);
     }
     model::plan_split(ask.req.gpus, ask.cards, spec, kv, p);
-    const uint64_t scratch = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = dense::shared_bytes(g, o, true);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = split_keep(i, reserve_mib);
@@ -81,15 +80,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                    req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
     o.kv_floor = o.kv_pool ? req.kv_floor : 0;
-    // the same geometry and card checks the loader makes, so a plan that says fits really starts
-    const uint64_t lptune_bytes = ask.o->lptune && req.lptune_strength > 0.f
-                                      ? core::cuda_malloc_bytes((uint64_t) 48 * 48 * 128 * 129 * sizeof(float)) : 0;
-    if (lptune_bytes && (moe || g.n_layers != 64 || g.n_embd != 5120 || g.gdn_v_heads != 48 ||
-                         g.gdn_k_heads != 16 || g.gdn_state != 128 || g.gdn_layers() != 48 ||
-                         ask.cards.size() != 1 || split)) {
-        p.reason = "LPTune requires Qwen3.8-27B on a single GPU";
-        return;
-    }
     dense::BlockDrafter bd;
     if (o.drafter == dense::Drafter::Block) {
         if (!block_meta(gg, bd, g.n_embd, g.n_layers, err)) {
@@ -161,9 +151,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) o.sessions * host_b;
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
+    const uint64_t lptune_bytes = ask.o->lptune && req.lptune_strength > 0.f
+                                      ? core::cuda_malloc_bytes((uint64_t) 48 * 48 * 128 * 129 * sizeof(float)) : 0;
     c.weights += copies;
     c.weights += lptune_bytes;   // the adapter allocation Session::init makes, counted once so used() reports it
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";

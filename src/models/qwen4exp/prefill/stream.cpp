@@ -108,8 +108,8 @@ bool Prefill::Run::Chunk::start_stream() {
         seq_start.assign((size_t) n_seq_steps + 1, 0);
         if (m.tp_sync != nullptr) return true;   // tensor mode: every expert half stays in VRAM
         std::vector<Stager::Job> js;
-        const int64_t step_lo = la.loaded() ? 0 : LB;
-        const int64_t step_hi = la.loaded() ? n_seq_steps : LE;
+        const int64_t step_lo = la.loaded() ? 0 : c_lb;
+        const int64_t step_hi = la.loaded() ? n_seq_steps : c_le;
         for (int64_t step = step_lo; step < step_hi; ++step) {
             const int64_t l = la.loaded() ? la.step(step).phys_layer : step;
             seq_start[(size_t) step] = seq.size();

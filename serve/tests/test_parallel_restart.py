@@ -78,7 +78,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
         e._meet = lambda handle, born: ([0, 0], set())
 
         calls = [0]
@@ -156,7 +156,7 @@ class RestartRaces(unittest.TestCase):
         e._send = sent.append
         e.alive = lambda: True
         e.eos_ids = lambda: set()
-        e._hold_prompt = lambda ids, emb: (1, len(ids))
+        e._hold_prompt = lambda ids, emb, expected_gen=None: (1, len(ids), e.gen)
 
         def fake_meet(handle, born):
             meet_calls[0] += 1
@@ -619,7 +619,7 @@ class ConcurrencyLifecycleResources(unittest.TestCase):
             fake_proc.wait.side_effect = subprocess.TimeoutExpired("basalt", 5)
             with mock.patch("serve.engine.process.lifeline.popen", return_value=fake_proc), \
                     mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None):
-                with self.assertRaises(EngineStartError):
+                with self.assertRaisesRegex(EngineStartError, "before it was ready .*no exit status"):
                     ProcessEngine("basalt", [], log=str(log_path))
             self.assertTrue(fake_proc.stdin.called)
             self.assertTrue(fake_proc.stdout.closed)

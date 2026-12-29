@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/hc_fp8_mix_encoded.cuh - the route of more than two tokens of hc_fp8_mix.cu: the
+// src/models/qwen4exp/kernels/hc_fp8_mix_encoded.cuh - the encoded route of hc_fp8_mix.cu: the
 // combine that encodes, the down product and its finish (ported from NInfer, Apache-2.0: see hc_fp8_mix.cu's head
 // and THIRD_PARTY_LICENSES).
 #pragma once
@@ -11,7 +11,7 @@
 namespace basalt::kernels {
 namespace {
 
-// ---- m > 2: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
+// ---- m > 1: the combine and the encoded down (fused_prefill.cuh, small.cuh) ---------------------------------------
 
 template <int Parts, int Rows>
 struct Segment : G {
@@ -45,10 +45,14 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     combine8<M>(o, t, row, tid * 8, v, sum, M != Mode::None || o.R_out != o.R ? o.R_out : nullptr);
-    __shared__ float sums[8], inverse, warp_maxima[8], warp_dots[4][8], segment_scales[LocalParts];
-    sum = block_reduce_sum<256>(sum, sums);
-    if (tid == 0) inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
+    __shared__ float sums[8], warp_maxima[8], warp_dots[4][8];
+    // Every warp repeats the final eight-lane fold in the same order.
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) sums[warp] = sum;
     __syncthreads();
+    sum = warp_reduce_sum<8>(sums[lane & 7]);
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    const float inverse = rsqrtf(sum * (1.F / H) + o.epsilon);
     const Bf16x8Pack xn = normalize8(v, gain, inverse);
     store_vec(normalized + start, load_vec<uint4>(&xn));
     float2 x[4];
@@ -77,13 +81,15 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
     if (lane == 0) warp_maxima[warp] = maximum;
     __syncthreads();
     const int part = warp / WarpsPerPart, idx = t * Parts + s * LocalParts + part;
-    if (warp % WarpsPerPart == 0) {
-        if (lane == 0) {
-            maximum = warp_maxima[warp];
+    // Both warps read the same segment maxima after the preceding
+    // barrier. Only its first lane needs to publish the control word.
+    maximum = warp_maxima[part * WarpsPerPart];
 #pragma unroll
-            for (int i = 1; i < WarpsPerPart; ++i) maximum = fmaxf(maximum, warp_maxima[warp + i]);
-            controls[idx] = segment_scales[part] = maximum / 448.F;
-        }
+    for (int i = 1; i < WarpsPerPart; ++i)
+        maximum = fmaxf(maximum, warp_maxima[part * WarpsPerPart + i]);
+    const float scale = maximum / 448.F;
+    if (warp % WarpsPerPart == 0) {
+        if (lane == 0) controls[idx] = scale;
         if constexpr (Inject)
             if (lane < 4) {
                 float a = warp_dots[lane][warp];
@@ -92,8 +98,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
                 controls[o.columns * Parts + idx * 4 + lane] = a;
             }
     }
-    __syncthreads();
-    const float inv = segment_scales[part] > 0 ? 1.F / segment_scales[part] : 0;
+    const float inv = scale > 0 ? 1.F / scale : 0;
     alignas(8) std::uint16_t bits[4];
 #pragma unroll
     for (int p = 0; p < 4; ++p)
@@ -108,20 +113,57 @@ template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
                                                Stages, 1> {};
 
+template <class Sg, int Columns, int Stages, bool CompactX = false>
+constexpr int down_small_shared_bytes() {
+    using S = SmallDownSchedule<Sg, Columns, Stages>;
+    constexpr int Steps = Sg::kSegmentK / S::kBlockK;
+    constexpr int ActRows = CompactX ? 8 : Columns;
+    constexpr bool SingleUse = Stages >= Steps;
+    constexpr int kActBytes = Stages * ActRows * S::kBlockK;
+    constexpr int kWtBytes = Stages * S::kBlockRows * S::kBlockK;
+    constexpr int kBarrierBytes = (SingleUse ? Stages : Stages * 2) * (int) sizeof(std::uint64_t);
+    return kActBytes + kWtBytes + kBarrierBytes;
+}
+
+// A decode warp has sixteen weight rows and at most eight tokens. Make weights the M operand so both
+// halves of the MMA contribute, with the same K fragments and accumulation order as the wide route.
+template <class S>
+__device__ __forceinline__ void fp8_mma_compute_stage_compact_x(const std::uint8_t* x, const std::uint8_t* w,
+                                                                float (&acc)[4], int warp, int lane) {
+    constexpr int BK = S::kBlockK;
+    static_assert(S::kWarpRows == 16 && S::kWarpsTokens == 1);
+    const int row = warp * 16 + (lane & 15), token = lane & 7;
+#pragma unroll
+    for (int k = 0; k < BK; k += 32) {
+        const int wk = fp8_mma_shared_byte<S>(row, k + (lane >> 4) * 16);
+        const int xk = fp8_mma_shared_byte<S>(token, k + ((lane >> 3) & 1) * 16);
+        unsigned a0, a1, a2, a3, b0, b1;
+        ldmatrix_x4(a0, a1, a2, a3, smem_addr(w + row * BK + wk));
+        ldmatrix_x2(b0, b1, smem_addr(x + token * BK + xk));
+        mma_fp8_e4m3(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+    }
+}
+
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
 // before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
-template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
+// When Stages >= Steps, every stage is single-use: only `full` barriers are allocated and empty handshakes are omitted.
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128, bool CompactX = false>
 __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
     const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns, Stages>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK;
     constexpr int Steps = Sg::kSegmentK / K;
+    constexpr int ActRows = CompactX ? 8 : Columns;
+    constexpr bool SingleUse = Stages >= Steps;
+    constexpr int kActBytes = Stages * ActRows * K;
+    constexpr int kWtBytes = Stages * Rows * K;
     static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
+    static_assert(!CompactX || (SingleUse && Columns == 16 && S::kMmaTokens == 1));
     extern __shared__ __align__(128) unsigned char storage[];
     auto* x = storage;
-    auto* w = x + Stages * Columns * K;
-    auto* full = reinterpret_cast<std::uint64_t*>(storage + S::kStorageBytes);
+    auto* w = x + kActBytes;
+    auto* full = reinterpret_cast<std::uint64_t*>(storage + kActBytes + kWtBytes);
     auto* empty = full + Stages;
     const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
     const int first_k = blockIdx.x % Sg::kSegmentPartitions * Steps;
@@ -130,18 +172,18 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
             cta_mbarrier_init(full + stage, 1);
-            cta_mbarrier_init(empty + stage, S::kConsumerWarps);
+            if constexpr (!SingleUse) cta_mbarrier_init(empty + stage, S::kConsumerWarps);
         }
         cta_mbarrier_fence_init();
     }
     __syncthreads();
     // The weights are loaded before the dependency wait: they are written once at load and never by a kernel this
     // one can overlap.
-    constexpr int Ahead = Stages < Steps ? Stages : Steps;
+    constexpr int Ahead = SingleUse ? Steps : Stages;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int kt = 0; kt < Ahead; ++kt) {
-            cta_mbarrier_arrive_expect_tx(full + kt, (Columns + Rows) * K);
+            cta_mbarrier_arrive_expect_tx(full + kt, (ActRows + Rows) * K);
             tma_load_2d(w + kt * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + kt);
         }
     }
@@ -150,13 +192,15 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
-                const int stage = kt % Stages;
-                if (kt >= Ahead) {
-                    cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
-                    cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
-                    tma_load_2d(w + stage * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + stage);
+                const int stage = SingleUse ? kt : kt % Stages;
+                if constexpr (!SingleUse) {
+                    if (kt >= Ahead) {
+                        cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
+                        cta_mbarrier_arrive_expect_tx(full + stage, (ActRows + Rows) * K);
+                        tma_load_2d(w + stage * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + stage);
+                    }
                 }
-                tma_load_2d(x + stage * Columns * K, maps.activation.get(), (first_k + kt) * K, token0, full + stage);
+                tma_load_2d(x + stage * ActRows * K, maps.activation.get(), (first_k + kt) * K, token0, full + stage);
             }
         }
         return;
@@ -165,28 +209,48 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
     float sum[S::kMmaTokens][S::kMmaRows][4]{};
 #pragma unroll
     for (int kt = 0; kt < Steps; ++kt) {
-        const int stage = kt % Stages;
-        cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
-        fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
-        cta_fence_reads_before_refill();
-        __syncwarp();
-        if (lane == 0) cta_mbarrier_arrive(empty + stage);
+        const int stage = SingleUse ? kt : kt % Stages;
+        cta_mbarrier_wait(full + stage, SingleUse ? 0U : ((kt / Stages) & 1U));
+        if constexpr (CompactX)
+            fp8_mma_compute_stage_compact_x<S>(x + stage * ActRows * K, w + stage * Rows * K, sum[0][0], warp, lane);
+        else
+            fp8_mma_compute_stage<S>(x + stage * ActRows * K, w + stage * Rows * K, sum, warp, lane);
+        if constexpr (!SingleUse) {
+            cta_fence_reads_before_refill();
+            __syncwarp();
+            if (lane == 0) cta_mbarrier_arrive(empty + stage);
+        }
     }
+    if constexpr (CompactX) {
+        static_assert(Sg::kTokenMajorPartials && S::kMmaRows == 2);
+        const int part = blockIdx.x % Sg::kSegmentPartitions;
+        const int r = row + warp * 16 + lane / 4;
 #pragma unroll
-    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+        for (int col = 0; col < 2; ++col) {
+            const int token = 2 * (lane & 3) + col;
+            if (token < columns) {
+                float* out = partials + (token * Sg::kSegmentPartitions + part) * Sg::kRank + r;
+                out[0] = sum[0][0][col];
+                out[8] = sum[0][0][col + 2];
+            }
+        }
+    } else {
 #pragma unroll
-        for (int mr = 0; mr < S::kMmaRows; ++mr) {
-            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
-            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
-            const int part = blockIdx.x % Sg::kSegmentPartitions;
-            auto* out = Sg::kTokenMajorPartials
-                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
-                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
-            if (token0 + token < columns)
-                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
-            if (token0 + token + 8 < columns)
-                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+            const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+            for (int mr = 0; mr < S::kMmaRows; ++mr) {
+                const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+                constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+                const int part = blockIdx.x % Sg::kSegmentPartitions;
+                auto* out = Sg::kTokenMajorPartials
+                                ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                                : partials + blockIdx.x * Columns * Rows + token * Rows + r;
+                if (token0 + token < columns)
+                    *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+                if (token0 + token + 8 < columns)
+                    *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+            }
         }
     }
 }
@@ -314,7 +378,12 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
         sum = fmaf(partial[index], control[token * Sg::kSegmentPartitions + part], sum);
     }
     const float value = silu(sum * __bfloat162float(weights[row]) * .25F);
-    const float maximum = block_max_broadcast<Sg::kUpGroup>(fabsf(value));
+    constexpr int warps = Sg::kUpGroup / 32;
+    __shared__ float maxima[warps];
+    const float local = warp_max(fabsf(value));
+    if (tid % 32 == 0) maxima[tid / 32] = local;
+    __syncthreads();
+    const float maximum = warp_max<warps>(maxima[tid % warps]);
     const float scale = maximum > 0 ? maximum / 448.F : 0.F;
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
     codes[token * Sg::kRank + row] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);

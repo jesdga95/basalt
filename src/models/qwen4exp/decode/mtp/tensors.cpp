@@ -1,6 +1,8 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "common.hpp"
 
+#include <sstream>
+
 namespace basalt::core {
 
 using namespace mtp_detail;

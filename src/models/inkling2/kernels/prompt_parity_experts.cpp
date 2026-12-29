@@ -13,6 +13,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -23,7 +24,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -454,10 +454,13 @@ float e2m1_round(float x) {
 // largest |value| / 6, then the same for what the first term leaves (two terms)
 std::vector<float> fp4_two_round(const float* x, int cols) {
 #if BASALT_CUDA_CC < 100
-    // no FP4 tensor cores: the product reads the activations as FP16 (prefill/moe_fp4_ada.cuh; a row scale only for an
-    // amax above 1024 or below 1e-3, which these inputs do not reach)
+    // no FP4 tensor cores: the product reads activations as int8, a row with the scale max / 127
+    // (prefill/moe_fp4_ada.cuh)
+    float amax = 0.f;
+    for (int i = 0; i < cols; ++i) amax = std::max(amax, std::fabs(x[i]));
+    const float sc = amax * (1.0f / 127.0f), inv = sc > 0.f ? 127.0f / amax : 0.f;
     std::vector<float> h((size_t) cols);
-    for (int i = 0; i < cols; ++i) h[(size_t) i] = __half2float(__float2half_rn(x[i]));
+    for (int i = 0; i < cols; ++i) h[(size_t) i] = std::max(-127.0f, std::min(127.0f, std::nearbyint(x[i] * inv))) * sc;
     return h;
 #else
     float amax = 0.f;
@@ -483,6 +486,24 @@ std::vector<float> fp4_two_round(const float* x, int cols) {
 #endif
 }
 
+
+// The weights of one NVFP4 row (`w`, decoded) as the FP4 experts read them: below sm_100 int8 with the row's scale,
+// rounded as the converter does it (code * (block scale * 127 / max), so a tie can fall either way).
+void fp4_weights(const uint8_t* blob, float* w, int cols) {
+#if BASALT_CUDA_CC < 100
+    float amax = 0.f;
+    for (int i = 0; i < cols; ++i) amax = std::max(amax, std::fabs(w[i]));
+    const float sc = amax * (1.0f / 127.0f), inv = sc > 0.f ? 127.0f / amax : 0.f;
+    for (int i = 0; i < cols; ++i) {
+        const unsigned b = blob[(i / 64) * 36 + (i % 64) / 16], e = (b >> 3) & 15u, m = b & 7u;   // UE4M3
+        const float bs = e == 0 ? std::ldexp((float) m, -9) : std::ldexp((float) (8 + m), (int) e - 10);
+        const float q = bs > 0.f ? std::nearbyint((w[i] / bs) * (bs * inv)) : 0.f;
+        w[i] = std::max(-127.0f, std::min(127.0f, q)) * sc;
+    }
+#else
+    (void) blob, (void) w, (void) cols;
+#endif
+}
 
 }  // namespace
 
@@ -555,7 +576,16 @@ void test_experts_fp4() {
     };
     run(R, dids, dx, dw, y, true);
     const std::vector<float> got = host(y, (size_t) R * E);
-    // the CPU reference on the first 8 rows: exact weights, x and H rounded to two FP4 terms
+    // the CPU reference on the first 8 rows: x and H as the experts round them, the weights as they read them
+    std::vector<std::vector<float>>&wg = ex.wg, &wu = ex.wu, &wd = ex.wd;   // rounded in place: nothing reads them after
+    for (int e = 0; e < NE; ++e) {
+        const uint8_t* b = ex.blobs.data() + (size_t) e * ex.stride;
+        for (int f = 0; f < F; ++f) {
+            fp4_weights(b + (size_t) f * ex.L.gu_row, &wg[(size_t) e][(size_t) f * E], E);
+            fp4_weights(b + (size_t) (F + f) * ex.L.gu_row, &wu[(size_t) e][(size_t) f * E], E);
+        }
+        for (int c = 0; c < E; ++c) fp4_weights(b + ex.L.down_off + (size_t) c * ex.L.d_row, &wd[(size_t) e][(size_t) c * F], F);
+    }
     std::vector<double> ref((size_t) 8 * E, 0.0);
     for (int r = 0; r < 8; ++r) {
         const std::vector<float> xq = fp4_two_round(&x[(size_t) r * E], E);
@@ -566,8 +596,8 @@ void test_experts_fp4() {
             for (int f = 0; f < F; ++f) {
                 double g = 0, u = 0;
                 for (int c = 0; c < E; ++c) {
-                    g += (double) ex.wg[e][(size_t) f * E + c] * xq[(size_t) c];
-                    u += (double) ex.wu[e][(size_t) f * E + c] * xq[(size_t) c];
+                    g += (double) wg[(size_t) e][(size_t) f * E + c] * xq[(size_t) c];
+                    u += (double) wu[(size_t) e][(size_t) f * E + c] * xq[(size_t) c];
                 }
                 g *= t[0];
                 u *= t[1];
@@ -576,7 +606,7 @@ void test_experts_fp4() {
             const std::vector<float> hq = fp4_two_round(hh.data(), F);
             for (int c = 0; c < E; ++c) {
                 double ov = 0;
-                for (int f = 0; f < F; ++f) ov += (double) ex.wd[e][(size_t) c * F + f] * hq[(size_t) f];
+                for (int f = 0; f < F; ++f) ov += (double) wd[(size_t) e][(size_t) c * F + f] * hq[(size_t) f];
                 ref[(size_t) r * E + c] += (double) w[(size_t) r * K + s] * ov;
             }
         }
@@ -589,7 +619,9 @@ void test_experts_fp4() {
         sr += ref[i] * ref[i];
     }
     const double rms = std::sqrt(se / std::max(sr, 1e-30));
-    const double rms_tol = BASALT_CUDA_CC < 100 ? 3e-4 : 3e-3;
+    // below sm_100 H is rounded to int8 again, so small differences in it move codes: 4.8e-4 with the capped SwiGLU's
+    // tanh.approx, 2.4e-4 with tanhf in its place
+    const double rms_tol = BASALT_CUDA_CC < 100 ? 1e-3 : 3e-3;
     std::printf("%-44s %.3e %s\n", "  relative rms vs CPU", rms, rms < rms_tol ? "ok" : "FAIL");
     failures += rms >= rms_tol;
     // the first 100 rows as a chunk of their own: every row's codes, chain over K and H are its own

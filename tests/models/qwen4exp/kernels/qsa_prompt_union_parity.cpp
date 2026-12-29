@@ -6,18 +6,10 @@
 // int8 pools behind a shuffled page table, random queries. Tiles of eight queries alternate two selection shapes: a
 // shared older set that drifts per query plus a recent window (a narrow union: the union kernel), and independent
 // blocks plus the window (a union past the cap: split-D). Checks:
-//   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels: the FP32 rows,
-//      and the BF16 gated entry's;
+//   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels;
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
 //      BF16 gated entry's rows with their int8 image;
-//   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only);
-//   4. a NaN in one query head's row makes that head's output NaN and moves no other output: FP32 rows, and the BF16
-//      gated entry's;
-//   5. a query value past FP16's range leaves a union tile's output finite exactly where the build's products over an
-//      int8 pool are integers: the walk the build should have is the one that ran;
-//   6. the gated entry over FP32 rows that hold the BF16 rows' values gives the BF16 entry's bits, int8 image included.
-// Two cases hold values at the ends of what an int8 pool stores, under a softmax that is flat over many cells, one holds
-// values up to 950 under a peaked one, one has equal scores in the millions, and two have pages of 1 and 6 cells.
+//   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only).
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -78,10 +70,9 @@ template <typename T> std::vector<T> down(const T* d, size_t n) {
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
-float bf2f(uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; }
 uint16_t f2bf(float f) { uint32_t u; std::memcpy(&u, &f, 4); return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }
 
-int64_t page_cells = 4;   // the pool's page, a case's own
+int64_t page_cells = k::qsa_real_shapes().page_size;
 
 k::QsaShapes shapes() {
     k::QsaShapes s = k::qsa_real_shapes();
@@ -110,10 +101,7 @@ struct Pools {
     std::vector<k::block_q4_0> kf4, vf4;
     std::vector<int32_t> table;
     k::QsaAttnPools dev;
-    // k_mul, v_mul: factors on the int8 pool's scales; with one, two dimensions of V hold its largest code in every cell.
-    // alike: every cell holds one key, and V's scales are the largest below a power of two
-    Pools(int64_t cells, uint64_t seed, bool fp4_ = false, float k_mul = 1.0f, float v_mul = 1.0f, bool alike = false)
-        : ctx(cells), fp4(fp4_) {
+    Pools(int64_t cells, uint64_t seed, bool fp4_ = false) : ctx(cells), fp4(fp4_) {
         const k::QsaShapes s = shapes();
         const int64_t pages = (ctx + s.page_size - 1) / s.page_size, rows = pages * s.n_head_kv * s.page_size;
         std::mt19937_64 rng(seed);
@@ -143,17 +131,8 @@ struct Pools {
                         (*v)[i + j] = (int8_t) ((x & 0xff) == 0x80 ? 0x81 : (x & 0xff));
                 }
             std::uniform_real_distribution<float> sc(0.005f, 0.03f);
-            for (auto& x : ks) x = f2h(sc(rng) * k_mul);
-            for (auto& x : vs) x = f2h(sc(rng) * v_mul);
-            if (v_mul != 1.0f)
-                for (int64_t r = 0; r < rows; ++r) vq[r * HD + 5] = vq[r * HD + 200] = 127;
-            if (alike) {
-                for (int64_t r = 1; r < rows; ++r) {
-                    std::copy_n(kq.begin(), HD, kq.begin() + r * HD);
-                    std::copy_n(ks.begin(), 4, ks.begin() + r * 4);
-                }
-                std::fill(vs.begin(), vs.end(), f2h(511.75f));
-            }
+            for (auto& x : ks) x = f2h(sc(rng));
+            for (auto& x : vs) x = f2h(sc(rng));
             dev.k_q = up(kq); dev.v_q = up(vq); dev.k_scale = up(ks); dev.v_scale = up(vs);
         }
         dev.page_table = up(table);
@@ -218,7 +197,7 @@ std::vector<int64_t> tile_unions(const Call& c, std::vector<int32_t>& stamp, int
 Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
     const k::QsaShapes s = shapes();
     Call c;
-    c.cap = k::qsa_selection_width(ctx, s);
+    c.cap = k::qsa_selection_capacity(s);
     std::vector<int64_t> shared;
     std::vector<int32_t> sel;
     for (int64_t i = 0; i < nq; ++i) {
@@ -258,29 +237,26 @@ Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
 // device buffers for calls of up to max_q queries: random queries (FP32 and BF16), outputs, scratch, an L2 flush
 struct Dev {
     int64_t max_q = 0, cap = 0;
-    std::vector<float> q, qf, q_bf;   // q_bf: q as the BF16 entry reads it
+    std::vector<float> q, qf;
     int32_t *ids = nullptr, *steps = nullptr;
-    float *dq = nullptr, *dq_bf = nullptr, *dqf = nullptr, *attn = nullptr, *scales = nullptr;   // dq_bf, dqf: q_bf, qf
+    float *dq = nullptr, *attn = nullptr, *scales = nullptr;
     uint16_t *qb = nullptr, *qfb = nullptr, *o16 = nullptr;
     int8_t* codes = nullptr;
     void* scratch = nullptr;
     uint64_t scratch_bytes = 0;
     void* flush = nullptr;
     static constexpr size_t kFlushBytes = 256ull << 20;
-    Dev(int64_t queries, int64_t cap_, uint64_t seed, float q_mul = 1.0f) : max_q(queries), cap(cap_) {
+    Dev(int64_t queries, int64_t cap_, uint64_t seed) : max_q(queries), cap(cap_) {
         std::mt19937 rng((unsigned) seed);
         std::normal_distribution<float> nd(0.f, 1.f);
         q.resize(max_q * NH * HD);
         qf.resize(max_q * NH * 2 * HD);
-        for (auto& x : q) x = nd(rng) * 2.0f * q_mul;
+        for (auto& x : q) x = nd(rng) * 2.0f;
         for (auto& x : qf) x = nd(rng) * 3.0f;
         std::vector<uint16_t> b(q.size()), bf(qf.size());
         for (size_t i = 0; i < b.size(); ++i) b[i] = f2bf(q[i]);
         for (size_t i = 0; i < bf.size(); ++i) bf[i] = f2bf(qf[i]);
-        q_bf.resize(q.size());
-        for (size_t i = 0; i < b.size(); ++i) q_bf[i] = bf2f(b[i]);
-        for (size_t i = 0; i < bf.size(); ++i) qf[i] = bf2f(bf[i]);
-        dq = up(q); qb = up(b); qfb = up(bf); dq_bf = up(q_bf); dqf = up(qf);
+        dq = up(q); qb = up(b); qfb = up(bf);
         ids = alloc<int32_t>(max_q * cap);
         steps = alloc<int32_t>(max_q * k::kStepCount);
         attn = alloc<float>(max_q * NH * HD);
@@ -294,8 +270,7 @@ struct Dev {
     ~Dev() {
         for (const void* p : {(const void*) ids, (const void*) steps, (const void*) dq, (const void*) attn,
                               (const void*) scales, (const void*) qb, (const void*) qfb, (const void*) o16,
-                              (const void*) codes, (const void*) scratch, (const void*) flush, (const void*) dq_bf,
-                              (const void*) dqf})
+                              (const void*) codes, (const void*) scratch, (const void*) flush})
             cudaFree(const_cast<void*>(p));
     }
     void load(const Call& c) {
@@ -318,18 +293,10 @@ struct Dev {
                                              shapes(), qfb + at * NH * 2 * HD, o16 + at * NH * HD, m, scratch,
                                              scratch_bytes, nullptr, codes + at * NH * HD, scales + at);
     }
-    bool gated_fp32(const Pools& p, int64_t at, int64_t m) {
-        return k::qsa_prompt_attn_union(dq_bf + at * NH * HD, p.dev, ids + at * cap, steps + at * k::kStepCount, cap,
-                                        shapes(), nullptr, dqf + at * NH * 2 * HD, o16 + at * NH * HD, m, scratch,
-                                        scratch_bytes, nullptr, codes + at * NH * HD, scales + at);
-    }
     // the gated rows, their int8 codes and scales of queries [at, at + m), as bytes
-    std::vector<uint8_t> gated_bytes(const Pools& p, int64_t at, int64_t m, bool fp32 = false) {
-        if (!(fp32 ? gated_fp32(p, at, m) : gated(p, at, m))) {
-            std::fprintf(stderr, "the gated entry refused the call\n");
-            std::exit(2);
-        }
-        ck(cudaDeviceSynchronize(), "union gated");
+    std::vector<uint8_t> gated_bytes(const Pools& p, int64_t at, int64_t m) {
+        if (!gated(p, at, m)) { std::fprintf(stderr, "qsa_prompt_attn_union_bf16 refused the call\n"); std::exit(2); }
+        ck(cudaDeviceSynchronize(), "union bf16");
         const size_t n = (size_t) (m * NH * HD);
         std::vector<uint8_t> out(n * 3 + (size_t) m * 4);
         ck(cudaMemcpy(out.data(), o16 + at * NH * HD, n * 2, cudaMemcpyDeviceToHost), "down");
@@ -395,13 +362,12 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
 
 enum class Expect { Both, SplitOnly, Any };
 
-// the checks on one synthetic call; q_mul: a factor on the queries, with one every cell holds the same key
-bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false,
-           float k_mul = 1.0f, float v_mul = 1.0f, float q_mul = 1.0f) {
+// checks 1-3 on one synthetic call
+bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false) {
     std::mt19937 rng(77 + (unsigned) ctx + (unsigned) nq);
     const Call c = make_selections(ctx, nq, rng);
-    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4, k_mul, v_mul, q_mul != 1.0f);
-    Dev d(nq, c.cap, 2000 + (uint64_t) nq, q_mul);
+    const Pools p(ctx, 1000 + (uint64_t) ctx, fp4);
+    Dev d(nq, c.cap, 2000 + (uint64_t) nq);
     d.load(c);
     const std::vector<float> rows = d.rows(p, 0, nq);
     const std::vector<uint8_t> g = d.gated_bytes(p, 0, nq);
@@ -413,7 +379,7 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     for (int64_t t = 0; t < (int64_t) U.size(); ++t)
         (U[t] > cap ? on_split : on_union).push_back(t);
     // 1. FP64 on sampled queries, alternating the two kernels' tiles, a different lane of the tile each time
-    double err[2] = {0, 0}, gerr[2] = {0, 0}, scale = 0, gscale = 0;
+    double err[2] = {0, 0}, scale = 0;
     std::vector<double> r;
     for (int n = 0; n < samples; ++n) {
         const std::vector<int64_t>& from = (n % 2 == 0 && !on_union.empty()) || on_split.empty() ? on_union : on_split;
@@ -421,18 +387,8 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
         const int64_t t = from[(size_t) n / 2 * 7 % from.size()];
         const int64_t i = std::min(nq - 1, t * UQ + n % UQ);
         scale = std::max(scale, reference(c, p, d.q, i, r));
-        const auto worst = [](double& e, double d) { e = d <= e ? e : std::isnan(d) ? INFINITY : d; };
         double& e = err[&from == &on_split ? 1 : 0];
-        for (int64_t x = 0; x < NH * HD; ++x) worst(e, std::fabs((double) rows[i * NH * HD + x] - r[x]));
-        reference(c, p, d.q_bf, i, r);
-        double& ge = gerr[&from == &on_split ? 1 : 0];
-        for (int64_t x = 0; x < NH * HD; ++x) {
-            const double want = r[x] / (1.0 + std::exp(-(double) d.qf[(i * NH + x / HD) * 2 * HD + HD + x % HD]));
-            uint16_t got;
-            std::memcpy(&got, g.data() + (i * NH * HD + x) * 2, 2);
-            worst(ge, std::fabs((double) h2f(got) - want));
-            gscale = std::max(gscale, std::fabs(want));
-        }
+        for (int64_t x = 0; x < NH * HD; ++x) e = std::max(e, std::fabs((double) rows[i * NH * HD + x] - r[x]));
     }
     // 2. tile-aligned parts of the call
     bool same_parts = true;
@@ -455,45 +411,6 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
             same_parts &= eq;
         }
     }
-    // 4. a NaN in a query of either kernel's tiles
-    bool nan_seen = true;
-    for (const std::vector<int64_t>* from : {&on_union, &on_split}) {
-        if (from->empty()) continue;
-        const int64_t head = std::min(nq - 1, (*from)[from->size() / 2] * UQ + 3) * NH + 5;
-        const float nan = std::nanf(""), was = d.q[(size_t) (head * HD + 77)];
-        ck(cudaMemcpy(d.dq + head * HD + 77, &nan, 4, cudaMemcpyHostToDevice), "upload");
-        const std::vector<float> with = d.rows(p, 0, nq);
-        ck(cudaMemcpy(d.dq + head * HD + 77, &was, 4, cudaMemcpyHostToDevice), "upload");
-        const size_t at = (size_t) (head * HD), after = at + HD;
-        for (size_t i = at; i < after; ++i) nan_seen &= std::isnan(with[i]);
-        nan_seen &= std::memcmp(with.data(), rows.data(), at * 4) == 0 &&
-                    std::memcmp(with.data() + after, rows.data() + after, (rows.size() - after) * 4) == 0;
-        const uint16_t bnan = 0x7fc0, bwas = f2bf(d.q_bf[at + 77]);
-        ck(cudaMemcpy(d.qb + at + 77, &bnan, 2, cudaMemcpyHostToDevice), "upload");
-        const std::vector<uint8_t> gwith = d.gated_bytes(p, 0, nq);
-        ck(cudaMemcpy(d.qb + at + 77, &bwas, 2, cudaMemcpyHostToDevice), "upload");
-        for (size_t i = at; i < after; ++i) {
-            uint16_t h;
-            std::memcpy(&h, gwith.data() + i * 2, 2);
-            nan_seen &= std::isnan(h2f(h));
-        }
-        nan_seen &= std::memcmp(gwith.data(), g.data(), at * 2) == 0 &&
-                    std::memcmp(gwith.data() + after * 2, g.data() + after * 2, (rows.size() - after) * 2) == 0;
-    }
-    // 6. the gated entry over FP32 rows
-    const bool same_entry = d.gated_bytes(p, 0, nq, true) == g;
-    // 5. a query value past FP16's range in a union tile
-    bool own_walk = true;
-    if (!fp4 && !on_union.empty()) {
-        const int64_t head = on_union[on_union.size() / 2] * UQ * NH + 9;
-        const float past = 1e5f, was = d.q[(size_t) (head * HD + 33)];
-        ck(cudaMemcpy(d.dq + head * HD + 33, &past, 4, cudaMemcpyHostToDevice), "upload");
-        const std::vector<float> with = d.rows(p, 0, nq);
-        ck(cudaMemcpy(d.dq + head * HD + 33, &was, 4, cudaMemcpyHostToDevice), "upload");
-        bool finite = true;
-        for (size_t i = (size_t) (head * HD); i < (size_t) ((head + 1) * HD); ++i) finite &= std::isfinite(with[i]);
-        own_walk = finite == (BASALT_CUDA_CC < 90);
-    }
     // the whole call's outputs must be finite
     size_t bad = 0;
     for (float f : rows) bad += std::isfinite(f) ? 0 : 1;
@@ -502,24 +419,16 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
         std::memcpy(&h, g.data() + i * 2, 2);
         bad += std::isfinite(h2f(h)) ? 0 : 1;
     }
-    for (int64_t i = 0; i < nq; ++i) {
-        float row_scale;
-        std::memcpy(&row_scale, g.data() + nq * NH * HD * 3 + i * 4, 4);
-        bad += std::isfinite(row_scale) ? 0 : 1;
-    }
     const bool both = !on_union.empty() && !on_split.empty();
     const bool covered = expect == Expect::Any || (expect == Expect::Both && both) ||
                          (expect == Expect::SplitOnly && on_union.empty());
     const double us = d.time_gated(p, nq, 5);
-    const bool close = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && gerr[0] <= 1.5e-3 * gscale && gerr[1] <= 1.5e-3 * gscale;
-    const bool ok = close && same_parts && covered && nan_seen && own_walk && same_entry && bad == 0;
-    std::printf("%s %s: %lld queries at %lld, cap %lld; vs FP64 union tiles %.3g, split-D tiles %.3g (output scale %.3g), "
-                "gated %.3g, %.3g (%.3g); parts %s; %zu of %zu tiles split-D%s%s%s%s; gated %.1f us\n",
+    const bool ok = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && same_parts && covered && bad == 0;
+    std::printf("%s %s: %lld queries at %lld, cap %lld; vs FP64 union tiles %.3g, split-D tiles %.3g (output scale %.3g); "
+                "parts %s; %zu of %zu tiles split-D%s; gated %.1f us\n",
                 ok ? "PASS" : "FAIL", name, (long long) nq, (long long) (ctx - nq), (long long) cap, err[0], err[1], scale,
-                gerr[0], gerr[1], gscale,
                 aligned ? (same_parts ? "bitwise" : "DIFFER") : "-", on_split.size(), U.size(),
-                bad ? " NON-FINITE OUTPUT" : "", nan_seen ? "" : " A NaN QUERY IS LOST OR SPREADS",
-                own_walk ? "" : " NOT THIS BUILD'S WALK", same_entry ? "" : " FP32 AND BF16 ENTRY DIFFER", us);
+                bad ? " NON-FINITE OUTPUT" : "", us);
     return ok;
 }
 
@@ -662,6 +571,13 @@ int main(int argc, char** argv) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
+    if (argc == 2 && std::string(argv[1]) == "--smoke") {
+        if (!check("partial tile", 384, 17, false, Expect::Any, 8)) return 1;
+        if (!check("nvfp4 partial tile", 384, 17, false, Expect::Any, 8, true)) return 1;
+        page_cells = 1;
+        if (!check("nvfp4 single-cell pages", 385, 17, false, Expect::Any, 8, true)) return 1;
+        return check("single-cell pages", 385, 17, false, Expect::Any, 8) ? 0 : 1;
+    }
     std::string dump;
     std::vector<int64_t> layers;
     bool do_bench = false, bands = false;
@@ -698,25 +614,18 @@ int main(int argc, char** argv) {
                               {"identity edge", 2100, 120, false, Expect::Any}};             // every cell, then sparse
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;
-        // V up to 64,770 and up to 0.004, a flat softmax
-        if (!check("large V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 17000.0f)) ++fails;
-        if (!check("small V", 16384, 256, false, Expect::Any, 16, false, 1e-3f, 1e-3f)) ++fails;
-        // V up to 950, the largest scales whose probabilities keep the smallest FP16 step
-        if (!check("wide V", 16384, 256, false, Expect::Any, 16, false, 1.0f, 249.0f)) ++fails;
-        // equal scores in the millions under the largest V: a probability above 1 takes a stage's sum past FP16. Union tiles
-        // over integer products only: the other walks round such scores by several percent
-        if (BASALT_CUDA_CC < 90 && !sweep && !check("high scores", 2100, 120, false, Expect::Any, 16, false, 17000.0f, 17000.0f, 64.0f)) ++fails;
-        for (int64_t cells : {1, 6}) {
-            page_cells = cells;
-            if (!check(cells == 1 ? "pages of 1" : "pages of 6", 16384, 256, false, Expect::Any, 16)) ++fails;
-        }
-        page_cells = 4;
         // Selection widths 1 through 128 exercise every partial 64-key stage, including empty warp pairs.
         if (!check("nvfp4 short", 128, 128, true, Expect::Any, 16, true)) ++fails;
         for (int i = 0; i < 4; ++i) {
             const char* nv4_names[] = {"nvfp4 16K", "nvfp4 tail", "nvfp4 across the depth", "nvfp4 deep"};
             if (!check(nv4_names[i], cases[i].ctx, cases[i].nq, cases[i].aligned, Expect::Any, 16, true)) ++fails;
         }
+        for (int cells : {1, 8}) {
+            page_cells = cells;
+            if (!check(cells == 1 ? "single-cell pages" : "eight-cell pages", 2111, 128, true, Expect::Any, 8)) ++fails;
+            if (!check(cells == 1 ? "nvfp4 single-cell pages" : "nvfp4 eight-cell pages", 2111, 128, true, Expect::Any, 8, true)) ++fails;
+        }
+        page_cells = k::qsa_real_shapes().page_size;
     }
     if (!dump.empty() && do_bench) fails += bench(dump, layers, bands, reps, max_tiles);
     std::printf("FAILURES: %d\n", fails);

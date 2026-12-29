@@ -15,8 +15,10 @@
 #include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,6 +35,7 @@ struct Prefill::Run {
     Run(Prefill& owner, const int64_t* tokens, int64_t n, int64_t pos0, std::string& err)
         : owner(owner), tokens(tokens), n(n), pos0(pos0), err(err) {}
     bool execute();
+    bool execute_grouped(bool& handled);
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
     int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
@@ -74,7 +77,9 @@ struct Prefill::Run {
 
 struct Prefill::Run::Chunk {
     struct Experts;
-    Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
+    Chunk(Run& run, int64_t c0, int64_t lb, int64_t le)
+        : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0), c_lb(lb), c_le(le) {}
+    Chunk(Run& run, int64_t c0) : Chunk(run, c0, run.LB, run.LE) {}
     bool execute();
     bool inputs();
     /// `side`: the upload goes on the copy stream, after this stream's work so far (the last chunk's reads of the buffer), and
@@ -97,7 +102,21 @@ struct Prefill::Run::Chunk {
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
+    /// The run's adapter at layer l: `x` [T][in] (FP16) through its factors at each place onto the place's rows, BF16 or FP32.
+    /// Nothing without an adapter or factors there.
+    struct AdStep { basalt::models::qwen4exp::Proj at; void* y; int64_t ld; };
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const uint16_t* x, bool y_f32 = false);
+    bool adapted(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    void adapt_streams(int64_t l);                   // the residual streams after layer l, in FP32
+    void adapt_embedding(int64_t t, int64_t rows);   // the token rows emb [t, t + rows) of tok_dev, before they are broadcast
+    /// What the adapter adds to the outputs of `n` experts whose rows [bounds[i], bounds[i + 1]) (device; null: one expert's, from row 0) the down product
+    /// took from h, whose first row is h_start, and wrote to `down`; `rows`: about how many in all. down_scale[i]: a scale folded
+    /// into h (device), null: none.
+    void adapt_experts(int64_t l, const int32_t* experts, int n, int64_t rows, const int32_t* bounds, const void* h, basalt::adapter::Num h_num,
+                       int64_t h_start, void* down, basalt::adapter::Num down_num, const float* const* down_scale = nullptr);
     int finish();
+    bool finish_grouped_async();
+    bool finish_grouped_step(uint16_t* rb_dst);
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool copy_ahead(int64_t L);
     bool stage(int sl, const StreamEntry& en, size_t bytes, bool skip, std::string& error);
@@ -138,8 +157,21 @@ struct Prefill::Run::Chunk {
     decltype(Run::pos0)& pos0 = run.pos0;
     decltype(Run::err)& err = run.err;
     decltype(Run::owner)& owner = run.owner;
+    /// The run's adapter has factors for routed experts: this card computes all of the chunk's, on the paths that keep the
+    /// down product's input.
+    const bool expert_steps = owner.adapted_experts();
     int64_t c0;
     const int64_t T, p0;
+    const int64_t c_lb, c_le;
+    bool grouped = false;
+    bool grouped_first = false;
+    bool grouped_last = false;
+    bool grouped_stage_live = false;
+    bool grouped_rb_preloaded = false;
+    uint16_t* grouped_rb_host = nullptr;
+    const basalt::kernels::KvHostPools* grouped_stages = nullptr;
+    int64_t grouped_qsa_base = 0;
+    int64_t grouped_qsa_count = 0;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
     enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };
@@ -151,8 +183,8 @@ struct Prefill::Run::Chunk {
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
     const bool stream_all = (m.tp_sync != nullptr || m.ring > STAGE) && T >= stream_all_min() && m.src != nullptr;
-    // the peer takes the rows of a routed-only chunk up to its buffers' size
-    PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
+    // the peer takes a balanced share of a routed-only chunk up to its buffers' size (never under stream_all, TP, or adapted experts)
+    PeerPrefill* const ppc = !stream_all && m.tp_sync == nullptr && m.pp && m.peer_share && !expert_steps && T <= m.pp->T_max ? m.pp.get() : nullptr;
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

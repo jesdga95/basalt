@@ -28,7 +28,7 @@ void i8p_head(const void* planes, int n_in, int n_out, const void* x_key, int nc
 void i8p_head_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
                     int ld_y, void* stream);
 /// The rows ids[0, n_rows) of the head (a negative id reads row 0): y[t * n_rows + i] = row ids[i] . column t, the
-/// same bits, at most 8 columns.
+/// same bits, in slices of at most 8 columns.
 void i8p_head_rows(const void* planes, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_key, int ncols,
                    float* y, void* stream);
 

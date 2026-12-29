@@ -1,9 +1,9 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/prefill/moe_mmq.hpp"
 
 #include <cuda.h>
 
@@ -74,35 +74,47 @@ struct CachingPool : ggml_cuda_pool {
     struct Buf { void * p; size_t size; bool used; };
     std::vector<Buf> bufs;
     std::mutex mu;
-    cudaError_t acquire(size_t size, size_t * actual_size, void ** out) {
-        std::lock_guard<std::mutex> lk(mu);
-        for (auto & b : bufs)
-            if (!b.used && b.size >= size) {
-                b.used = true;
-                *actual_size = b.size;
-                *out = b.p;
-                return cudaSuccess;
-            }
-        const basalt::core::OnDevice od(device);
-        const cudaError_t status = cudaMalloc(out, size);
-        if (status != cudaSuccess) return status;
-        bufs.push_back({*out, size, true});
-        *actual_size = size;
-        return cudaSuccess;
-    }
     bool reserve(size_t size) override {
         void * p = nullptr;
         size_t actual = 0;
-        if (acquire(size, &actual, &p) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto & b : bufs)
+                if (!b.used && b.size >= size) return true;
+            const basalt::core::OnDevice od(device);
+            const cudaError_t e = cudaMalloc(&p, size);
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            actual = size;
+            bufs.push_back({p, actual, false});
         }
-        free(p, actual);
         return true;
     }
     void * alloc(size_t size, size_t * actual_size) override {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto & b : bufs)
+            if (!b.used && b.size >= size) { b.used = true; *actual_size = b.size; return b.p; }
+        const basalt::core::OnDevice od(device);
         void * p = nullptr;
-        CUDA_CHECK(acquire(size, actual_size, &p));
+        const cudaError_t e = cudaMalloc(&p, size);
+        if (e != cudaSuccess) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void) cudaGetLastError();
+                free_b = total_b = 0;
+            }
+            basalt::log::error("basalt",
+                               "mmq: %s: cudaMalloc(%zu B / %.1f MiB) on CUDA%d (free %.1f / %.1f MiB, pool %zu bufs)\n"
+                               "  in %s at %s:%d",
+                               cudaGetErrorString(e), size, (double) size / 1048576.0, device,
+                               (double) free_b / 1048576.0, (double) total_b / 1048576.0, bufs.size(),
+                               __func__, __FILE__, __LINE__);
+            std::abort();
+        }
+        bufs.push_back({p, size, true});
+        *actual_size = size;
         return p;
     }
     void free(void * ptr, size_t) override {
@@ -117,11 +129,11 @@ struct CachingPool : ggml_cuda_pool {
 };
 }  // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int device) {
-    return std::unique_ptr<ggml_cuda_pool>(new CachingPool(device));
-}
+ggml_cuda_pool * ggml_backend_cuda_context::new_pool_for_device(int device) { return new CachingPool(device); }
 
-ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+    for (ggml_cuda_pool * pool : pools) delete pool;
+}
 
 namespace basalt::prefill::mmq {
 

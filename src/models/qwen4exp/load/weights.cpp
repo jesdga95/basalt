@@ -2,14 +2,10 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "../cli/refusal.hpp"
-#include "../cli/loop_adapter.hpp"
 #include "context.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#include "lora.hpp"
-#include "lora_internal.hpp"
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
@@ -70,20 +66,8 @@ int weights(Context& context) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        uint64_t df_sec = srcs.dflash2.bytes;
-        if (const basalt::core::Json* dfm = context.model_file->meta().get("dflash2")) {
-            if (const basalt::core::Json* ts = dfm->get("tensors")) {
-                const basalt::core::Json* cb = ts->get("candidate_selector.predecessor_codebook");
-                if (cb == nullptr) cb = ts->get("selector.pred");
-                const basalt::core::Json* b = cb ? cb->get("bytes") : nullptr;
-                if (b != nullptr && b->type == basalt::core::Json::Type::Int && !b->neg &&
-                    b->u64() > 0 && b->u64() % 256 == 0 && b->u64() < df_sec / 2) {
-                    df_sec -= 2 * b->u64();
-                }
-            }
-        }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
-                                                            basalt::models::qwen4exp::window_rows(o), df_sec,
+                                                            basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
                                                             head_bytes);
     }
     // the DMTP drafter's bytes: the full-attention rings hold the context ceiling, capped at 262144 cells (v1)
@@ -309,35 +293,6 @@ int weights(Context& context) {
                           (long long) g.n_head, (long long) g.n_head_kv, (long long) g.ffn_width());
     }
 
-    // --lora: the PEFT LoRA merges into the int8 copies just placed - the main card's, so a layer split or stage run
-    // would leave other stages' copies unmerged and tensor parallelism shards those copies across cards; refuse every
-    // sharding mode until the merge follows the placement. A serve run with
-    // a peer expert card reads its prompt stages from the BASE file's weights (engine_run.cpp's split_want), which the
-    // merge never touches, so that counts as a stage run here too - conservatively: the split may still turn off later
-    // on what the cards can do.
-    if (!o.lora_path.empty()) {
-        if (multi_gpu || tp_on || o.gpu_stages || (o.serve && o.peer_device >= 1)) {
-            err = "--lora merges the main card's int8 projections and does not support tensor parallelism, layer "
-                  "splits, stage runs or peer prompt stages yet; drop them, or start without --lora";
-            basalt::log::error("basalt generate", "%s", err.c_str());
-            return 1;
-        }
-        // The file is validated before the model loads: a wrong path, an unsupported mode or pattern, a tensor that
-        // is not part of a mergeable adapter or a wrong dtype refuses now rather than after the whole load. The deferred
-        // merge repeats every check on the bytes it actually consumes.
-        if (!lora_internal::validate_adapter_file(o.lora_path, g.n_layers, err)) {
-            basalt::log::error("basalt generate", "%s", err.c_str());
-            return 1;
-        }
-        // DenseI8::place only QUEUES the int8 reads and points the table at the block: merging now would be overwritten
-        // when place_start lands them. The merge runs after that pass, through `after`, whose steps stop the start on
-        // failure (prompt_split.cpp runs them right after place_start).
-        context.after->push_back([&o, &wt, &g](std::string& e) {
-            if (!apply_lora(o.lora_path, wt, g, e)) return false;
-            return true;
-        });
-    }
-
     // The fused hyper-connection read needs the layout where R lags by one pending write; the per-stage measurement
     // needs the unfused layout of R.
     basalt::core::layer_set_fused_gr(!o.gpu_stages && !o.stage_timing);
@@ -372,38 +327,15 @@ int weights(Context& context) {
             basalt::kernels::mrope_table_set(context.tp->mrope);
         }
     }
-    // before session_init: every graph captured from here on has the vector's kernels where it applies
-    std::string cvec_summary = "0";
-    if (!o.cvec_files.empty()) {
-        std::string ce;
-        if (!cli::load_control_vectors(o, g, cvec_summary, ce)) {
-            basalt::log::error("basalt generate", "control vector: %s", ce.c_str());
-            return 2;
+    if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
+        bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);
+        for (const int d : o.peer_devices) {
+            const basalt::core::OnDevice on(d);
+            ok = ok && context.adapters->upload_experts(0, g.n_layers, err);
         }
-        if (tp_on) {
-            const basalt::core::OnDevice on1(context.tp->dev);
-            if (!basalt::kernels::cvec_replicate(ce)) {
-                basalt::log::error("basalt generate", "TP=2 rank 1 control vector: %s", ce.c_str());
-                return 1;
-            }
-        }
-    }
-    {
-        std::string le;
-        if (!cli::load_loop_adapter(o, g, le)) {
-            basalt::log::error("basalt generate", "loop adapter: %s", le.c_str());
-            return 2;
-        }
-    }
-    // the refusal-direction bank: loaded once here, before any session is carved or graph captured.  The bank rides
-    // the control vector's tables (project mode, unit directions, scale 1), so every site the vector applies -
-    // the row flows of decode, prefill and the verify recorder - applies the bank too.
-    std::string ablate_summary = "0";
-    if (!o.ablate_file.empty()) {
-        std::string ae;
-        if (!cli::load_refusal(o.ablate_file, g, ablate_summary, ae)) {
-            basalt::log::error("basalt generate", "refusal direction: %s", ae.c_str());
-            return 2;
+        if (!ok) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 1;
         }
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
@@ -447,8 +379,6 @@ int weights(Context& context) {
     context.wt = &wt;
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
-    context.cvec_summary = &cvec_summary;
-    context.ablate_summary = &ablate_summary;
     context.ss = &ss;
     context.sbuf = &sbuf;
     context.main_stream = &main_stream;

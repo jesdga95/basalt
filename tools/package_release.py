@@ -20,7 +20,8 @@ import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
-TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
+TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py",
+         "tools/gguf_reader.py", "tools/gguf_writer.py", "tools/ggufq.py", "tools/convert/gguf_capabilities.json")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")
 SKIP_DIRS = {"__pycache__", "tests", "img", "community", "assets"}   # docs/img, docs/community, docs/assets are web-only
@@ -39,6 +40,9 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing")
         out.append((root / rel, rel, False))
+    for p in sorted((root / "tools/convert").rglob("*")):
+        if p.suffix in (".py", ".cu", ".txt") and not p.name.startswith("test_") and "testdata" not in p.parts:
+            out.append((p, p.relative_to(root).as_posix(), False))
     for tree in TREES:
         base = root / tree
         if not base.is_dir():

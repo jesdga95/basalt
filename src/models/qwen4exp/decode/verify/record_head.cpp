@@ -8,13 +8,13 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/q5k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -34,6 +34,12 @@ bool Verifier::WindowRecorder::head() {
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         bool head_q8 = false;
+        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read, which writes it itself
+        // from FP8 matrices)
+        int tap = -1;
+        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+            if (v_.df_layers_[k] + 1 == g.n_layers) tap = (int) k;
+        const bool tap_read = false;   // Ada hc_fused_read does not write h.tap_bf16; use the explicit tap copy below
         if (fuse_head_gr) {
             std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
@@ -60,6 +66,7 @@ bool Verifier::WindowRecorder::head() {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
+                if (tap_read) { h.tap_bf16 = v_.df_taps_ + tap * N; h.tap_ld = v_.df_ld_; }
                 hc_fused_read(h, cs);
             } else {
                 fused_gr_read_multi(fa.data(), T, v_.xn_, cs);
@@ -76,17 +83,11 @@ bool Verifier::WindowRecorder::head() {
                 }
             }
         }
-        // the block drafter's tap of the last layer: the mix entering the final norm (the head's read)
-        bool taps_last = false;
-        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-            if (v_.df_layers_[k] + 1 == g.n_layers) {
-                taps_last = true;
-                if (v_.df_tap_hc_mean_)
-                    hc_mean_f32_strided(Rt(0), v_.df_taps_ + k * N, v_.df_ld_, N, (int) HC, T, cs);
-                else
-                    copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
-            }
-        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
+        if (tap >= 0 && !tap_read) {
+            if (v_.df_hc_mean_) dflash2_tap(Rt(0), T, (int) HC, (int) N, v_.df_taps_ + tap * N, v_.df_ld_, cs);
+            else copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+        }
+        if (tap >= 0 && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
         const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
@@ -112,10 +113,12 @@ bool Verifier::WindowRecorder::head() {
                 err = std::string("verify head (tp2 rank 1): ") + e.what();
                 return false;
             }
-            stamp(g.n_layers, 1);
+            stamp(v_.n_steps_, 1);
             return true;
         }
         bool tp_sampled_here = false;
+        // an adapter moves every row, so none may be left at a bound
+        const bool all_rows = touched_place(models::qwen4exp::head_place(g));
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
@@ -146,17 +149,13 @@ bool Verifier::WindowRecorder::head() {
                                        T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
                         tp_sampled_here = true;
                     } else {
-                        tp_wait_logits(*v_.tp_sync_, cs);
-                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
-                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
-                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
-                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
+                        tp_wait_logits(*v_.tp_sync_, cs, v_.tp_r1_rows_, v_.head_logits_, T, v_.tp_r0_, v_.tp_r1_);
                     }
                 } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
-                    if (v_.head_keep_d_ != nullptr && T <= i8p_vhead_columns())
+                    if (v_.head_keep_d_ != nullptr && !all_rows && T <= i8p_vhead_columns())
                         i8p_vhead(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.xq_, T, v_.head_logits_,
                                   v_.head_keep_d_, v_.vhead_scratch_, cs);
                     else
@@ -193,14 +192,14 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
+                else if (v_.head_->type() == 14 && !all_rows && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
                     q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                               v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
                 else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
+                else if (v_.head_->planes() && !all_rows && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -212,6 +211,7 @@ bool Verifier::WindowRecorder::head() {
                 return false;
             }
         }
+        adapt_head();
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
