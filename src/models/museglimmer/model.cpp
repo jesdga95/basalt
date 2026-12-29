@@ -2,6 +2,7 @@
 // The context is sized from what the weights leave, the sessions' caches from the KV pool.
 #include "models/museglimmer/model.hpp"
 
+#include "models/museglimmer/ablation.hpp"
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/places.hpp"
 #include "models/museglimmer/prompt.hpp"
@@ -32,9 +33,9 @@
 namespace basalt::models::museglimmer {
 namespace {
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8, nvfp4 or zha)
 KvType kv_type_of(const std::string& kv) {
-    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+    return kv == "fp8" ? KvType::F8 : (kv == "int8" || kv == "zha") ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
 }
 
 }  // namespace
@@ -362,12 +363,30 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
+    pack_.geo.hierarchical = req.kv == "zha";
+    if (pack_.geo.hierarchical && (std::max(req.sessions, 1) != 1 || req.gpus.cards.size() > 1 || req.draft))
+        return {model::Status::Error, "--kv zha needs one session, one GPU and --spec 0"};
+    const Geometry& g = pack_.geo;
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (g.hierarchical) {
+        if (want > g.context_length && g.context_length > 0)
+            return {model::Status::Error, "--kv zha: requested context exceeds the pack limit"};
+        const int slots = g.n_layers, layers = (int) std::count(g.swa.begin(), g.swa.end(), false);
+        bool known = false;
+        const uint64_t available = platform::ram_budget(&known);
+        const uint64_t budget = known ? available : UINT64_MAX;
+        if (!hierarchy_.init(false, g.n_kv, slots, layers, want, budget, err))
+            return {model::Status::Error, "museglimmer: " + err};
+        basalt::log::info("basalt museglimmer", "experimental ZHA: %llu MiB mapped INT8 leaves, %d global layers, approximate attention",
+                          (unsigned long long) ((2ull * layers * want * zha::row_bytes(false, g.n_kv)) >> 20), layers);
+    }
+    AblationBank ablation;
+    if (!req.ablate_file.empty() && !load_ablation_file(req.ablate_file, g.n_layers, g.n_embd, ablation, err))
+        return {model::Status::Error, "museglimmer: " + err};
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt museglimmer", "--kv-resident %s requested, but host NUMA VMM is unavailable; using VRAM KV cells",
                           req.kv_host_vmm_auto ? "auto" : "host");
-    const Geometry& g = pack_.geo;
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
@@ -566,6 +585,24 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             }
             if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
                 if (!(w.in_down = small_f32(b + "ffn_down.input_scale", layer_reads, layer_file, err))) return false;
+            }
+            if (!ablation.layers.empty()) {
+                const AblationLayer& al = ablation.layers[(size_t) l];
+                auto up_vec = [&](const std::vector<float>& src, float scale, const float*& dst, float& dst_s) {
+                    if (src.empty()) return true;
+                    float* buf = (float*) device_buf(src.size() * sizeof(float));
+                    if (!buf || core::device_copy(buf, src.data(), src.size() * sizeof(float),
+                                                  cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "out of device memory for ablation vector";
+                        return false;
+                    }
+                    dst = buf;
+                    dst_s = scale;
+                    return true;
+                };
+                if (!up_vec(al.attn, al.attn_scale, w.ablate_attn, w.ablate_attn_s) ||
+                    !up_vec(al.mlp, al.mlp_scale, w.ablate_mlp, w.ablate_mlp_s))
+                    return false;
             }
         }
         load_dev_ = device_;
@@ -860,9 +897,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
         pack.geo.adapter_rank = std::max(1, adapters.rank);
     }
-    const Geometry& g = pack.geo;
+    Geometry& g = pack.geo;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const KvType kv = kv_type_of(ask.kv);
+    g.hierarchical = ask.kv == "zha";
+    if (g.hierarchical && (std::max(req.sessions, 1) != 1 || ask.cards.size() > 1 || req.draft)) {
+        p.reason = "--kv zha needs one session, one GPU and --spec 0";
+        return;
+    }
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;

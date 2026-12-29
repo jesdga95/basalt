@@ -366,12 +366,17 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             a.stq_r0 = 0;
             a.stq_T = rows;
         }
-        if (paired) capture_heads(*share, a, l, rows, st);
+        if (g_.hierarchical && !s.window)
+            zha::attend(m_.hierarchy()[l], {a.pos, a.q, s.n_head, 1.f, w.stq_o.blob ? x.attn_scr : nullptr,
+                                           nullptr, nullptr, nullptr, a.gate, a.ld_gate,
+                                           w.stq_o.blob ? nullptr : a.act}, rows, st);
+        else if (paired) capture_heads(*share, a, l, rows, st);
         else attn_rows(a, qd, rows, st);
         if (used_buf >= 0) cudaEventRecord(x.kv_copy_ready[used_buf], st);
         if (o_fused) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (w.ablate_attn) ablate_sublayer(x.tmp, w.ablate_attn, w.ablate_attn_s, rows, E, st);
         adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
@@ -413,6 +418,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        if (w.ablate_mlp) ablate_sublayer(x.mlp, w.ablate_mlp, w.ablate_mlp_s, rows, E, st);
         adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;

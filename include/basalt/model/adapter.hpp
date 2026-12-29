@@ -142,6 +142,7 @@ struct LoadRequest {
     bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)
     std::string lptune_file;          ///< --lptune-file: the adapter file (empty: beside the pack)
     float lptune_strength = 0.f;      ///< --lptune-strength: the edit scale (0: the edit does not run)
+    std::string ablate_file;          ///< --ablate: the ablation vector file (empty: off)
 };
 
 struct DecodeRequest {

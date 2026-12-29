@@ -53,10 +53,12 @@ static void hc_pf_next(basalt::kernels::HcFusedArgs& h, const WeightRef* wd, con
 }
 
 // pre(l, group): up to the ring
-bool Verifier::WindowRecorder::pre(int64_t l) {
+bool Verifier::WindowRecorder::pre(int64_t step) {
     using namespace basalt::kernels;
+    cur_step = step;
+    const int64_t l = step_phys(step);
     const int n = T;
-    stamp(l, 0);
+    stamp(step, 0);
     const LayerView v(wt, l);
     const char* pfx[2] = {"hc_attn_", "hc_ffn_"};
     const WeightRef *wn[2], *wd[2], *wu[2], *wi[2];
@@ -211,8 +213,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the block drafter's tap of layer l - 1, what the drafter was trained on: layer l's block input (the hc read's mixed rows,
     // which the FP8 read writes itself), or the mean of the streams (the read has folded layer l - 1's last write into them)
     int tap = -1;
-    for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-        if (v_.df_layers_[k] + 1 == l) tap = (int) k;
+    if (!loop_adapter().loaded() || loop_adapter().step(step).is_final_pass) {
+        for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
+            if (v_.df_layers_[k] + 1 == l) tap = (int) k;
+    }
     const bool tap_read = tap >= 0 && !v_.df_hc_mean_ && dec_hc && N == 2048 && hc_fp8_mix_has(wd[0]->data);
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned

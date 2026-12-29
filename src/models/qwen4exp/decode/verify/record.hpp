@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -57,13 +58,18 @@ struct Verifier::WindowRecorder {
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
     }
-    bool lazy_layer(int64_t l) const { return lazy && l < v_.le_ && gdn_idx[(size_t) l] > gdn_first; }
+    bool lazy_layer(int64_t step) const { return lazy && step < step_hi && gdn_idx[(size_t) step] > gdn_first; }
+    int64_t step_phys(int64_t step) const {
+        const auto& la = kernels::loop_adapter();
+        return la.loaded() ? la.step(step).phys_layer : step;
+    }
 
     Verifier& v_;
     int T;
     cudaStream_t cs;
     std::string& err;
-    int64_t step_lo = 0, step_hi = 0;
+    int64_t step_lo = 0, step_hi = 0, cur_step = 0;
+    bool cur_pending = false;
     const ModelGeometry& g = *v_.g_;
     const WeightTable& wt = *v_.wt_;
     SessionState& ss = *v_.ss_;

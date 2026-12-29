@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
 #include <string>
 
@@ -36,11 +37,71 @@ bool Verifier::WindowRecorder::run() {
     if (!inputs()) return false;
     fuse_head_gr = (v_.le_ == g.n_layers) &&
                    ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
-                   !steered(g.n_layers - 1);
-    if (!pre(v_.lb_)) return false;
-    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
-        if (!post(l)) return false;
-        if (l + 1 < v_.le_ && !pre(l + 1)) return false;
+                   !steered(g.n_layers - 1) &&
+                   !(loop_adapter().loaded() && loop_adapter().step(step_hi - 1).is_core_end);
+    const auto& la = loop_adapter();
+    const bool looped = la.loaded();
+    cur_pending = step_lo > 0 && !steered(step_lo - 1);
+    for (int64_t step = step_lo; step < step_hi; ++step) {
+        if (looped) {
+            const auto& st = la.step(step);
+            if (st.has_mixer) {
+                if (cur_pending) {
+                    if (comb_def) flush_comb();
+                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
+                    cur_pending = false;
+                }
+                const int mi = la.mixer_index(st.phys_layer);
+                if (mi < 0) { err = "verify: invalid loop mixer index"; return false; }
+                loop_apply_mixer_decode(la, st.pass, mi, v_.R_, v_.loop_mprev_, v_.R_,
+                                        v_.loop_cat_, v_.loop_mid_, v_.loop_delta_, T, cs);
+            }
+        }
+        if (!pre(step)) return false;
+        if (!post(step)) return false;
+        if (looped) {
+            const auto& st = la.step(step);
+            if (st.is_prelude_end) {
+                if (cur_pending) {
+                    if (comb_def) flush_comb();
+                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
+                    cur_pending = false;
+                }
+                if (cudaMemcpyAsync(v_.loop_anchor_, v_.R_, (size_t) T * HC * N * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "verify: loop anchor copy failed";
+                    return false;
+                }
+            }
+            if (st.is_core_end) {
+                if (cur_pending) {
+                    if (comb_def) flush_comb();
+                    loop_hc_flush(v_.R_, v_.bo_, v_.inj2_, HC, N, T, cs);
+                    cur_pending = false;
+                }
+                if (st.pass == 0 && la.loopcd_omega() != 0.0f && v_.loop_m0_ != nullptr) {
+                    if (cudaMemcpyAsync(v_.loop_m0_, v_.R_, (size_t) T * HC * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: loop m0 copy failed";
+                        return false;
+                    }
+                }
+                if (st.pass == la.num_passes() - 1 && la.loopcd_omega() != 0.0f) {
+                    const float* m_ref = la.loopcd_ref_penult() ? v_.loop_mprev_ : v_.loop_m0_;
+                    loop_cd_hidden(v_.R_, m_ref, v_.R_, HC, N, T, la.loopcd_omega(), true,
+                                   la.loopcd_outlier_thresh(), EPS, cs);
+                }
+                if (st.pass + 1 < la.num_passes()) {
+                    if (cudaMemcpyAsync(v_.loop_mprev_, v_.R_, (size_t) T * HC * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: loop mprev copy failed";
+                        return false;
+                    }
+                    loop_apply_workspace_entry_decode(la, st.pass + 1, v_.loop_anchor_, v_.loop_mprev_, v_.R_,
+                                                      v_.loop_cat_, v_.loop_mid_, v_.loop_delta_, v_.loop_rms_, T, cs);
+                }
+            }
+        }
     }
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head

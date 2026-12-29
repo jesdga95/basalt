@@ -151,6 +151,7 @@ if(BUILD_TESTING)
       src/models/qwen4exp/decode/mtp/draft.cpp
       src/models/qwen4exp/decode/mtp/lifecycle.cpp
       src/models/qwen4exp/decode/mtp/slots.cpp
+      src/models/qwen4exp/serve/lptune.cpp
       src/models/qwen4exp/serve/session.cpp
       PROPERTIES COMPILE_DEFINITIONS BASALT_MTP_SLOT_CHECKS)
   endif()

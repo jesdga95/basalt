@@ -439,18 +439,22 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     if (homes_.file > 0 || !peers_.empty() || any_per_expert() || homes_.main + cover_ != n_expert_) return true;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return true;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+    std::vector<int> eligible;
+    eligible.reserve((size_t) n_layers_);
     for (int l = 0; l < n_layers_; ++l) {
         const kc::NativeFmt& f = fmt_[(size_t) l];
         if (f.down_sectors || f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
             f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
             s_.layers[(size_t) l].blob_bytes != f.bytes)
-            return true;
+            continue;
+        eligible.push_back(l);
     }
+    if (eligible.empty()) return true;
     const auto t0 = std::chrono::steady_clock::now();
     if (permute && homes_.main > 0) {
         std::vector<uint8_t*> dev_downs;
-        dev_downs.reserve((size_t) n_layers_ * (size_t) homes_.main);
-        for (int l = 0; l < n_layers_; ++l) {
+        dev_downs.reserve(eligible.size() * (size_t) homes_.main);
+        for (int l : eligible) {
             const size_t down_off = fmt_[(size_t) l].down_off;
             for (int64_t s = base_lo_[(size_t) l]; s < base_lo_[(size_t) l] + base_n(l); ++s) {
                 if (owner_[(size_t) s] < 0) continue;
@@ -496,29 +500,31 @@ bool ExpertTier::init_sparse_down(std::string& err, bool permute) {
     }
     if (permute && cover_ > 0) {
         const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
-        std::atomic<int> next{0};
+        std::atomic<size_t> next{0};
         std::vector<std::thread> workers;
         for (int t = 0; t < n_threads; ++t)
             workers.emplace_back([&] {
-                for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < eligible.size();) {
+                    const int l = eligible[i];
                     for (int e = 0; e < n_expert_; ++e)
                         if (ram_idx_[(size_t) l * n_expert_ + e] >= 0)
                             kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd,
                                                             s_.n_ff);
+                }
             });
         for (std::thread& w : workers) w.join();
     }
     sparse_down_ = true;
-    for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+    for (int l : eligible) fmt_[(size_t) l].sparse_down = true;
     if (!permute)
-        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts already permuted in the shared region",
-                          n_layers_, n_expert_);
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x %d experts already permuted in the shared region",
+                          eligible.size(), n_layers_, n_expert_);
     else if (homes_.main > 0)
-        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
-                          n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x (%d VRAM + %d RAM) experts permuted in %.2f s",
+                          eligible.size(), n_layers_, homes_.main, cover_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     else
-        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s",
-                          n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %zu/%d layers x %d experts permuted in %.2f s",
+                          eligible.size(), n_layers_, n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     return true;
 }
 

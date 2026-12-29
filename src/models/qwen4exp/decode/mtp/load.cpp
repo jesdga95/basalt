@@ -82,7 +82,7 @@ uint64_t MtpDrafter::carve_buffers(uint8_t* base, const ModelGeometry& g, uint64
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        logits_ = b.take<float>(T * (uint64_t) (mtp_n_expert_ > 0 ? mtp_n_expert_ : g.n_expert)); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
         draft_h_ = b.take<float>(N);
@@ -162,6 +162,15 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 from.push_back(t.off);
                 const bool hc = is_hc8_matrix(t);
                 if (hc) {   // the 8-bit copy from the model file's table
+                    const int LR = (int) g.hc_lr, D = (int) (g.hc * g.n_embd);
+                    const bool is_down = t.name.find("input_mix_weight_down") != std::string::npos;
+                    const int exp_r = is_down ? LR : D, exp_c = is_down ? D : LR;
+                    if (t.rows != exp_r || t.cols != exp_c) {
+                        err = "mtp: " + t.name + " is " + std::to_string(t.rows) + "x" + std::to_string(t.cols) +
+                              ", expected " + std::to_string(exp_r) + "x" + std::to_string(exp_c) +
+                              " (incompatible MTP draft layer for this model)";
+                        return false;
+                    }
                     t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols, plan);
                     if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
                     staged += t.bytes;
@@ -208,22 +217,85 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the routed experts, one Q2_0 blob each
+    // ---- the MTP draft layer's routed experts, one blob each (all in VRAM on >16 GiB GPUs; mapped pinned RAM + hot VRAM LRU cache on <=16 GiB)
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
+        mtp_n_expert_ = files.experts.size() >= blob ? (int64_t) (files.experts.size() / blob) : g.n_expert;
+        const uint64_t bytes = (uint64_t) mtp_n_expert_ * blob;
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
-        LoadItem it;
-        it.file = plan.file(files.experts);
-        it.off = files.experts.offset;
-        it.bytes = bytes;
-        it.dev = experts_;
-        it.device = device_;
-        plan.add(it);
-        vram_ += bytes;
+        const int want_slots = vram_slots_for_device(mtp_n_expert_);
+        bool ram_backed = false;
+        if (want_slots > 0 && want_slots < mtp_n_expert_) {
+            void* h_ptr = nullptr;
+            void* d_ptr = nullptr;
+            if (cudaHostAlloc(&h_ptr, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) == cudaSuccess &&
+                cudaHostGetDevicePointer(&d_ptr, h_ptr, 0) == cudaSuccess) {
+                const uint64_t vbytes = (uint64_t) want_slots * blob;
+                if (cudaMalloc((void**) &experts_, vbytes) == cudaSuccess &&
+                    cudaMalloc((void**) &expert_ptrs_, (size_t) mtp_n_expert_ * sizeof(unsigned long long)) == cudaSuccess &&
+                    alloc_mapped((size_t) mtp_n_expert_ * sizeof(uint32_t) + 64, (void**) &h_ehits_, (void**) &m_ehits_)) {
+                    experts_host_ = (uint8_t*) h_ptr;
+                    experts_host_dev_ = (uint64_t) (uintptr_t) d_ptr;
+                    mtp_vram_slots_ = want_slots;
+                    h_eptr_.resize((size_t) mtp_n_expert_);
+                    prev_ehits_.assign((size_t) mtp_n_expert_, 0);
+                    mtp_score_.assign((size_t) mtp_n_expert_, 0.0f);
+                    mtp_slot_of_.assign((size_t) mtp_n_expert_, -1);
+                    mtp_slot_exp_.resize((size_t) want_slots);
+                    for (int e = 0; e < mtp_n_expert_; ++e) {
+                        if (e < want_slots) {
+                            mtp_slot_of_[(size_t) e] = e;
+                            mtp_slot_exp_[(size_t) e] = e;
+                            h_eptr_[(size_t) e] = (unsigned long long) (experts_ + (size_t) e * blob);
+                        } else {
+                            h_eptr_[(size_t) e] = (unsigned long long) (experts_host_dev_ + (uint64_t) e * blob);
+                        }
+                    }
+                    LoadItem it;
+                    it.file = plan.file(files.experts);
+                    it.off = files.experts.offset;
+                    it.bytes = bytes;
+                    it.host = experts_host_;
+                    plan.add(it);
+                    plan.after_reads([this, blob, want_slots](std::string& perr) -> bool {
+                        const OnDevice on_device(device_);
+                        const size_t vbytes_ = (size_t) want_slots * (size_t) blob;
+                        if (cudaMemcpy(experts_, experts_host_, vbytes_, cudaMemcpyHostToDevice) != cudaSuccess ||
+                            cudaMemcpy(expert_ptrs_, h_eptr_.data(), h_eptr_.size() * sizeof(unsigned long long),
+                                       cudaMemcpyHostToDevice) != cudaSuccess) {
+                            perr = "mtp: failed to seed initial VRAM expert cache";
+                            return false;
+                        }
+                        return true;
+                    });
+                    vram_ += vbytes + (uint64_t) mtp_n_expert_ * sizeof(unsigned long long);
+                    ram_backed = true;
+                } else {
+                    if (experts_) { cudaFree(experts_); experts_ = nullptr; }
+                    if (expert_ptrs_) { cudaFree(expert_ptrs_); expert_ptrs_ = nullptr; }
+                    if (h_ehits_) { cudaFreeHost(h_ehits_); h_ehits_ = nullptr; m_ehits_ = nullptr; }
+                    cudaFreeHost(h_ptr);
+                    cudaGetLastError();
+                }
+            } else {
+                if (h_ptr) cudaFreeHost(h_ptr);
+                cudaGetLastError();
+            }
+        }
+        if (!ram_backed) {
+            if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
+            LoadItem it;
+            it.file = plan.file(files.experts);
+            it.off = files.experts.offset;
+            it.bytes = bytes;
+            it.dev = experts_;
+            it.device = device_;
+            plan.add(it);
+            vram_ += bytes;
+        }
     }
     const char* required[] = {"fc_embedding.weight", "fc_hidden.weight", "self_attn.q_proj.weight", "self_attn.k_proj.weight",
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
