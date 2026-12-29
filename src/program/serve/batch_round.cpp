@@ -607,22 +607,14 @@ bool Runtime::batch_round() {
     const bool packed = pack_limit > 0 && pack_limit <= cap / n_act &&
                         std::none_of(act.begin(), act.end(), [&](int b) { return bs[(size_t) b].gate != nullptr; });
     if (packed) {
-        // Only committed history can widen the group. Neither neural IDs nor later draft chances enter this choice.
-        const int width = first.max_window();
-        const bool copies = width <= cap / n_act && std::all_of(act.begin(), act.end(), [&](int b) {
-            const BSlot& sl = bs[(size_t) b];
-            int32_t next;
-            return sl.sfx && !(sl.guard && sl.guard->on()) && sl.max_new - sl.produced >= width &&
-                   slot_context(b) - sl.p >= width && sl.sfx->propose(1, &next) == 1 &&
-                   sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
-        });
-        per_slot_cap = copies ? width : pack_limit;
+        per_slot_cap = pack_limit;
         spec_cap = per_slot_cap * n_act;
         wins.resize(act.size());
         rows.resize(act.size());
+        const bool full = first.full_draft_windows(n_act);
         for (size_t i = 0; i < act.size(); ++i) {
             const BSlot& sl = bs[(size_t) act[i]];
-            if (!copies) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
+            if (!full) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
             slot_window_begin(act[i], wins[i], per_slot_cap);
             rows[i] = wins[i].T;
         }

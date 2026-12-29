@@ -165,10 +165,10 @@ public:
     }
     static constexpr int kFullWindowSlots = 3;
     int packed_draft_rows(int slots) const override {
-        if (slots != 4 || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
             m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
-            g_.draft.block != kRows || batch_rows() < slots * kRows) return 0;
-        return kRows / 2;
+            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        return 2 * kRows / slots;
     }
 
 protected:
