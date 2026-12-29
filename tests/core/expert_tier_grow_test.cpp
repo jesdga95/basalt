@@ -28,6 +28,9 @@
 
 using namespace basalt;
 
+// The events tier.open created, and the number of the one to refuse (counted where the linker wraps the call).
+static std::atomic_int events_made = 0, open_events = 0, fail_event = 0;
+
 #if defined(BASALT_TEST_BULK_SYNC_FAILURE)
 // Report a failed completion after the real sync drains the work, without poisoning the CUDA context for the retry.
 static std::atomic_bool fail_bulk_sync = false;
@@ -36,6 +39,10 @@ extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t stream) {
     const cudaError_t result = __real_cudaStreamSynchronize(stream);
     if (result == cudaSuccess && fail_bulk_sync.exchange(false)) return cudaErrorUnknown;
     return result;
+}
+extern "C" cudaError_t __real_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags);
+extern "C" cudaError_t __wrap_cudaEventCreateWithFlags(cudaEvent_t* event, unsigned int flags) {
+    return ++events_made == fail_event ? cudaErrorUnknown : __real_cudaEventCreateWithFlags(event, flags);
 }
 #endif
 
@@ -234,7 +241,10 @@ int main() {
         res.modules = 0;
         core::LoadPlan plan;
         std::string oerr;
-        if (!tier.open(res, h_rows, plan, oerr)) {
+        events_made = 0;
+        const bool opened = tier.open(res, h_rows, plan, oerr);
+        open_events = events_made.load();
+        if (!opened) {
             std::fprintf(stderr, "open dev %d failed: %s\n", dev, oerr.c_str());
             return false;
         }
@@ -331,33 +341,41 @@ int main() {
         }
     }
 
-    // 2c. Homes without a RAM tier: the slots beside them are filled from the file, at the start and after a shrink.
+    // 2c. Homes without a RAM tier: the slots beside them are filled from the file, at the start and after a shrink. A cap at
+    // the homes opens no staging, and a tier whose staging fails keeps its homes.
     {
         auto spec = make_spec(0, /*keep_homes=*/true, "grow-from-file");
         spec.diag_tier_ram = 0;
-        {
+        const auto run = [&](bool from_file, int cap, int want) {
+            spec.copies_from_file = from_file;
+            spec.diag_tier_vram = cap;
             core::ExpertTier tier(spec);
-            if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
-            CHECK(tier.slots() == kLayers * kBaseTarget);
-        }
-        spec.copies_from_file = true;
-        core::ExpertTier tier(spec);
-        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
-        const int64_t full_slots = tier.slots();
-        CHECK(full_slots == kLayers * kTotalTarget);
-        for (int round = 0; round < 2; ++round) {
-            int n_res = 0;
-            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
-            CHECK(n_res == full_slots);
-            for (int l = 0; l < kLayers; ++l)
-                for (int e = 0; e < kExperts; ++e) CHECK(tier.pinned_blob(l, e) == nullptr);
-            if (round) break;
-            tier.shrink();
-            CHECK(tier.slots() == kLayers * kBaseTarget);
-            tier.grow_start();
-            CHECK(tier.grow_finish());
-            CHECK(tier.slots() == full_slots);
-        }
+            const bool open = open_with_ext(tier, 0, /*keep_homes=*/true);
+            CHECK(open);
+            for (int round = 0; open && round < 2; ++round) {
+                int n_res = 0;
+                CHECK(tier.slots() == kLayers * want);
+                CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == tier.slots());
+                for (int i = 0; i < kLayers * kExperts; ++i) CHECK(tier.pinned_blob(i / kExperts, i % kExperts) == nullptr);
+                tier.shrink();
+                CHECK(tier.slots() == kLayers * kBaseTarget);
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+            }
+        };
+        run(true, kTotalTarget, kTotalTarget);
+#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
+        const int with = open_events;
+        run(false, kTotalTarget, kBaseTarget);
+        const int without = open_events;
+        CHECK(with > without);
+        run(true, kBaseTarget, kBaseTarget);
+        CHECK(open_events == without);
+        fail_event = without + 1;   // the first one of the staging
+        run(true, kTotalTarget, kBaseTarget);
+        CHECK(open_events == without + 1);
+        fail_event = 0;
+#endif
     }
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
