@@ -368,9 +368,10 @@ void test_l2_fill() {
 // --bench-l2: the input projection a visit starts with (native_q8_planes_mmvq over the [kProj x E] planes) and the output
 // projection (the [2304 x 3072] planes) read from DRAM against read from L2. The calls rotate over kMatrices distinct
 // matrices, as a window's visits do, so a call's matrix was last read kMatrices - 1 matrices earlier (cold). Warm: the
-// same matrix's call just before. Filled: l2_fill of the matrix at two blocks a multiprocessor, an idle gap a wait on
-// the CPU pool would give, then the call. Medians of per-call times.
-void bench_projection_shape(const char* what, int out_rows, int cols, std::initializer_list<int> rows_list) {
+// same matrix's call just before. Filled: l2_fill of the matrix on the grid decode uses (two blocks a multiprocessor for
+// the input projection, one for the output), an idle gap a wait on the CPU pool would give, then the call. Medians of
+// per-call times.
+void bench_projection_shape(const char* what, int out_rows, int cols, int sm_blocks, std::initializer_list<int> rows_list) {
     constexpr int kMatrices = 48, kRounds = 3, kMaxRows = 8;
     const size_t plane_bytes = (size_t) out_rows * cols + (size_t) out_rows * (cols / 32) * 2;
     const size_t x_bytes = (size_t) kMaxRows * (cols / 32) * 36;
@@ -410,7 +411,7 @@ void bench_projection_shape(const char* what, int out_rows, int cols, std::initi
                 what, out_rows, cols, plane_bytes / 1e6, kMatrices, plane_bytes * kMatrices / 1e6, kMatrices * kRounds);
     int sms = 0;
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
-    const int blocks = 2 * sms;
+    const int blocks = sm_blocks * sms;
     for (const int rows : rows_list) {
         const auto gemv = [&](int m) { bk::native_q8_planes_mmvq(planes + (size_t) m * plane_bytes, xq, y, cols, out_rows, rows, s); };
         std::vector<double> cold, warm, fill, fill_k;
@@ -440,8 +441,8 @@ void bench_projection_shape(const char* what, int out_rows, int cols, std::initi
 }
 
 void bench_projection_l2() {
-    bench_projection_shape("", kProj, E, {1, 2, 3, 4, 5, 6, 8});
-    bench_projection_shape(" output [2304 x 3072]", 2304, 3072, {1});
+    bench_projection_shape("", kProj, E, 2, {1, 2, 3, 4, 5, 6, 8});
+    bench_projection_shape(" output [2304 x 3072]", 2304, 3072, 1, {1, 2, 3});
 }
 
 }  // namespace inkling2_kernels_parity_detail
