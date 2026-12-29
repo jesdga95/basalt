@@ -65,6 +65,27 @@ set_source_files_properties(src/kernels/cpu/expert.cpp
 set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
 # the same Q2_0 rows with the AVX-VNNI instructions, called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/q2_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
+if(NOT BASALT_ARM64)
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(_ne_flags ${_isa_avxvnni_flags})
+  if(NOT MSVC)
+    list(APPEND _ne_flags -mavxneconvert)
+  endif()
+  string(JOIN " " CMAKE_REQUIRED_FLAGS ${_ne_flags})
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() {
+      unsigned short d = 0;
+      return _mm256_movemask_ps(_mm256_bcstnesh_ps(&d));
+    }" BASALT_HAVE_AVXNECONVERT)
+  cmake_pop_check_state()
+  if(BASALT_HAVE_AVXNECONVERT)
+    target_sources(kernels_cpu PRIVATE src/kernels/cpu/q2_avx2_ne.cpp)
+    set_source_files_properties(src/kernels/cpu/q2_avx2_ne.cpp PROPERTIES COMPILE_OPTIONS "${_ne_flags}")
+    set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITIONS BASALT_HAVE_AVXNECONVERT=1)
+  endif()
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(kernels_cpu PUBLIC Threads::Threads platform trace)
 

@@ -851,5 +851,4 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
 
 model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }
 
-
 }  // namespace basalt::models::deepseek41

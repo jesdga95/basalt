@@ -377,7 +377,7 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0, bool split = false);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);

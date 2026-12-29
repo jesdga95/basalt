@@ -577,6 +577,28 @@ def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | N
             f"or leave the setting at 1")
 
 
+def co_resident_conflicts(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
+    """Startup note naming configured model pairs that share a GPU and can never load together when
+    `max-loaded-models` > 1, or None when every pair uses separate cards."""
+    if max_loaded < 2 or len(cards) < 2:
+        return None
+    names = list(cards)
+    pairs = []
+    for i, x in enumerate(names):
+        for y in names[i + 1:]:
+            shared = sorted(cards[x] & cards[y])
+            if shared:
+                gpu = ",".join(str(c) for c in shared)
+                pairs.append(f"{x} / {y} (GPU {gpu})")
+    if not pairs:
+        return None
+    limit = 8
+    shown = ", ".join(pairs[:limit])
+    if len(pairs) > limit:
+        shown += f", and {len(pairs) - limit} more"
+    return f"cannot load together (shared GPU): {shown}"
+
+
 def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
     off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
@@ -852,12 +874,16 @@ def main() -> int:
         services = list(router.services)
         if not services:
             return no_models()
-        refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
+        cards = {s.model: router.cards(s) for s in services}
+        refusal = co_resident_refusal(a.max_loaded_models, cards)
         if refusal:
             return give_up(refusal)
         if a.max_loaded_models > 1:
             print(tagged("models", f"up to {a.max_loaded_models} loaded at once, one per card; the least recently used "
                                    f"idle one makes room"), flush=True)
+            note = co_resident_conflicts(a.max_loaded_models, cards)
+            if note:
+                print(tagged("models", note), flush=True)
         try:
             if a.model_cache_mib and len(services) > 1:
                 router.set_cache(*model_cache_plan(a, services))

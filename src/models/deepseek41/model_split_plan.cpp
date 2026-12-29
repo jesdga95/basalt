@@ -1,4 +1,4 @@
-// src/models/deepseek41/model_split.cpp - DsModel's part of --gpu-mode split: what each card's stage holds and where the layers are cut.
+// src/models/deepseek41/model_split_plan.cpp - DsModel's part of --gpu-mode split: what each card's stage holds and where the layers are cut.
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"

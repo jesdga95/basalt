@@ -144,7 +144,8 @@ public:
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                         const std::vector<ConvCheckpoint>& cks, uint64_t adapter, basalt::core::ConversationFloor floor,
                         const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr,
+                        basalt::core::Admission* admit_why = nullptr);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered(bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
@@ -186,12 +187,28 @@ public:
         return idle_park_refused_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_wall, now,
                                     kParkRetrySeconds);
     }
+    bool park_drop_due(int b, double now_busy) const {
+        if (b >= 0) {
+            const BSlot& sl = bs[(size_t) b];
+            return idle_park_drop_due_at(sl.idle_busy, sl.park_noted, sl.park_refusal, sl.park_refused_busy,
+                                         now_busy, kDropRefusedAfterBusy);
+        }
+        return idle_park_drop_due_at(solo_idle_busy, solo_park_noted, solo_park_refusal, solo_park_refused_busy,
+                                     now_busy, kDropRefusedAfterBusy);
+    }
     bool note_park_refusal(int b, double since, ParkRefusal kind, Clock::time_point now = Clock::now()) {
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         ParkRefusal& prev = b >= 0 ? bs[(size_t) b].park_refusal : solo_park_refusal;
         Clock::time_point& at = b >= 0 ? bs[(size_t) b].park_refused_wall : solo_park_refused_wall;
-        const bool log = noted != since || prev != kind;
+        double& at_busy = b >= 0 ? bs[(size_t) b].park_refused_busy : solo_park_refused_busy;
+        const bool same_spell = noted == since;
+        const bool log = !same_spell || prev != kind;
         noted = since;
+        if (kind == ParkRefusal::Permanent) {
+            if (!same_spell || prev != ParkRefusal::Permanent) at_busy = busy_now();
+        } else {
+            at_busy = -1.0;
+        }
         prev = kind;
         at = kind == ParkRefusal::HostRam ? now : Clock::time_point{};
         return log;
@@ -201,10 +218,12 @@ public:
             bs[(size_t) b].park_noted = -1;
             bs[(size_t) b].park_refusal = ParkRefusal::None;
             bs[(size_t) b].park_refused_wall = {};
+            bs[(size_t) b].park_refused_busy = -1.0;
         } else {
             solo_park_noted = -1;
             solo_park_refusal = ParkRefusal::None;
             solo_park_refused_wall = {};
+            solo_park_refused_busy = -1.0;
         }
     }
     uint64_t idle_kv_bytes(int slot) const;
