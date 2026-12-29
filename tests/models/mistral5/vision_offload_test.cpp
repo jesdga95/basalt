@@ -1,6 +1,7 @@
 // tests/models/mistral5/vision_offload_test.cpp - a synthetic image encoder staged in page-locked RAM and resident in
 // VRAM give the same rows; the resident path keeps its own stream, cuBLAS handle, region and warmup. Needs a GPU; exits
 // 77 without one.
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
 #include "models/mistral5/vision.hpp"
@@ -8,7 +9,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
