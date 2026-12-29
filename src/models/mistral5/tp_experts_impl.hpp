@@ -2,6 +2,7 @@
 #pragma once
 // One authoritative placement owner[l*NE+e] in {0(R0), 1(R1), 2(CPU)} generates all tables (moe_plan, ring, masks,
 // doorbell snapshot). Dev1 CUDA calls run on TpWorker; dev0's on caller.
+#include "models/mistral5/tp_decode_copies.hpp"
 #include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/tp_experts_async.hpp"
 #include "models/mistral5/tp_experts_homes.hpp"
@@ -97,6 +98,7 @@ struct TpExpertStore::Impl {
     bool shrunk[2] = {false, false}, inflight[2] = {false, false}, wait_copy[2] = {false, false};
     std::vector<std::pair<int, int>> evicted[2];   // (layer, expert) a lend took off each card
     std::vector<Copy> pending[2];
+    TpDecodeCopies copies;
     tp_ex_async::AsyncState async[2];
     std::vector<uint8_t> promo_busy;    // [NL * NE] 1 while (l, e) is in async[0/1].queued or .inflight
     std::vector<std::pair<int, int>> promo_cand;
@@ -149,21 +151,16 @@ struct TpExpertStore::Impl {
             { std::lock_guard<std::mutex> lk(nap_mu); nap_cv.notify_all(); }
             server.join();
         }
+        copies.destroy();
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]);
-            bounce[r].close();
-            async[r].destroy_events();
+            bounce[r].close(); async[r].destroy_events();
             for (cudaEvent_t e : done_ev[r]) if (e) cudaEventDestroy(e);
-            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr})
-                if (e) cudaEventDestroy(e);
+            for (cudaEvent_t e : {up_ev[r], copy_done_ev[r], log_ev[r], r == 0 ? win_ev : nullptr}) if (e) cudaEventDestroy(e);
             if (copy_st[r]) cudaStreamDestroy(copy_st[r]);
-            for (void* d : {(void*) d_tab[r], (void*) d_mask[r],
-                            r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr,
-                            r == 0 ? (void*) seq : nullptr})
-                if (d) cudaFree(d);
-            cache[r].close();
-            mtp_cache[r].close();
+            for (void* d : {(void*) d_tab[r], (void*) d_mask[r], r == 0 ? (void*) d_ring : nullptr, r == 0 ? (void*) d_log : nullptr, r == 0 ? (void*) seq : nullptr}) if (d) cudaFree(d);
+            cache[r].close(); mtp_cache[r].close();
         }
         for (void* h : {(void*) h_tab[0], (void*) h_tab[1], (void*) h_ring, (void*) h_mask[0], (void*) h_mask[1],
                         (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m})
@@ -186,11 +183,7 @@ struct TpExpertStore::Impl {
         return lent.ptr(idx);
     }
     bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
-    bool live(int r, int32_t s) const {
-        if (s < 0) return false;
-        if (is_mtp_slot(r, s)) return mtp_cache[r].valid() && (s - main_slots[r]) < mtp_cache[r].slots();
-        return cache[r].valid() && s < cache[r].slots();
-    }
+    bool live(int r, int32_t s) const { return s >= 0 && (is_mtp_slot(r, s) ? (mtp_cache[r].valid() && (s - main_slots[r]) < mtp_cache[r].slots()) : (cache[r].valid() && s < cache[r].slots())); }
     uint8_t* slot_ptr(int r, int32_t s) {
         return is_mtp_slot(r, s) ? mtp_cache[r].device_slot(s - main_slots[r]) : cache[r].device_slot(s);
     }
@@ -248,14 +241,16 @@ struct TpExpertStore::Impl {
                 const size_t idx = base + e;
                 int o = owner[idx];
                 if (o != kCpu && !live(o, slot[idx])) evict(l, e), o = kCpu;
-                for (int r = 0; r < 2; ++r) h_tab[r][idx] = o == r ? (unsigned long long) slot_ptr(r, slot[idx]) : 0ull;
-                h_ring[idx] = o != kCpu ? 1ull : 0ull;
+                const uint8_t* dc_ptr = nullptr;
+                const int eff_o = copies.effective_owner(l, e, o, dc_ptr);
+                for (int r = 0; r < 2; ++r) h_tab[r][idx] = eff_o == r ? (dc_ptr ? (unsigned long long) dc_ptr : (unsigned long long) slot_ptr(r, slot[idx])) : 0ull;
+                h_ring[idx] = eff_o != kCpu ? 1ull : 0ull;
                 // draft_chain_tp2 never rings CPU for MTP experts, so Rank 0 claims only GPU 0 residents on MTP layer.
-                h_mask[0][idx] = idx >= mtp_base ? (o == 0 ? 1 : 0) : (o != 1 ? 1 : 0);
-                h_mask[1][idx] = o == 1 ? 1 : 0;
-                on_gpu[idx] = o != kCpu ? 1 : 0;
+                h_mask[0][idx] = idx >= mtp_base ? (eff_o == 0 ? 1 : 0) : (eff_o != 1 ? 1 : 0);
+                h_mask[1][idx] = eff_o == 1 ? 1 : 0;
+                on_gpu[idx] = eff_o != kCpu ? 1 : 0;
                 if (homes_mode) db_ram_idx[idx] = ram_idx[idx];
-                if (idx >= mtp_base && o == kCpu) ++mtp_off;
+                if (idx >= mtp_base && eff_o == kCpu) ++mtp_off;
             }
         }
         if (mtp_off > 0 && !shrunk[0] && !shrunk[1])
@@ -542,7 +537,7 @@ struct TpExpertStore::Impl {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
                 const bool in_ram = !homes_mode || ram_idx[idx] >= 0;
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx] &&
+                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] && in_ram && !promo_busy[idx] && !copies.held(l) &&
                     tp_note_pending_use(uses[idx], admit_u))
                     promo_cand.emplace_back(l, e);
             }

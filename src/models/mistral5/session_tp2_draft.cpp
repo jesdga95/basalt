@@ -472,6 +472,7 @@ void Session::kv_trim_tp2(int64_t positions) {
     // Synchronize both ranks before either trims, so Rank 1 cannot read shared host-VMM KV while Rank 0 unmaps it.
     m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); },
                             [&] { cudaStreamSynchronize(r1_.stream); });
+    const uint64_t had0 = pk_.backing(), had1 = r1_.pk.backing();
     m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
                             [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
     if (positions > 0 && !clear_tail_tags())
@@ -483,6 +484,7 @@ void Session::kv_trim_tp2(int64_t positions) {
         stale_ = false;
         batch_logits_ = nullptr;
     }
+    if ((pk_.backing() < had0 || r1_.pk.backing() < had1) && m_.tp_experts()) m_.tp_experts()->rearm_copies();
 }
 
 

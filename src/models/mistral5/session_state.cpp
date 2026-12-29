@@ -179,14 +179,16 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
                 if (!ok[1]) cudaGetLastError();
             });
         if (!ok[0] || !ok[1]) return 0;
-        const uint64_t after0 = fr[0] > grow0 ? fr[0] - grow0 : 0;
-        const uint64_t after1 = fr[1] > grow1 ? fr[1] - grow1 : 0;
+        const uint64_t avail0 = decode_copies_available_vram(fr[0], ex->copy_bytes(0), 0);
+        const uint64_t avail1 = decode_copies_available_vram(fr[1], ex->copy_bytes(1), 0);
+        const uint64_t after0 = avail0 > grow0 ? avail0 - grow0 : 0;
+        const uint64_t after1 = avail1 > grow1 ? avail1 - grow1 : 0;
         if (const uint64_t closed = ex->closed_wanted(help0 ? after0 : kMax, help1 ? after1 : kMax); closed > 0) return closed;
         if (!ex->frozen()) {
             const uint64_t fl = ex->free_floor();
             uint64_t need = 0;
-            if (grow0 > 0 && fr[0] < fl + grow0) need = std::max(need, fl + grow0 - fr[0]);
-            if (grow1 > 0 && fr[1] < fl + grow1) need = std::max(need, fl + grow1 - fr[1]);
+            if (grow0 > 0 && avail0 < fl + grow0) need = std::max(need, fl + grow0 - avail0);
+            if (grow1 > 0 && avail1 < fl + grow1) need = std::max(need, fl + grow1 - avail1);
             if (need > 0) return need;
         }
         return 0;

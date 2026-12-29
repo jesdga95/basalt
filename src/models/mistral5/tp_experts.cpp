@@ -308,6 +308,12 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
     p.server = std::thread([&p] { p.serve(); });
+    const uint64_t dc_blob = p.cfg.layers.empty() ? 0 : p.cfg.layers.back().blob_bytes;
+    const bool dc_uniform = std::all_of(p.cfg.layers.begin(), p.cfg.layers.end(),
+                                        [&](const ExpertLayer& el) { return el.blob_bytes == dc_blob; });
+    p.copies.set_devices(p.dev[0], p.dev[1]);
+    const TpDecodeCopiesConfig dc_cfg{p.cfg.decode_copies, p.mtp, p.NL, p.NM, p.NE, dc_blob, dc_uniform};
+    if (tp_decode_copies_eligible(dc_cfg)) p.copies.enable(p.NM, p.NE, dc_blob, p.cfg.is_sdsa_moe);
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
     basalt::log::info("basalt mistral5", "tensor-mode experts%s: %lld on GPU %d, %lld on GPU %d, %lld through rank 0's doorbell "
@@ -343,6 +349,17 @@ bool TpExpertStore::begin_window(cudaStream_t st0, cudaStream_t st1, TpWorker& w
     p.close_logs();   // the windows before have run: their logs may be learned
     p.poll_promotions(worker);
     if (failed(err)) return false;
+    uint64_t dc_ready = 0;
+    if (!p.copies.advance(
+            worker, [&] { (void) p.settle(worker); }, [&] { return closed_wanted(0, 0); },
+            [&] { return p.floor_bytes; }, [&](int r) { return h2d_ms_per_blob(r); },
+            [&](int l, int e) {
+                const bool res = p.owner[(size_t) l * p.NE + e] != kCpu;
+                return TpDecodePlan::Source{res, (!res && host_pinned(l, e)) ? host_blob(l, e) : nullptr};
+            },
+            dc_ready, err))
+        return false;
+    if (dc_ready != 0) p.dirty_mask |= dc_ready;
     return p.ready(st0, st1, worker, err, false);
 }
 
@@ -362,7 +379,13 @@ void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
 
 TpExpertStore::DoorbellR0 TpExpertStore::doorbell_r0() const { return {impl_->out_dev, impl_->bell_dev, impl_->seq}; }
 
-void TpExpertStore::issue_copies(TpWorker& worker) { impl_->learn(); impl_->issue(worker); }
+void TpExpertStore::issue_copies(TpWorker& worker) {
+    Impl& p = *impl_;
+    p.learn();
+    p.issue(worker);
+    std::string e;
+    if (!p.copies.submit(worker, [&](int r) { return h2d_ms_per_blob(r); }, e)) p.fail(e);
+}
 
 bool TpExpertStore::prepare_behind_draft(TpWorker& worker, std::string& err) {
     Impl& p = *impl_;
@@ -415,6 +438,11 @@ bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& w
     Impl& p = *impl_;
     if (failed(err)) return false;
     if (!p.settle(worker)) { failed(err); return false; }
+    if (p.copies.active() || p.copies.ready() != 0) {
+        uint64_t rel = 0;
+        if (!p.copies.release(worker, rel, err)) return false;
+        p.dirty_mask |= rel;
+    }
     p.close_logs();
     p.learn();
     p.issue(worker);
@@ -426,6 +454,9 @@ bool TpExpertStore::prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& w
 bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp) {
     Impl& p = *impl_;
     if (!p.settle(worker)) return false;
+    if (std::string re; (p.copies.active() || p.copies.ready() != 0) &&
+                        !release_copies(p.copy_st[0], p.copy_st[1], worker, re))
+        return false;
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return false;
     const uint64_t need[2] = {need_r0, need_r1};
@@ -522,6 +553,11 @@ bool TpExpertStore::lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, b
 void TpExpertStore::lend_all(TpWorker& worker) {
     Impl& p = *impl_;
     if (!p.settle(worker)) return;
+    if (std::string re; (p.copies.active() || p.copies.ready() != 0) &&
+                        !release_copies(p.copy_st[0], p.copy_st[1], worker, re)) {
+        p.fail(re);
+        return;
+    }
     std::vector<tp_ex_homes::EvictSrc> ev[2];
     for (size_t idx = 0; idx < p.tab_n(); ++idx) {
         if (const uint8_t o = p.owner[idx]; o != kCpu) {
@@ -729,6 +765,29 @@ bool TpExpertStore::off_card() const { return impl_->server.joinable(); }
 bool TpExpertStore::homes_mode() const { return impl_->homes_mode; }
 bool TpExpertStore::frozen() const { return impl_->cfg.diag_tier_frozen; }
 uint64_t TpExpertStore::free_floor() const { return impl_->floor_bytes; }
+uint64_t TpExpertStore::copy_bytes(int rank) const { return impl_->copies.size(rank); }
+void TpExpertStore::new_request() { impl_->copies.new_request(); }
+void TpExpertStore::rearm_copies() { impl_->copies.rearm(); }
+
+bool TpExpertStore::release_copies(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.copies.active() && p.copies.ready() == 0 && p.copies.reserved() == 0) return true;
+    if (failed(err)) return false;
+    uint64_t rel = 0;
+    if (!p.copies.release(worker, rel, err)) return false;
+    p.dirty_mask |= rel;
+    if (!p.ready(st0, st1, worker, err, true)) return false;
+    bool ok0 = false, ok1 = false;
+    worker.run_pair(
+        [&] { const core::OnDevice on(p.dev[0]); ok0 = cudaStreamSynchronize(st0) == cudaSuccess; },
+        [&] { ok1 = cudaStreamSynchronize(st1) == cudaSuccess; });
+    if (!ok0 || !ok1) {
+        (void) cudaGetLastError();
+        err = "cannot synchronize after releasing tensor-mode decode copies";
+        return false;
+    }
+    return true;
+}
 uint64_t TpExpertStore::mtp_mapped_bytes(int rank) const {
     const Impl& p = *impl_;
     const int r = rank & 1;
@@ -770,6 +829,10 @@ std::string TpExpertStore::info_words(const char* kv_str) const {
                     " ram_experts_mib=" + std::to_string(ram_bytes() >> 20) + " " + program::spill_words(spill);
     return kv_str && *kv_str ? s + " " + kv_str : s;
 }
-std::vector<model::ModelSession::CardExperts> TpExpertStore::experts_by_card() const { return {{impl_->dev[0], gpu_slots(0), gpu_bytes(0)}, {impl_->dev[1], gpu_slots(1), gpu_bytes(1)}}; }
+std::vector<model::ModelSession::CardExperts> TpExpertStore::experts_by_card() const {
+    const Impl& p = *impl_;
+    return {{p.dev[0], gpu_slots(0) + p.copies.ready_experts(0), gpu_bytes(0) + p.copies.size(0)},
+            {p.dev[1], gpu_slots(1) + p.copies.ready_experts(1), gpu_bytes(1) + p.copies.size(1)}};
+}
 
 }  // namespace basalt::models::mistral5

@@ -69,6 +69,8 @@ public:
         uint64_t host_staging = 0;
         int diag_tier_vram = -1;
         bool diag_tier_frozen = false;
+        bool decode_copies = false;
+        std::vector<uint8_t> is_sdsa_moe;   ///< [n_moe], 1 if layer l's mixer is SDSA (hides doorbell wait), 0 if GDP
         uint64_t need_r0 = 0;    ///< non-expert fixed bytes needed on dev0 beside weights
         uint64_t need_r1 = 0;    ///< non-expert fixed bytes needed on dev1 beside weights
     };
@@ -158,6 +160,10 @@ public:
     bool homes_mode() const;
     bool frozen() const;
     uint64_t free_floor() const;
+    uint64_t copy_bytes(int rank = -1) const;
+    void new_request();
+    void rearm_copies();
+    bool release_copies(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);
     uint64_t mtp_mapped_bytes(int rank) const;
     double h2d_ms_per_blob(int rank) const;
     bool failed(std::string& err) const;

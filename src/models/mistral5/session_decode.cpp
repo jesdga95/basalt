@@ -19,11 +19,18 @@ namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
 void Session::between_requests() {
-    if (!m_.tp2() && m_.experts()) m_.experts()->new_request();
+    if (m_.tp2()) { if (m_.tp_experts()) m_.tp_experts()->new_request(); }
+    else if (m_.experts()) m_.experts()->new_request();
 }
 
 void Session::end_prompt() {
-    if (m_.tp2() || !m_.experts()) return;
+    if (m_.tp2()) {
+        if (!m_.tp_experts()) return;
+        if (m_.slots() == 1) m_.tp_experts()->new_request();
+        else m_.tp_experts()->rearm_copies();
+        return;
+    }
+    if (!m_.experts()) return;
     if (m_.slots() == 1) m_.experts()->new_request();
     else m_.experts()->rearm_copies();
 }

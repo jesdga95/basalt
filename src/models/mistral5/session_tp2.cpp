@@ -325,20 +325,19 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
     }
     TpExpertStore* const ex = m_.tp_experts();
     const uint64_t floor = ex->free_floor();
-    bool lent = false;
+    bool lent = false, rel_dc = false;
     for (int attempt = 0;; ++attempt) {
         bool ok0 = false, ok1 = false, short0 = false, short1 = false;
         std::string e0, e1;
-        m_.tp_worker().run_pair(
-            [&] { ok0 = pk_.back(positions, m_.kv_pool(0), stream_, short0, e0, floor); },
-            [&] { ok1 = r1_.pk.back(positions, m_.kv_pool(1), r1_.stream, short1, e1, floor); });
+        m_.tp_worker().run_pair([&] { ok0 = pk_.back(positions, m_.kv_pool(0), stream_, short0, e0, floor); },
+                                [&] { ok1 = r1_.pk.back(positions, m_.kv_pool(1), r1_.stream, short1, e1, floor); });
         if (ok0 && ok1) break;
-        // Roll back whichever rank succeeded before retrying or refusing.
         if (ok0) pk_.trim(backed_, m_.kv_pool(0));
         if (ok1) m_.tp_worker().run([&] { r1_.pk.trim(backed_, m_.kv_pool(1)); });
-        if (!pk_.usable() || !r1_.pk.usable()) {
-            err = "tensor-mode caches cannot grow to " + std::to_string(positions) + ": " + (!ok0 ? e0 : e1);
-            return false;
+        if (!pk_.usable() || !r1_.pk.usable()) { err = "tensor-mode caches cannot grow to " + std::to_string(positions) + ": " + (!ok0 ? e0 : e1); return false; }
+        if (!rel_dc && ex->copy_bytes() > 0) {
+            if (!prompt_end(err) || !ex->release_copies(stream_, r1_.stream, m_.tp_worker(), err)) return false;
+            rel_dc = true; --attempt; continue;
         }
         if (ex->frozen() || attempt == 3) {
             if (lent) {
@@ -393,22 +392,28 @@ bool Session::ensure_tail_tp2(bool& lent, std::string& err) {
         return true;
     }
     if (free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
-        if (ex->frozen()) return true;
-        if (!lent) {
-            if (!prompt_end(err)) return false;
-            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+        if (ex->copy_bytes() > 0) {
+            if (!lent && !prompt_end(err)) return false;
+            if (!ex->release_copies(stream_, r1_.stream, m_.tp_worker(), err)) return false;
+            m_.tp_worker().run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; }, [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
+            if (!q0 || !q1) { (void) cudaGetLastError(); return true; }
         }
-        if (ex->lend(tail_bytes_, tail_bytes_, m_.tp_worker())) {
-            lent = true;
-            if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), err)) return false;
-            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
-        }
-        m_.tp_worker().run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
-                                [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
-        if (!q0 || !q1 || free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
-            basalt::log::warn("basalt mistral5", "tensor-mode slot skipping lazy host-VMM KV tail cache (%zu MiB/card; %zu/%zu MiB free)",
-                              tail_bytes_ >> 20, free0 >> 20, free1 >> 20);
-            return true;
+        if (free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
+            if (ex->frozen()) return true;
+            if (!lent) {
+                if (!prompt_end(err)) return false;
+                m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+            }
+            if (ex->lend(tail_bytes_, tail_bytes_, m_.tp_worker())) {
+                lent = true;
+                if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), err)) return false;
+                m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+            }
+            m_.tp_worker().run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; }, [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
+            if (!q0 || !q1 || free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
+                basalt::log::warn("basalt mistral5", "tensor-mode slot skipping lazy host-VMM KV tail cache (%zu MiB/card; %zu/%zu MiB free)", tail_bytes_ >> 20, free0 >> 20, free1 >> 20);
+                return true;
+            }
         }
     }
     m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
