@@ -767,10 +767,10 @@ bool Mistral5Model::init_kv_pool_tp2(int64_t kv_floor, int64_t want, bool kv_hos
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : (2ull << 20);
     const core::KvFloorShape s0 =
         kv_floor_shape("CUDA" + std::to_string(device_), local_geo_, kv_, mtp_, slots_, want, kv_host_vmm, slot_fixed,
-                       non_kv0 + reserve_b, gran);
+                       non_kv0 + reserve_b, gran, idx_sharded_);
     const core::KvFloorShape s1 =
         kv_floor_shape("CUDA" + std::to_string(dev1_), local_geo_, kv_, mtp_, slots_, want, kv_host_vmm, slot_fixed,
-                       non_kv1 + reserve_b, gran);
+                       non_kv1 + reserve_b, gran, idx_sharded_);
     const uint64_t budget = std::max(base_kv, s0.plan.bytes(kv_floor));
     kv_pool_[0].pool.set_budget(budget);
     kv_pool_[1].pool.set_budget(budget);

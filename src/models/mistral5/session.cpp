@@ -131,7 +131,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
                             : temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = share_scores ? w.scores : a(attention);
-    w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));
+    const int top_rows = batch ? R : w.pass;
+    w.top_scr = a(idx_local_cand_bytes(top_rows, g.top_k) +
+                  std::max<size_t>(idx_topk_scratch_bytes(top_rows, g.top_k, context), 256));
     w.io = (int32_t*) a((size_t) (g.adapter_rank > 0 ? 3 : 2) * R * 4);
     if (g.adapter_rank > 0) {
         w.ad_z = f((int64_t) bk::adapter::scratch_floats(bk::adapter::kMaxDests, R, g.adapter_rank));

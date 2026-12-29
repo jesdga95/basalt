@@ -453,27 +453,45 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     SdsaCache att_sc = sc;
                     stage_tp_kv_store_and_sync(p, b.state, rank, w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr,
                                                pos_end, pass_pos_end, sc, sync, att_sc, st);
-                    idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
+                    const int sh = m_.idx_sharded() ? rank : -1;
+                    idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf,
+                                w.qw, st, nullptr, sh);
                     uint32_t* k_panels = nullptr;
                     float* q_panels = nullptr;
-                    prepare_tp_idx_panels(g, w, sc, pos_end, w.qf, nr, H, nullptr, 0, k_panels, q_panels, st);
+                    prepare_tp_idx_panels(g, w, sc, pos_end, w.qf, nr, H, nullptr, 0, k_panels, q_panels, st, sh);
                     const float scale = 1.0f / std::sqrt((float) g.head_dim);
+                    const int64_t local_ld = idx_local_len(kb, sh >= 0 ? 0 : -1);
                     const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
-                    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(kb, 1)));
+                    const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(local_ld, 1)));
+                    if (sh >= 0) finish_lat();
                     for (int g0 = 0; g0 < nr; g0 += attn_pass) {
                         const int gn = std::min(attn_pass, nr - g0);
                         for (int o = 0; o < gn; o += pass) {
                             const int nn = std::min(pass, gn - o);
                             score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k,
-                                               pos_end, nr, kb, w.scores, st);
-                            idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
-                                     w.top_scr, st);
+                                               pos_end, nr, kb, local_ld, w.scores, st, sh);
+                            if (sh >= 0) {
+                                auto* cand = reinterpret_cast<uint64_t*>(w.top_scr);
+                                void* tscr = static_cast<uint8_t*>(w.top_scr) + idx_local_cand_bytes(64, g.top_k);
+                                const bk::TpSync& dsync = m_.tp_dec(rank);
+                                for (int mo = 0; mo < nn; mo += 64) {
+                                    const int mn = std::min(64, nn - mo);
+                                    idx_topk_local_cand(w.scores + (size_t) mo * local_ld, local_ld, pos + g0 + o + mo,
+                                                        mn, g.top_k, kb, sh, cand, tscr, st);
+                                    tp_idx_topk_merge(cand, pos + g0 + o + mo, mn, g.top_k,
+                                                      w.sel + (size_t) (o + mo) * g.top_k, dsync, st,
+                                                      /*full_grid=*/true);
+                                }
+                            } else {
+                                idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
+                                         w.top_scr, st);
+                            }
                         }
                         stage_tp_kv_wait(p, st);
                         sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale,
                                          att_sc, w.att + (size_t) g0 * qd, st);
                     }
-                    finish_lat();
+                    if (sh < 0) finish_lat();
                     attn_did_sl = sliced_ar_step(
                         w.upd, nullptr, w.xln, w.routed, cur_streams, b.attn.write, b.attn.retain, g.max_forget, attn_rd,
                         attn_nrd, eps, nr, E, fp8_ag, sync, st,
@@ -556,7 +574,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, w.io + w.R + o, mn, mc, st,
                                  !p.kv_stage_en || rank == 0);
                         idx_prepare(w.iq, w.kw, kwr, mt.sdsa.k_norm, mt.sdsa.k_norm_b, g.idx_eps, w.io + w.R + o, mn, 0,
-                                    hs, mc, w.qf, w.qw, st);
+                                    hs, mc, w.qf, w.qw, st, nullptr, m_.idx_sharded() ? rank : -1);
                     }
                 }
                 cudaMemcpyAsync(rh_last, w.hn + (size_t) (nr - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);

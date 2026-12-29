@@ -98,7 +98,8 @@ __device__ __forceinline__ void st_score(float* p, float v) {
 template <bool kStream>
 __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                       const int32_t* __restrict__ pos, int rows, int top_k,
-                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+                                      const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld,
+                                      int shard_rank = -1) {
     const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3, khalf = warp >> 2;
     const int rq = r0 + (warp & 3) * 8 + g;   // this thread's query row
@@ -106,8 +107,9 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     if (threadIdx.x == 0) {
         int64_t n = 0;
         for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
-            const int64_t ni = (int64_t) pos[r0 + i] + 1;
-            if (ni > top_k && ni > n) n = ni;
+            const int64_t gi = (int64_t) pos[r0 + i] + 1;
+            const int64_t li = idx_local_len_d(gi, shard_rank);
+            if (gi > top_k && li > n) n = li;
         }
         s_n = n;
     }
@@ -119,7 +121,7 @@ __device__ void idx_scores_wide_stage(const float* __restrict__ qf, const float*
     score_tile_issue(sb[0], sks[0], idx, cs, (int) blockIdx.x * kScoreKeys, n_all);
     cp_async_commit();
     const bool live = rq < rows && (int64_t) pos[rq] + 1 > top_k;
-    const int n_row = live ? pos[rq] + 1 : 0;
+    const int n_row = live ? (int) idx_local_len_d((int64_t) pos[rq] + 1, shard_rank) : 0;
     float* row_dst = scores + (size_t) rq * ld;
     float w[kIdxHeads];
 #pragma unroll
@@ -192,9 +194,10 @@ __global__ void __launch_bounds__(kScoreWarps * 32, 2) idx_scores_kernel(const f
                                                                       const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
-                                                                      float* __restrict__ scores, int64_t ld) {
+                                                                      float* __restrict__ scores, int64_t ld,
+                                                                      int shard_rank) {
     bk::pdl_wait();
-    idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
+    idx_scores_wide_stage<kStream>(qf, qw, pos, rows, top_k, idx, cs, scores, ld, shard_rank);
 }
 
 // Narrow (decode) stage: 4 rows x 64 keys per block, 4 warps (16 keys/warp), 4 blocks/SM occupancy.
@@ -202,11 +205,12 @@ constexpr int kDecScoreWarps = 4, kDecScoreRows = 4, kDecScoreKeys = 64, kDecWar
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld, int r0, int64_t key0) {
+                                        int64_t ld, int r0, int64_t key0, int shard_rank = -1) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
-    const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
-    if (s_n <= top_k || key0 >= s_n) return;
+    const int64_t g_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
+    const int64_t s_n = idx_local_len_d(g_n, shard_rank);
+    if (g_n <= top_k || key0 >= s_n) return;
     __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];
     __shared__ float sks[kDecScoreKeys];
@@ -261,7 +265,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
         const int r = r0 + (g >> 2) + 2 * half;
         const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
         const float w = live ? qw[(size_t) r * kIdxHeads + h] : 0.f;
-        const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
+        const int64_t n = live ? idx_local_len_d((int64_t) pos[r] + 1, shard_rank) : 0;
 #pragma unroll
         for (int j = 0; j < kDecWarpKeys / 8; ++j)
 #pragma unroll
@@ -277,8 +281,8 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
 
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
-    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores, int64_t ld, int shard_rank) {
     bk::pdl_wait();
     idx_scores_decode_stage(qf, qw, pos, rows, top_k, idx, cs, scores, ld, blockIdx.y * kDecScoreRows,
-                            (int64_t) blockIdx.x * kDecScoreKeys);
+                            (int64_t) blockIdx.x * kDecScoreKeys, shard_rank);
 }

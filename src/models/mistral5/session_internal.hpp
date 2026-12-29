@@ -494,6 +494,8 @@ private:
     const SdsaCache& seg_cache_tp2(int rank, const Seg& sg, int state) const;
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, bool keys_only, bool xq = false, int state = -1);
+    void sdsa_select_tp2(int rank, Work& w, const SdsaCache& c, const float* q, int64_t ld, const int32_t* pos,
+                         int rows, int64_t keys, int state, const basalt::kernels::TpSync* barrier);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                   const int32_t* pos, int64_t keys, float* out, bool xq = false, int state = -1,
                   const basalt::kernels::TpSync* barrier = nullptr);

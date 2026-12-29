@@ -19,6 +19,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -148,6 +149,7 @@ public:
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
     bool kv_host_vmm() const { return kv_host_vmm_; }
+    bool idx_sharded() const { return idx_sharded_; }
     uint64_t kv_host_bytes() const { return kv_host_bytes_; }   ///< every slot's cells in host memory at the full context
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
@@ -299,6 +301,7 @@ private:
     MtpWeights mtp_w_[2];
     bool mtp_ = false;
     bool kv_host_vmm_ = false;
+    bool idx_sharded_ = false;
     int drafts_ = 0;
     std::vector<void*> dev_[2];
     uint8_t* dense_arena_ = nullptr;
@@ -359,15 +362,21 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 
+inline bool tp_idx_sharded_env() {
+    const char* e = std::getenv("BASALT_TP_IDX_SHARD");
+    return !(e && e[0] == '0');
+}
+
 /// One card's KV floor shape (--kv-pool full|N; core/kv_floor.hpp) for Mistral 5 (single-card or one rank of TP=2):
 /// under --kv-resident host (`kv_host_vmm`), each conversation maps only its indexer keys in VRAM while the 16K 4-way
 /// tail cache stays fixed per slot in `after`; otherwise it maps full K/V + indexer cells.
 inline core::KvFloorShape kv_floor_shape(const std::string& label, const Geometry& g, KvFmt kv, bool mtp, int slots,
                                          int64_t context, bool kv_host_vmm, uint64_t slot_fixed, uint64_t after,
-                                         uint64_t gran) {
+                                         uint64_t gran, bool idx_sharded = false) {
     const uint64_t full_row = cell_bytes(g, kv, mtp);
     const uint64_t idx_row = (uint64_t) (g.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
     const uint64_t vram_row = kv_host_vmm ? idx_row : full_row;
+    const bool shard = kv_host_vmm && idx_sharded;
     core::KvFloorShape s;
     s.label = label;
     s.after = after;
@@ -376,7 +385,8 @@ inline core::KvFloorShape kv_floor_shape(const std::string& label, const Geometr
     s.plan.conv = [=](int64_t p) -> uint64_t {
         if (p <= 0) return 0;
         const uint64_t q = (uint64_t) std::min(p, context);
-        return core::kv_pages(slot_fixed, gran) + core::kv_pages(q * vram_row, gran);
+        const uint64_t n = shard ? (q + 1) >> 1 : q;
+        return core::kv_pages(slot_fixed, gran) + core::kv_pages(n * vram_row, gran);
     };
     return s;
 }
@@ -405,7 +415,8 @@ uint64_t tp_slot_bytes(const Geometry& local, bool mtp, int rows);
 struct TpKvSizing {
     uint64_t vram_row = 0, host_bytes = 0, state_slack = 0, cells = 0;
 };
-TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm);
+TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm,
+                        bool idx_sharded = false);
 
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);

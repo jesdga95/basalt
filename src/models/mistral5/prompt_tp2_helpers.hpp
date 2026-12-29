@@ -163,7 +163,8 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const size_t xq_b = mx::act_bytes(R, wide);
     const size_t sc_b = align256((size_t) p.w.score_cap * 4);
     const size_t sel_b = align256((size_t) p.w.pass * g.top_k * 4);
-    const size_t top_b = align256(std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, m.context()), 256));
+    const size_t top_b = align256(idx_local_cand_bytes(64, g.top_k) +
+                                  std::max<size_t>(idx_topk_scratch_bytes(p.w.pass, g.top_k, m.context()), 256));
     const size_t xq_tot = std::max(xq_b, sc_b + sel_b + top_b);
     const size_t routed_b = align256((size_t) R * E * 4);
     const size_t mid_raw = 2 * align256((size_t) sl_cap * E * 4) + align256((size_t) R * E * 4) +
@@ -473,12 +474,15 @@ inline void start_rank_pf(const Mistral5Model& m, TpRankPf& p, cudaStream_t st) 
 // falling back to w.upd (dead until sdsa_out) when key_bytes > go_bytes.
 inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCache& sc, int64_t pos_end,
                                   const float* qf, int nr, int heads, uint8_t* pack_buf, size_t pack_bytes,
-                                  uint32_t*& k_panels, float*& q_panels, cudaStream_t st) {
+                                  uint32_t*& k_panels, float*& q_panels, cudaStream_t st, int shard_rank = -1) {
     k_panels = nullptr;
     q_panels = nullptr;
     const int n_panel = (nr / 32) * 32;
-    if (heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || pos_end <= g.top_k || pos_end > INT32_MAX) return false;
-    const size_t key_bytes = idx_panel_key_bytes((int) pos_end);
+    const int64_t local_end = idx_local_len(pos_end, shard_rank);
+    if (heads != 4 || g.idx_dim != kIdxDim || n_panel <= 0 || local_end <= 0 || pos_end <= g.top_k ||
+        pos_end > INT32_MAX)
+        return false;
+    const size_t key_bytes = idx_panel_key_bytes((int) local_end);
     const size_t key_aligned = align256(key_bytes);
     const size_t q_bytes = idx_panel_query_bytes(n_panel);
     const size_t go_bytes =
@@ -504,24 +508,24 @@ inline bool prepare_tp_idx_panels(const Geometry& g, const Work& w, const SdsaCa
         q_panels = nullptr;
         return false;
     }
-    idx_panels(sc, (int) pos_end, qf, n_panel, k_panels, q_panels, st);
+    idx_panels(sc, (int) local_end, qf, n_panel, k_panels, q_panels, st);
     return true;
 }
 
 inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const float* qf, const float* q_panels,
                                const uint32_t* k_panels, const float* qw, const int32_t* pos, int row_off, int nn,
-                               int heads, int top_k, int64_t pos_end, int nr, int64_t kb, float* scores,
-                               cudaStream_t st) {
+                               int heads, int top_k, int64_t pos_end, int nr, int64_t kb, int64_t ld, float* scores,
+                               cudaStream_t st, int shard_rank = -1) {
     const int n_panel = (k_panels && q_panels && (row_off % 32 == 0)) ? (nn / 32) * 32 : 0;
     if (n_panel > 0) {
         const int live = (int) std::min<int64_t>(pos_end, pos_end - nr + row_off + n_panel);
         idx_panel_scores(q_panels + (size_t) row_off * g.idx_dim, qw + (size_t) row_off * heads, pos + row_off,
-                         n_panel, top_k, k_panels, live, scores, kb, st);
+                         n_panel, top_k, k_panels, live, scores, ld, st, shard_rank);
     }
     if (n_panel < nn) {
         idx_scores(qf + (size_t) (row_off + n_panel) * heads * g.idx_dim, qw + (size_t) (row_off + n_panel) * heads,
-                   pos + row_off + n_panel, nn - n_panel, heads, top_k, sc, kb, scores + (size_t) n_panel * kb, kb,
-                   st);
+                   pos + row_off + n_panel, nn - n_panel, heads, top_k, sc, kb, scores + (size_t) n_panel * ld, ld,
+                   st, shard_rank);
     }
 }
 

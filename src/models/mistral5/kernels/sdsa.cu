@@ -117,13 +117,24 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
     kv_store_stage(k, v, ld, pos, dst, cs, fmt, tt);
 }
 
+__device__ __forceinline__ int64_t idx_local_len_d(int64_t global_len, int shard_rank) {
+    return shard_rank < 0 ? global_len : (global_len <= shard_rank ? 0 : (global_len + 1 - shard_rank) >> 1);
+}
+
+__device__ __forceinline__ uint32_t to_global_pos(int64_t local_i, int shard_rank) {
+    return shard_rank < 0 ? (uint32_t) local_i : (((uint32_t) local_i << 1) | (uint32_t) shard_rank);
+}
+
 // Block per row: warp 0 the key's layernorm and codes, warps 1.. a head's q codes and weight each.
 __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                   const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                   const int32_t* __restrict__ pos, int heads, float head_scale,
-                                  uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw) {
+                                  uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ qf, float* __restrict__ qw,
+                                  int idx_shard_rank) {
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (w == 0) {
+        const int32_t p = pos[r];
+        if (idx_shard_rank >= 0 && (p & 1) != idx_shard_rank) return;
         const float* x = kw + (size_t) r * ld_kw;
         float v[4], s = 0.f;
 #pragma unroll
@@ -138,7 +149,8 @@ __device__ void idx_prepare_stage(const float* __restrict__ q, const float* __re
         const float inv = 1.0f / sqrtf(warp_sum(var) / (float) kIdxDim + eps);
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = (v[i] - mean) * inv * kn[lane + 32 * i] + kb[lane + 32 * i];
-        uint8_t* row = idx + (size_t) pos[r] * cs;
+        const int64_t lp = idx_shard_rank < 0 ? (int64_t) p : (int64_t) (p >> 1);
+        uint8_t* row = idx + (size_t) lp * cs;
         const float sc = fp8_group(v, row, lane);
         if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = sc;
         return;
@@ -164,10 +176,10 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
                                    const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                    const int32_t* __restrict__ pos, int heads, float head_scale,
                                    uint8_t* __restrict__ idx, const uint8_t* const* __restrict__ row_idx, int64_t cs,
-                                   float* __restrict__ qf, float* __restrict__ qw) {
+                                   float* __restrict__ qf, float* __restrict__ qw, int idx_shard_rank) {
     bk::pdl_wait();
     uint8_t* const dst = row_idx ? const_cast<uint8_t*>(row_idx[blockIdx.x]) : idx;
-    idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, dst, cs, qf, qw);
+    idx_prepare_stage(q, kw, ld_kw, kn, kb, eps, pos, heads, head_scale, dst, cs, qf, qw, idx_shard_rank);
 }
 
 #include "sdsa_scores.cuh"
@@ -230,6 +242,70 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_two_sweep_kernel(const f
         top_select_f32_stage(sm, s, n, (uint32_t) top_k, emit, resume);
 }
 
+__global__ void __launch_bounds__(kTopThreads) idx_topk_cand_reg8k_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                          const int32_t* __restrict__ pos, int top_k,
+                                                                          int shard_rank, uint64_t* __restrict__ out_cand) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int n = (int) idx_local_len_d(gn, shard_rank);
+    const float* s = scores + (size_t) r * ld;
+    uint64_t* o = out_cand + (size_t) r * top_k;
+    if (n <= top_k) {
+        for (int i = threadIdx.x; i < n; i += kTopThreads)
+            o[i] = ((uint64_t) order_key(s[i]) << 32) | to_global_pos(i, shard_rank);
+        return;
+    }
+    __shared__ TopRadixShared sm;
+    top_select_f32_reg8k_stage(sm, s, n, (uint32_t) top_k,
+                               [&](int rank, int64_t i, uint32_t k) { o[rank] = ((uint64_t) k << 32) | to_global_pos(i, shard_rank); });
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_topk_cand_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                    const int32_t* __restrict__ pos, int top_k,
+                                                                    int shard_rank, uint64_t* __restrict__ out_cand) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int64_t n = idx_local_len_d(gn, shard_rank);
+    const float* s = scores + (size_t) r * ld;
+    uint64_t* o = out_cand + (size_t) r * top_k;
+    if (n <= top_k) {
+        for (int64_t i = threadIdx.x; i < n; i += kTopThreads)
+            o[i] = ((uint64_t) order_key(s[i]) << 32) | to_global_pos(i, shard_rank);
+        return;
+    }
+    __shared__ TopRadixShared sm;
+    top_select_f32_stage(sm, s, n, (uint32_t) top_k,
+                         [&](int rank, int64_t i, uint32_t k) { o[rank] = ((uint64_t) k << 32) | to_global_pos(i, shard_rank); });
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_topk_cand_two_sweep_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                              const int32_t* __restrict__ pos, int top_k,
+                                                                              int shard_rank, uint64_t* __restrict__ out_cand) {
+    extern __shared__ __align__(16) uint8_t dyn_smem[];
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int64_t n = idx_local_len_d(gn, shard_rank);
+    const float* s = scores + (size_t) r * ld;
+    uint64_t* o = out_cand + (size_t) r * top_k;
+    if (n <= top_k) {
+        for (int64_t i = threadIdx.x; i < n; i += kTopThreads)
+            o[i] = ((uint64_t) order_key(s[i]) << 32) | to_global_pos(i, shard_rank);
+        return;
+    }
+    __shared__ TopRadixShared sm;
+    auto emit = [&](int rank, int64_t i, uint32_t k) { o[rank] = ((uint64_t) k << 32) | to_global_pos(i, shard_rank); };
+    auto emit_read = [&](int rank, int64_t i, uint32_t) { emit(rank, i, order_key(s[i])); };
+    bool resume = false;
+    if (!top_select_f32_two_sweep(sm, dyn_smem, s, n, (uint32_t) top_k, emit_read, resume))
+        top_select_f32_stage(sm, s, n, (uint32_t) top_k, emit, resume);
+}
+
 #include "sdsa_row_cut.cuh"
 
 // TWO: the chunk is selected with two sweeps over it instead of four (top_select_f32_two_sweep, in dynamic shared memory), a chunk
@@ -238,27 +314,27 @@ template <bool TWO>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
-                                                                     int* __restrict__ count, int k_slot = -1) {
+                                                                     int* __restrict__ count, int k_slot = -1,
+                                                                     int shard_rank = -1) {
     bk::pdl_wait();
     const int c = k_slot >= 0 ? k_slot : (int) blockIdx.x, r = (int) blockIdx.y;
-    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
-    if (n <= top_k || c0 >= n) return;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    const int64_t n = idx_local_len_d(gn, shard_rank), c0 = (int64_t) c * chunk;
+    if (gn <= top_k || c0 >= n) return;
     const int64_t m = min((int64_t) chunk, n - c0);
     const uint32_t take = (uint32_t) min((int64_t) top_k, m);
     const float* s = scores + (size_t) r * ld + (k_slot >= 0 ? 0 : c0);
     if (threadIdx.x == 0) count[(size_t) r * chunks + c] = (int) take;
     if (m <= (int64_t) take) {
         uint64_t* o = cand + ((size_t) r * chunks + c) * top_k;
-        const uint32_t c0_u = (uint32_t) c0;
         for (int64_t i = threadIdx.x; i < m; i += kTopThreads)
-            o[i] = ((uint64_t) order_key(s[i]) << 32) | (c0_u + (uint32_t) i);
+            o[i] = ((uint64_t) order_key(s[i]) << 32) | to_global_pos(c0 + i, shard_rank);
         return;
     }
     __shared__ TopRadixShared sm;
     auto emit = [&](int rank, int64_t i, uint32_t k) {
         const size_t base = ((size_t) r * chunks + c) * top_k;
-        const uint32_t off = (uint32_t) c0;
-        cand[base + rank] = ((uint64_t) k << 32) | (off + (uint32_t) i);
+        cand[base + rank] = ((uint64_t) k << 32) | to_global_pos(c0 + i, shard_rank);
     };
     if constexpr (TWO) {
         extern __shared__ __align__(16) uint8_t dyn_smem[];
@@ -275,18 +351,28 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, const uint64_t* __restrict__ cand,
                                                                      const int* __restrict__ count,
-                                                                     int32_t* __restrict__ sel) {
+                                                                     int32_t* __restrict__ sel,
+                                                                     uint64_t* __restrict__ out_cand = nullptr,
+                                                                     int shard_rank = -1) {
     bk::pdl_wait();
     const int r = blockIdx.x;
-    const int64_t n = (int64_t) pos[r] + 1;
-    if (n <= top_k) return;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int64_t n = idx_local_len_d(gn, shard_rank);
     const int used = (int) ((n + chunk - 1) / chunk);
     const uint64_t* cr = cand + (size_t) r * chunks * top_k;
     const int* nr = count + (size_t) r * chunks;
     const int64_t total_valid = (int64_t) (used - 1) * top_k + (int64_t) nr[used - 1];
+    if (out_cand && total_valid <= top_k) {
+        uint64_t* o = out_cand + (size_t) r * top_k;
+        for (int64_t i = threadIdx.x; i < total_valid; i += kTopThreads) o[i] = cr[i];
+        return;
+    }
     __shared__ TopRadixShared sm;
-    top_select_cand_stage(sm, cr, total_valid, (uint32_t) top_k,
-                          [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
+    top_select_cand_stage(sm, cr, total_valid, (uint32_t) top_k, [&](int rank, int64_t i, uint32_t) {
+        if (out_cand) out_cand[(size_t) r * top_k + rank] = cr[i];
+        else sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu);
+    });
 }
 
 // The merge in two levels once there are more chunks than one block merges well: first each block takes the top_k of up
@@ -297,11 +383,13 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32
                                                                     int chunks, int groups,
                                                                     const uint64_t* __restrict__ cand,
                                                                     const int* __restrict__ count,
-                                                                    uint64_t* __restrict__ gcand, int* __restrict__ gcount) {
+                                                                    uint64_t* __restrict__ gcand, int* __restrict__ gcount,
+                                                                    int shard_rank = -1) {
     bk::pdl_wait();
     const int g = blockIdx.x, r = blockIdx.y;
-    const int64_t n = (int64_t) pos[r] + 1;
-    if (n <= top_k) return;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int64_t n = idx_local_len_d(gn, shard_rank);
     const int used = (int) ((n + chunk - 1) / chunk);
     const int c0 = g * kTopMergeFan;
     if (c0 >= used) return;
@@ -321,18 +409,27 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_group_kernel(const int32
 
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_groups_kernel(
     const int32_t* __restrict__ pos, int top_k, int chunk, int groups, const uint64_t* __restrict__ gcand,
-    const int* __restrict__ gcount, int32_t* __restrict__ sel) {
+    const int* __restrict__ gcount, int32_t* __restrict__ sel, uint64_t* __restrict__ out_cand = nullptr,
+    int shard_rank = -1) {
     bk::pdl_wait();
     const int r = blockIdx.x;
-    const int64_t n = (int64_t) pos[r] + 1;
-    if (n <= top_k) return;
+    const int64_t gn = (int64_t) pos[r] + 1;
+    if (gn <= top_k) return;
+    const int64_t n = idx_local_len_d(gn, shard_rank);
     const int used = (int) ((n + chunk - 1) / chunk);
     const int used_groups = (used + kTopMergeFan - 1) / kTopMergeFan;
     const uint64_t* cr = gcand + (size_t) r * groups * top_k;
     const int64_t total_valid = (int64_t) (used_groups - 1) * top_k + gcount[(size_t) r * groups + used_groups - 1];
+    if (out_cand && total_valid <= top_k) {
+        uint64_t* o = out_cand + (size_t) r * top_k;
+        for (int64_t i = threadIdx.x; i < total_valid; i += kTopThreads) o[i] = cr[i];
+        return;
+    }
     __shared__ TopRadixShared sm;
-    top_select_cand_stage(sm, cr, total_valid, (uint32_t) top_k,
-                          [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
+    top_select_cand_stage(sm, cr, total_valid, (uint32_t) top_k, [&](int rank, int64_t i, uint32_t) {
+        if (out_cand) out_cand[(size_t) r * top_k + rank] = cr[i];
+        else sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu);
+    });
 }
 
 template <KvFmt F, int MAX_H = kSdsaMaxHeads>
@@ -536,11 +633,11 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream, const uint8_t* const* row_idx) {
+                 void* stream, const uint8_t* const* row_idx, int idx_shard_rank) {
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) basalt::throw_runtime("mistral5 idx_prepare: too many indexer heads");
     bk::launch_pdl(idx_prepare_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, q, kw, ld_kw, k_norm,
-                   k_bias, eps, pos, heads, head_scale, c.idx, row_idx, idx_stride(c), qf, qw);
+                   k_bias, eps, pos, heads, head_scale, c.idx, row_idx, idx_stride(c), qf, qw, idx_shard_rank);
     check("idx_prepare");
 }
 
@@ -560,38 +657,42 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 }
 
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream) {
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream, int idx_shard_rank) {
     if (rows <= 0 || live <= top_k) return;
     if (rows % 32 != 0) basalt::throw_runtime("mistral5 idx_panel_scores: rows must be a multiple of 32");
-    const int n_tiles = (live + kKeyPanel - 1) / kKeyPanel;
+    const int local_live = (int) idx_local_len(live, idx_shard_rank);
+    if (local_live <= 0) return;
+    const int n_tiles = (local_live + kKeyPanel - 1) / kKeyPanel;
     const bool cs = panel_use_stream_stores(rows, ld, stream);
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>, panel_score_grid(rows, n_tiles, stream),
                    dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores,
-                   ld, PanelScreen{}, 0, n_tiles, 0);
+                   ld, PanelScreen{}, 0, n_tiles, 0, idx_shard_rank);
     check("idx_panel_scores");
 }
 
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
-                int64_t max_keys, float* scores, int64_t ld, void* stream) {
+                int64_t max_keys, float* scores, int64_t ld, void* stream, int idx_shard_rank) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_scores: the indexer has 4 heads");
+    const int64_t local_max = idx_local_len(max_keys, idx_shard_rank);
+    if (local_max <= 0) return;
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t cs = idx_stride(c);
     if (rows <= 8) {
-        const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys),
+        const dim3 grid((unsigned) ((local_max + kDecScoreKeys - 1) / kDecScoreKeys),
                         (unsigned) ((rows + kDecScoreRows - 1) / kDecScoreRows));
         bk::launch_pdl(idx_scores_decode_kernel, grid, dim3(kDecScoreWarps * 32), 0, st, qf, qw, pos, rows, top_k, c.idx, cs,
-                       scores, ld);
+                       scores, ld, idx_shard_rank);
     } else {
         // A block runs several tiles of one group of rows (its queries are converted once, and the next tile's keys come in under
         // the MMAs of this one), but a launch with few tiles still gets a block each, up to two a multiprocessor.
-        const int64_t tiles = (max_keys + kScoreKeys - 1) / kScoreKeys, groups = (rows + kScoreRows - 1) / kScoreRows;
+        const int64_t tiles = (local_max + kScoreKeys - 1) / kScoreKeys, groups = (rows + kScoreRows - 1) / kScoreRows;
         const int64_t workers = std::max<int64_t>((tiles + kScoreTilesPerBlock - 1) / kScoreTilesPerBlock,
                                                   (2 * multiprocessors(st) + groups - 1) / groups);
         const dim3 grid((unsigned) std::min(tiles, workers), (unsigned) groups);
         const bool stream = (uint64_t) rows * (uint64_t) ld * sizeof(float) > (32ull << 20);   // more scores than L2 keeps
         bk::launch_pdl(stream ? idx_scores_kernel<true> : idx_scores_kernel<false>, grid, dim3(kScoreWarps * 32), 0, st, qf,
-                       qw, pos, rows, top_k, c.idx, cs, scores, ld);
+                       qw, pos, rows, top_k, c.idx, cs, scores, ld, idx_shard_rank);
     }
     check("idx_scores");
 }
@@ -636,6 +737,82 @@ static bool two_sweep_select_fits() {
     return s == 1;
 }
 
+static bool two_sweep_cand_fits() {
+    static std::atomic<int> state[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int s = state[dev].load(std::memory_order_relaxed);
+    if (s == 0) {
+        int optin = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, idx_topk_cand_two_sweep_kernel) == cudaSuccess &&
+                        fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
+                        cudaFuncSetAttribute(idx_topk_cand_two_sweep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTwoSweepSmem) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<true>) == cudaSuccess &&
+                        fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
+                        cudaFuncSetAttribute(idx_topk_chunk_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                             (int) kTwoSweepSmem) == cudaSuccess;
+        s = ok ? 1 : 2;
+        state[dev].store(s, std::memory_order_relaxed);
+    }
+    return s == 1;
+}
+
+void idx_topk_local_cand(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                         int shard_rank, uint64_t* out_cand, void* scratch, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    const int64_t local_max = idx_local_len(max_keys, shard_rank);
+    if (local_max <= 0) return;
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (const int cut = scratch ? cut_chunks(rows, top_k, local_max, multiprocessors(st)) : 0; cut > 0) {
+        launch_row_cut(scores, ld, pos, rows, top_k, cut, nullptr, scratch, st, shard_rank, out_cand);
+        check("idx_topk_local_cand");
+        return;
+    }
+    const int chunks = top_chunks(rows, top_k, local_max, st);
+    const int chunk = chunks >= 2 ? (int) ((((local_max + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
+    if (chunks < 2 || !scratch || chunk < top_k) {
+        if (local_max <= 8192) {
+            bk::launch_pdl(idx_topk_cand_reg8k_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k,
+                           shard_rank, out_cand);
+        } else if (two_sweep_cand_fits()) {
+            bk::launch_pdl(idx_topk_cand_two_sweep_kernel, dim3(rows), dim3(kTopThreads), kTwoSweepSmem, st, scores, ld,
+                           pos, top_k, shard_rank, out_cand);
+        } else {
+            bk::launch_pdl(idx_topk_cand_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k,
+                           shard_rank, out_cand);
+        }
+    } else {
+        auto* cand = static_cast<uint64_t*>(scratch);
+        auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
+        const dim3 cgrid((unsigned) chunks, (unsigned) rows);
+        if (two_sweep_cand_fits()) {
+            bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
+                           chunk, chunks, cand, count, -1, shard_rank);
+        } else {
+            bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
+                           chunks, cand, count, -1, shard_rank);
+        }
+        if (chunks > kTopMergeFan) {
+            const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
+            const size_t listed = ((size_t) rows * chunks * (top_k * sizeof(uint64_t) + sizeof(int)) + 255) & ~(size_t) 255;
+            auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
+            auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
+            bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
+                           top_k, chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount,
+                           shard_rank);
+            bk::launch_pdl(idx_topk_merge_groups_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, groups,
+                           (const uint64_t*) gcand, (const int*) gcount, nullptr, out_cand, shard_rank);
+        } else {
+            bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, chunks,
+                           (const uint64_t*) cand, (const int*) count, nullptr, out_cand, shard_rank);
+        }
+    }
+    check("idx_topk_local_cand");
+}
+
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
@@ -663,10 +840,10 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         const dim3 cgrid((unsigned) chunks, (unsigned) rows);
         if (two_sweep_select_fits()) {
             bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
-                           chunk, chunks, cand, count, -1);
+                           chunk, chunks, cand, count, -1, -1);
         } else {
             bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
-                           chunks, cand, count, -1);
+                           chunks, cand, count, -1, -1);
         }
         if (chunks > kTopMergeFan) {
             const int groups = (chunks + kTopMergeFan - 1) / kTopMergeFan;
@@ -674,12 +851,12 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
             auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
             auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
             bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
-                           top_k, chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount);
+                           top_k, chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount, -1);
             bk::launch_pdl(idx_topk_merge_groups_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, groups,
-                           (const uint64_t*) gcand, (const int*) gcount, sel);
+                           (const uint64_t*) gcand, (const int*) gcount, sel, (uint64_t*) nullptr, -1);
         } else {
             bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, chunk, chunks,
-                           (const uint64_t*) cand, (const int*) count, sel);
+                           (const uint64_t*) cand, (const int*) count, sel, (uint64_t*) nullptr, -1);
         }
     }
     check("idx_topk");

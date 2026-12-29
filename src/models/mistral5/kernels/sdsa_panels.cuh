@@ -97,7 +97,7 @@ template <bool kStream, PanelMode Mode = PanelMode::Full>
 __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     const uint32_t* __restrict__ panel, float* __restrict__ scores, int64_t ld, PanelScreen screen,
-    int k_tile_off = 0, int n_tiles = 0, int panel_base_tile = 0) {
+    int k_tile_off = 0, int n_tiles = 0, int panel_base_tile = 0, int shard_rank = -1) {
     bk::pdl_wait();
     // Consecutive filter blocks read the same key tile for neighboring query panels.
     const unsigned tile = Mode == PanelMode::Filter ? blockIdx.y : blockIdx.x;
@@ -105,11 +105,12 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const int r0 = (int) query_tile * 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     // Max live key across all 32 rows (handles both monotonic and non-monotonic pos arrays).
-    const int last = __reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
+    const int g_last = __reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
+    const int last = (Mode == PanelMode::Full) ? (int) idx_local_len_d(g_last, shard_rank) : g_last;
     const int tile_count = (Mode == PanelMode::Full && n_tiles > 0) ? n_tiles
                          : (Mode == PanelMode::Filter ? (int) gridDim.y : (int) gridDim.x);
     const int start_ti = (int) tile;
-    if (start_ti >= tile_count || (k_tile_off + start_ti) * kKeyPanel >= last || last <= top_k) return;
+    if (start_ti >= tile_count || (k_tile_off + start_ti) * kKeyPanel >= last || g_last <= top_k) return;
     const int g = lane >> 2, t = lane & 3;
     unsigned source = (unsigned) start_ti;
     unsigned column = threadIdx.x % kKeyPanel;
@@ -125,8 +126,9 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     }
     const int h = (g & 1) * 2;
     const int r = r0 + warp * 4 + (g >> 1);
-    const int n = pos[r] + 1;
-    const bool row_live = n > top_k;
+    const int g_n = pos[r] + 1;
+    const bool row_live = g_n > top_k;
+    const int n = (Mode == PanelMode::Full) ? (int) idx_local_len_d(g_n, shard_rank) : g_n;
     const TopCut cut = Mode == PanelMode::Filter ? screen.cuts[r] : TopCut{};
     const float w0 = qw[(size_t) r * 4 + h], w1 = qw[(size_t) r * 4 + h + 1];
     const bool pair_ok = ((reinterpret_cast<uintptr_t>(scores) | (uintptr_t) ((size_t) ld * 4)) & 7u) == 0;
@@ -407,10 +409,10 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
     const PanelScreen buffers{cuts, counts, kept};
     const int groups = rows / 32, first = live - rows + 32;
     bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel, groups), dim3(256), 0, st,
-                   q, qw, pos, K, keys, scores, int64_t(first), buffers, 0, 0, 0);
+                   q, qw, pos, K, keys, scores, int64_t(first), buffers, 0, 0, 0, -1);
     bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, first, cuts, counts);
     bk::launch_pdl(idx_panel_scores_kernel<false, PanelMode::Filter>, dim3(groups, (live + kKeyPanel - 1) / kKeyPanel),
-                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers, 0, 0, 0);
+                   dim3(256), 0, st, q, qw, pos, K, keys, scores, int64_t(live), buffers, 0, 0, 0, -1);
     bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, pos, retry, sel);
     check("idx_panel_select");
     // Recover one panel at a time in the same 32 score rows. Both stages skip

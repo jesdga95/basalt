@@ -75,7 +75,7 @@ public:
     /// every cache. A range of fewer cells than the context (a sliding window's ring, cell p % cells) maps at most its
     /// cells. Returns the stride, 0 with `err` when the range cannot be reserved.
     int64_t add_cells(const std::vector<uint64_t>& per_cell, int64_t cells, std::vector<void*>& at, std::string& err,
-                      bool host_vmm = false);
+                      bool host_vmm = false, int pos_stride = 1, int pos_offset = 0);
     /// The stride of the first add_cells range (0: none).
     int64_t stride() const { return stride_; }
     /// A region of `bytes` (a session's recurrent state and window buffers) backed whole while any position is: by the
@@ -122,6 +122,7 @@ public:
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
     std::vector<uint64_t> cell_, fixed_;   // per array: its bytes a position, or (cell 0) its whole bytes
+    std::vector<int> pos_stride_, pos_offset_;
     int64_t backed_ = 0, stride_ = 0;
     uint64_t unmapped_ = 0;
 };

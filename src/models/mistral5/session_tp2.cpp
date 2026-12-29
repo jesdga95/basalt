@@ -156,7 +156,9 @@ bool Session::init_tp2(std::string& err) {
                 kv_layer_cs = kv_layer_cs_;
             }
             std::vector<void*> idx_at;
-            idx_cs = pk.add_cells(idx_per, m_.context(), idx_at, er, /*host_vmm=*/false);
+            const int sh_stride = m_.idx_sharded() ? 2 : 1;
+            const int sh_off = m_.idx_sharded() ? rank : 0;
+            idx_cs = pk.add_cells(idx_per, m_.context(), idx_at, er, /*host_vmm=*/false, sh_stride, sh_off);
             if (idx_cs == 0) return false;
             cs = kv_layer_cs[0];
             cells = kv_layers[0];
@@ -557,16 +559,18 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
     const float head_scale = 1.0f / (std::sqrt((float) g_.idx_dim) * std::sqrt((float) g_.idx_heads));
     const bool write_kv = !m_.kv_host_vmm() || rank == 0;
     const bool tail = m_.kv_host_vmm();
+    const int sh = m_.idx_sharded() ? rank : -1;
     if (segs_.empty() || state == -1) {
         kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st, write_kv);
-        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st,
+                    nullptr, sh);
     } else {
         const BatchScratch& br = m_.batch(rank);
         const size_t tab_off = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
         kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c, st, write_kv,
                  br.row_kv + tab_off, tail ? br.row_tail_tags + tab_off : nullptr);
         idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c, w.qf, w.qw, st,
-                    br.row_idx + tab_off);
+                    br.row_idx + tab_off, sh);
     }
 }
 
@@ -574,57 +578,7 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
                        const int32_t* pos, int64_t keys, float* out, bool xq, int state, const bk::TpSync* barrier) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq, state);
-    const int64_t ld = s.qkv.rows;
-    const int H = g_.idx_heads;
-    const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
-    if (segs_.empty() || state == -1) {
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(keys, 1)));
-        for (int r0 = 0; r0 < rows; r0 += pass) {
-            const int n = std::min(pass, rows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, c, keys,
-                       w.scores, keys, st);
-            idx_topk(w.scores, keys, pos + r0, n, g_.top_k, keys, w.sel, w.top_scr, st);
-            if (r0 == 0 && m_.kv_host_vmm() && barrier) tp_barrier(*barrier, st);
-            sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, c, keys,
-                             w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
-        }
-    } else if (batch_n_sseg_ > 0 && (int64_t) rows * keys <= w.score_cap) {
-        const BatchScratch& br = m_.batch(rank);
-        const int tab_l = state == kMtpState ? g_.sdsa_layers() : state;
-        const size_t tab_off = (size_t) tab_l * kBatchCap;
-        const size_t sseg_off = (size_t) tab_l * bk::kWindowSegsMax;
-        const bool tail = m_.kv_host_vmm();
-        idx_scores_segs_d(w.qf, w.qw, pos, br.sseg + sseg_off, batch_n_sseg_, H, g_.top_k, idx_stride(c), keys,
-                          w.scores, keys, st);
-        idx_topk(w.scores, keys, pos, rows, g_.top_k, keys, w.sel, w.top_scr, st);
-        if (tail && barrier) tp_barrier(*barrier, st);
-        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c, keys, w.attn_scr, w.xq, st,
-                         br.row_kv + tab_off, tail ? br.row_tail_data + tab_off : nullptr,
-                         tail ? br.row_tail_tags + tab_off : nullptr);
-    } else {
-        int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
-            const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg.keys, 1)));
-            for (int r0 = 0; r0 < sg.rows; r0 += pass) {
-                const int n = std::min(pass, sg.rows - r0);
-                idx_scores(w.qf + (size_t) (sg.row0 + r0) * H * g_.idx_dim, w.qw + (size_t) (sg.row0 + r0) * H,
-                           pos + sg.row0 + r0, n, H, g_.top_k, sc, sg.keys, w.scores, sg.keys, st);
-                idx_topk(w.scores, sg.keys, pos + sg.row0 + r0, n, g_.top_k, sg.keys,
-                         w.sel + (size_t) (sg.row0 + r0) * g_.top_k, w.top_scr, st);
-            }
-            most = std::max(most, sg.keys);
-        }
-        if (m_.kv_host_vmm() && barrier) tp_barrier(*barrier, st);
-        const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
-        const BatchScratch& br = m_.batch(rank);
-        const size_t tab_off = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
-        const bool tail = m_.kv_host_vmm();
-        sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, st,
-                         br.row_kv + tab_off, tail ? br.row_tail_data + tab_off : nullptr,
-                         tail ? br.row_tail_tags + tab_off : nullptr);
-    }
+    sdsa_select_tp2(rank, w, c, w.proj, s.qkv.rows, pos, rows, keys, state, barrier);
     mx8_tp2(s.out, w, w.xq, rows, out, st);
 }
 

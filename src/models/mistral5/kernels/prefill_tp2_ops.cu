@@ -858,12 +858,15 @@ __global__ void idx_prepare_pack_kernel(const float* __restrict__ q, const float
 
 __global__ void idx_prepare_unpack_kernel(const uint8_t* __restrict__ packed, const int32_t* __restrict__ pos,
                                           int heads, uint8_t* __restrict__ idx, int64_t cs,
-                                          float* __restrict__ qf, float* __restrict__ qw) {
+                                          float* __restrict__ qf, float* __restrict__ qw, int idx_shard_rank) {
     bk::pdl_wait();
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const uint8_t* src = packed + (size_t) r * (size_t) kSpIdxPackBytes;
     if (w == 0) {
-        uint8_t* row = idx + (size_t) pos[r] * cs;
+        const int32_t p = pos[r];
+        if (idx_shard_rank >= 0 && (p & 1) != idx_shard_rank) return;
+        const int64_t lp = idx_shard_rank < 0 ? (int64_t) p : (int64_t) (p >> 1);
+        uint8_t* row = idx + (size_t) lp * cs;
         reinterpret_cast<uint32_t*>(row)[lane] = reinterpret_cast<const uint32_t*>(src)[lane];
         if (lane == 0) *reinterpret_cast<float*>(row + kIdxDim) = *reinterpret_cast<const float*>(src + kIdxDim);
         return;
@@ -908,12 +911,12 @@ void idx_prepare_pack(const float* q, const float* kw, int64_t ld_kw, const floa
 }
 
 void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int heads, const SdsaCache& c,
-                        float* qf, float* qw, void* stream) {
+                        float* qf, float* qw, void* stream, int idx_shard_rank) {
     if (rows <= 0) return;
     if (heads < 0 || heads > 4) basalt::throw_runtime("mistral5 idx_prepare_unpack: heads must be 0..4");
     const int64_t cs = idx_stride(c);
     bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
-                   heads, c.idx, cs, qf, qw);
+                   heads, c.idx, cs, qf, qw, idx_shard_rank);
     check("idx_prepare_unpack");
 }
 

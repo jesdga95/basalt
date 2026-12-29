@@ -305,6 +305,14 @@ constexpr size_t kv_tail_layer_bytes(KvFmt fmt) {
 }
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
+/// Local indexer length for even/odd TP=2 sharding (shard_rank < 0: unsharded global_len).
+constexpr int64_t idx_local_len(int64_t global_len, int shard_rank) {
+    return shard_rank < 0 ? global_len : (global_len <= shard_rank ? 0 : (global_len + 1 - shard_rank) >> 1);
+}
+/// 256-byte-aligned bytes for `rows` x `top_k` packed uint64_t local indexer candidates ((order_key << 32) | global_pos).
+constexpr size_t idx_local_cand_bytes(int rows, int top_k) {
+    return rows > 0 && top_k > 0 ? (((size_t) rows * (size_t) top_k * sizeof(uint64_t) + 255u) & ~(size_t) 255u) : 0u;
+}
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 /// With `write_kv` false (e.g., TP2 rank 1 sharing rank 0's host-VMM KV), skips writing K/V rows (still invalidates tags).
@@ -318,7 +326,7 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 /// head_scale. kw rows `ld_kw` apart. Optional `row_idx` (device [rows]) routes each row to its own session's indexer.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream, const uint8_t* const* row_idx = nullptr);
+                 void* stream, const uint8_t* const* row_idx = nullptr, int idx_shard_rank = -1);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
@@ -338,7 +346,8 @@ void idx_panels_split(const SdsaCache& c, int k_split, int count, const float* q
 /// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
 /// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream,
+                      int idx_shard_rank = -1);
 /// Score a 32-aligned subrange against one key-panel slice [k_offset, k_offset + k_count), writing columns [0, k_count).
 /// `panel_k_offset` is the absolute key index at `keys[0]` (multiple of 128; 0 for a full panel buffer).
 void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
@@ -360,12 +369,17 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
-                int64_t max_keys, float* scores, int64_t ld, void* stream);
+                int64_t max_keys, float* scores, int64_t ld, void* stream, int idx_shard_rank = -1);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected over several blocks, with the same result as one block.
 void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys, int32_t* sel,
               void* scratch, void* stream);
+/// Select per-rank top_k packed candidates ((order_key << 32) | global_pos) in ascending global position order from
+/// local sharded scores [rows][ld]. `max_keys` is the global key bound (rows with pos[r] + 1 <= top_k are skipped; rows
+/// with local_n <= top_k and global_n > top_k emit all local_n candidates).
+void idx_topk_local_cand(const float* scores, int64_t ld, const int32_t* pos, int rows, int top_k, int64_t max_keys,
+                         int shard_rank, uint64_t* out_cand, void* scratch, void* stream);
 /// Bytes of scratch for idx_topk with at most `rows` rows and `max_keys` keys: the candidates, counts and
 /// histograms of the long rows split over blocks.
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys);
@@ -382,7 +396,8 @@ struct SdsaSeg {
 };
 /// Score `nseg` device-table segments (each <= 4 rows, sharing `cs = idx_stride(c)`) into scores [rows][ld].
 void idx_scores_segs_d(const float* qf, const float* qw, const int32_t* pos, const SdsaSeg* segs, int nseg, int heads,
-                       int top_k, int64_t cs, int64_t max_keys, float* scores, int64_t ld, void* stream);
+                       int top_k, int64_t cs, int64_t max_keys, float* scores, int64_t ld, void* stream,
+                       int idx_shard_rank = -1);
 /// Score and select a window into sel [rows][top_k]. Scores hold score_cap floats (enough for any one segment);
 /// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
@@ -460,6 +475,11 @@ void tp_broadcast_i32(int32_t* val, const basalt::kernels::TpSync& sync, void* s
 
 /// One system-scope barrier epoch across the pair (orders Rank 0 shared host-VMM KV writes before Rank 1 reads).
 void tp_barrier(const basalt::kernels::TpSync& sync, void* stream);
+
+/// Exchange and merge per-rank sharded indexer top-k candidates (`local_cand` [rows][top_k]) into identical ascending
+/// global positions `sel` [rows][top_k]. Exchanges unconditionally so it subsumes `tp_barrier` and stays graph-lockstep.
+void tp_idx_topk_merge(const uint64_t* local_cand, const int32_t* pos, int rows, int top_k, int32_t* sel,
+                       const basalt::kernels::TpSync& sync, void* stream, bool full_grid = false);
 
 /// A verify window's accepted row by exact match: *a_out = the first row r < rows - 1 with pick[r] != tok[r + 1], else
 /// rows - 1; out [width] = h's row *a_out ([rows][width]). One block; graph-capture & PDL safe.

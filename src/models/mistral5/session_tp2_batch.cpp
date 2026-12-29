@@ -836,4 +836,72 @@ model::Result Session::decode_single_batch_tp2(const model::DecodeRequest& r) {
     return {};
 }
 
+void Session::sdsa_select_tp2(int rank, Work& w, const SdsaCache& c, const float* q, int64_t ld, const int32_t* pos,
+                              int rows, int64_t keys, int state, const bk::TpSync* barrier) {
+    const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
+    const int H = g_.idx_heads, TK = g_.top_k;
+    const float scale = 1.0f / std::sqrt((float) g_.head_dim);
+    const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
+    const int sh = m_.idx_sharded() ? rank : -1;
+    const int64_t local_ld = idx_local_len(keys, sh >= 0 ? 0 : -1);
+    auto run_select = [&](const float* scores, int64_t sld, const int32_t* p, int n, int64_t gkeys, int32_t* sel) {
+        if (sh >= 0) {
+            auto* cand = reinterpret_cast<uint64_t*>(w.top_scr);
+            void* tscr = static_cast<uint8_t*>(w.top_scr) + idx_local_cand_bytes(n, TK);
+            idx_topk_local_cand(scores, sld, p, n, TK, gkeys, sh, cand, tscr, st);
+            tp_idx_topk_merge(cand, p, n, TK, sel, *barrier, st);
+        } else {
+            idx_topk(scores, sld, p, n, TK, gkeys, sel, w.top_scr, st);
+        }
+    };
+    if (segs_.empty() || state == -1) {
+        const int pass =
+            (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(local_ld, 1)));
+        for (int r0 = 0; r0 < rows; r0 += pass) {
+            const int n = std::min(pass, rows - r0);
+            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, TK, c, keys,
+                       w.scores, local_ld, st, sh);
+            run_select(w.scores, local_ld, pos + r0, n, keys, w.sel);
+            if (r0 == 0 && sh < 0 && m_.kv_host_vmm() && barrier) tp_barrier(*barrier, st);
+            sdsa_attend_q8_1(q + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, TK, scale, c, keys, w.attn_scr,
+                             static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, st);
+        }
+        return;
+    }
+    const BatchScratch& br = m_.batch(rank);
+    const int tab_l = state == kMtpState ? g_.sdsa_layers() : state;
+    const size_t tab_off = (size_t) tab_l * kBatchCap;
+    const bool tail = m_.kv_host_vmm();
+    if (batch_n_sseg_ > 0 && (int64_t) rows * local_ld <= w.score_cap) {
+        const size_t sseg_off = (size_t) tab_l * bk::kWindowSegsMax;
+        idx_scores_segs_d(w.qf, w.qw, pos, br.sseg + sseg_off, batch_n_sseg_, H, TK, idx_stride(c), keys, w.scores,
+                          local_ld, st, sh);
+        run_select(w.scores, local_ld, pos, rows, keys, w.sel);
+        if (sh < 0 && tail && barrier) tp_barrier(*barrier, st);
+        sdsa_attend_q8_1(q, ld, pos, w.sel, rows, g_.n_head, TK, scale, c, keys, w.attn_scr, w.xq, st,
+                         br.row_kv + tab_off, tail ? br.row_tail_data + tab_off : nullptr,
+                         tail ? br.row_tail_tags + tab_off : nullptr);
+        return;
+    }
+    int64_t most = 1;
+    for (const Seg& sg : segs_) {
+        const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
+        const int64_t sg_ld = idx_local_len(sg.keys, sh >= 0 ? 0 : -1);
+        const int pass =
+            (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg_ld, 1)));
+        for (int r0 = 0; r0 < sg.rows; r0 += pass) {
+            const int n = std::min(pass, sg.rows - r0);
+            idx_scores(w.qf + (size_t) (sg.row0 + r0) * H * g_.idx_dim, w.qw + (size_t) (sg.row0 + r0) * H,
+                       pos + sg.row0 + r0, n, H, TK, sc, sg.keys, w.scores, sg_ld, st, sh);
+            run_select(w.scores, sg_ld, pos + sg.row0 + r0, n, sg.keys, w.sel + (size_t) (sg.row0 + r0) * TK);
+        }
+        most = std::max(most, sg.keys);
+    }
+    if (sh < 0 && tail && barrier) tp_barrier(*barrier, st);
+    const SdsaCache& c0 = seg_cache_tp2(rank, segs_[0], state);
+    sdsa_attend_q8_1(q, ld, pos, w.sel, rows, g_.n_head, TK, scale, c0, most, w.attn_scr, w.xq, st,
+                     br.row_kv + tab_off, tail ? br.row_tail_data + tab_off : nullptr,
+                     tail ? br.row_tail_tags + tab_off : nullptr);
+}
+
 }  // namespace basalt::models::mistral5

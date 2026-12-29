@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -602,8 +603,59 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     if (!kv_layers_.empty()) {
         for (size_t i = 0; i < kv_layers_.size(); ++i)
             if (model::Result r = save_one(kv_layers_[i], kv_layer_cs_[i], "cells"); !r.ok()) return r;
-        if (idx_cells_)
-            if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) return r;
+        if (idx_cells_) {
+            if (m_.tp2() && m_.idx_sharded()) {
+                bool ok1 = false;
+                m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+                if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
+                core::ConversationKv k;
+                k.format = kCellFormat;
+                k.page_size = 1;
+                k.cells = positions;
+                k.head_dim = idx_cs_;
+                const size_t row_b = (size_t) idx_cs_;
+                k.k.resize_for_overwrite((size_t) positions * row_b, pool);
+                constexpr int64_t kChunk = 4096;
+                std::vector<uint8_t> b0, b1, out;
+                for (int64_t p0 = 0; p0 < positions; p0 += kChunk) {
+                    const int64_t nr = std::min<int64_t>(kChunk, positions - p0);
+                    const int64_t i0 = idx_local_len(p0, 0), n0 = idx_local_len(p0 + nr, 0) - i0;
+                    const int64_t i1 = idx_local_len(p0, 1), n1 = idx_local_len(p0 + nr, 1) - i1;
+                    b0.resize((size_t) n0 * row_b);
+                    b1.resize((size_t) n1 * row_b);
+                    bool c0 = true, c1 = true;
+                    m_.tp_worker().run_pair(
+                        [&] {
+                            if (n0 > 0)
+                                c0 = core::device_copy(b0.data(), idx_cells_ + (size_t) i0 * row_b,
+                                                       (size_t) n0 * row_b, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        },
+                        [&] {
+                            if (n1 > 0)
+                                c1 = core::device_copy(b1.data(), r1_.idx_cells + (size_t) i1 * row_b,
+                                                       (size_t) n1 * row_b, cudaMemcpyDeviceToHost) == cudaSuccess;
+                        });
+                    if (!c0 || !c1)
+                        return {model::Status::Error, "mistral5: reading the sharded indexer cells failed"};
+                    out.resize((size_t) nr * row_b);
+                    for (int64_t j = 0; j < nr; ++j) {
+                        const int64_t gp = p0 + j;
+                        const uint8_t* src = (gp & 1) ? b1.data() + (size_t) ((gp >> 1) - i1) * row_b
+                                                      : b0.data() + (size_t) ((gp >> 1) - i0) * row_b;
+                        std::memcpy(out.data() + (size_t) j * row_b, src, row_b);
+                    }
+                    if (!k.k.visit((size_t) p0 * row_b, (size_t) nr * row_b, [&](uint8_t* p, size_t n, size_t at) {
+                            core::map_copy_target(p, n);
+                            std::memcpy(p, out.data() + (at - (size_t) p0 * row_b), n);
+                            return true;
+                        }))
+                        return {model::Status::Error, "mistral5: saving the sharded indexer cells failed"};
+                }
+                kv.push_back(std::move(k));
+            } else if (model::Result r = save_one(idx_cells_, idx_cs_, "indexer cells"); !r.ok()) {
+                return r;
+            }
+        }
         return {};
     }
     return save_one(cells_, cs_, "cells");
@@ -651,11 +703,52 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
                                            kv_layer_cs_[i], "cells");
                 !r.ok())
                 return r;
-        if (idx_cells_)
-            if (model::Result r = load_one(kv_layers_.size(), idx_cells_, m_.tp2() ? r1_.idx_cells : nullptr,
-                                           idx_cs_, "indexer cells");
-                !r.ok())
+        if (idx_cells_) {
+            if (m_.tp2() && m_.idx_sharded()) {
+                const size_t row_b = (size_t) idx_cs_;
+                const core::ConversationBuffer& buf = kv[kv_layers_.size()].k;
+                constexpr int64_t kChunk = 4096;
+                std::vector<uint8_t> in, b0, b1;
+                for (int64_t p0 = 0; p0 < positions; p0 += kChunk) {
+                    const int64_t nr = std::min<int64_t>(kChunk, positions - p0);
+                    in.resize((size_t) nr * row_b);
+                    if (!buf.visit((size_t) p0 * row_b, (size_t) nr * row_b,
+                                   [&](const uint8_t* p, size_t n, size_t at) {
+                                       std::memcpy(in.data() + (at - (size_t) p0 * row_b), p, n);
+                                       return true;
+                                   }))
+                        return {model::Status::Error, "mistral5: reading the parked indexer cells failed"};
+                    const int64_t i0 = idx_local_len(p0, 0), n0 = idx_local_len(p0 + nr, 0) - i0;
+                    const int64_t i1 = idx_local_len(p0, 1), n1 = idx_local_len(p0 + nr, 1) - i1;
+                    b0.resize((size_t) n0 * row_b);
+                    b1.resize((size_t) n1 * row_b);
+                    for (int64_t j = 0; j < nr; ++j) {
+                        const int64_t gp = p0 + j;
+                        uint8_t* dst = (gp & 1) ? b1.data() + (size_t) ((gp >> 1) - i1) * row_b
+                                                : b0.data() + (size_t) ((gp >> 1) - i0) * row_b;
+                        std::memcpy(dst, in.data() + (size_t) j * row_b, row_b);
+                    }
+                    bool c0 = true, c1 = true;
+                    m_.tp_worker().run_pair(
+                        [&] {
+                            if (n0 > 0)
+                                c0 = core::device_copy(idx_cells_ + (size_t) i0 * row_b, b0.data(),
+                                                       (size_t) n0 * row_b, cudaMemcpyHostToDevice) == cudaSuccess;
+                        },
+                        [&] {
+                            if (n1 > 0)
+                                c1 = core::device_copy(r1_.idx_cells + (size_t) i1 * row_b, b1.data(),
+                                                       (size_t) n1 * row_b, cudaMemcpyHostToDevice) == cudaSuccess;
+                        });
+                    if (!c0 || !c1)
+                        return {model::Status::Error, "mistral5: writing the sharded indexer cells back failed"};
+                }
+            } else if (model::Result r = load_one(kv_layers_.size(), idx_cells_, m_.tp2() ? r1_.idx_cells : nullptr,
+                                                  idx_cs_, "indexer cells");
+                       !r.ok()) {
                 return r;
+            }
+        }
         if (!clear_tail_tags())
             return {model::Status::Error, "mistral5: clearing the host-VMM KV VRAM cache tags failed"};
         cells_valid_ = positions;

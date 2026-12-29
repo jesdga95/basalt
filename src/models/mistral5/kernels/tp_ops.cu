@@ -348,6 +348,8 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
 }  // namespace basalt::models::mistral5
 
 #include "tp_ar_wire.cuh"
+#include "sdsa_topk.cuh"
+#include "tp_idx_merge.cuh"
 
 namespace basalt::models::mistral5 {
 namespace {

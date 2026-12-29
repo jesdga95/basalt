@@ -209,7 +209,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, dec_elems, 0, tp_link_, err, false, false, /*words=*/true)) return fail(err);
     if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, lat_elems, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
-    const int64_t mtp_elems = slots_ > 1 ? 131072 : 4096;
+    const int64_t mtp_elems = slots_ > 1 ? 131072 : 16384;
     if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, mtp_elems, 0, tp_link_, err)) return fail(err);
 
     const int64_t E = g.n_embd, V = g.n_vocab;
@@ -408,10 +408,11 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
     // KV pool on each rank: with --kv-resident host, indexer keys stay in VRAM and one shared host-VMM KV copy lives on rank 0.
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0 && core::vmm::host_mappable(dev1_);
+    idx_sharded_ = kv_host_vmm_ && tp_idx_sharded_env();
     if (req.kv_host_vmm && !kv_host_vmm_)
         basalt::log::warn("basalt mistral5",
                           "--kv-resident host requested, but host NUMA VMM is unavailable on both GPUs; using VRAM KV cells");
-    const TpKvSizing kvs = tp_kv_sizing(local_geo_, kv_, mtp_, want, kv_host_vmm_);
+    const TpKvSizing kvs = tp_kv_sizing(local_geo_, kv_, mtp_, want, kv_host_vmm_, idx_sharded_);
     kv_host_bytes_ = kvs.host_bytes;
     const uint64_t per_slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     const uint64_t slot_fixed = per_slot_fixed * (uint64_t) slots_;
@@ -515,7 +516,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
                       (long long) tp_experts_->gpu_slots(0), (long long) tp_experts_->gpu_slots(1),
                       (double) tp_experts_->ram_bytes() / (double) kGiB, (double) V * E * 2 / (double) kGiB,
                       (long long) ctx_, kv_name(kv_),
-                      kv_host_vmm_ ? " (host-VMM)" : "",
+                      kv_host_vmm_ ? (idx_sharded_ ? " (host-VMM, sharded idx)" : " (host-VMM)") : "",
                       mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }

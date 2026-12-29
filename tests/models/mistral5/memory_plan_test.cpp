@@ -378,6 +378,8 @@ int main() {
         const TpKvSizing dev_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, false);
         const TpKvSizing host_s = tp_kv_sizing(lg, KvFmt::Fp8, false, 32768, true);
         const TpKvSizing host_mtp = tp_kv_sizing(lg, KvFmt::Fp8, true, 32768, true);
+        const TpKvSizing host_sh = tp_kv_sizing(lg, KvFmt::Fp8, false, 32769, true, true);
+        const TpKvSizing host_mtp_sh = tp_kv_sizing(lg, KvFmt::Fp8, true, 32769, true, true);
         const uint64_t tail_s = (uint64_t) lg.sdsa_layers() *
                                 (basalt::models::mistral5::kv_tail_data_bytes(KvFmt::Fp8) +
                                  basalt::models::mistral5::kv_tail_tag_bytes());
@@ -388,13 +390,18 @@ int main() {
             host_s.state_slack != (4ull << 20) + tail_s ||
             host_s.cells != 1152ull * 32768ull + (4ull << 20) ||
             host_mtp.vram_row != 1296 || host_mtp.host_bytes != 5248ull * 32768ull ||
-            host_mtp.state_slack != (4ull << 20) + tail_mtp) {
+            host_mtp.state_slack != (4ull << 20) + tail_mtp ||
+            host_sh.vram_row != 576 || host_sh.host_bytes != 4224ull * 32769ull ||
+            host_sh.cells != 1152ull * 16385ull + (4ull << 20) ||
+            host_mtp_sh.vram_row != 648 || host_mtp_sh.host_bytes != 5248ull * 32769ull ||
+            host_mtp_sh.cells != 1296ull * 16385ull + (4ull << 20)) {
             std::fprintf(stderr,
-                         "tp_kv_sizing mismatch: dev=%llu/%llu host=%llu/%llu/%llu mtp=%llu/%llu\n",
+                         "tp_kv_sizing mismatch: dev=%llu/%llu host=%llu/%llu/%llu mtp=%llu/%llu sh=%llu/%llu\n",
                          (unsigned long long) dev_s.vram_row, (unsigned long long) dev_s.host_bytes,
                          (unsigned long long) host_s.vram_row, (unsigned long long) host_s.host_bytes,
                          (unsigned long long) host_s.state_slack,
-                         (unsigned long long) host_mtp.vram_row, (unsigned long long) host_mtp.host_bytes);
+                         (unsigned long long) host_mtp.vram_row, (unsigned long long) host_mtp.host_bytes,
+                         (unsigned long long) host_sh.vram_row, (unsigned long long) host_sh.cells);
             ++failures;
         }
         basalt::model::MemoryAsk t;
@@ -413,7 +420,8 @@ int main() {
         plan_memory(t, p_host);
         const bool have_hvmm =
             basalt::core::vmm::host_granularity() > 0 && basalt::core::vmm::host_mappable(1);
-        const uint64_t want_tok = have_hvmm ? 1152ull : 5376ull;
+        const uint64_t want_tok =
+            have_hvmm ? (basalt::models::mistral5::tp_idx_sharded_env() ? 576ull : 1152ull) : 5376ull;
         const uint64_t want_pin = p_dev.host.pinned + (have_hvmm ? 4224ull * 65536ull : 0ull);
         if (!p_dev.why.empty() || !p_host.why.empty() || p_host.cards.size() != 2 ||
             p_host.cards[0].kv_per_token != want_tok || p_host.cards[1].kv_per_token != want_tok ||
@@ -484,6 +492,16 @@ int main() {
         if (one_host != exp_host || sh_host.plan.bytes(basalt::core::kKvFloorFull) != 3 * one_host ||
             sh_host.plan.bytes(2 * ctx + ctx / 2) != 2 * one_host + sh_host.plan.conv(ctx / 2)) {
             std::fprintf(stderr, "kv_floor_shape host-VMM mismatch\n");
+            ++failures;
+        }
+        const auto sh_idx = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 3, ctx, true, slot_fixed, 1ull << 30, gran, true);
+        const uint64_t exp_idx = basalt::core::kv_pages(slot_fixed, gran) +
+                                 basalt::core::kv_pages((uint64_t) ((ctx + 1) >> 1) * idx_row, gran);
+        const uint64_t exp_idx_odd = basalt::core::kv_pages(slot_fixed, gran) +
+                                     basalt::core::kv_pages(2ull * idx_row, gran);
+        if (sh_idx.plan.conv(ctx) != exp_idx || sh_idx.plan.conv(3) != exp_idx_odd ||
+            sh_idx.plan.bytes(basalt::core::kKvFloorFull) != 3 * exp_idx) {
+            std::fprintf(stderr, "kv_floor_shape sharded idx mismatch\n");
             ++failures;
         }
         const auto sh_vram = kv_floor_shape("CUDA0", g, KvFmt::Fp8, true, 2, 65536, false, slot_fixed, 1ull << 30, gran);

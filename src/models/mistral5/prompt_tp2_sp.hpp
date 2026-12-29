@@ -475,21 +475,39 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         SdsaCache att_sc = sc;
         stage_tp_kv_store_and_sync(p, b.state, c.rank, qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr,
                                    c.pos_end, c.pass_pos_end, sc, sync, att_sc, st);
-        idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
+        const int sh = m.idx_sharded() ? c.rank : -1;
+        idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st, sh);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;
         prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
-                              k_panels, q_panels, st);
+                              k_panels, q_panels, st, sh);
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
+        const int64_t local_ld = idx_local_len(c.kb, sh >= 0 ? 0 : -1);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(local_ld, 1)));
+        // When idx is sharded, finish the latent AR before tp_idx_topk_merge so the two exchanges neither contend on
+        // the PHB PCIe link nor share SMs, allowing full-grid 1-wave 64-row merges without deadlock risk.
+        if (sh >= 0 && has_moe && qkv_in_routed) finish_lat();
         for (int g0 = 0; g0 < nr; g0 += attn_pass) {
             const int gn = std::min(attn_pass, nr - g0);
             for (int o = 0; o < gn; o += pass) {
                 const int nn = std::min(pass, gn - o);
                 score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k, c.pos_end, nr,
-                                   c.kb, w.scores, st);
-                idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
+                                   c.kb, local_ld, w.scores, st, sh);
+                if (sh >= 0) {
+                    auto* cand = reinterpret_cast<uint64_t*>(w.top_scr);
+                    void* tscr = static_cast<uint8_t*>(w.top_scr) + idx_local_cand_bytes(64, g.top_k);
+                    const bk::TpSync& dsync = m.tp_dec(c.rank);
+                    for (int mo = 0; mo < nn; mo += 64) {
+                        const int mn = std::min(64, nn - mo);
+                        idx_topk_local_cand(w.scores + (size_t) mo * local_ld, local_ld, pos + g0 + o + mo, mn,
+                                            g.top_k, c.kb, sh, cand, tscr, st);
+                        tp_idx_topk_merge(cand, pos + g0 + o + mo, mn, g.top_k,
+                                          w.sel + (size_t) (o + mo) * g.top_k, dsync, st, /*full_grid=*/true);
+                    }
+                } else {
+                    idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
+                }
             }
             stage_tp_kv_wait(p, st);
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, att_sc,
@@ -502,7 +520,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             start_lat_ar();
             for (int s = 0; s < c.plan.slices; ++s) sdsa_out(c.plan.r0[s], c.plan.nr[s]);
         }
-        finish_lat();
+        if (!(sh >= 0 && has_moe && qkv_in_routed)) finish_lat();
         sp_exchange(c, w.upd, nullptr, &b.attn, attn_next,
                     [&](int r0, int sn) {
                         if (!deferred_sdsa_moe) sdsa_out(r0, sn);

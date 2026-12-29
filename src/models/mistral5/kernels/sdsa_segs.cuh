@@ -83,20 +83,23 @@ void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const
 namespace {
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_segs_d_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos,
-    const SdsaSeg* __restrict__ segs, int top_k, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    const SdsaSeg* __restrict__ segs, int top_k, int64_t cs, float* __restrict__ scores, int64_t ld, int shard_rank) {
     bk::pdl_wait();
     const SdsaSeg sg = segs[blockIdx.y];
     idx_scores_decode_stage(qf, qw, pos, sg.row0 + sg.rows, top_k, sg.idx, cs, scores, ld, sg.row0,
-                            (int64_t) blockIdx.x * kDecScoreKeys);
+                            (int64_t) blockIdx.x * kDecScoreKeys, shard_rank);
 }
 }  // namespace
 
 void idx_scores_segs_d(const float* qf, const float* qw, const int32_t* pos, const SdsaSeg* segs, int nseg, int heads,
-                       int top_k, int64_t cs, int64_t max_keys, float* scores, int64_t ld, void* stream) {
+                       int top_k, int64_t cs, int64_t max_keys, float* scores, int64_t ld, void* stream,
+                       int idx_shard_rank) {
     if (nseg <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_scores_segs_d: the indexer has 4 heads");
-    const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) nseg);
+    const int64_t local_max = idx_local_len(max_keys, idx_shard_rank);
+    if (local_max <= 0) return;
+    const dim3 grid((unsigned) ((local_max + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) nseg);
     bk::launch_pdl(idx_scores_decode_segs_d_kernel, grid, dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw,
-                   pos, segs, top_k, cs, scores, ld);
+                   pos, segs, top_k, cs, scores, ld, idx_shard_rank);
     check("idx_scores_segs_d");
 }

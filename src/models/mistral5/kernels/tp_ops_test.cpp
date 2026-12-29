@@ -97,6 +97,7 @@ struct DBuf {
         CK(cudaSetDevice(d));
         CK(cudaMalloc(&p, count * sizeof(T) + 256));
         CK(cudaMemset(p, 0, count * sizeof(T)));
+        CK(cudaStreamSynchronize(0));
     }
     void up(const std::vector<T>& v) {
         CK(cudaSetDevice(dev));
@@ -664,6 +665,8 @@ void test_router_bf16() {
     }
 }
 
+#include "tp_ops_test_idx.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -729,6 +732,11 @@ int main(int argc, char** argv) {
             test_head(dec, true);
             test_mtp_rows(dec);
             test_div_misc(dec, p2p, link == links.front());
+            test_idx_sharded(dec);
+        }
+        {
+            Ranks big(link, 524288);     // batch (slots > 1) inbox: verifies grid cap prevents SM occupancy deadlock
+            test_idx_sharded(big);
         }
         {
             Ranks small(link, 2048);     // an inbox smaller than the payloads: chunked and fallback paths

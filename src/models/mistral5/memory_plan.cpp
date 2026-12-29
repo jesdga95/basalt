@@ -208,7 +208,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
     const bool kv_host_vmm =
         req.kv_host_vmm && core::vmm::host_granularity() > 0 && core::vmm::host_mappable(ask.cards[1].device);
-    const TpKvSizing kvs = tp_kv_sizing(lg, kv, mtp, want, kv_host_vmm);
+    const bool idx_sharded = kv_host_vmm && tp_idx_sharded_env();
+    const TpKvSizing kvs = tp_kv_sizing(lg, kv, mtp, want, kv_host_vmm, idx_sharded);
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr) * (uint64_t) slots;
     const uint64_t logits[2] = {
         br > 0 ? 0ull : (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
@@ -242,7 +243,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
                                          : 0;
             const core::KvFloorShape sh =
                 kv_floor_shape("CUDA" + std::to_string(ask.cards[(size_t) r].device), lg, kv, mtp, slots, want,
-                               kv_host_vmm, per_slot_fixed, floor + ws[r], 2ull << 20);
+                               kv_host_vmm, per_slot_fixed, floor + ws[r], 2ull << 20, idx_sharded);
             if (r == 0) pool_budget = std::max(base_kv, sh.plan.bytes(req.kv_floor));
             at_cards.push_back({sh, at_open, pool_budget, 0, 0});
         }
@@ -359,18 +360,21 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 
 }  // namespace
 
-TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm) {
+TpKvSizing tp_kv_sizing(const Geometry& local_geo, KvFmt kv, bool mtp, int64_t want, bool kv_host_vmm,
+                        bool idx_sharded) {
     const uint64_t full_row = cell_bytes(local_geo, kv, mtp);
     const uint64_t idx_row = (uint64_t) (local_geo.sdsa_layers() + (mtp ? 1 : 0)) * ((kIdxRowBytes + 15ull) & ~15ull);
+    const bool shard = kv_host_vmm && idx_sharded;
     const uint64_t tail_cache = kv_host_vmm
                                     ? (uint64_t) local_geo.sdsa_layers() * (kv_tail_data_bytes(kv) + kv_tail_tag_bytes()) +
                                           (mtp ? kv_tail_data_bytes(KvFmt::Bf16) + kv_tail_tag_bytes() : 0)
                                     : 0;
+    const uint64_t idx_n = shard ? (uint64_t) idx_local_len(want, 0) : (uint64_t) want;
     TpKvSizing s;
-    s.vram_row = kv_host_vmm ? idx_row : full_row;
+    s.vram_row = kv_host_vmm ? (shard ? idx_row / 2 : idx_row) : full_row;
     s.host_bytes = kv_host_vmm && full_row > idx_row ? (full_row - idx_row) * (uint64_t) want : 0;
     s.state_slack = kv_host_vmm ? (4ull << 20) + tail_cache : 0;
-    s.cells = s.vram_row * (uint64_t) want + (4ull << 20);
+    s.cells = (kv_host_vmm ? idx_row : full_row) * idx_n + (4ull << 20);
     return s;
 }
 

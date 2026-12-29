@@ -34,7 +34,7 @@ void idx_panel_scores_kchunk(const float* queries, const float* qw, const int32_
     bk::launch_pdl(cs ? idx_panel_scores_kernel<true> : idx_panel_scores_kernel<false>,
                    panel_score_grid(rows, n_tiles, stream), dim3(256), 0, (cudaStream_t) stream,
                    reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{},
-                   k_offset / kKeyPanel, n_tiles, panel_k_offset / kKeyPanel);
+                   k_offset / kKeyPanel, n_tiles, panel_k_offset / kKeyPanel, -1);
     check("idx_panel_scores_kchunk");
 }
 
@@ -53,10 +53,10 @@ void idx_topk_kchunk(const float* scores, int64_t ld, const int32_t* pos, int ro
     const dim3 cgrid(1u, (unsigned) rows);
     if (two_sweep_select_fits()) {
         bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos,
-                       top_k, k_chunk, chunks, cand, count, kc);
+                       top_k, k_chunk, chunks, cand, count, kc, -1);
     } else {
         bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, k_chunk,
-                       chunks, cand, count, kc);
+                       chunks, cand, count, kc, -1);
     }
     check("idx_topk_kchunk");
 }
@@ -73,12 +73,12 @@ void idx_topk_kchunk_merge(const int32_t* pos, int rows, int top_k, int k_chunk,
         auto* gcand = reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(scratch) + listed);
         auto* gcount = reinterpret_cast<int*>(gcand + (size_t) rows * groups * top_k);
         bk::launch_pdl(idx_topk_group_kernel, dim3((unsigned) groups, (unsigned) rows), dim3(kTopThreads), 0, st, pos,
-                       top_k, k_chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount);
+                       top_k, k_chunk, chunks, groups, (const uint64_t*) cand, (const int*) count, gcand, gcount, -1);
         bk::launch_pdl(idx_topk_merge_groups_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, k_chunk, groups,
-                       (const uint64_t*) gcand, (const int*) gcount, sel);
+                       (const uint64_t*) gcand, (const int*) gcount, sel, (uint64_t*) nullptr, -1);
     } else {
         bk::launch_pdl(idx_topk_merge_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, k_chunk, chunks,
-                       (const uint64_t*) cand, (const int*) count, sel);
+                       (const uint64_t*) cand, (const int*) count, sel, (uint64_t*) nullptr, -1);
     }
     check("idx_topk_kchunk_merge");
 }
