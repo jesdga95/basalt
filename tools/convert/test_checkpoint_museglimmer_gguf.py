@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,10 +87,13 @@ def model_gguf(rel: T.Release, d: pathlib.Path, out: pathlib.Path, change=None):
         w.add(A + k, v, "f32")
     tokenizer(w, d)
     fp4(w, rel.tens, "lm_head", "output")
-    emb = bytearray(q8_embedding(rel.tens, T.TEXT + "embed_tokens"))
-    if change == "embedding":
-        emb[5 * 34 * (T.H // 32) + 9] ^= 0x40
-    w.add_raw("token_embd.weight", [T.H, T.V], "Q8_0", emb)
+    if change == "nvfp4 embedding":
+        fp4(w, rel.tens, T.TEXT + "embed_tokens", "token_embd")
+    else:
+        emb = bytearray(q8_embedding(rel.tens, T.TEXT + "embed_tokens"))
+        if change == "embedding":
+            emb[5 * 34 * (T.H // 32) + 9] ^= 0x40
+        w.add_raw("token_embd.weight", [T.H, T.V], "Q8_0", emb)
     w.add_raw("output_norm.weight", [T.H], "F32", widen(rel.tens[T.TEXT + "norm.weight"][2]).tobytes())
     for l in range(T.L):
         P, b = f"{T.TEXT}layers.{l}.", f"blk.{l}."
@@ -172,8 +176,7 @@ class MuseGlimmerGgufTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_the_pack_is_the_releases(self):
-        (ma, a), (mb, b) = tensors(self.d / "gguf.basalt"), tensors(self.d / "rel.basalt")
+    def same_tensors(self, a: dict, b: dict):
         self.assertEqual(list(a), list(b))
         for n in a:
             if n.split(".")[-2] in G.NORMS and n.startswith("blk."):   # two tiny w can share the 1 + w the engine computes
@@ -181,9 +184,24 @@ class MuseGlimmerGgufTest(unittest.TestCase):
                 self.assertEqual(one[0].tobytes(), one[1].tobytes(), n)
             else:
                 self.assertEqual(a[n], b[n], n)
+
+    def test_the_pack_is_the_releases(self):
+        (ma, a), (mb, b) = tensors(self.d / "gguf.basalt"), tensors(self.d / "rel.basalt")
+        self.same_tensors(a, b)
         ka, kb = ma["gguf_kv"], mb["gguf_kv"]
         self.assertEqual(ka["general.sampling.top_k"], 64)
         self.assertEqual({k: ka.get(k) for k in kb}, kb)
+
+    def test_an_nvfp4_embedding_is_the_ggufs(self):
+        bare, gguf, out = self.d / "bare", self.d / "e.gguf", self.d / "e.basalt"
+        shutil.copytree(self.d / "rel", bare)
+        T.write_safetensors(bare / "model-00001-of-00001.safetensors",     # a release without the embedding
+                            {k: v for k, v in self.rel.tens.items() if not k.startswith(T.TEXT + "embed_tokens")})
+        model_gguf(self.rel, self.d / "rel", gguf, "nvfp4 embedding")
+        src = ("--gguf", gguf, "--checkpoint", bare, "--drafter", self.d / "d.gguf")
+        for r in (run(*src, "--out", out), run("--verify", out, *src)):
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.same_tensors(tensors(out)[1], tensors(self.d / "rel.basalt")[1])
 
     def test_verify(self):
         r = run("--verify", self.d / "gguf.basalt", *self.src)
