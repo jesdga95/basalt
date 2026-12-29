@@ -96,6 +96,9 @@ struct Drafts {
     int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
+    int32_t* q_ids = nullptr;   // drawn drafts (TP=2): [kMaxDrafts][4] proposal token ids per chain step
+    float* q_p = nullptr;       // drawn drafts (TP=2): the matching proposal probabilities (−1/0 padding)
+    TpDraftDrawParams* draw_params = nullptr;   // drawn drafts (TP=2): per-launch device parameters
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;
@@ -575,6 +578,20 @@ private:
     size_t d_hist_len_ = 0;
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
+    // Drawn MTP drafts (TP=2): eligibility bundle computed at decode entry + the last chain's record.
+    bool drawn_active_ = false;              // this request may draw its drafts (see decode_window)
+    TpDraftDrawParams* draw_hp_ = nullptr;   // pinned staging for both ranks' draw_params copies
+    uint64_t drawn_seed_ = 0;
+    float drawn_temp_ = 0.0f;
+    uint64_t launch_seq_ = 0;                // incremented per drawn-mode draft_begin (fresh Philox variates)
+    bool rec_valid_ = false;                 // a completed chain's record awaits its verifying draw()
+    bool rec_drawn_ = false;                 // that chain ran in drawn mode
+    int64_t rec_pos_ = -1;                   // the window position it drafted for
+    int32_t rec_anchor_ = 0;                 // the anchor token it started from
+    int rec_drafts_ = 0;                     // drafts draft_end_tp2 returned for it
+    int64_t pend_pos_ = -1;                  // the in-flight chain's stamp (published by draft_end_tp2)
+    int32_t pend_anchor_ = 0;
+    bool pend_drawn_ = false;
     int head_rows_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

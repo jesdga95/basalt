@@ -513,6 +513,25 @@ void rms_norm_bf16_halves_kshard(const uint16_t* lo, const uint16_t* hi, const f
 void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* out_prob,
                             const basalt::kernels::TpSync& sync, void* stream);
 
+/// Device-side drawn-draft parameters for `tp_draft_screen_reduce_topk`, rewritten per drafter launch
+/// (stream-ordered H2D before replay; graph-safe indirection).
+struct TpDraftDrawParams {
+    uint64_t seed = 0;
+    float temperature = 1.0f;
+    uint32_t pad = 0;
+    uint64_t counter0 = 0;    ///< absolute token index chain step 0 produces (step j: counter0 + j)
+    uint64_t launch_seq = 0;  ///< per-launch sequence: Philox counter = (launch_seq << 32) | token index
+};
+
+/// Drawn-draft variant over `MxScreenTopkPartial` (48 bytes per rank): same exchange and `(out_id, out_prob)`
+/// (`out_prob` = top-1 confidence, as `tp_draft_screen_reduce`), then rank 0 tempers the merged candidates,
+/// aggregates duplicate token ids, draws the draft (`kPhiloxDraft`), writes its `q_ids`/`q_p` row (4 slots,
+/// −1/0 padding), and publishes the drawn id to rank 1 through a second two-sided epoch handshake before
+/// either rank consumes it — both ranks write the same `out_id`. Graph-capture & PDL safe.
+void tp_draft_screen_reduce_topk(const void* local_partial, int32_t* out_id, float* out_prob, int32_t* q_ids,
+                                 float* q_p, const TpDraftDrawParams* params, int step,
+                                 const basalt::kernels::TpSync& sync, void* stream);
+
 /// SM-balanced TP=2 DeltaProduct prompt recurrence (bit-identical to `gdp_scan_prompt`, finer value-row blocking for
 /// sharded head counts).
 void gdp_scan_prompt_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
