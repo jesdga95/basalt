@@ -1,0 +1,38 @@
+{
+  "submitter": "garciarsdiego",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Server Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.9,
+      "sm_mhz": 2415,
+      "mem_mhz": 12481
+    }
+  ],
+  "ram_gib": 177,
+  "cpu": "AMD EPYC 9B45, 24 cores",
+  "ram_gbps": 140.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 22050.2,
+  "prefill_64k_tps": 18890.6,
+  "decode_tps": 535.4,
+  "decode_conv_tps": 313.5,
+  "decode_struct_tps": 678.4,
+  "decode_prose_tps": 260.0,
+  "accept_conv_pct": 50.7,
+  "accept_struct_pct": 82.5,
+  "accept_prose_pct": 39.6,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 7.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 63233 --kv int8"
+}

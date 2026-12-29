@@ -1,0 +1,38 @@
+{
+  "submitter": "garciarsdiego",
+  "date": "2026-12-29",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Gemma-4-31B",
+  "gpus": [
+    {
+      "name": "RTX PRO 6000 Blackwell Server Edition",
+      "vram_gib": 96,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.6,
+      "sm_mhz": 2422,
+      "mem_mhz": 12481
+    }
+  ],
+  "ram_gib": 177,
+  "cpu": "AMD EPYC 9B45, 24 cores",
+  "ram_gbps": 140.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "fp16",
+  "prefill_16k_tps": 8130.3,
+  "prefill_64k_tps": 4467.3,
+  "decode_tps": 246.7,
+  "decode_conv_tps": 156.1,
+  "decode_struct_tps": 293.7,
+  "decode_prose_tps": 122.3,
+  "accept_conv_pct": 46.1,
+  "accept_struct_pct": 99.4,
+  "accept_prose_pct": 42.0,
+  "draft_len_conv": 5.0,
+  "draft_len_struct": 6.0,
+  "draft_len_prose": 3.6,
+  "engine_args": "--gpu 0 --max-context 65361"
+}
