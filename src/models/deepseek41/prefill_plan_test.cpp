@@ -705,10 +705,11 @@ int main() {
     CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
     CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
 
-    // STQ/EXL3 routed-path CPU share: the knob defaults off; the gate is its own predicate (adaptive_cpu_allowed's
-    // !has_stq rule stays for the MMQ path).
-    CHECK(!kStqCpuShare);
-    CHECK(!stq_cpu_share_allowed(1, false, false, 2));
+    // STQ/EXL3 routed-path CPU share: the knob defaults ON (owner ruling, ledgers 3730/3797/3798); the gate is its
+    // own predicate (adaptive_cpu_allowed's !has_stq rule stays for the MMQ path).
+    CHECK(kStqCpuShare);
+    CHECK(stq_cpu_share_allowed(1, false, false, 2));
+    CHECK(!stq_cpu_share_allowed(1, false, false, 2, false));
     CHECK(stq_cpu_share_allowed(1, false, false, 0, true));
     CHECK(stq_cpu_share_allowed(1, false, false, 2, true));
     CHECK(!stq_cpu_share_allowed(1, true, false, 2, true));
