@@ -42,6 +42,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!prefill_ && !kept && plan_tokens >= kLendTierTokens)
                 lend_tiers(prefill_lend_bytes(plan_tokens, r.rows_after));
+            // rank 1's caches have their room for this read now: until the prompt path closes, the part of the peer's
+            // reserve kept for them goes to the prompt share's buffers (deeper staging, the peer-side sum)
+            if (tp_ && plan_tokens >= kLendTierTokens) lend_peer_reserve(m_.context_bytes(1));
             if (!prefill_ && !make_prefill_fit(plan_tokens, err, r.rows_after)) {
                 // a long context's caches left no room: a short prompt/tail runs decode windows
                 // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
@@ -466,6 +469,12 @@ void Session::lend_tiers(uint64_t need_bytes) {
     }
 }
 
+void Session::lend_peer_reserve(uint64_t bytes) {
+    std::string te;
+    for (int c = 0; c < nc_; ++c)
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te)) t->lend_peer_reserve(bytes);
+}
+
 bool Session::ensure_positions(int64_t positions, std::string& err) {
     for (int pass = 0;; ++pass) {
         int c = 0;
@@ -509,6 +518,7 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
+        t->release_peer_reduce();   // and the peer keeps its whole reserve again
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow_start();
     }

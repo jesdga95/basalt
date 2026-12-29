@@ -328,6 +328,9 @@ public:
     }
     /// Releases any temporary peer-side prompt reduction buffers across all second cards.
     void release_peer_reduce();
+    /// While a read holds the prompt path: `bytes` of each second card's reserve go to its prompt share's temporary
+    /// buffers (release_peer_reduce keeps the whole reserve again).
+    void lend_peer_reserve(uint64_t bytes);
     /// How many pinned experts in ram_rows order the peer can take beside its own work at this layer's rates.
     /// For ringed chunks pre_route_cycles is the main card's read-ahead time per row in SM cycles.
     /// `main_macs`: multiply-adds an SM retires per cycle in the kernel that runs this layer's experts on the main card.
