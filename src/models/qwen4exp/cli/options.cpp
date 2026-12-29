@@ -175,6 +175,10 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
             basalt::log::error("basalt generate", "--loop requires resident KV and no disk KV or conversation cache");
             return 2;
         }
+        if (o.lptune) {   // its edit counts the model's recurrent layers; a loop's states are counted by step
+            basalt::log::error("basalt generate", "--loop does not support --lptune");
+            return 2;
+        }
         if (o.no_capture || o.gpu_only_full || o.gpu_stages || o.stage_timing || o.graph_only || o.no_pool) {
             basalt::log::error("basalt generate", "--loop does not support --no-capture, --gpu-only-full, "
                                "--gpu-stages, --stage-timing, --graph-only, or --no-pool");
