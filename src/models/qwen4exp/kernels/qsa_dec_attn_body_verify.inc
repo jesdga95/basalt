@@ -507,7 +507,10 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         }
         const int32_t* st = a.steps + (size_t) z * kStepCount;
         const int n_ids = __ldg(st + kStepWidth);
-        const bool is_prefix = (n_ids == __ldg(st + kStepNKv));
+        const int n_kv = __ldg(st + kStepNKv);
+        const bool is_prefix = (n_ids == n_kv);
+        // A sibling's KV cell is stored past the primary chain while its prefix stops at its logical depth.
+        const int fork_cell = (!SEG && is_prefix && __ldg(st + kStepPos) >= n_kv) ? __ldg(st + kStepPos) : -1;
         const int e0 = span * VSPAN;
         if (e0 >= n_ids) return;
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
@@ -516,7 +519,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         auto load_rows = [&](int tile_base) -> int {
             const int e = tile_base + (lane & 15);
             if (e >= n_ids) return -1;
-            const int cell = is_prefix ? e : __ldg(ids + e);
+            const int cell = is_prefix ? (fork_cell >= 0 && e == n_ids - 1 ? fork_cell : e) : __ldg(ids + e);
             const int page = pools.page_table[cell / a.page_size];
             return page >= 0 ? (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size) : -1;
         };

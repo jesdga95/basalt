@@ -623,10 +623,15 @@ __global__ void compact_fork_kernel(const __grid_constant__ ForkRows p) {
                 return (r.table[cell / p.page] * p.kv_heads + h) * p.page + cell % p.page;
             };
             const int a = row(src), d = row(dst);
-            move_fork_row(r.k, p.width, a, d);
-            move_fork_row(r.v, p.width, a, d);
-            move_fork_row(r.ks, p.width / 64, a, d);
-            move_fork_row(r.vs, p.width / 64, a, d);
+            if (p.nvfp4_row_bytes > 0) {
+                move_fork_row(r.k4, p.nvfp4_row_bytes, a, d);
+                move_fork_row(r.v4, p.nvfp4_row_bytes, a, d);
+            } else {
+                move_fork_row(r.k, p.width, a, d);
+                move_fork_row(r.v, p.width, a, d);
+                move_fork_row(r.ks, p.width / 64, a, d);
+                move_fork_row(r.vs, p.width / 64, a, d);
+            }
         }
         return;
     }
