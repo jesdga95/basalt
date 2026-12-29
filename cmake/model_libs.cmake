@@ -69,7 +69,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
-  src/models/qwen4exp/cli/refusal.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 if(BUILD_TESTING AND BASALT_MTP_SLOT_CHECKS)

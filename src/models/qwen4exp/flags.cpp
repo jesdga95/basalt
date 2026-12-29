@@ -146,6 +146,11 @@ const model::KvFormats& kv_formats() {
 std::optional<int> finish_flags(Options& o) {
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+    if (!o.ablate_file.empty()) {
+        basalt::log::error("basalt", "--ablate %s: this model takes a direction bank as --adapter FILE,mode=project with --serve; "
+                           "a row's length is its strength there (1: removed), and layers=A-B picks the layers", o.ablate_file.c_str());
+        return 2;
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
