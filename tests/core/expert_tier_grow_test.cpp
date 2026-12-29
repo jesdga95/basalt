@@ -327,20 +327,27 @@ int main() {
                 for (const auto& p : tier.peers()) v.insert(v.end(), p->residency().begin(), p->residency().end());
                 return v;
             };
+            // Route only to experts in RAM: the second card's homes go cold, so after kPeerMoveAge lookups a repeat
+            // miss takes one of their slots (move_to_peer) instead of a main-card copy.
+            std::vector<std::vector<int32_t>> cold(kLayers);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e)
+                    if (tier.home_card(l, e) < 0 && !tier.locate(l, e).dev) cold[(size_t) l].push_back(e);
             Lcg r{99};
             bool refused = false;
-            for (int t = 0; t < 400 && !refused; ++t) {
+            for (int t = 0; t < 1000 && !refused; ++t) {
                 tier.begin_token(1);
                 for (int l = 0; l < kLayers && !refused; ++l) {
+                    const std::vector<int32_t>& c = cold[(size_t) l];
+                    CHECK(c.size() >= 6);
+                    if (c.size() < 6) break;
                     int32_t ids[6];
                     for (int n = 0; n < 6;) {
-                        const int e = (int) (r.next() % kExperts);
+                        const int32_t e = c[r.next() % c.size()];
                         if (std::find(ids, ids + n, e) == ids + n) ids[n++] = e;
                     }
                     core::ExpertTier::Lookup lk;
                     CHECK(tier.lookup(l, ids, 6, lk, err));
-                    tier.fetch(l, lk);
-                    CHECK(tier.await_fetch(nullptr, err));
                     tier.promote(l, lk);
                     tier.mark_gap(nullptr);
                     const std::vector<int32_t> before = published();
