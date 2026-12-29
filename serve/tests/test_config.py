@@ -137,6 +137,15 @@ class ConfigFile(unittest.TestCase):
         settings = {"models": [{"model": "m.basalt", "vision-cache-mib": 4096}]}
         self.assertEqual(model_settings(build_parser(), ["--config", conf(settings)])[0][0].vision_cache_mib, 4096)
 
+    def test_the_vram_wait_refuses_a_negative_or_non_finite_number(self):
+        # a start refuses these, so the parser both the command line and the config file go through does too
+        self.assertEqual(parse([])[0].min_free_vram_wait, 15.0)
+        for value in ("0", "0.5", "45.5"):
+            self.assertEqual(parse(["--min-free-vram-wait", value])[0].min_free_vram_wait, float(value))
+        for value in ("-1", "nan", "inf"):
+            with self.subTest(value=value), self.assertRaises(SystemExit):
+                parse(["--min-free-vram-wait", value])
+
     def test_bench_takes_only_engine_settings_and_gpu_selection(self):
         path = conf({"server": {"port": 9000, "open": True},
                      "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
