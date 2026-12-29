@@ -211,22 +211,14 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 
 ### 1214 prompt planner
 
-On two 16 GiB cards at 360 W each, the planner's cost estimates and offer order can move RAM experts between `moe_iq` on the
-main card and MMQ on the second. Two builds ran UD-IQ1_M (`--gpu-mode peer --kv fp8 --spec 0 --diag-tier-frozen`) and were scored against the
-released FP4/FP8 weights of `DeepSeek-V4.1-Flash-1214`, run with DeepSeek's own inference code. The text is 20 WikiText-2
-validation windows without overlap. Each has 8,192 prefilled tokens and 511 rows scored over the full vocabulary, 10,220 in all:
+On two 16 GiB cards at 360 W each, the peer-mode planner's cost estimates can move RAM experts between `moe_iq` on the main
+card and MMQ on the second, which changes their rounding. Scored with `--kld 100` against `dsv41-bf16-base.kld` (UD-IQ1_M,
+`--gpu-mode peer --kv fp8 --diag-tier-frozen`), all 25,500 rows match those of the previous estimates bit for bit. Those
+chunks prefill 257 tokens, so the test does not cover the plans of longer prompts.
 
-| | `38abae3a1` | `631b1ef87` | Change | Paired standard error | 95% interval |
-|---|---:|---:|---:|---:|---|
-| Mean KLD, nats | 0.205791 | 0.204661 | -0.001130 | 0.000644 | -0.002407 to +0.000039 |
-| Top-1 | 84.305% | 84.354% | +0.049 points | 0.213 | -0.362 to +0.450 |
-| PPL | 3.98964 | 3.99591 | 1.00157 (ratio) | | 0.99802 to 1.00520 |
-
-The intervals resample paired windows 10,000 times. The KLD upper bound is 0.002961 nats below the +0.003 limit. The builds
-picked different top tokens in 382 rows (3.74%). Across 780 prefill layer steps, 13,667 assignments changed between `moe_iq` and
-MMQ. `caa9dbd29` preserves `631b1ef87`'s peer-mode plan for identical inputs. These results neither establish BF16 parity nor
-cover generated assistant turns. They do not replace a full [quality suite](quality-suite.md) run.
-[Per-row scores, reference checksums and scripts](https://github.com/woodsonl/basalt/releases/download/evidence-5012/raw5012-final.tar.gz).
+Offering the second card the experts with the fewest rows first, instead of the highest ids first, raised mean KLD on the
+same test by 0.002683 (95% +0.000420 to +0.004996). Two seeded random offer orders moved it by +0.000570 and +0.003092, so this paired interval does not cover the
+spread that a change of placement alone causes.
 
 ### 1214 STQ packs
 
