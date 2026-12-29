@@ -3,7 +3,7 @@
 // Each committed block b < synced keeps a 160-byte quantized companion (128 B signed INT8 codes across eight
 // 16-element groups + 16 B eight fp16 scales + 4 B precomputed effective error bound rn_eff + 12 B pad).
 // Stage 1 samples 2048 blocks to pick a conservative lower-bound floor F; Stage 2 streams 160 B rows with exact
-// IEEE-754 directed-rounding intervals L_b <= S_ref(b) <= U_b (inline FP32 for uncommitted tail/dead); Stage 3
+// IEEE-754 directed-rounding intervals L_b <= S_ref(b) <= U_b (inline FP32 for uncommitted complete blocks); Stage 3
 // narrows uncertain blocks via 2-pass bf16 bounds, rescores only uncertain blocks in exact FP32, and emits the
 // bit-identical ascending cell IDs of qsa_block_scores + qsa_block_topk (with automatic exact FP32 fallback).
 #pragma once

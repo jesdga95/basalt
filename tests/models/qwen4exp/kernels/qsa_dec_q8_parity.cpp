@@ -99,7 +99,7 @@ void fill_keys(std::vector<float>& buf, int64_t n_blocks, int64_t stride, std::m
 }
 
 void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_), MAXB = 65538, L = 10;
+    const int64_t cap = k::qsa_selection_capacity(S_), MAXB = 65538, L = 10;
     const int64_t ps_int = (int64_t) ID * L, qs_int = k::kQsaDecQ8RowBytes * L;
     const int max_nq = 16;
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -177,7 +177,7 @@ void run_solo_parity(cudaStream_t st, std::mt19937& rng) {
 }
 
 void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_), L = 10, MAXB = 49154;
+    const int64_t cap = k::qsa_selection_capacity(S_), L = 10, MAXB = 49154;
     const int NS = 4;
     const int64_t ps_int = (int64_t) ID * L, qs_int = k::kQsaDecQ8RowBytes * L;
     const int64_t slot_pos[NS] = {4095, 32775, 131074, 196605};
@@ -260,29 +260,28 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
 
     const int n_bid = steps[(size_t) target_row * k::kStepCount + k::kStepNBid];
     const int w_tail = steps[(size_t) target_row * k::kStepCount + k::kStepNKv] - n_bid * R;
-    const std::vector<float> p3_h = d_p[3].down((size_t) MAXB * ps_int), dd3_h = d_dd[3].down(ID);
-    std::vector<std::pair<double, int>> scored((size_t) n_bid + 1);
-    for (int b = 0; b <= n_bid; ++b) {
-        const float* kb = (b == n_bid) ? dd3_h.data() : (p3_h.data() + (size_t) b * ps_int);
+    const int k_blk = (target_w - w_tail) / R;
+    const std::vector<float> p3_h = d_p[3].down((size_t) MAXB * ps_int);
+    std::vector<std::pair<double, int>> scored((size_t) n_bid);
+    for (int b = 0; b < n_bid; ++b) {
+        const float* kb = p3_h.data() + (size_t) b * ps_int;
         double sc = 0.0;
         for (int h = 0; h < IQ; ++h) {
             double d = 0.0;
             for (int j = 0; j < ID; ++j) d += (double) kb[j] * (double) target_q[h * ID + j];
             if (d > 0.0) sc += d;
         }
-        scored[(size_t) b] = {sc + ((b == n_bid && w_tail != 0) ? 1e9 : 0.0), b};
+        scored[(size_t) b] = {sc, b};
     }
     std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
         return a.first != b.first ? a.first > b.first : a.second < b.second;
     });
     std::vector<int32_t> cpu_ids;
     cpu_ids.reserve((size_t) target_w);
-    for (const auto& [sc, b] : scored) {
-        const int w = b < n_bid ? R : w_tail;
-        for (int c = 0; c < w && (int) cpu_ids.size() < target_w; ++c) cpu_ids.push_back(b * R + c);
-        if ((int) cpu_ids.size() >= target_w) break;
-    }
+    for (int i = 0; i < k_blk; ++i)
+        for (int c = 0; c < R; ++c) cpu_ids.push_back(scored[(size_t) i].second * R + c);
     std::sort(cpu_ids.begin(), cpu_ids.end());
+    for (int c = 0; c < w_tail; ++c) cpu_ids.push_back(n_bid * R + c);
     int cpu_diff = 0;
     for (int j = 0; j < target_w; ++j) if (cpu_ids[(size_t) j] != seg_row[j]) ++cpu_diff;
     std::printf("double-precision CPU reference (196K slot 3)      %s (diffs=%d)\n", cpu_diff == 0 ? "ok" : "FAIL", cpu_diff);
@@ -290,7 +289,7 @@ void run_seg_parity(cudaStream_t st, std::mt19937& rng) {
 }
 
 void run_bench(cudaStream_t st, std::mt19937& rng, int iters) {
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, S_), L = 10, max_ctx = 524288, MAXB = max_ctx / R + 2;
+    const int64_t cap = k::qsa_selection_capacity(S_), L = 10, max_ctx = 524288, MAXB = max_ctx / R + 2;
     const int64_t ps = (int64_t) ID * L, qs = k::kQsaDecQ8RowBytes * L;
     const size_t flush_n = 256u << 20;
     std::normal_distribution<float> nd(0.0f, 1.0f);

@@ -262,9 +262,10 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     const bool on_disk = stored || written || to_disk;
     if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
-        double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-        if (noted != since) {
+        const ParkRefusal kind =
+            park_refusal_retryable(try_ram, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+        if (note_park_refusal(b, since, kind)) {
             std::string reason;
             if (!try_ram) reason = "RAM not attempted";
             else if (!ram_why) {
@@ -277,11 +278,11 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
                               "not saved to disk; %s", who.c_str(), (long long) tokens, reason.c_str(),
                               sessions_[0]->kv_pool_line().c_str());
         }
-        noted = since;
         return false;
     }
     session().kv_trim(0);
     set_active(active);
+    clear_park_refusal(b);
     if (b >= 0) bs[(size_t) b].cached = false;
     else live_ok = false;
     ids.clear();

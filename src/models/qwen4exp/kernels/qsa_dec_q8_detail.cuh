@@ -31,7 +31,7 @@ constexpr int kEmitWarps = kEmitThreads >> 5;
 constexpr int kSampPerThread = (kQsaDecQ8SampleM + kPrepThreads - 1) / kPrepThreads;
 constexpr int kPrepRegCap = 4096, kPrepPerThread = kPrepRegCap / kPrepThreads;
 constexpr int kEmitRegCap = 4096, kEmitPerThread = kEmitRegCap / kEmitThreads;
-constexpr int kSortCap = 1024;                   // power-of-2 shared bitonic sort capacity (width=2051 -> <=513 blocks)
+constexpr int kSortCap = 512;                    // power-of-2 shared bitonic sort capacity (idx_top_k / 4 == 512 blocks)
 constexpr int kMaxSampleCtas = 64;               // max per-query CTAs for sample_eval (matches cta_bad[64])
 constexpr int kSegPlanMaxQ8 = 256;
 static_assert(kQsaDecQ8RowBytes == kRowU4 * 16, "INT8-g16 row must be 160 bytes (10 uint4)");
@@ -40,13 +40,14 @@ static_assert(kSegPlanMaxQ8 >= kQsaSegMaxRows, "q8 seg planner must hold a full 
 static_assert(kQsaDecQ8CandCap <= 65535, "uint16_t uncertain index requires cand_cap <= 65535");
 static_assert(kQsaDecQ8SampleM <= kQsaDecQ8CandCap, "sample buffer aliases cand_blk");
 static_assert(kPrepPerThread <= 32 && kEmitPerThread <= 32 && kSampPerThread <= 32, "valid_mask is uint32_t");
+static_assert(kSortCap == kEmitThreads, "512-thread bitonic sort covers kSortCap == 512 complete blocks");
 
 struct alignas(64) QueryMeta {
     float qn[4];
     float F;
     int32_t q8_safe;
     int32_t mode;            // -1: identity (n_kv <= width), 0: FP32 path, 1: INT8-g16 two-pass
-    int32_t cnt_cells_ge_F;
+    int32_t cnt_blocks_ge_F;
     int32_t cand_cnt;
     int32_t bad;
     int32_t unc_n;
@@ -441,19 +442,6 @@ __device__ __forceinline__ uint32_t cta_bitonic_sort_512(uint32_t* buf0, uint32_
     return v;
 }
 
-// Cold-path in-place bitonic sort for 512 < n_pow2 <= 1024 ascending uint32_t in SMEM on 512 threads.
-__device__ void cta_bitonic_sort_1024(uint32_t* arr) {
-    const int t = threadIdx.x;
-    for (int size = 2; size <= 1024; size <<= 1) {
-        for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const int i = (t / stride) * (stride << 1) + (t % stride), j = i + stride;
-            const uint32_t a = arr[i], b = arr[j];
-            if ((a > b) == ((i & size) == 0)) { arr[i] = b; arr[j] = a; }
-            __syncthreads();
-        }
-    }
-}
-
 // Exact 512-thread block_topk over `scores[0..min(n_bid, max_blocks - 1)]` (short context & fallback).
 __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_bid, int max_blocks, int width,
                                                int32_t* out, uint32_t (&kreg)[kEmitPerThread],
@@ -474,7 +462,7 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
             const int b = b0 + j;
             const int w = (b < b1) ? weight(b) : 0;
             if (w > 0) {
-                kreg[j] = order_key(sc[b]);
+                kreg[j] = block_order_key(sc[b], b == n_bid);
                 vmask |= (1u << j);
                 if (b == n_bid) tail_j = j;
             } else {
@@ -516,7 +504,7 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
             for (int b0 = 0; b0 < nb; b0 += kEmitThreads) {
                 const int b = b0 + t;
                 const int w = b < nb ? weight(b) : 0;
-                const uint32_t k = w ? order_key(sc[b]) : 0u;
+                const uint32_t k = w ? block_order_key(sc[b], b == n_bid) : 0u;
                 warp_hist_add<false>(hist[warp], k, (w > 0) && ((k & hi_mask) == (prefix & hi_mask)), w != R, w, shift, lane);
             }
         },
@@ -528,7 +516,7 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
     for (int b = w0 + lane; b < nb && b < w0 + 32 * per_w; b += 32) {
         const int w = weight(b);
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = block_order_key(sc[b], b == n_bid);
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
@@ -555,7 +543,7 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
     for (int r0 = w0; r0 < nb && r0 < w0 + 32 * per_w; r0 += 32) {
         const int b = r0 + lane;
         const int w = b < nb ? weight(b) : 0;
-        const uint32_t k = w ? order_key(sc[b]) : 0u;
+        const uint32_t k = w ? block_order_key(sc[b], b == n_bid) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
         if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;
         int pe = my_eq;
@@ -573,28 +561,26 @@ __device__ void cta_block_topk_from_scores_512(const float* sc, int n_kv, int n_
 }
 
 // ============================= Stage 3A: Fused 2-Pass BF16 Prep Uncertain (256 threads) =============================
+// All candidates are complete blocks b < n_bid (unit weight 1); the visible tail block is always appended separately.
 
 template <bool REG>
-__device__ __forceinline__ void prep_uncertain_run(int cand_cnt, int n_bid, int width, int w_tail,
-                                                   int32_t* cblk, const float* cL, const float* cU, uint16_t* unc,
-                                                   int (&histL)[kPrepWarps][256], int (&histU)[kPrepWarps][256],
-                                                   int& s_dL, int& s_aL, int& s_dU, int& s_aU, int& s_unc_cnt) {
+__device__ __forceinline__ void prep_uncertain_run(int cand_cnt, int k_blk, int32_t* cblk, const float* cL,
+                                                   const float* cU, uint16_t* unc, int (&histL)[kPrepWarps][256],
+                                                   int (&histU)[kPrepWarps][256], int& s_dL, int& s_aL, int& s_dU,
+                                                   int& s_aU, int& s_unc_cnt) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int active = (cand_cnt + kPrepThreads - 1) / kPrepThreads;
     uint32_t kL[REG ? kPrepPerThread : 1], kU[REG ? kPrepPerThread : 1];
     uint32_t vmask = 0u;
-    int tail_j = -1;
     if constexpr (REG) {
 #pragma unroll
         for (int j = 0; j < kPrepPerThread; ++j) {
             if (j >= active) break;
-            const int i = j * kPrepThreads + t, b = (i < cand_cnt) ? cblk[i] : -1;
-            const int w = (b < 0) ? 0 : (b < n_bid ? R : w_tail);
-            if (w > 0) {
+            const int i = j * kPrepThreads + t;
+            if (i < cand_cnt && cblk[i] >= 0) {
                 kL[j] = order_key(cL[i]);
                 kU[j] = order_key(cU[i]);
                 vmask |= (1u << j);
-                if (b == n_bid) tail_j = j;
             } else {
                 kL[j] = 0u;
                 kU[j] = 0u;
@@ -611,17 +597,17 @@ __device__ __forceinline__ void prep_uncertain_run(int cand_cnt, int n_bid, int 
 #pragma unroll
             for (int j = 0; j < kPrepPerThread; ++j) {
                 if (j >= active) break;
-                const bool v = ((vmask >> j) & 1u) != 0u, is_tail = (j == tail_j);
-                warp_hist_add<false>(histL[warp], kL[j], v && ((kL[j] & hi_mask) == (prefL & hi_mask)), is_tail, w_tail, shift, lane);
-                warp_hist_add<false>(histU[warp], kU[j], v && ((kU[j] & hi_mask) == (prefU & hi_mask)), is_tail, w_tail, shift, lane);
+                const bool v = ((vmask >> j) & 1u) != 0u;
+                warp_hist_add<true>(histL[warp], kL[j], v && ((kL[j] & hi_mask) == (prefL & hi_mask)), false, 0, shift, lane);
+                warp_hist_add<true>(histU[warp], kU[j], v && ((kU[j] & hi_mask) == (prefU & hi_mask)), false, 0, shift, lane);
             }
         } else {
             for (int i0 = 0; i0 < cand_cnt; i0 += kPrepThreads) {
-                const int i = i0 + t, b = (i < cand_cnt) ? cblk[i] : -1;
-                const bool v = (b >= 0) && (b < n_bid || w_tail > 0);
+                const int i = i0 + t;
+                const bool v = (i < cand_cnt) && (cblk[i] >= 0);
                 const uint32_t kl = v ? order_key(cL[i]) : 0u, ku = v ? order_key(cU[i]) : 0u;
-                warp_hist_add<false>(histL[warp], kl, v && ((kl & hi_mask) == (prefL & hi_mask)), b == n_bid, w_tail, shift, lane);
-                warp_hist_add<false>(histU[warp], ku, v && ((ku & hi_mask) == (prefU & hi_mask)), b == n_bid, w_tail, shift, lane);
+                warp_hist_add<true>(histL[warp], kl, v && ((kl & hi_mask) == (prefL & hi_mask)), false, 0, shift, lane);
+                warp_hist_add<true>(histU[warp], ku, v && ((ku & hi_mask) == (prefU & hi_mask)), false, 0, shift, lane);
             }
         }
         __syncthreads();
@@ -630,8 +616,8 @@ __device__ __forceinline__ void prep_uncertain_run(int cand_cnt, int n_bid, int 
         for (int w2 = 0; w2 < kPrepWarps; ++w2) { sumL += histL[w2][t]; sumU += histU[w2][t]; }
         histL[0][t] = sumL; histU[0][t] = sumU;
         __syncthreads();
-        if (warp == 0) choose_topk_digit_warp(histL[0], width, aboveL, s_dL, s_aL);
-        else if (warp == 1) choose_topk_digit_warp(histU[0], width, aboveU, s_dU, s_aU);
+        if (warp == 0) choose_topk_digit_warp(histL[0], k_blk, aboveL, s_dL, s_aL);
+        else if (warp == 1) choose_topk_digit_warp(histU[0], k_blk, aboveU, s_dU, s_aU);
         __syncthreads();
         prefL |= (uint32_t) s_dL << shift; aboveL = s_aL;
         prefU |= (uint32_t) s_dU << shift; aboveU = s_aU;
@@ -684,8 +670,10 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_prep_uncertain_kernel(cons
     const int32_t* st = steps + (size_t) qi * kStepCount;
     const int n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
     const int w_tail = n_kv - n_bid * R;
+    const int k_blk = (width - w_tail) / R;
     const int cand_cnt = meta->cand_cnt;
-    if (meta->bad || meta->cnt_cells_ge_F < width || cand_cnt <= 0 || cand_cnt > kQsaDecQ8CandCap) {
+    if (meta->bad || ((width - w_tail) % R != 0) || k_blk <= 0 || k_blk > kSortCap ||
+        meta->cnt_blocks_ge_F < k_blk || cand_cnt <= 0 || cand_cnt > kQsaDecQ8CandCap) {
         if (t == 0) { meta->unc_n = 0; meta->need_fallback = 1; }
         return;
     }
@@ -696,9 +684,9 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_prep_uncertain_kernel(cons
     uint16_t* unc = query_unc_idx(scratch, qi);
 
     if (cand_cnt <= kPrepRegCap)
-        prep_uncertain_run<true>(cand_cnt, n_bid, width, w_tail, cblk, cL, cU, unc, histL, histU, s_dL, s_aL, s_dU, s_aU, s_unc_cnt);
+        prep_uncertain_run<true>(cand_cnt, k_blk, cblk, cL, cU, unc, histL, histU, s_dL, s_aL, s_dU, s_aU, s_unc_cnt);
     else
-        prep_uncertain_run<false>(cand_cnt, n_bid, width, w_tail, cblk, cL, cU, unc, histL, histU, s_dL, s_aL, s_dU, s_aU, s_unc_cnt);
+        prep_uncertain_run<false>(cand_cnt, k_blk, cblk, cL, cU, unc, histL, histU, s_dL, s_aL, s_dU, s_aU, s_unc_cnt);
     __syncthreads();
     if (t == 0) { meta->unc_n = s_unc_cnt; meta->need_fallback = 0; }
 }
@@ -730,8 +718,8 @@ __device__ void rescore_part(int qi, const float* pooled, int64_t ps, const floa
     float* cL = query_cand_L(scratch, qi);
     for (int u = w0; u < unc_n; u += wstride) {
         const int idx = (int) unc[u], b = cblk[idx];
-        float sc = fp32_block_score_1q((b == n_bid) ? dead : pooled + (int64_t) b * ps, q0, q1, q2, q3, lane);
-        if (lane == 0) { if (b == n_bid && w_tail != 0) sc += 1e9f; cL[idx] = sc; }
+        const float sc = fp32_block_score_1q(pooled + (int64_t) b * ps, q0, q1, q2, q3, lane);
+        if (lane == 0) cL[idx] = sc;
     }
 }
 
@@ -761,11 +749,11 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
                                     void* scratch, int32_t* ids) {
     union EmitSmem {
         int hist[kEmitWarps][256];      // 16 KiB
-        struct { uint32_t chosen[kSortCap], eq[kSortCap], tmp[512]; } s;  // 10 KiB <= 16 KiB (0 extra SMEM)
+        struct { uint32_t chosen[kSortCap], eq[kSortCap], tmp[kSortCap]; } s;  // 6 KiB <= 16 KiB (0 extra SMEM)
     };
     __shared__ EmitSmem sm;
     __shared__ int s_warp[kEmitWarps + 1];
-    __shared__ int s_digit, s_above, s_gt_cnt, s_gt_cells, s_eq_cnt, s_tail_take, s_fallback;
+    __shared__ int s_digit, s_above, s_gt_cnt, s_eq_cnt, s_fallback;
 
     const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     const int32_t* st = steps + (size_t) qi * kStepCount;
@@ -778,6 +766,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
 
     const QueryMeta* meta = query_meta(scratch, qi);
     const int w_tail = n_kv - n_bid * R;
+    const int k_blk = (width - w_tail) / R;
     uint32_t kL[kEmitPerThread];
 
     if (meta->mode == 1 && !meta->need_fallback) {
@@ -787,56 +776,49 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
         const bool reg = (cand_cnt <= kEmitRegCap);
         const int active = (cand_cnt + kEmitThreads - 1) / kEmitThreads;
         uint32_t vmask = 0u, thr = 0u;
-        int tail_j = -1;
         if (reg) {
 #pragma unroll
             for (int j = 0; j < kEmitPerThread; ++j) {
                 if (j >= active) break;
-                const int i = j * kEmitThreads + t, b = (i < cand_cnt) ? cblk[i] : -1;
-                const int w = (b < 0) ? 0 : (b < n_bid ? R : w_tail);
-                if (w > 0) {
+                const int i = j * kEmitThreads + t;
+                if (i < cand_cnt && cblk[i] >= 0) {
                     kL[j] = order_key(cL[i]);
                     vmask |= (1u << j);
-                    if (b == n_bid) tail_j = j;
                 } else {
                     kL[j] = 0u;
                 }
             }
-            thr = cta_radix_select_reg<kEmitWarps, kEmitPerThread, false, 4>(
-                kL, vmask, active, tail_j, w_tail, width, sm.hist, s_digit, s_above);
+            thr = cta_radix_select_reg<kEmitWarps, kEmitPerThread, true, 4>(
+                kL, vmask, active, -1, 0, k_blk, sm.hist, s_digit, s_above);
         } else {
             thr = cta_radix_select_fn<kEmitWarps, 4>(
                 [&](int shift, uint32_t prefix, uint32_t hi_mask) {
                     for (int i0 = 0; i0 < cand_cnt; i0 += kEmitThreads) {
-                        const int i = i0 + t, b = (i < cand_cnt) ? cblk[i] : -1;
-                        const bool v = (b >= 0) && (b < n_bid || w_tail > 0);
+                        const int i = i0 + t;
+                        const bool v = (i < cand_cnt) && (cblk[i] >= 0);
                         const uint32_t k = v ? order_key(cL[i]) : 0u;
-                        warp_hist_add<false>(sm.hist[warp], k, v && ((k & hi_mask) == (prefix & hi_mask)),
-                                             b == n_bid, w_tail, shift, lane);
+                        warp_hist_add<true>(sm.hist[warp], k, v && ((k & hi_mask) == (prefix & hi_mask)),
+                                            false, 0, shift, lane);
                     }
                 },
-                width, sm.hist, s_digit, s_above);
+                k_blk, sm.hist, s_digit, s_above);
         }
 
-        if (t == 0) { s_gt_cnt = 0; s_gt_cells = 0; s_eq_cnt = 0; s_tail_take = 0; s_fallback = 0; }
-        sm.s.chosen[t] = 0xffffffffu; sm.s.chosen[t + 512] = 0xffffffffu;
-        sm.s.eq[t] = 0xffffffffu; sm.s.eq[t + 512] = 0xffffffffu;
+        if (t == 0) { s_gt_cnt = 0; s_eq_cnt = 0; s_fallback = 0; }
+        sm.s.chosen[t] = 0xffffffffu;
+        sm.s.eq[t] = 0xffffffffu;
         __syncthreads();
 
         auto collect = [&](bool v, uint32_t k, int idx_i) {
             const bool is_gt = v && (k > thr), is_eq = v && (k == thr);
-            const int b = (is_gt || is_eq) ? cblk[idx_i] : -1;
-            const bool gt_nontail = is_gt && (b != n_bid);
-            if (is_gt && b == n_bid) { s_tail_take = w_tail; atomicAdd(&s_gt_cells, w_tail); }
-            const unsigned gmask = __ballot_sync(0xffffffffu, gt_nontail);
+            const unsigned gmask = __ballot_sync(0xffffffffu, is_gt);
             if (gmask != 0u) {
                 int base = 0;
-                const int cnt = __popc(gmask);
-                if (lane == 0) { base = atomicAdd(&s_gt_cnt, cnt); atomicAdd(&s_gt_cells, cnt * R); }
+                if (lane == 0) base = atomicAdd(&s_gt_cnt, __popc(gmask));
                 base = __shfl_sync(0xffffffffu, base, 0);
-                if (gt_nontail) {
+                if (is_gt) {
                     const int p = base + __popc(gmask & ((1u << lane) - 1u));
-                    if (p < kSortCap) sm.s.chosen[p] = ((uint32_t) b << 3) | (uint32_t) R;
+                    if (p < kSortCap) sm.s.chosen[p] = (uint32_t) cblk[idx_i];
                     else atomicExch(&s_fallback, 1);
                 }
             }
@@ -847,7 +829,7 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
                 base = __shfl_sync(0xffffffffu, base, 0);
                 if (is_eq) {
                     const int p = base + __popc(emask & ((1u << lane) - 1u));
-                    if (p < kSortCap) sm.s.eq[p] = (uint32_t) b;
+                    if (p < kSortCap) sm.s.eq[p] = (uint32_t) cblk[idx_i];
                     else atomicExch(&s_fallback, 1);
                 }
             }
@@ -860,73 +842,33 @@ __device__ void emit_topk_query_cta(int qi, const float* pooled, int64_t ps, con
             }
         } else {
             for (int i0 = 0; i0 < cand_cnt; i0 += kEmitThreads) {
-                const int i = i0 + t, b = (i < cand_cnt) ? cblk[i] : -1;
-                const bool v = (b >= 0) && (b < n_bid || w_tail > 0);
+                const int i = i0 + t;
+                const bool v = (i < cand_cnt) && (cblk[i] >= 0);
                 collect(v, v ? order_key(cL[i]) : 0u, i);
             }
         }
         __syncthreads();
 
-        if (!s_fallback && width > s_gt_cells && s_eq_cnt > 0) {
-            const int eq_n = s_eq_cnt;
-            if (eq_n > 1) {
-                const int eq_p2 = next_pow2_cap(eq_n);
-                if (eq_p2 <= 512) {
-                    const uint32_t sorted_eq = cta_bitonic_sort_512(sm.s.eq, sm.s.tmp, eq_p2);
-                    __syncthreads();
-                    if (t < eq_n) sm.s.eq[t] = sorted_eq;
-                    __syncthreads();
-                } else {
-                    cta_bitonic_sort_1024(sm.s.eq);
-                }
-            }
-            if (t == 0) {
-                int rem = width - s_gt_cells, pos = s_gt_cnt;
-                for (int j = 0; j < eq_n && rem > 0; ++j) {
-                    const uint32_t b = sm.s.eq[j];
-                    if ((int) b == n_bid) {
-                        const int take = min(w_tail, rem);
-                        s_tail_take = take; rem -= take;
-                    } else {
-                        const int take = min(R, rem);
-                        if (pos < kSortCap) sm.s.chosen[pos++] = (b << 3) | (uint32_t) take;
-                        else s_fallback = 1;
-                        rem -= take;
-                    }
-                }
-                s_gt_cnt = pos;
+        if (!s_fallback && k_blk > s_gt_cnt) {
+            const int rem = k_blk - s_gt_cnt, eq_n = s_eq_cnt;
+            if (eq_n < rem) {
+                if (t == 0) s_fallback = 1;
+            } else {
+                const uint32_t sorted_eq =
+                    (eq_n > 1) ? cta_bitonic_sort_512(sm.s.eq, sm.s.tmp, next_pow2_cap(eq_n)) : sm.s.eq[t];
+                if (t < rem) sm.s.chosen[s_gt_cnt + t] = sorted_eq;
             }
             __syncthreads();
         }
 
         if (!s_fallback) {
-            const int chosen_n = s_gt_cnt;
-            const int chosen_p2 = next_pow2_cap(chosen_n);
-            int total_non_tail = 0;
-            if (chosen_p2 <= 512) {
-                const uint32_t entry = cta_bitonic_sort_512(sm.s.chosen, sm.s.tmp, chosen_p2);
-                const int take = (t < chosen_n) ? (int) (entry & 7u) : 0;
-                int wpos = block_excl_scan_w<kEmitWarps>(take, s_warp, total_non_tail);
-                if (t < chosen_n) {
-                    const int b = (int) (entry >> 3);
-                    for (int c = 0; c < take; ++c) out[wpos++] = b * R + c;
-                }
-            } else {
-                cta_bitonic_sort_1024(sm.s.chosen);
-                const int j0 = t * 2;
-                const int t0 = (j0 < chosen_n) ? (int) (sm.s.chosen[j0] & 7u) : 0;
-                const int t1 = (j0 + 1 < chosen_n) ? (int) (sm.s.chosen[j0 + 1] & 7u) : 0;
-                int wpos = block_excl_scan_w<kEmitWarps>(t0 + t1, s_warp, total_non_tail);
-                if (j0 < chosen_n) {
-                    const int b0 = (int) (sm.s.chosen[j0] >> 3);
-                    for (int c = 0; c < t0; ++c) out[wpos++] = b0 * R + c;
-                }
-                if (j0 + 1 < chosen_n) {
-                    const int b1 = (int) (sm.s.chosen[j0 + 1] >> 3);
-                    for (int c = 0; c < t1; ++c) out[wpos++] = b1 * R + c;
-                }
+            const uint32_t blk_u = cta_bitonic_sort_512(sm.s.chosen, sm.s.tmp, next_pow2_cap(k_blk));
+            if (t < k_blk) {
+                const int b = (int) blk_u;
+#pragma unroll
+                for (int c = 0; c < R; ++c) out[t * R + c] = b * R + c;
             }
-            if (t < s_tail_take) out[total_non_tail + t] = n_bid * R + t;
+            if (t < w_tail) out[k_blk * R + t] = n_bid * R + t;
             return;
         }
 

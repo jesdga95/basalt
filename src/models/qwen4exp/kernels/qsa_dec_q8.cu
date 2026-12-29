@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_sample_select_kernel(const
     __shared__ int s_digit, s_above, s_any_bad;
     const int t = threadIdx.x;
     QueryMeta* meta = query_meta(scratch, qi);
-    if (t == 0) { meta->cnt_cells_ge_F = 0; meta->cand_cnt = 0; meta->unc_n = 0; meta->need_fallback = 0; s_any_bad = 0; }
+    if (t == 0) { meta->cnt_blocks_ge_F = 0; meta->cand_cnt = 0; meta->unc_n = 0; meta->need_fallback = 0; s_any_bad = 0; }
     __syncthreads();
     if (meta->mode != 1) { if (t == 0) meta->bad = 0; return; }
 
@@ -319,7 +319,7 @@ __global__ void __launch_bounds__(kPrepThreads, 2) q8_sample_select_kernel(const
     }
     const int32_t* st = steps + (size_t) qi * kStepCount;
     const int n_bid = st[kStepNBid], width = st[kStepWidth], w_tail = st[kStepNKv] - n_bid * R;
-    const int k_blk = w_tail > 0 ? ((width - w_tail + R - 1) / R + 1) : ((width + R - 1) / R);
+    const int k_blk = (width - w_tail) / R;
     const float expected = ((float) k_blk * (float) m_n) / (float) meta->q8_safe;
     const int ks = max(1, min(m_n, (int) ceilf(1.08f * expected + 3.2f * sqrtf(expected) + 2.0f)));
     const uint32_t thr_k = cta_radix_select_reg<kPrepWarps, kSampPerThread, true, 2>(
@@ -437,22 +437,20 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                     if (need_l) {
                         const float Lb = __fmul_rd(__fadd_rd(__fadd_rd(__fadd_rd(lh, l1), l2), l3), kSumDown);
                         if (!(Ub <= FLT_MAX) || !(Lb <= FLT_MAX)) atomicExch(&my_meta->bad, 1);
-                        else { if (Lb >= my_F) local_ge_F += R; push_cand((int32_t) b, Lb, Ub); }
+                        else { if (Lb >= my_F) ++local_ge_F; push_cand((int32_t) b, Lb, Ub); }
                     }
                 }
             }
             cp_async_wait_q8<0>();
         }
-        // Un-synced / speculative tail blocks [q8_lim, lim] scored directly in exact FP32.
-        for (; b <= lim; b += wstride) {
-            const float4 key = (b < top_all) ? *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4)
-                                             : *reinterpret_cast<const float4*>(dead + lane * 4);
+        // Un-synced complete tail blocks [q8_lim, min(top_all, max_blocks)) scored directly in exact FP32
+        // (the visible unfinished block n_bid is always kept unconditionally by emit_topk).
+        const int64_t tail_lim = top_all < max_blocks ? top_all : max_blocks;
+        for (; b < tail_lim; b += wstride) {
+            const float4 k4 = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
             float x[V];
 #pragma unroll
             for (int qi = 0; qi < NQ; ++qi) {
-                float4 k4 = key;
-                if (qi < rlen && b == steps[(size_t) (rq0 + qi) * kStepCount + kStepNBid])
-                    k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
 #pragma unroll
                 for (int h = 0; h < IDX_HEADS; ++h) {
                     const float4 q4 = qr[qi][h];
@@ -460,18 +458,14 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
                 }
             }
             XorTreeQ8<V, 16>::run(x, lane);
-            float sc = shfl_sum4<STEP>(x[0] > 0.0f ? x[0] : 0.0f);
-            if (writer && my_mode == 1 && b <= my_nbid) {
-                const int w = (b < my_nbid) ? R : my_w_tail;
-                if (w > 0) {
-                    if (b == my_nbid) sc += 1e9f;
-                    if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
-                    else if (sc >= my_F) { local_ge_F += w; push_cand((int32_t) b, sc, sc); }
-                }
+            const float sc = shfl_sum4<STEP>(x[0] > 0.0f ? x[0] : 0.0f);
+            if (writer && my_mode == 1 && b < my_nbid) {
+                if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
+                else if (sc >= my_F) { ++local_ge_F; push_cand((int32_t) b, sc, sc); }
             }
         }
         flush_buf();
-        if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_cells_ge_F, local_ge_F);
+        if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_blocks_ge_F, local_ge_F);
         return;
     }
 
@@ -503,20 +497,18 @@ __device__ __forceinline__ void scan_group_run(const float* pooled, int64_t ps, 
             XorTreeQ8<V, 16>::run(x, lane);
             float sc = shfl_sum4<STEP>(x[0] > 0.0f ? x[0] : 0.0f);
             if (writer && b <= my_nbid) {
-                if (b == my_nbid && my_w_tail != 0) sc += 1e9f;
-                if (my_mode == 0) scores[(size_t) (rq0 + mine) * max_blocks + b] = sc;
-                else if (my_mode == 1) {
-                    const int w = (b < my_nbid) ? R : my_w_tail;
-                    if (w > 0) {
-                        if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
-                        else if (sc >= my_F) { local_ge_F += w; push_cand((int32_t) b, sc, sc); }
-                    }
+                if (my_mode == 0) {
+                    if (b == my_nbid && my_w_tail != 0) sc += 1e9f;
+                    scores[(size_t) (rq0 + mine) * max_blocks + b] = sc;
+                } else if (my_mode == 1 && b < my_nbid) {
+                    if (!isfinite(sc)) atomicExch(&my_meta->bad, 1);
+                    else if (sc >= my_F) { ++local_ge_F; push_cand((int32_t) b, sc, sc); }
                 }
             }
         }
     }
     flush_buf();
-    if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_cells_ge_F, local_ge_F);
+    if (writer && my_mode == 1 && local_ge_F > 0) atomicAdd(&my_meta->cnt_blocks_ge_F, local_ge_F);
 }
 
 template <int NQ, int WARPS>
