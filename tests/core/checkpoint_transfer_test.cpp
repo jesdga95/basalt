@@ -6,6 +6,7 @@
 // fit the spare and one that follows another all end with the same bytes.
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -76,10 +77,12 @@ int main() {
     d.fill(1);
     const std::vector<uint8_t> original = d.read();
 
-    // pooled blocks, page-locked when the driver allows it
+    // pooled blocks: page-locked on unbounded hosts when the driver allows it; pageable on bounded-registration hosts
     check(CheckpointBytes::allocator_type::reserve(total, 3, &kCheckpointPin), "three blocks reserved");
     const bool locked = CheckpointBytes::allocator_type::locked_bytes() >= 3 * total;
-    std::printf("pinned pool: %s\n", locked ? "locked" : "ordinary memory (the driver refused)");
+    if constexpr (basalt::platform::kBoundHostRegistration)
+        check(CheckpointBytes::allocator_type::locked_bytes() == 0, "bounded-registration hosts keep pooled blocks pageable");
+    std::printf("pinned pool: %s\n", locked ? "locked" : "pageable");
     CheckpointBytes a, b, c;
     a.resize(total); b.resize(total); c.resize(total);
     check(!locked || (host_range_pinned(a.data()) && host_range_pinned(c.data())), "a pooled block is page-locked");
@@ -118,6 +121,10 @@ int main() {
     cuda_check(cudaStreamCreate(&work));
     CheckpointDeferral deferral;
     check(deferral.reserve(total, err), "reserve the spare");
+    check(deferral.bounce_capacity() >= CheckpointDeferral::kBounceBytes, "bounce buffer meets floor");
+    if (!locked)
+        check(deferral.bounce_capacity() >= std::min(total, CheckpointDeferral::kMaxBounceBytes),
+              "pageable pool sizes bounce buffer up to checkpoint size");
     {   // a deferred save is a snapshot: the stream's later work changes the live state, the bytes are the earlier ones
         d.fill(1);
         check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err), "deferred save");
@@ -127,6 +134,11 @@ int main() {
         check(deferral.finish(err) && deferral.pending() == nullptr, "finish the save");
         check(std::equal(b.begin(), b.end(), original.begin()), "the deferred bytes are the state at the call");
         check(deferral.finish(err), "finishing again is a no-op");
+        // deferred restore via the spare (and pinned bounce buffer when pooled blocks are pageable) restores bitwise
+        d.fill(77);
+        check(deferral.restore({{b.data(), d.regions()}}, work, err), "deferred restore");
+        cuda_check(cudaStreamSynchronize(work));
+        check(d.read() == original, "deferred restore is bitwise the saved state");
     }
     {   // two saves in a row: the second waits for the first; both land
         d.fill(1);
@@ -138,18 +150,18 @@ int main() {
         check(std::equal(b.begin(), b.end(), original.begin()) && std::equal(c.begin(), c.end(), second.begin()),
               "each save holds the state of its own call");
     }
-    {   // several segments, one of them ordinary host memory small enough for the bounce buffer
+    {   // several segments, one of them ordinary host memory
         d.fill(1);
         const std::vector<DeviceRegion> r = d.regions();
         const std::vector<DeviceRegion> head(r.begin(), r.begin() + 60), tail(r.begin() + 60, r.end());
         size_t head_bytes = 0;
         for (const DeviceRegion& x : head) head_bytes += x.bytes;
         std::vector<uint8_t> loose(total - head_bytes);   // not page-locked
-        check(loose.size() > CheckpointDeferral::kBounceBytes || true, "setup");
-        const bool fits = loose.size() <= CheckpointDeferral::kBounceBytes;
-        check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a locked and an ordinary segment");
+        const size_t total_loose = (locked ? 0 : head_bytes) + loose.size();
+        const bool fits = total_loose <= deferral.bounce_capacity();
+        check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a pooled and an ordinary segment");
         check(fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
-              "ordinary bytes beyond the bounce buffer are saved at once");
+              "ordinary bytes defer iff they fit the bounce buffer");
         check(deferral.finish(err), "finish");
         check(std::equal(b.begin(), b.begin() + (std::ptrdiff_t) head_bytes, original.begin()) &&
               std::equal(loose.begin(), loose.end(), original.begin() + (std::ptrdiff_t) head_bytes),

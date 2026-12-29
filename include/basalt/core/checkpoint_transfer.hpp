@@ -22,7 +22,8 @@
 namespace basalt::core {
 
 /// Page-locks pooled checkpoint blocks: pass it to `CheckpointBytes::allocator_type::reserve`.  A lock is refused (the
-/// block stays ordinary memory) when the driver's registration allowance cannot take it.
+/// block stays ordinary memory) on hosts with bounded host-memory registration or when the driver's registration
+/// allowance cannot take it.
 extern const HostPin kCheckpointPin;
 
 /// Whether the host range is page-locked.
@@ -48,11 +49,17 @@ bool running_copy_in(const RunningState& rs, const uint8_t* host, std::string& e
 /// speed, ordered after the stream's earlier work and before its later work, so decode may change the live state at
 /// once; the spare then moves to the host on a side stream while the caller carries on.  Nothing may read, move-from or
 /// free the segments' host bytes before finish() has returned true.  One save is in flight at a time: save() finishes the
-/// previous one.  Host bytes that are not page-locked (a few KiB of small parts) go through a bounce buffer and are copied
-/// on by finish(); a save with more of them than the bounce buffer holds is made at once.
+/// previous one.  Host bytes that are not page-locked go through a single pinned bounce buffer and are copied on by
+/// finish(); a save with more of them than the bounce buffer holds is made at once.
 class CheckpointDeferral {
 public:
     static constexpr size_t kBounceBytes = size_t(1) << 20;
+    static constexpr size_t kMaxBounceBytes = size_t(128) << 20;
+    static constexpr size_t bounce_bytes_for(size_t checkpoint_bytes, bool pool_locked) {
+        if (pool_locked) return kBounceBytes;
+        const size_t capped = checkpoint_bytes < kMaxBounceBytes ? checkpoint_bytes : kMaxBounceBytes;
+        return capped > kBounceBytes ? capped : kBounceBytes;
+    }
     CheckpointDeferral() = default;
     ~CheckpointDeferral();
     CheckpointDeferral(const CheckpointDeferral&) = delete;
@@ -61,6 +68,7 @@ public:
     /// once.  Regions saved afterwards must lie on this device.
     bool reserve(size_t bytes, std::string& error);
     size_t capacity() const { return cap_; }
+    size_t bounce_capacity() const { return bounce_cap_; }
     /// `key` names the save in flight (pending()): the address of the checkpoint's bytes.
     bool save(const std::vector<SaveSegment>& segments, cudaStream_t stream, const void* key, std::string& error);
     /// The running state's bytes back into its regions through the spare (the save in flight lands first); without a
@@ -81,6 +89,7 @@ private:
     uint8_t* spare_ = nullptr;
     uint8_t* bounce_ = nullptr;
     size_t cap_ = 0;
+    size_t bounce_cap_ = 0;
     int device_ = -1;
     cudaStream_t stream_ = nullptr;
     cudaEvent_t snapshot_ = nullptr, landed_ = nullptr;
