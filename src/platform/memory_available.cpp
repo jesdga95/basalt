@@ -193,12 +193,19 @@ struct LoadMemorySample {
     const char* source = "OS";
     std::filesystem::path group{};
     bool leaf = false;
+    uint64_t cgroup_limit = 0;
+    uint64_t cgroup_current = 0;
+    uint64_t cgroup_file = 0;
 
-    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path, bool is_leaf) {
+    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path,
+                    bool is_leaf, uint64_t cap, uint64_t current, uint64_t file) {
         if (room >= available || room >= floor) return;
         source = metric;
         group = path;
         leaf = is_leaf;
+        cgroup_limit = cap;
+        cgroup_current = current;
+        cgroup_file = file;
     }
 };
 
@@ -278,8 +285,9 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
         return path;
     };
-    auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, const auto& path, bool leaf, const char* metric) {
-        if (sample) sample->limited_by(room, bytes, metric, path, leaf);
+    auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, uint64_t current, uint64_t file,
+                       const auto& path, bool leaf, const char* metric) {
+        if (sample) sample->limited_by(room, bytes, metric, path, leaf, cap, current, file);
         bytes = std::min(bytes, room);
         m.cgroup_limit = std::min(m.cgroup_limit, cap);
         m.cgroup_available = std::min(m.cgroup_available, room);
@@ -304,7 +312,8 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                 uint64_t room = raw_room;
                 CgroupMemoryStat stat;
                 if (read_cgroup_v1_memory_stat(path, usage, stat) && !cgroup_available_bytes(cap, stat, room)) return false;
-                account(cap, room, raw_room, path, path == leaf, "cgroup-v1");
+                const uint64_t file = stat.valid ? (stat.file > 0 ? stat.file : stat.inactive_file) : 0;
+                account(cap, room, raw_room, usage, file, path, path == leaf, "cgroup-v1");
             }
             if (path == mroot) break;
         }
@@ -326,7 +335,8 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                     uint64_t cgroup_available = 0;
                     if (!cgroup_available_bytes(cap, stat, cgroup_available)) return false;
                     const uint64_t raw_room = current < cap ? cap - current : 0;
-                    account(cap, cgroup_available, raw_room, path, path == leaf, "cgroup-v2");
+                    const uint64_t file = stat.file > 0 ? stat.file : stat.inactive_file;
+                    account(cap, cgroup_available, raw_room, current, file, path, path == leaf, "cgroup-v2");
                 } catch (...) { return false; }
             }
             if (path == root) break;
@@ -425,14 +435,12 @@ struct MemoryWatchdog {
                 }
                 if (why == LoadStop::Ram) {
                     const uint64_t avail = now.physical().available;
-                    const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
                     const uint64_t eff_reserve = sample.leaf ? cgroup_ram_reserve(reserve) : reserve;
-                    basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
-                                                "%llu MiB required, %llu MiB reserve",
-                                      (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",
-                                      group.c_str(), (unsigned long long) (sample.host_available >> 20),
-                                      (unsigned long long) (floor_bytes >> 20), (unsigned long long) (eff_reserve >> 20));
+                    RamLoadCheck check{avail, sample.host_available, floor_bytes, sample.source,
+                                       sample.group.string(), sample.leaf, sample.cgroup_limit,
+                                       sample.cgroup_current, sample.cgroup_file};
+                    basalt::log::info("basalt", "%s", ram_load_check_message(check, eff_reserve).c_str());
                     basalt::log::error("basalt", "%s",
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
                                                              eff_reserve).c_str());
@@ -498,6 +506,46 @@ std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_b
                       mib, (unsigned long long) std::max<uint64_t>(1, keep >> 30));
     }
     return buf;
+}
+
+bool ram_load_check_sample(uint64_t floor_bytes, RamLoadCheck& out, const std::string& meminfo,
+                           const std::string& self_cgroup, const std::string& cgroup_root,
+                           const std::string& arcstats) {
+    out = RamLoadCheck{};
+    LoadMemorySample sample{floor_bytes};
+    HostMemory m;
+    if (!read_host_available_memory(m, meminfo, self_cgroup, cgroup_root, arcstats, &sample)) return false;
+    out.available = m.physical().available;
+    out.host_available = sample.host_available;
+    out.floor = floor_bytes;
+    out.source = sample.source;
+    out.group = sample.group.string();
+    out.leaf = sample.leaf;
+    out.cgroup_limit = sample.cgroup_limit;
+    out.cgroup_current = sample.cgroup_current;
+    out.cgroup_file = sample.cgroup_file;
+    return true;
+}
+
+std::string ram_load_check_message(const RamLoadCheck& check, uint64_t reserve_bytes) {
+    std::string where = check.source;
+    if (!check.group.empty()) where += " at " + check.group;
+    if (check.cgroup_limit > 0) {
+        char cg[160];
+        std::snprintf(cg, sizeof cg, ", limit %llu MiB, current %llu MiB, file %llu MiB",
+                      (unsigned long long) (check.cgroup_limit >> 20),
+                      (unsigned long long) (check.cgroup_current >> 20),
+                      (unsigned long long) (check.cgroup_file >> 20));
+        where += cg;
+    }
+    char head[128], tail[160];
+    std::snprintf(head, sizeof head, "RAM load check: %llu MiB available (",
+                  (unsigned long long) (check.available >> 20));
+    std::snprintf(tail, sizeof tail, "), %llu MiB on host, %llu MiB required, %llu MiB reserve",
+                  (unsigned long long) (check.host_available >> 20),
+                  (unsigned long long) (check.floor >> 20),
+                  (unsigned long long) (reserve_bytes >> 20));
+    return std::string(head) + where + tail;
 }
 
 void watch_resident_ram(bool resident, uint64_t copy_bytes) {
