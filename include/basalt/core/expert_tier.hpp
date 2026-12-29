@@ -668,8 +668,7 @@ private:
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
     std::vector<uint64_t> peer_slot_bytes_; ///< [second card slot] exact byte capacity when compact peer slots are active
-    int peer_rr_gate_ = -1;                 ///< next window's starting layer gate after peer_moves_ hit backlog cap
-    int peer_cap_layer_ = -1;               ///< first layer skipped by peer_moves_ backlog cap in current window
+    core::policy::PeerMoveGate peer_gate_;  ///< starvation-free round-robin gate for capped compact peer moves
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
     std::vector<float> ema_peer_;           ///< [layer] smoothed peer-card hits per window (non-empty with peers)
     std::vector<uint32_t> ema_obs_;         ///< [layer] lookup observations since start / prompt reset

@@ -227,17 +227,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     // On exact-size compact peer tiers, cap concurrent peer home swaps so a slower peer PCIe link stays hidden
     // behind the decode window, using a round-robin layer gate when the cap is hit so later layers are never starved.
     constexpr size_t kMaxPeerMoves = 6;
-    if (exact_peer && n_layers_ > (int) kMaxPeerMoves) {
-        if (peer_rr_gate_ >= 0) {
-            if (layer < peer_rr_gate_) return false;
-            peer_rr_gate_ = -1;
-        }
-        if (peer_layer_busy(layer)) return false;
-        if (peer_moves_.size() >= kMaxPeerMoves) {
-            if (peer_cap_layer_ < 0) peer_cap_layer_ = layer;
-            return false;
-        }
-    }
+    if (exact_peer && !peer_gate_.allow(layer, n_layers_, peer_moves_.size(), kMaxPeerMoves, peer_layer_busy(layer)))
+        return false;
     uint64_t oldest = ~0ull;
     uint16_t best_looks = 0;
     const int32_t slot = oldest_peer_slot(layer, oldest, best_looks, need, exact_peer);
