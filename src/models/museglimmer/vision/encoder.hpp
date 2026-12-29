@@ -17,12 +17,18 @@ namespace basalt::models::museglimmer::vision {
 /// A pack tensor's type id, absolute file offset and bytes; false when the pack has none of that name.
 using TensorFind = std::function<bool(const std::string& name, int& type, uint64_t& offset, uint64_t& bytes)>;
 
-/// --vision dynamic: the tower's weights (v.*) staged once in page-locked RAM (or pageable RAM on pin refusal); it holds no VRAM at rest. A request's pictures
-/// open one device region (the tower's global weights, two layers streamed through it, the fc1 weights widened to BF16 for
-/// the layer in hand, and the work buffers for the largest picture), its room lent by the model (set_lender); `release`
-/// gives the region back and the lender its room. The MXFP8 products run on the FP8 block-scaled tensor cores with the rows
-/// rounded to MXFP8 per 32 values (W8A8, as the release is served), fc1 with BF16 rows (W4A16), the adapter and projection
-/// on BF16 weights and rows; the residual stream is fp32.
+/// Encoder weight residency requested by --vision-cache. Auto is the upstream staging (the page-locked full copy, pageable
+/// on a refused pin); Ram keeps the full copy in pageable memory; Dynamic starts pageable and moves the copy to page-locked
+/// when the pinned pool has room, back when it does not. The flag's `disk` stages as `Ram`: this encoder has no gather path.
+/// Pinned aliases Auto.
+enum class WeightResidency { Auto, Ram, Dynamic };
+
+/// --vision dynamic: the tower's weights (v.*) staged once in host RAM (page-locked or pageable by residency); it holds no
+/// VRAM at rest. A request's pictures open one device region (the tower's global weights, two layers streamed through it,
+/// the fc1 weights widened to BF16 for the layer in hand, and the work buffers for the largest picture), its room lent by
+/// the model (set_lender); `release` gives the region back and the lender its room. The MXFP8 products run on the FP8
+/// block-scaled tensor cores with the rows rounded to MXFP8 per 32 values (W8A8, as the release is served), fc1 with BF16
+/// rows (W4A16), the adapter and projection on BF16 weights and rows; the residual stream is fp32.
 class ImageEncoder {
 public:
     enum class ResourceResult { Ready, NoRoom, Error };
@@ -37,17 +43,22 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Reads the pack's v.* tensors (from `fd`) into page-locked RAM, or pageable RAM when CUDA refuses pinning.
-    bool stage(const Geometry& g, int fd, const TensorFind& find, std::string& err);
+    /// Reads the pack's v.* tensors (from `fd`) into host RAM as `residency` asks: Auto the upstream staging (page-locked,
+    /// pageable on a refused pin), Ram pageable, Dynamic pageable until the pinned pool has room.
+    bool stage(const Geometry& g, int fd, const TensorFind& find, WeightResidency residency, std::string& err, bool logs = false);
     /// Share `source`'s immutable staged weight image and create execution state on `device`.
     ResourceResult stage_shared(const ImageEncoder& source, int device, std::string& err);
     void clear_shared();
     bool staged() const { return impl_ != nullptr; }
+    /// Whether the staged host weight image is page-locked now (dynamic moves it between page-locked and pageable).
     bool weights_pinned() const;
     /// Test hook: when true, `stage` simulates a CUDA pin refusal and falls back to pageable host memory.
     void set_fail_pinned_weights(bool fail);
     bool region_open() const;
     const Geometry& geometry() const;
+    WeightResidency residency() const;
+    /// Whether the movement logs run: only when `--vision-cache` was passed for the model, any mode.
+    bool movement_logs() const;
     /// Use the supplied device scratch in place until release. Only ask for room when the region outgrows it.
     void set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch);
     uint64_t weights_bytes() const;

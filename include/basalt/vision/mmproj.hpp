@@ -40,8 +40,10 @@ public:
 
     /// Reads the projector GGUF at `range` in place (a whole file, or the `vision/mmproj` section of a .basalt; mapped
     /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
-    /// with `err` otherwise.
-    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
+    /// with `err` otherwise. `prefer_mapped` skips the whole-file read into committed RAM and maps the section
+    /// instead, so the bytes stay in the page cache (the disk-residency form keeps the mapping alive).
+    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger",
+              bool prefer_mapped = false);
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();

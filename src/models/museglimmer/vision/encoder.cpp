@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <future>
@@ -78,7 +79,14 @@ struct ImageEncoder::Impl {
     uint8_t* host = nullptr;       // staged host image: globals, the adapter, then every layer
     uint64_t host_bytes = 0;
     bool weights_pinned = false;
+    WeightResidency residency = WeightResidency::Ram;
+    bool movement_logs_ = false;   // --vision-cache was passed for the model, any mode
+    std::chrono::steady_clock::time_point last_retier{};   // dynamic's cooldown after a pageable<->pinned move
     bool owns_host = true;
+    bool host_shared_ = false;   // a borrower shares host; never retier while borrowed. A keep_secondary
+                                 // borrow holds it for the pair encoder's lifetime -- conservative, and the
+                                 // single-borrower case is the only one that borrows.
+    Impl* shared_from_ = nullptr;   // borrower only: the source whose host this shares
     int device = -1;
     float inv_freq[24] = {};
 
@@ -310,6 +318,53 @@ int free_staged_weights(uint8_t*& ptr, bool& pinned) {
     return (int) status;
 }
 
+/// dynamic's per-encode tier move: re-home the weight copy between pageable and page-locked memory, contents
+/// preserved. The caller holds the device (run_batch's OnDevice); a refused pin or malloc just keeps the old tier.
+bool retier_weights(ImageEncoder::Impl& m, bool pin) {
+    void* n = nullptr;
+    if (pin) {
+        if (cudaHostAlloc(&n, m.host_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    } else {
+        n = platform::alloc_aligned((size_t) m.host_bytes, 4096);
+        if (!n) return false;
+    }
+    std::memcpy(n, m.host, m.host_bytes);
+    (void) free_staged_weights(m.host, m.weights_pinned);
+    m.host = static_cast<uint8_t*>(n);
+    m.weights_pinned = pin;
+    m.last_retier = std::chrono::steady_clock::now();
+    // LOCAL FEATURE (LOCAL-FEATURES.md section 2): dynamic's tier moves are logged like the shared encoder's -- the
+    // weights now come from the other host tier until the next decision.
+    basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB of weights moved to %s",
+                      (double) m.host_bytes / 1073741824.0, pin ? "page-locked" : "pageable");
+    return true;
+}
+
+/// `dynamic`'s per-encode decision, mistral5's rule: pin the copy when the page-locked pool above the reserve holds
+/// it plus a margin, step back to pageable when the pool can no longer keep copy-plus-margin, with a 30 s cooldown
+/// after a move so a boundary does not flap. The pinned reading adds our own copy back so it is not counted
+/// against itself.
+void dynamic_tick_weights(ImageEncoder::Impl& m) {
+    if (!m.owns_host || !m.host) return;   // a shared encoder borrows its source's image: nothing to retier
+    if (m.host_shared_) return;   // a borrower reads host concurrently: a retier would free it mid-read
+    if (m.last_retier.time_since_epoch().count() != 0 &&
+        std::chrono::steady_clock::now() - m.last_retier < std::chrono::seconds(30))
+        return;
+    basalt::platform::HostMemory hm;
+    if (!basalt::platform::host_available_memory(hm)) return;
+    const uint64_t room = basalt::platform::ram_usable(hm, basalt::platform::ram_reserve(), true) +
+                          (m.weights_pinned ? m.host_bytes : 0);
+    const uint64_t margin = 256ull << 20;
+    if (!m.weights_pinned) {
+        if (room >= m.host_bytes + margin) retier_weights(m, true);
+    } else if (room < m.host_bytes + margin) {
+        retier_weights(m, false);
+    }
+}
+
 ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
@@ -317,6 +372,8 @@ bool ImageEncoder::weights_pinned() const { return impl_ && impl_->weights_pinne
 void ImageEncoder::set_fail_pinned_weights(bool fail) { fail_pinned_weights_ = fail; }
 
 const Geometry& ImageEncoder::geometry() const { return impl_->g; }
+WeightResidency ImageEncoder::residency() const { return impl_ ? impl_->residency : WeightResidency::Auto; }
+bool ImageEncoder::movement_logs() const { return impl_ && impl_->movement_logs_; }
 void ImageEncoder::set_lender(basalt::vision::RegionLender lender, std::span<uint8_t> scratch) {
     if (!impl_) return;
     impl_->lender = std::move(lender);
@@ -456,15 +513,29 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
     return true;
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, WeightResidency residency, std::string& err, bool logs) {
     auto m = std::make_unique<Impl>();
     m->g = g;
+    m->residency = residency;
+    m->movement_logs_ = logs;
     const std::vector<Want> globals = lay_out(*m);
     const Slices& ls = m->ls;
     m->host_bytes = m->g_bytes + m->g_tail + (uint64_t) g.layers * ls.bytes;
-    if (!alloc_staged_weights(m->host, m->weights_pinned, m->host_bytes, err,
-                              fail_pinned_weights_ ? (int) cudaErrorMemoryAllocation : 0))
-        return false;
+    // auto is the upstream staging: the page-locked full copy (a refused pin falls back to pageable, as the shared
+    // allocator does); ram keeps the pageable copy (the flag's disk maps to it -- this encoder has no gather path);
+    // dynamic starts pageable and run_batch() moves it to page-locked when the pinned pool has room, back when it
+    // does not
+    if (residency == WeightResidency::Auto) {
+        if (!alloc_staged_weights(m->host, m->weights_pinned, m->host_bytes, err,
+                                  fail_pinned_weights_ ? (int) cudaErrorMemoryAllocation : 0))
+            return false;
+    } else {
+        m->host = static_cast<uint8_t*>(platform::alloc_aligned((size_t) m->host_bytes, 4096));
+        if (!m->host) {
+            err = "allocating pageable encoder weights failed" + platform::commit_headroom_note();
+            return false;
+        }
+    }
     // Only the caller touches CUDA. The CPU reader owns the staged payload and scales
     // until get() joins it, including when stream or cuBLAS setup fails.
     auto weights = std::async(std::launch::async | std::launch::deferred, [&] {
@@ -515,16 +586,23 @@ ImageEncoder::ResourceResult ImageEncoder::stage_shared(const ImageEncoder& sour
     m->host = source.impl_->host;
     m->host_bytes = source.impl_->host_bytes;
     m->weights_pinned = source.impl_->weights_pinned;
+    m->residency = source.impl_->residency;
+    m->movement_logs_ = source.impl_->movement_logs_;
     m->owns_host = false;
+    m->shared_from_ = source.impl_.get();
     std::copy(std::begin(source.impl_->inv_freq), std::end(source.impl_->inv_freq), std::begin(m->inv_freq));
     const ResourceResult initialized = init_execution(*m, device, err);
     if (initialized != ResourceResult::Ready) return initialized;
+    source.impl_->host_shared_ = true;   // the source may not retier while this borrower reads
     impl_ = std::move(m);
     return ResourceResult::Ready;
 }
 
 void ImageEncoder::clear_shared() {
-    if (impl_ && !impl_->owns_host) impl_.reset();
+    if (impl_ && !impl_->owns_host) {
+        if (impl_->shared_from_) impl_->shared_from_->host_shared_ = false;
+        impl_.reset();
+    }
 }
 
 bool ImageEncoder::region_open() const { return impl_ && impl_->base; }
@@ -691,6 +769,7 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         err = "selecting the encoder's device";
         return false;
     }
+    if (m.residency == WeightResidency::Dynamic) dynamic_tick_weights(m);
     const Geometry& g = m.g;
     const int W = g.width, F = g.ff, P = g.proj_hidden, E = g.text_width, H = g.heads;
     const int cell = 28 * pool;

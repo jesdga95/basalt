@@ -294,7 +294,9 @@ public:
     std::vector<CardKv> kv_unmapped_by_card() const override;
 
 private:
-    model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers and the drafter's weights
+
+    void end_drafter_swap();        // session_prompt.cpp: the encoder's region back, then the drafter's weights
     model::Result encode_large_image_pair(const std::vector<uint8_t>& first_file, const std::vector<uint8_t>& second_file,
                                           int first_patches, int second_patches,
                                           model::ImageEncoding& first, model::ImageEncoding& second);
@@ -425,6 +427,7 @@ private:
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows
+    bool draft_swapped_ = false;             // the drafter's weights are parked in RAM/the pack for this request's pictures
 };
 
 }  // namespace basalt::models::museglimmer

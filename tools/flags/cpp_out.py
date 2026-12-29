@@ -40,6 +40,7 @@ def flag_rows(table: dict, models: list[str], stamp: str) -> str:
         "//   min_models  the models on which a value under `min` is raised to it",
         "//   choices     the values a Choice takes, `|` between them; error: the text of another value, under `area`",
         "// BASALT_FLAG_SHORT(short, id): a second spelling.  BASALT_FLAG_COMMAND(id, name): read before any model opens.",
+        "// BASALT_FLAG_CHOICES_EXCEPT(id, models, values, error): a Choice's values `models` do not take; error '' is the row's.",
     ]
     engine = table["engine"]
     for key in sorted(engine):
@@ -55,6 +56,9 @@ def flag_rows(table: dict, models: list[str], stamp: str) -> str:
         out.append(f'BASALT_FLAG({identifier(key)}, "--{key}", {kind}, {str(common).lower()}, {str(flag.get("eq", False)).lower()}, '
                    f'{accept}, {clamp}, {flag.get("min", 0)}, {c_string("|".join(flag.get("choices", [])))}, '
                    f'{c_string(flag.get("error", ""))}, {c_string(flag.get("area", "basalt"))})')
+        for m, spec in sorted((flag.get("choices_except") or {}).items()):
+            out.append(f'BASALT_FLAG_CHOICES_EXCEPT({identifier(key)}, {mask([m], models)}, '
+                       f'{c_string("|".join(spec["values"]))}, {c_string(spec.get("error", ""))})')
     for key in sorted(engine):
         if "short" in facts(engine[key]):
             out.append(f'BASALT_FLAG_SHORT({c_string(facts(engine[key])["short"])}, {identifier(key)})')

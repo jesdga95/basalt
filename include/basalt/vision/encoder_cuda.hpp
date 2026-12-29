@@ -13,6 +13,17 @@
 
 namespace basalt::vision {
 
+/// Where the staged weights live between attaches. `Ram` keeps one committed host image (pageable under `ram`,
+/// page-locked preferred under `auto`); `Disk` keeps no host weight image and gathers each chunk per `attach` from
+/// the pack's vision/mmproj section (kept mapped); `Auto` is the upstream staging -- the resident page-locked-
+/// preferred image; `Dynamic` stages like `Disk` and lets each `attach` build or drop the resident image as live
+/// host RAM allows (mistral5's rule).
+enum class VisionResidency { Auto, Ram, Disk, Dynamic };
+
+/// Parses a `--vision-cache` value (`auto`, `ram`, `disk` or `dynamic`) into `out`; unknown values fail with `err`.
+bool parse_vision_residency(const std::string& value, VisionResidency& out, std::string& err);
+/// The --vision-cache word for a residency.
+const char* vision_residency_name(VisionResidency residency);
 class CudaEncoder {
 public:
     CudaEncoder();
@@ -41,6 +52,19 @@ public:
     /// layout instead when its supplied region is at least `resident_arena_bytes`. If page locking is unavailable,
     /// staging keeps the full resident layout.
     bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers = false);
+    /// The residency form: takes ownership of `mp` so `Disk` (and `Dynamic`, which starts there) can keep the mapped
+    /// vision/mmproj section alive and gather each chunk per `attach`; `Ram` fills a pageable image from `mp`,
+    /// `Auto` fills the page-locked-preferred image. `pinned` is rejected for every residency
+    /// (it is mistral5-only); use `Ram` for the pageable image.
+    /// `stream_layers` maps through: the resident forms stream the device-side layer slots from the host image;
+    /// `Disk` keeps no host image and uploads the whole image per `attach` via the chunk gather (the pool tower
+    /// streams its layers device-side).
+    bool stage(std::unique_ptr<Mmproj> mp, VisionResidency residency, bool pinned, std::string& err,
+               bool stream_layers = false, bool logs = false);
+    /// The residency `stage` resolved to (Ram when nothing is staged yet).
+    VisionResidency residency() const;
+    /// Whether this encoder earns the movement logs: only when `--vision-cache` was passed for the model, any mode.
+    bool movement_logs() const;
     bool create(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).
@@ -52,6 +76,10 @@ public:
     bool attach(void* arena, size_t bytes, int max_tokens, std::string& err);
     void detach();
     bool layers_streamed() const;
+    /// `dynamic` residency only: the engine calls this once its own pinned allocations (KV pool, expert
+    /// complement, weight shares) have landed, i.e. right before it starts serving. Builds wait for it so the
+    /// staging probe's ticks cannot claim RAM the plan was about to spend; drops are never gated.
+    void note_engine_ready();
 
     /// As CpuEncoder::encode (a picture's 768-wide rows or a video group's 1536-wide ones); the taps copy to the host
     /// and are for parity runs only.

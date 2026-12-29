@@ -281,6 +281,7 @@ void PromptPath::free_base() {
         range_bytes_ = 0;
     }
     base_ = nullptr;
+    base_bytes_ = 0;
 }
 
 bool PromptPath::unpark(std::string& err) {

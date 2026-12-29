@@ -291,6 +291,18 @@ public:
     /// The pack holds a drafter (its dflash.* tensors) and it is loaded (drafter.hpp; --spec 2 or more).
     bool has_drafter() const { return draft_ != nullptr; }
     const DraftWeights& drafter() const { return *draft_; }
+    /// Live swap for vision (single card only): free the drafter's device buffers, keeping a pinned host copy
+    /// when RAM headroom allows, so the encoder's region fits; false when there is nothing to swap.
+    bool unload_drafter();
+    /// The device bytes unload_drafter() frees (0 without a resident drafter): what the encoder's lend decision counts.
+    uint64_t drafter_swap_bytes() const {
+        uint64_t n = 0;
+        for (size_t i = draft_dev_begin_; i < draft_dev_end_ && i < dev_sizes_.size(); ++i) n += dev_sizes_[i];
+        return n;
+    }
+    /// Restore the drafter after the encoder's region is released: from the pinned host copy when present and
+    /// measurably faster than the disk, else a fresh read of the pack. False degrades to no drafter.
+    bool reload_drafter();
     /// What the sessions share (session_internal.hpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
     /// Each layer's projection bytes on the card (the server's weight map).
@@ -337,12 +349,17 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    bool build_drafter(core::LoadPlan& reads, int file, std::string& err);
+    void prune_dev_range(size_t begin, size_t end);   ///< free dev_[begin, end) and its sizes
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     bool stq_tensor_into_dev(const std::string& tensor_name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                              void* dev_dst, uint64_t dst_cap, StqMat& stq, std::string& err);
     bool bf16_or_stq(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file,
                      uint8_t* slab_base, const DraftSlab* slab, const uint16_t*& bf16, StqMat& stq, std::string& err);
+    // Replay the next entry of the active drafter RAM cache into a fresh device_buf (in dev_ allocation order);
+    // every device_buf allocation during a replay must consume one entry, or the copy lands in the wrong buffer.
+    bool draft_cache_fill(void* p, uint64_t bytes, const std::string& name, std::string& err);
     void* device_buf(uint64_t bytes);
     void release_dev_from(size_t mark);
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
@@ -362,11 +379,18 @@ private:
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
+    std::vector<uint64_t> dev_sizes_;         ///< dev_[i]'s bytes, parallel to dev_
     std::vector<void*> host_bufs_;           ///< mapped host allocations, freed with the model
     uint64_t host_embedding_bytes_ = 0;
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
     std::unique_ptr<DraftWeights> draft_;
+    size_t draft_dev_begin_ = 0, draft_dev_end_ = 0;   ///< dev_ range of the resident drafter's allocations
+    std::vector<uint8_t*> draft_cache_;                ///< pinned host copy of that range, in dev_ order
+    bool draft_cache_pinned_ = false;
+    const std::vector<uint8_t*>* draft_cache_active_ = nullptr;   ///< build_drafter is replaying from draft_cache_
+    size_t draft_cache_pos_ = 0;
+    double draft_ram_ms_ = -1, draft_disk_ms_ = -1;    ///< last measured reload times, for the RAM-vs-disk choice
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
     RopeTab rope_full_;

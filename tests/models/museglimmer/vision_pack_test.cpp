@@ -253,7 +253,7 @@ void pageable_fallback_case(ImageEncoder& enc, const Geometry& g, int fd, const 
 
     ImageEncoder pageable;
     pageable.set_fail_pinned_weights(true);
-    if (!pageable.stage(g, fd, find, err)) {
+    if (!pageable.stage(g, fd, find, WeightResidency::Auto, err)) {
         check(false, "stage pageable fallback encoder " + err);
         return;
     }
@@ -313,7 +313,7 @@ int main(int argc, char** argv) {
         bytes = t->bytes;
         return true;
     };
-    if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+    if (!enc.stage(g, fd, find, WeightResidency::Auto, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
     group_case(enc, g, 224, 112);   // wider than tall
     group_case(enc, g, 112, 336);   // taller than wide
     batch_case(enc, g);

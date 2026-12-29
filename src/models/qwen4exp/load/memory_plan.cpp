@@ -653,6 +653,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int64_t n_vocab = k.n_vocab;
     c.weights += core::cuda_malloc_bytes(embd / (uint64_t) n_vocab * (uint64_t) std::min<int64_t>(core::NativeEmbed::kHotRows, n_vocab));
     p.host.pinned += embd;   // the embedding, mapped
+    // The eager image encoder stages its host weight image before opening the expert cache. Disk residency keeps the
+    // mmproj mapped and gathers on demand, so it contributes no committed host image to the plan; ram's is pageable;
+    // dynamic's copy is opportunistic -- built per attach only with live headroom -- so the plan does not reserve it.
+    if (o.vision_in_engine) {
+        if (o.vision_cache == "ram") p.host.pageable += k.srcs.vision.bytes;
+        else if (o.vision_cache != "disk" && o.vision_cache != "dynamic") p.host.pinned += k.srcs.vision.bytes;
+    }
     const core::NativeHead::Form& head_form = k.head_form;
     c.weights += core::cuda_malloc_bytes(head_form.bytes());
     // the block drafter when speculation is on

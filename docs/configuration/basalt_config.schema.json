@@ -279,7 +279,8 @@
     "image-pad-id": {"type": ["string", "number"], "description": "A picture for the one-shot prompt: its embedding block goes before the prompt token at index N (every `--image` needs an `--image-at`; they rise and stay inside the prompt). `--image-pad-id` is the prompt token that stands for a picture's rows (`--serve`; default the pack's)."},
     "prefill-until": {"type": ["string", "number"], "description": "Batch the first P prompt positions; run the rest teacher-forced."},
     "spec-corrupt": {"type": ["string", "number"], "description": "Replace every Nth draft with a wrong token, to test rejection."},
-    "spec-oracle": {"type": ["string", "number"], "description": "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."}
+    "spec-oracle": {"type": ["string", "number"], "description": "With `--spec N` on a pack without a drafter: draft from an expected continuation. The verify exactness test."},
+    "vision-cache": {"enum": ["auto", "ram", "disk", "dynamic"], "description": "Muse Glimmer and the Qwen vision encoders. Where the image encoder's weights live between pictures. `auto` (default) is the upstream staging: the full copy page-locked when it fits the host, the streaming ring otherwise. `ram` keeps a full copy in pageable RAM; `disk` never keeps one and gathers a layer at a time through pinned staging slabs; `dynamic` keeps the full copy only while host RAM has headroom and streams when it does not. Muse Glimmer has no streaming path: `disk` is not one of its choices. Not the server's `vision-cache-mib`, the encoded-image cache."}
    }
   }
  }

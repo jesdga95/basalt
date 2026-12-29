@@ -81,6 +81,11 @@ public:
         return draft_block(o.model);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        // choices_except already refuses disk at parse; this keeps the refusal in place when flags arrive unparsed
+        if (o.vision_cache == "disk") {
+            basalt::log::error("basalt museglimmer", "--vision-cache: auto, ram or dynamic, got 'disk'");
+            return 2;
+        }
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         // A cut inside a chunk's first window can switch those rows from prompt to decode arithmetic.
         if (o.prompt_cache_every % kCheckpointGrid != 0) {

@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 
@@ -126,6 +127,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
     for (cudaStream_t s : clear_streams_)
         if (s) cudaStreamDestroy(s);
     release_dev_from(0);
+    for (uint8_t* p : draft_cache_) cudaFreeHost(p);   // a swap may have left a pinned copy behind
     for (void* p : host_bufs_) cudaFreeHost(p);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
@@ -136,8 +138,20 @@ void MuseGlimmerModel::release_dev_from(size_t mark) {
         const core::OnDevice on(d);
         cudaFree(p);
     }
-    if (mark < dev_.size()) dev_.resize(mark);
+    if (mark < dev_.size()) {
+        dev_.resize(mark);
+        dev_sizes_.resize(mark);
+    }
     load_dev_ = device_;
+}
+
+void MuseGlimmerModel::prune_dev_range(size_t begin, size_t end) {
+    for (size_t i = begin; i < end; ++i) {
+        const core::OnDevice on(dev_[i].first);
+        cudaFree(dev_[i].second);
+    }
+    dev_.erase(dev_.begin() + (ptrdiff_t) begin, dev_.begin() + (ptrdiff_t) end);
+    dev_sizes_.erase(dev_sizes_.begin() + (ptrdiff_t) begin, dev_sizes_.begin() + (ptrdiff_t) end);
 }
 
 void* MuseGlimmerModel::device_buf(uint64_t bytes) {
@@ -145,6 +159,7 @@ void* MuseGlimmerModel::device_buf(uint64_t bytes) {
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
     dev_.push_back({load_dev_, p});
+    dev_sizes_.push_back(bytes);
     return p;
 }
 
@@ -187,6 +202,10 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
         err = "out of device memory loading " + name;
         return nullptr;
     }
+    if (draft_cache_active_) {   // a drafter replay: the copy lands now, no queued read
+        if (!draft_cache_fill(p, t->bytes, name, err)) return nullptr;
+        return static_cast<float*>(p);
+    }
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
@@ -224,9 +243,13 @@ const uint8_t* MuseGlimmerModel::matrix_data(const TensorRef& t, core::LoadPlan&
             err = "out of device memory loading " + t.name;
             return nullptr;
         }
+        weight_bytes_ += t.bytes;
+        if (draft_cache_active_) {   // a drafter replay: the copy lands now, no queued read
+            if (!draft_cache_fill(dp, t.bytes, t.name, err)) return nullptr;
+            return static_cast<const uint8_t*>(dp);
+        }
         it.dev = dp;
         it.device = load_dev_;
-        weight_bytes_ += t.bytes;
     }
     reads.add(it);
     return static_cast<const uint8_t*>(dp);
@@ -281,6 +304,8 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
             err = "out of device memory loading " + name;
             return false;
         }
+        // A drafter replay fills each fresh device_buf at its allocation site; into_dev then only records the tensor.
+        if (draft_cache_active_ && !draft_cache_fill(p, t->bytes, name + ".weight", err)) return false;
         return proj_mat_into_dev(name, rows, K, reads, file, p, t->bytes, nv, stq, err);
     }
     return mat(name, rows, K, reads, file, nv, err);
@@ -337,9 +362,11 @@ bool MuseGlimmerModel::proj_mat_into_dev(const std::string& name, int64_t rows, 
             err = name + ".weight: malformed STQ_PAIR1 tensor";
             return false;
         }
-        core::LoadItem it;
-        it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = dev_dst, it.device = load_dev_;
-        reads.add(it);
+        if (!draft_cache_active_) {   // a replay's copy landed at the allocation site; a queued read is never placed
+            core::LoadItem it;
+            it.file = file, it.off = t->offset, it.bytes = t->bytes, it.dev = dev_dst, it.device = load_dev_;
+            reads.add(it);
+        }
         stq.blob = static_cast<const uint8_t*>(dev_dst);
         stq.rows = rows, stq.K = K, stq.rate_n = rate_n;
         stq.window = basalt::kernels::cpu::stq_pair_window(t->type), stq.bytes = t->bytes;
@@ -363,6 +390,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         pack_.geo.adapter_rank = std::max(1, bank_.max_rank());
     }
     flags_ = req;
+    { const char* v = std::getenv("BASALT_NO_DRAFTER_SWAP");   // the kill-switch vetoes the vision drafter swap
+      flags_.drafter_swap = req.drafter_swap && !(v && v[0] == '1'); }
     cudaGetDevice(&device_);
     load_dev_ = device_;
     kv_ = kv_type_of(req.kv);
@@ -492,20 +521,34 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         };
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        // auto is the upstream staging (page-locked full copy, pageable on a refused pin); ram pageable; dynamic
+        // starts pageable and pins when the pinned pool has room, pages when it does not. disk is not a choice of
+        // this model's flag (choices_except), so it cannot arrive here
+        const std::string& vcm = req.vision_cache;
+        const vision::WeightResidency residency =
+            vcm == "dynamic" ? vision::WeightResidency::Dynamic
+            : vcm == "ram" ? vision::WeightResidency::Ram
+                           : vision::WeightResidency::Auto;
+        if (!vis_.stage(vg, fd_, find, residency, err, req.vision_cache_given)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
         const int64_t stage_cells = kv_host_vmm_ ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells, cut_.split());
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in %s RAM (its kernels' %.0f MiB inside the "
+        const char* vmode = vis_.residency() == vision::WeightResidency::Dynamic ? "dynamic"
+                            : vis_.residency() == vision::WeightResidency::Auto ? "auto" : "ram";
+        const char* vplace = vis_.weights_pinned() ? "page-locked" : "pageable";
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in host RAM (%s, %s; its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
                           "the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, vis_.weights_pinned() ? "page-locked" : "pageable",
+                          (double) vis_.weights_bytes() / (double) kGiB, vmode, vplace,
                           (double) vision_modules / (double) kMiB,
                           (double) vis_.region_bytes() / (double) kGiB,
                           (double) PromptPath::bytes(g, has_drafter(), pack_.stq_trunk(), stage_cells, pack_.mx8, 0, cut_.split(),
                                                      pack_.stq_drafter(), pack_.drafter_blas) /
                               (double) kGiB);
+        if (req.vision_cache_given && has_drafter())
+            basalt::log::info("basalt museglimmer", "vision room: the drafter's %.2f GiB of weights is a lend candidate for an image encoder",
+                              (double) drafter_swap_bytes() / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare

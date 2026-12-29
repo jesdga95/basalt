@@ -310,3 +310,8 @@
 "  --spec-corrupt N     replace every Nth draft with a wrong token, to test rejection\n"
 "  --spec-oracle FILE   with --spec N on a pack without a drafter: draft from the expected continuation\n"
 "                       in FILE (the verify exactness test)\n"
+"  --vision-cache auto|ram|disk|dynamic  Where the image encoder's weights live between pictures\n"
+"                       (default auto): auto keeps the upstream staging (the full copy page-locked\n"
+"                       when it fits, else streamed), ram keeps a full copy in plain RAM, disk never keeps\n"
+"                       one and gathers a layer at a time, dynamic keeps the full copy only while host RAM\n"
+"                       has headroom and streams when it does not\n"

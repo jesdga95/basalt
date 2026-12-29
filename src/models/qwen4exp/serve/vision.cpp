@@ -408,6 +408,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
                                                          row0, row1, file_refill);
     };
     int64_t k = serve_loans::cache_slots_for(*p.cache, need), room = lendable(false);
+    int64_t given = 0;   // the elastic KV's spare cells given back for the encode (0 when none were needed)
     if (need_kv_giveback(k, room) && kv_floor > 0 && p.cache->segmented() && need <= (uint64_t) p.cache->full_bytes()) {
         // The encoder is on CUDA0. Return only the backing beyond its sessions' live cells, then regrow
         // the cache after each trim so there is no need to touch a different card's KV or evict a conversation.
@@ -420,7 +421,6 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
                              std::min<int64_t>(s.max_cells, hold.positions + (hold.active ? kKvWindowCells : 0)),
                              hold.active});
         }
-        int64_t given = 0;
         for (const auto& [b, keep] : basalt::program::kv_giveback_order(holds, o.batch > 0 ? 0 : kv_floor)) {
             auto& s = slot_state(b);
             if (!kv_release(s, keep, e)) return false;
@@ -430,7 +430,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             room = lendable(false);
             if (!need_kv_giveback(k, room)) break;
         }
-        if (given > 0)
+        if (given > 0 && vis_enc.movement_logs())
             basalt::log::info("basalt serve", "image encoder: %lld spare KV cells given back for the encode", (long long) given);
     }
     const int64_t usable = file_refill ? lendable(true) : room;
@@ -456,6 +456,19 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     vis_attached_tokens = tokens;
+    if (!p.lent.empty() && vis_enc.movement_logs())
+        basalt::log::info("basalt serve", "image encoder: %zu expert-cache slots lent for the encode (%llu MiB arena)",
+                          p.lent.size(), (unsigned long long) (need >> 20));
+    if (vis_enc.movement_logs() && (!p.lent.empty() || given > 0)) {
+        std::string moved;
+        if (!p.lent.empty())
+            moved += std::to_string(p.lent.size()) + " expert-cache slots' experts off the card (refilled from their homes)";
+        if (given > 0) {
+            if (!moved.empty()) moved += ", ";
+            moved += std::to_string(given) + " spare KV cells given back";
+        }
+        basalt::log::info("basalt serve", "vision room moved: %s", moved.c_str());
+    }
     return true;
 }
 
@@ -494,6 +507,7 @@ bool Engine::vis_loan_return(std::string& e) {
     // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     std::string why;
+    const size_t owed = p.lent.size();
     if (!basalt::program::return_loan(p.lent, host_res, [&] {
             return p.cache->refill_queued(*srcp, p.lent, why) &&
                    p.cache->sync_queued(why, /*drain_on_failure=*/true);
@@ -502,6 +516,8 @@ bool Engine::vis_loan_return(std::string& e) {
         return false;
     }
     res_upload();
+    if (owed && vis_enc.movement_logs())
+        basalt::log::info("basalt serve", "image encoder: %zu expert-cache slots' experts refilled from their homes", owed);
     return true;
 }
 

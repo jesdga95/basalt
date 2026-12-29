@@ -240,6 +240,9 @@ int dispatch(Context& context) {
             .tier_spill = tier_spill,
             .report_expert_tiers = report_expert_tiers,
         };
+        // dynamic encoder residency: every engine allocation (KV pool, expert complement, weight shares) has
+        // landed -- the image may now build itself beside them on the first request's attach
+        vis_enc.note_engine_ready();
         return basalt::models::qwen4exp::serve::run(serving);
     }
 

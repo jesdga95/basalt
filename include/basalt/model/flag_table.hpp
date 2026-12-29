@@ -19,10 +19,12 @@ enum class Flag : int {
 #define BASALT_FLAG(id, ...) id,
 #define BASALT_FLAG_SHORT(...)
 #define BASALT_FLAG_COMMAND(id, name) id,
+#define BASALT_FLAG_CHOICES_EXCEPT(...)
 #include "basalt/model/flag_table.inc"
 #undef BASALT_FLAG
 #undef BASALT_FLAG_SHORT
 #undef BASALT_FLAG_COMMAND
+#undef BASALT_FLAG_CHOICES_EXCEPT
 };
 
 /// How a flag's value is read. Int and I64 are decimal digits with an optional '-', within an int or an int64; F64 is

@@ -114,6 +114,9 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    std::string vision_cache;         ///< --vision-cache: where the encoder's weights live between pictures
+    bool vision_cache_given = false;  ///< --vision-cache was passed (movement logging follows the flag)
+    bool drafter_swap = true;         ///< the vision path may swap the drafter out for the image encoder (BASALT_NO_DRAFTER_SWAP=1 vetoes it)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     std::string expert_profile_save;  ///< nonempty: learn from the serving session's decode lookups
     double expert_profile_save_min = 0;

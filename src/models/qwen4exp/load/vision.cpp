@@ -218,13 +218,19 @@ int vision(Context& context) {
         const auto t0 = Clock::now();
         const basalt::core::OnDevice on_vis(tp_on ? context.tp->dev : 0);
         std::string verr;
-        basalt::vision::Mmproj mp;
-        if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
-        if (!verr.empty() || !mp.open(context.srcs->vision, verr) || !vis_enc.stage(mp, true, verr, tp_on) || !vis_enc.create(verr)) {
+        basalt::vision::VisionResidency residency;
+        if (!basalt::vision::parse_vision_residency(o.vision_cache, residency, verr)) {
             basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
             return 1;
         }
-        mp.release();
+        auto mp = std::make_unique<basalt::vision::Mmproj>();
+        if (context.srcs->vision.empty()) verr = o.model + " has no vision/mmproj section";
+        if (!verr.empty() ||
+            !mp->open(context.srcs->vision, verr, "qwen3vl_merger", residency == basalt::vision::VisionResidency::Disk || residency == basalt::vision::VisionResidency::Dynamic) ||
+            !vis_enc.stage(std::move(mp), residency, false, verr, tp_on, o.vision_cache_given) || !vis_enc.create(verr)) {
+            basalt::log::error("basalt generate", "the image encoder: %s", verr.c_str());
+            return 1;
+        }
         void* tmp = nullptr;
         const size_t tmp_bytes = vis_enc.arena_bytes(vis_max_tokens);
         if (cudaMalloc(&tmp, tmp_bytes) != cudaSuccess || !vis_enc.attach(tmp, tmp_bytes, vis_max_tokens, verr)) {
@@ -245,16 +251,22 @@ int vision(Context& context) {
             return 1;
         }
         const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
-        const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
+        std::string memory = basalt::vision::vision_residency_name(residency);
+        memory += ", ";
+        memory += vis_enc.residency() == basalt::vision::VisionResidency::Disk ? "mapped gather"
+                  : vis_enc.weights_pinned() ? "page-locked RAM" : "pageable RAM";
         const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
         if (tp_on)
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
                               "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
-        else
+                              weights, memory.c_str(), (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+        else {
             basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
                               "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
+                              weights, memory.c_str(), (double) tmp_bytes / 1073741824.0, seconds);
+            if (o.vision_cache_given)
+                basalt::log::info("basalt serve", "vision room: the elastic KV room also lends for the encode");
+        }
 
         // A TP request normally encodes on the second card. The independent CUDA0 tower borrows the primary tower's
         // immutable staged host image; it creates no CUDA objects until a request has passed pair admission.

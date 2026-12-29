@@ -17,8 +17,8 @@ TYPES = {
                "answer-room", "cost", "video-tokens"},
 }
 FLAG_KEYS = {
-    "engine": {"value", "form", "eq", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "file_check_models", "label", "short", "command", "by_hand"},
+    "engine": {"value", "form", "eq", "type", "choices", "choices_except", "limit", "min", "min_models",
+               "default", "error", "area", "models", "except", "file_check_models", "label", "short", "command", "by_hand"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
@@ -75,6 +75,21 @@ def problems(table: dict, models: list[str]) -> list[str]:
                         out.append(f"{where}: {k} names {m}, which cmake/models.cmake does not build")
             if "models" in flag and "except" in flag:
                 out.append(f"{where}: models and except do not go together")
+            ce = flag.get("choices_except")
+            if ce is not None and not isinstance(ce, dict):
+                out.append(f"{where}: choices_except is a table of model to the values it does not take")
+                ce = None
+            for m, spec in (ce or {}).items():
+                if m not in models:
+                    out.append(f"{where}: choices_except names {m}, which cmake/models.cmake does not build")
+                if not isinstance(spec, dict) or not isinstance(spec.get("values"), list) or not spec["values"]:
+                    out.append(f"{where}: choices_except.{m} names its values, a nonempty list")
+                    continue
+                for v in spec["values"]:
+                    if v not in flag.get("choices", []):
+                        out.append(f"{where}: choices_except.{m} leaves out {v!r}, which is not one of its choices")
+                if "error" in spec and not isinstance(spec["error"], str):
+                    out.append(f"{where}: choices_except.{m}.error is text")
             if not isinstance(flag.get("by_hand", True), bool):
                 out.append(f"{where}: by_hand is true or false")
             if section in ("engine", "server") and "by_hand" not in flag and risky(key, entry):

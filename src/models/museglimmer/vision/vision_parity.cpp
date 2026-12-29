@@ -15,6 +15,7 @@
 #include "models/museglimmer/vision/encoder.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -93,7 +94,14 @@ int main(int argc, char** argv) {
             bytes = t->bytes;
             return true;
         };
-        if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+        // BASALT_VISION_CACHE=disk|auto|dynamic|ram exercises the residency paths for the parity check (disk is ram
+        // here: this encoder has no gather path)
+        const char* vc = std::getenv("BASALT_VISION_CACHE");
+        const std::string vcs = vc ? vc : "";
+        const WeightResidency res = vcs == "dynamic" ? WeightResidency::Dynamic
+                                   : vcs == "auto" ? WeightResidency::Auto
+                                                   : WeightResidency::Ram;
+        if (!enc.stage(g, fd, find, res, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
     }
     for (int i = a0 + 2; i < argc; ++i) {
         const std::string arg = argv[i];

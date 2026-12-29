@@ -461,6 +461,9 @@ spec-oracle.doc = {binary = "CLI", text = "With `--spec N` on a pack without a d
 version.flag = {command = true}
 list-flags.flag = {command = true}
 list-flags.doc = {binary = "engine", default = "", text = "Print the flags this build accepts and exit, touching no GPU; the server asks for them to check a config."}
+vision-cache.flag = {value = "auto|ram|disk|dynamic", type = "choice", choices = ["auto", "ram", "disk", "dynamic"], default = "auto", error = "--vision-cache: auto, ram, disk or dynamic, got '{value}'", models = ["qwen4exp", "museglimmer"], choices_except = {museglimmer = {values = ["disk"], error = "--vision-cache: auto, ram or dynamic, got '{value}'"}}}
+vision-cache.help = "Where the image encoder's weights live between pictures\n(default {default}): auto keeps the upstream staging (the full copy page-locked\nwhen it fits, else streamed), ram keeps a full copy in plain RAM, disk never keeps\none and gathers a layer at a time, dynamic keeps the full copy only while host RAM\nhas headroom and streams when it does not"
+vision-cache.doc = {type = "`auto`, `ram`, `disk`, `dynamic`", default = "`auto`", text = "Muse Glimmer and the Qwen vision encoders. Where the image encoder's weights live between pictures. `auto` (default) is the upstream staging: the full copy page-locked when it fits the host, the streaming ring otherwise. `ram` keeps a full copy in pageable RAM; `disk` never keeps one and gathers a layer at a time through pinned staging slabs; `dynamic` keeps the full copy only while host RAM has headroom and streams when it does not. Muse Glimmer has no streaming path: `disk` is not one of its choices. Not the server's `vision-cache-mib`, the encoded-image cache."}
 
 [server]
 mock-engine.flag = {action = "switch", by_hand = true}

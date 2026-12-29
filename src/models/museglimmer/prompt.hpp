@@ -70,6 +70,8 @@ public:
     bool unpark(std::string& err);
     /// The stream a chunk read beside decode windows runs on (the lowest priority: decode windows take the card first).
     cudaStream_t beside_stream() const { return beside_; }
+    /// The device bytes the carve holds (0 while parked): what park() would hand back to the driver.
+    uint64_t allocated_bytes() const { return base_bytes_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
     /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
