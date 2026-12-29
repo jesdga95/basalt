@@ -438,6 +438,7 @@ public:
             probed_ = true;
             if (evict_clearly_better(stats_[index(other())], stats_[index(incumbent_)], now)) {
                 incumbent_ = other();
+                ++switches_;
                 mode_ = Mode::Run;   // the probe ran this policy warm: it stays
             } else {
                 running_ = incumbent_;
@@ -449,6 +450,7 @@ public:
         // the incumbent ran this window (Mode::Run)
         if (evict_clearly_better(stats_[index(other())], stats_[index(incumbent_)], now)) {
             incumbent_ = other();
+            ++switches_;
             running_ = incumbent_;
             mode_ = Mode::Warmup;
             left_ = kEvictWarmup;
@@ -470,6 +472,7 @@ public:
     EvictPolicy cold_start() const { return cold_; }
     const EvictStats& stats(EvictPolicy p) const { return stats_[index(p)]; }
     uint64_t windows() const { return window_; }
+    uint64_t switches() const { return switches_; }   ///< incumbent changes, not phase alignments
     /// Discards every sample scored under the old costs and returns to the cold-start state.
     void reset() { *this = EvictChooser(cold_); }
     /// Starts a phase with the policy that is actually running, retaining learned samples and the window clock.
@@ -492,6 +495,7 @@ private:
     Mode mode_ = Mode::Run;
     int left_ = 0;            ///< windows left in the warmup or probe
     uint64_t window_ = 0;     ///< windows observed (scored or discarded)
+    uint64_t switches_ = 0;   ///< incumbent changes since the last full reset
     uint64_t last_probe_ = 0;
     bool probed_ = false;
 };

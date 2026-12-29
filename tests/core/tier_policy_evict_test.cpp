@@ -115,12 +115,13 @@ int main() {
         run_phase(160, 2.0, 0.5);   // the phase turns: lru must win it back through a probe
         CHECK(ch.incumbent() == EvictPolicy::Lru);
         CHECK(flips == settled + 1);   // one switch, no thrash
+        CHECK(ch.switches() == (uint64_t) flips);
 
         // a full reset discards every old cost sample and returns to the cold-start policy
         CHECK(ch.stats(EvictPolicy::Freq).n > 0 && ch.stats(EvictPolicy::Lru).n > 0 && ch.windows() > 0);
         ch.reset();
         CHECK(ch.current() == EvictPolicy::Lru && ch.incumbent() == EvictPolicy::Lru);
-        CHECK(ch.windows() == 0);
+        CHECK(ch.windows() == 0 && ch.switches() == 0);
         CHECK(ch.stats(EvictPolicy::Freq).n == 0 && ch.stats(EvictPolicy::Lru).n == 0);
         CHECK(ch.stats(EvictPolicy::Freq).fresh(0) == 0 && ch.stats(EvictPolicy::Lru).fresh(0) == 0);
 
@@ -135,13 +136,14 @@ int main() {
         phase_windows.active().main = 1;   // a thin decode window is dropped at the phase boundary
         CHECK(!phase_windows.begin(kEvictPhaseRows + 1, ended) && phase_windows.prompt_phase);
         const uint64_t phase_window_count = phase.windows();
+        const uint64_t phase_switch_count = phase.switches();
         const int phase_freq_samples = phase.stats(EvictPolicy::Freq).n;
         const int phase_lru_samples = phase.stats(EvictPolicy::Lru).n;
         CHECK(phase_window_count > 0 && phase_freq_samples > 0 && phase_lru_samples > 0);
         phase.reset(running);   // the tier aligns the phase with evict_policy_ after close_evict_window
         CHECK(phase.cold_start() == running);
         CHECK(phase.current() == running && phase.incumbent() == running);
-        CHECK(phase.windows() == phase_window_count);
+        CHECK(phase.windows() == phase_window_count && phase.switches() == phase_switch_count);
         CHECK(phase.stats(EvictPolicy::Freq).n == phase_freq_samples &&
               phase.stats(EvictPolicy::Lru).n == phase_lru_samples);
 

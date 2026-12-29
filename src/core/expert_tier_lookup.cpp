@@ -229,11 +229,12 @@ std::string ExpertTier::evict_report() const {
     const core::policy::EvictCosts& c = evict_costs_;
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  ", eviction %s after %llu windows; lookups: %llu decode (%llu dropped), %llu prompt apart "
+                  ", eviction %s after %llu windows (%llu switches); lookups: %llu decode (%llu dropped), %llu prompt apart "
                   "(phase = rows > %llu, unproven); ns/byte peer %.2f (%llu), RAM %.2f (%llu), file %.2f (%llu), "
                   "peer link %s",
                   core::policy::evict_policy_name(evict_choice_.current()),
                   (unsigned long long) evict_choice_.windows(),
+                  (unsigned long long) evict_choice_.switches(),
                   (unsigned long long) evict_windows_.decode_seen(),
                   (unsigned long long) evict_windows_.dropped,
                   (unsigned long long) evict_windows_.prompt_seen(),
