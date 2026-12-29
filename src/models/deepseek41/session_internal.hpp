@@ -34,6 +34,7 @@
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
+#include "models/deepseek41/prefill_internal.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
 #include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -470,6 +471,7 @@ private:
     bool vis_borrowed_ = false;
     std::vector<void*> allocs_;
     std::vector<int32_t> hist_;
+    prefill_detail::EngramReads first_reads_;   // chunk-1 Engram reads issued before the prompt path opens
     std::string dump_dir_, err_;
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)

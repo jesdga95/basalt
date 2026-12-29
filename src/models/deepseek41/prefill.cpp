@@ -110,7 +110,7 @@ public:
                   std::string& err, const model::PrefillCallbacks& callbacks,
                   const int32_t* next_tokens = nullptr, int next_n = 0) {
         if (pos0 == 0) {
-            cancel_ahead();
+            if (ahead_.pos0 != 0) cancel_ahead();   // keep chunk-1 reads adopted for pos0 == 0
             hist.clear();
             for (int c = 0; c < nc_; ++c) op_[c]->reset();
         }
@@ -228,12 +228,7 @@ private:
         for (size_t k : order) issue_layer_read(r, k, tokens, T, pos0, hist);
     }
 
-    void finish_reads(EngramReads& r) {
-        std::string ignored;
-        for (size_t k = 0; k < r.open.size(); ++k)
-            if (r.open[k]) m_.engram_reader().collect(r.tickets[k], ignored);
-        r.open.clear();
-    }
+    void finish_reads(EngramReads& r) { prefill_detail::drain_engram_reads(m_, r); }
 
     // Fills `card`'s rows_all with one Engram layer's rows ahead of that layer, on the card's staging stream, so the
     // H2D and the dequant land under the layers that run before it. A raw format the card expands (`iq_dequant_f32` or
@@ -297,6 +292,7 @@ private:
 
     std::vector<prefill_detail::Tick> ticks_;
     EngramReads ahead_;
+    bool ahead_seeded_ = false;   ///< ahead_ was handed over by adopt_ahead (the chunk-1 prefetch fired)
     PromptHost* host_ = nullptr;   ///< the tier's: embedding and Engram pieces, the two Engram read sets
     int64_t cut_ = 0;   ///< positions before this one stop at skip_layer()'s compressor
     bool left_rows_ = false;
@@ -443,6 +439,7 @@ private:
             }
         }
         hist.insert(hist.end(), tokens, tokens + T);
+
 
         {
             std::vector<int> layer_tokens((size_t) n_ffn);
@@ -716,6 +713,47 @@ private:
 #include "prefill_dual.hpp"
 
 }  // namespace
+
+namespace prefill_detail {
+
+// Issues the Engram row reads of tokens[0..T) at pos0 into read set `set` of the prompt host: engram_raw[set]
+// takes [layer][T * n_cols][row_bytes] rows; the same shape the chunk loop issues a chunk ahead.
+void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* tokens, int T, int64_t pos0,
+                        const std::vector<int32_t>& hist) {
+    const EngramInfo& en = m.pack().engram;
+    const int n_cols = en.hash.n_cols();
+    drain_engram_reads(m, r);
+    r.pos0 = pos0;
+    r.T = T;
+    r.hash = engram_window_hash(en.hash.n_gram, tokens, T, pos0, hist);
+    r.set = set;
+    r.tickets.assign(en.layers.size(), {});
+    r.open.assign(en.layers.size(), 1);
+    int32_t prev[8] = {0};
+    const int np = en.hash.n_gram - 1;
+    for (int j = 0; j < np; ++j) {
+        const int64_t q = pos0 - np + j;
+        prev[j] = q >= 0 ? hist[(size_t) q] : 0;
+    }
+    uint8_t* const base = m.prompt_host().engram_raw[set].data();
+    const size_t layer = m.prompt_host().engram_layer;
+    for (size_t k = 0; k < en.layers.size(); ++k) {
+        std::vector<int32_t> ids((size_t) T * n_cols);
+        engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
+        std::vector<uint32_t> rows(ids.begin(), ids.end());
+        r.tickets[k] = m.engram_reader().issue(rows.data(), rows.size(), base + k * layer);
+    }
+}
+
+// Drains any open reads in `r` and resets it to empty.
+void drain_engram_reads(DsModel& m, EngramReads& r) {
+    std::string ignored;
+    for (size_t k = 0; k < r.open.size(); ++k)
+        if (r.open[k]) m.engram_reader().collect(r.tickets[k], ignored);
+    r = EngramReads{};
+}
+
+}  // namespace prefill_detail
 
 std::unique_ptr<Prefill> make_prefill(DsModel& model, LayerOps& ops, void* stream, int max_chunk,
                                       std::string& err, bool peer_windows) {

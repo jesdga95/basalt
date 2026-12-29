@@ -126,6 +126,11 @@
     void cancel_ahead() override {
         finish_reads(ahead_);
         ahead_ = EngramReads{};
+        ahead_seeded_ = false;
+    }
+    void adopt_ahead(prefill_detail::EngramReads&& r) override {
+        ahead_seeded_ = !r.open.empty();
+        ahead_ = std::move(r);
     }
 
     void open_split_shares(int total_tokens, bool allow_skip = true) override;

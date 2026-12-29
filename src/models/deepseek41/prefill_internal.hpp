@@ -15,6 +15,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::models::deepseek41 {
+class DsModel;
+}  // namespace basalt::models::deepseek41
+
 namespace basalt::models::deepseek41::prefill_detail {
 
 // One card's part of the run: its ops' layer state stands there already, this is the chunk's working set.
@@ -103,6 +107,12 @@ inline uint64_t engram_window_hash(int n_gram, const int32_t* tokens, int T, int
     for (int t = 0; t < T; ++t) mix((uint32_t) tokens[t]);
     return h;
 }
+
+/// Issues the Engram row reads of tokens[0..T) at pos0 into read set `set` of the prompt host.
+void issue_engram_reads(DsModel& m, int set, EngramReads& r, const int32_t* tokens, int T, int64_t pos0,
+                        const std::vector<int32_t>& hist);
+/// Drains any open reads in `r` and resets it to empty.
+void drain_engram_reads(DsModel& m, EngramReads& r);
 
 /// Where a chunk's Engram staging went: the SSD wait, the CPU dequant, the CPU's copy and slot waits, and the GPU's
 /// wait at the layer that reads the rows.
