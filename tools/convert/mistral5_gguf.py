@@ -82,6 +82,7 @@ class Source:
 
     def validate(self, g):
         blocks = re.findall(r"[M*][-E]?", g.pattern)
+        self.leave_out_drafter(len(blocks))
         self.block = [i for i, b in enumerate(blocks) for _ in b]
         for key, expected in {
             "block_count": len(blocks), "embedding_length": g.n_embd, "expert_count": g.n_expert,
@@ -94,6 +95,24 @@ class Source:
         }.items():
             if self.kv.get("nemochonk." + key) != expected:
                 raise S.ConvertError(f"nemochonk.{key} disagrees with model geometry")
+
+    def leave_out_drafter(self, blocks):
+        """Some GGUFs carry the MTP layer as one more block. The pack takes that layer from the release, so it is left out."""
+        extra = self.kv.get("nemochonk.nextn_predict_layers", 0)
+        if type(extra) is not int or extra < 0:
+            raise S.ConvertError("invalid nemochonk.nextn_predict_layers")
+        if not extra or self.kv.get("nemochonk.block_count") != blocks + extra:
+            return
+        self.kv = {k: v[:blocks] if k.startswith("nemochonk.") and isinstance(v, list) and len(v) == blocks + extra else v
+                   for k, v in self.kv.items()}
+        self.kv["nemochonk.block_count"] = blocks
+        self.kv["nemochonk.nextn_predict_layers"] = 0
+
+        def drafter(name):
+            m = re.match(r"blk\.([0-9]{1,10})\.", name)
+            return m and blocks <= int(m[1]) < blocks + extra
+
+        self.tensors = {k: v for k, v in self.tensors.items() if not drafter(k)}
 
     def need(self, name, shape):
         if name not in self.tensors:

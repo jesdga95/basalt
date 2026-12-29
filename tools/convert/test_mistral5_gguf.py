@@ -79,6 +79,13 @@ class MistralGGUFTest(unittest.TestCase):
 
     @T.needs_regex
     def test_converts_a_gguf(self):
+        self.converts(drafter=0)
+
+    @T.needs_regex
+    def test_converts_a_gguf_with_the_drafter_as_its_last_block(self):
+        self.converts(drafter=1)
+
+    def converts(self, drafter):
         prm = T.params() | {"hybrid_layer_pattern": "ME*EM-"}   # a GGUF block is a mixer and the MLP after it
         g = M.Geometry(prm)
         src = G.Source.__new__(G.Source)
@@ -110,6 +117,10 @@ class MistralGGUFTest(unittest.TestCase):
                 "ssm.group_count": g.gdp_heads, "ssm.conv_kernel": g.gdp_conv, "hyper_connection.count": 3,
                 "router_bias_space": "score",
             }.items():
+                if drafter and key == "block_count":
+                    value += drafter
+                elif drafter and isinstance(value, list):
+                    value = [*value, 7]
                 w.add("nemochonk." + key, value, "array:u32" if isinstance(value, list) else "u32" if isinstance(value, int) else None)
             w.add("tokenizer.ggml.tokens", M.model_kv(ck, g, "mini", True)["tokenizer.ggml.tokens"], "array:string")
             src_x = {}
@@ -129,6 +140,9 @@ class MistralGGUFTest(unittest.TestCase):
                     data = rng.integers(0, 100, g.n_expert * rows * G.R.row_bytes("MXFP4", cols), dtype=np.uint8)
                     experts[b, role] = data.reshape(g.n_expert, -1)
                     w.add_raw(f"blk.{b}.ffn_{role}_exps.weight", [cols, rows, g.n_expert], "MXFP4", data.tobytes())
+            if drafter:
+                w.add("nemochonk.nextn_predict_layers", drafter, "u32")
+                w.add_raw("blk.3.attn_q.weight", [4, 2], "F32", bytes(32))
             w.write(gguf)
             r = subprocess.run([sys.executable, str(Path(__file__).with_name("convert.py")), "--gguf", str(gguf), "--hf-dir",
                                 str(hf), "--out", str(out), "--workers", "2"], capture_output=True, text=True, check=False, timeout=60)
