@@ -154,8 +154,8 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
     for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
     return x;
 }
-// Register-light bit-identical variant of route_row: replaces the 64-bit key sort with an alive bitmask and
-// __reduce_max_sync / __reduce_min_sync, keeping exact tie-break (lowest expert id) and winning-lane sum order.
+// Keep the ordered keys in registers. Find the lowest index of the local maximum alongside
+// the warp maximum, then resolve ties by expert id. Preserve the winning lanes' sum order.
 template <int REG, int KT, bool NORM, bool L2_LOAD = false>
 __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __restrict__ ids,
                                               float* __restrict__ weights, int lane, int32_t* s_ids_row = nullptr) {
@@ -181,30 +181,31 @@ __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __re
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    uint32_t alive = (1u << REG) - 1u;
+    uint32_t key[REG];
+#pragma unroll
+    for (int i = 0; i < REG; ++i) key[i] = ordered_bits(values[i]);
     float selected = 0.0f, selected_sum = 0.0f;
     int mine = 0;
+#pragma unroll
     for (int rank = 0; rank < KT; ++rank) {
         uint32_t lbest = 0u;
-        int lidx = REG;
 #pragma unroll
-        for (int i = 0; i < REG; ++i) {
-            if ((alive >> i) & 1u) {
-                const uint32_t k = ordered_bits(values[i]);
-                if (k > lbest) { lbest = k; lidx = i; }
-            }
-        }
+        for (int i = 0; i < REG; ++i) lbest = max(lbest, key[i]);
+        unsigned same = 0;
+#pragma unroll
+        for (int i = 0; i < REG; ++i) same |= key[i] == lbest ? 1u << (31 - i) : 0u;
+        const int local = lane + 32 * __clz(same);
         const uint32_t top = __reduce_max_sync(0xffffffffu, lbest);
-        const int expert = (int) __reduce_min_sync(0xffffffffu,
-                                                   (lbest == top && lidx < REG) ? (lane + lidx * 32) : 0x7fffffff);
+        const int expert = __reduce_min_sync(0xffffffffu, top == lbest ? local : 0x7fffffff);
         const float best = ordered_float(top);
-        if ((expert & 31) == lane) {
-            alive &= ~(1u << (expert >> 5));
-            ids[rank] = expert;
-            selected_sum += best;
-            if (s_ids_row != nullptr) s_ids_row[rank] = expert;
-        }
+#pragma unroll
+        for (int i = 0; i < REG; ++i) if (lane + i * 32 == expert) key[i] = 0;
+        if ((expert & 31) == lane) selected_sum += best;
         if (rank == lane) { selected = best; mine = expert; }
+    }
+    if (lane < KT) {
+        ids[lane] = mine;
+        if (s_ids_row != nullptr) s_ids_row[lane] = mine;
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
