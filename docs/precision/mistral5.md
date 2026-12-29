@@ -104,6 +104,22 @@ paired error bar. This scoring covers the changed-output path on unfrozen high-r
 mode, `--diag-tier-frozen` and low-residency peer placements keep the 320-row cutoff and the existing row path, so their
 output does not change.
 
+## Tight staging
+
+With `--prompt-tight-staging` (off by default), a card without room for the prompt path's expert staging keeps a long prompt
+in chunks where slices of a layer's MXFP4 experts fit; the default reads it in
+16-row decode windows. The chunks round activations as [Prompt](#where-each-stage-rounds)
+says, the windows as Decode says, so the flag moves the output further from the reference. Scored paired on the 27 of the
+suite's 417 conversations whose first turn is over 320 tokens (44,355 assistant rows), on an 8 GB RTX 4070 laptop (measured before v0.12.0, not repeated since):
+
+| | default | `--prompt-tight-staging` |
+|---|---:|---:|
+| Mean KLD | 0.00483 ± 0.00040 | 0.00612 ± 0.00062 |
+| Top-1 agreement | 97.84 ± 0.15 % | 97.55 ± 0.19 % |
+| PPL ratio | 1.0044 ± 0.0006 | 1.0062 ± 0.0007 |
+
+Paired, with the flag against without: mean KLD +0.00129 ± 0.00027, top-1 −0.29 ± 0.08 points.
+
 ## Tensor mode
 
 `--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each layer between two cards and sums the halves:

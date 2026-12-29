@@ -93,6 +93,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.
+  When even a 512-row chunk does not fit beside two layers' staging, the read runs as decode windows. With
+  `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)) it stays in chunks where slices fit: on
+  one card, with MXFP4 experts, more than 64 of a layer's off the card and no VRAM lent out, each layer's experts are staged and multiplied
+  in slices of 64, one chunk a pass, as wide as fits in steps of 512 rows.
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the

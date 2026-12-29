@@ -118,7 +118,9 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
         one_each += aligned;
     }
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
-    if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
+    // Slices (--prompt-tight-staging) fit where two layers' staging does not, in the room copies lend.
+    const bool tight = prompt_tight_staging() && all_mxfp4(layers, g.n_moe);   // slices are of MXFP4 layers
+    if (tight || req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
         z.prompt_room = PromptPath::reserve_bytes(g, context);
     if (req.gpus.cards.size() <= 1 && none_mxfp4(layers, g.n_moe))   // it reads the chosen experts only, a group at a time

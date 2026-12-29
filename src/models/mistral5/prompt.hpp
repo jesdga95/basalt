@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -59,11 +60,13 @@ struct ExpertBufs {
 /// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
 /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
 /// [n_latent] (or, with `rw`, weighted scatter-add directly into out [rows][n_latent]). The buffers hold max_pairs pairs
-/// (rows * n_used at least) and size the products' grids.
+/// (rows * n_used at least) and size the products' grids. [e0, e1) limits the call to those experts (e1 < 0: all). The call
+/// with e0 = 0 sorts the pairs; the calls for the later experts read that sort from the buffers, so they follow it with the
+/// same ids, rows and buffers.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr);
+                     const float* rw = nullptr, int e0 = 0, int e1 = -1);
 
 class PromptPath {
 public:
@@ -226,7 +229,8 @@ private:
     int64_t chosen_n_ = 0, chosen_copied_ = 0, chosen_file_ = 0;
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
-    bool issue(int l, int rows, cudaStream_t st, std::string& err);
+    bool issue(int u, int rows, cudaStream_t st, std::string& err);   // stage_units_[u]'s copies into its bank
+    bool can_slice() const;
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     bool alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t margin, uint64_t& untouched, std::string& err);
@@ -245,6 +249,7 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    int cap_ = kMaxChunk;               // the widest a fresh read tries: less after a sliced chunk's buffers did not allocate
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;
@@ -257,7 +262,17 @@ private:
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
-    int stage_n_ = 0;
+    int stage_n_ = 0;       // the experts a bank holds
+    // With --prompt-tight-staging and no room for two layers' staging, a layer is staged and multiplied in slices of at most
+    // kSlice experts off the card, one bank a slice, and a pass takes one chunk (a layer's experts are not all there for the next).
+    static constexpr int kSlice = 64;
+    bool sliced_ = false;
+    struct Unit {
+        int l, k0, k1;   // its layer and its experts [k0, k1) of ram_[l]
+        int e0, e1;      // the experts it multiplies (those on the card among them)
+    };
+    std::vector<Unit> stage_units_;       // in layer order; a whole layer each unless sliced_
+    std::vector<int> first_unit_;   // [n_moe + 1]
     cudaStream_t kv_copy_ = nullptr;
     cudaEvent_t kv_src_ready_ = nullptr, kv_copied_ = nullptr;
     uint8_t* kv_stage_ = nullptr;
@@ -267,7 +282,7 @@ private:
     int kv_pass_layer_ = -1;
     bool kv_copy_pending_ = false;
     struct Staged {
-        int k;
+        int k;                    // its slot in its unit's bank
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
