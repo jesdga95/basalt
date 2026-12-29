@@ -535,8 +535,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 if (p0 > 0 && local_mtp_next == p0 - 1) {
                     Work& dw = rank == 0 ? sess.w_ : sess.r1_.w;
                     Drafts& ds = rank == 0 ? sess.ds_ : sess.r1_.ds;
-                    cudaMemcpyAsync(ds.w.hn, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
-                    if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * vr, ds.w.hn, er))
+                    cudaMemcpyAsync(ds.hin, rh_last, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
+                    if (!sess.mtp_history_tp2(rank, dw, 1, tp_->mtp_io_h + (size_t) s * 2 * vr, ds.hin, er))
                         return false;
                     cudaEventRecord(p.mtp_staged, st);
                 }

@@ -482,16 +482,10 @@ void Session::free_tail_tp2() {
     } else if (stream_) {
         cudaStreamSynchronize(stream_);
     }
-    if (tail_buf_) {
-        cudaFree(tail_buf_);
-        tail_buf_ = nullptr;
-    }
+    if (tail_buf_) { cudaFree(tail_buf_); tail_buf_ = nullptr; }
     detach(caches_, mtp_cache_);
     detach(r1_.caches, r1_.mtp_cache);
-    graphs_.clear();
-    graph_lru_.clear();
-    ds_.graphs.clear();
-    settle_graphs_.clear();
+    graphs_.clear(); graph_lru_.clear(); ds_.graphs.clear(); settle_graphs_.clear();
 }
 
 void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
@@ -607,10 +601,14 @@ void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache&
         int64_t most = 1;
         for (const Seg& sg : segs_) {
             const SdsaCache& sc = seg_cache_tp2(rank, sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, st);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     st);
+            const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(sg.keys, 1)));
+            for (int r0 = 0; r0 < sg.rows; r0 += pass) {
+                const int n = std::min(pass, sg.rows - r0);
+                idx_scores(w.qf + (size_t) (sg.row0 + r0) * H * g_.idx_dim, w.qw + (size_t) (sg.row0 + r0) * H,
+                           pos + sg.row0 + r0, n, H, g_.top_k, sc, sg.keys, w.scores, sg.keys, st);
+                idx_topk(w.scores, sg.keys, pos + sg.row0 + r0, n, g_.top_k, sg.keys,
+                         w.sel + (size_t) (sg.row0 + r0) * g_.top_k, w.top_scr, st);
+            }
             most = std::max(most, sg.keys);
         }
         if (m_.kv_host_vmm() && barrier) tp_barrier(*barrier, st);
@@ -993,5 +991,4 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return !ex->failed(err);
 }
-
 }  // namespace basalt::models::mistral5

@@ -31,9 +31,13 @@ int64_t proj_width(const Geometry& g) {
 
 // The forward's scratch of `R` rows through `a` (bytes -> pointer). `context`: the keys an attention row reads at most.
 // `batch`: every row on the window kernels. `reuse` packs the allocated layout, not the tier's placement budget.
+// `cap_scores` bounds decode score scratch to 16 MiB (at least one full-context row); callers pass/loop when rows*keys > score_cap.
 // Otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
+constexpr int64_t kDecodeScoreCapFloats = 4ll << 20;
+
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false,
+              bool cap_scores = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
@@ -114,7 +118,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     }
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
-    w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
+    const int64_t raw_scores = (int64_t) std::min(R, kRows) * context;
+    w.score_cap = chunk ? std::max<int64_t>(raw_scores, (int64_t) 1 << 24)
+                : cap_scores ? std::max<int64_t>(context, std::min<int64_t>(raw_scores, kDecodeScoreCapFloats))
+                             : raw_scores;
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
     // Batched selection leaves only sel live. The attention kernels wait on that same stream before writing
     // their partials, so they can overwrite the scores, even when the indexer took several tiles.
@@ -174,11 +181,10 @@ struct Bump {
     }
 };
 
-// The MTP chain's scratch (one row), shared by the sessions.
+// The MTP chain's non-Work scratch (one row), shared by the sessions. Work aliases the shared work arena.
 // Without `need_logits` no head logits or their log probabilities' scratch, without `need_screen` no head screen scratch.
 template <class A>
-void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_screen = true, bool need_logits = true) {
-    lay_work(d.w, g, 1, context, a);
+void lay_draft_shared(Drafts& d, const Geometry& g, A&& a, bool need_screen = true, bool need_logits = true) {
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
     d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E);
@@ -262,54 +268,58 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
 
+// Shared layout sizing for batch_bytes() and batch_init(): all Work instances (b.w, b.solo, b.draft.w) alias one
+// bump-allocated arena because every window/batch/draft/settle call executes serially on the model stream pair.
+// Non-Work draft state (hin/cat/x/res/logits/lp_scr/screen) and batch tables stay disjoint in one aux arena.
+void measure_batch_arenas(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp, bool need_lp,
+                        bool need_draft_screen, bool need_draft_logits, bool need_logits,
+                        uint64_t& work_bytes, uint64_t& aux_bytes) {
+    Bump wb;
+    Work w;
+    if (rows > 0) {
+        lay_work(w, g, rows, context, wb, true, true, true);
+        if (verify_rows > rows) {
+            Bump sb;
+            lay_work(w, g, verify_rows, context, sb, true, true, true);
+            wb.at = std::max(wb.at, sb.at);
+        }
+    } else {
+        lay_work(w, g, verify_rows, context, wb, true, true, true);
+    }
+    if (mtp) {
+        Bump db;
+        lay_work(w, g, 1, context, db, false, false, true);
+        wb.at = std::max(wb.at, db.at);
+    }
+    Bump ab;
+    if (mtp) {
+        Drafts d;
+        lay_draft_shared(d, g, ab, need_draft_screen, need_draft_logits);
+    }
+    if (need_lp) ab(lp_floats(g, verify_rows) * 4);
+    if (rows > 0) {
+        if (need_logits) ab((size_t) rows * g.n_vocab * 4);
+        BatchScratch b;
+        if (mtp) lay_batch_drafts(b, g, rows, ab);
+        lay_row_kv(b, g, ab);
+    }
+    work_bytes = wb.at;
+    aux_bytes = ab.at;
+}
+
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
                      bool need_draft_logits, bool need_logits, bool need_graph_reserve) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
-    Work w;
-    lay_work(w, g, verify_rows, context, count, true);   // a session window's
-    Drafts d;
-    lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits);
-    if (need_lp) count(lp_floats(g, verify_rows) * 4);
-    if (rows > 0) {
-        lay_work(w, g, rows, context, count, true);
-        if (need_logits) count((size_t) rows * g.n_vocab * 4);
-        BatchScratch b;
-        lay_batch_drafts(b, g, rows, count);
-        lay_row_kv(b, g, count);
-    }
-    return sum + PromptPath::bytes(g, context) + (rows > 0 && need_graph_reserve ? 256ull << 20 : 0);
+    uint64_t work_b = 0, aux_b = 0;
+    measure_batch_arenas(g, rows, verify_rows, context, true, need_lp, need_draft_screen, need_draft_logits, need_logits,
+                         work_b, aux_b);
+    const uint64_t total = core::cuda_malloc_bytes(work_b) + (aux_b > 0 ? core::cuda_malloc_bytes(aux_b) : 0);
+    return total + PromptPath::bytes(g, context) + (rows > 0 && need_graph_reserve ? 256ull << 20 : 0);
 }
 
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
-    Work w;
-    lay_work(w, g, verify_rows, context, count, true);
-    if (mtp) {
-        Drafts d;
-        lay_drafts(d, g, context, count);
-    }
-    count(lp_floats(g, verify_rows) * 4);
-    if (rows > 0) {
-        lay_work(w, g, rows, context, count, true, true);
-        count((size_t) rows * g.n_vocab * 4);
-        if (mtp) {
-            BatchScratch b;
-            lay_batch_drafts(b, g, rows, count);
-        }
-        BatchScratch b;
-        lay_row_kv(b, g, count);
-    }
-    return sum;
+    uint64_t work_b = 0, aux_b = 0;
+    measure_batch_arenas(g, rows, verify_rows, context, mtp, true, true, true, true, work_b, aux_b);
+    return core::cuda_malloc_bytes(work_b) + (aux_b > 0 ? core::cuda_malloc_bytes(aux_b) : 0);
 }
 
 BatchScratch::~BatchScratch() {
@@ -338,21 +348,41 @@ BatchScratch::~BatchScratch() {
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
                 bool need_lp, bool need_draft_screen, bool need_draft_logits, bool need_logits) {
     b.shared.set_slots(slots);
+    uint64_t work_b = 0, aux_b = 0;
+    measure_batch_arenas(g, rows, verify_rows, context, mtp, need_lp, need_draft_screen, need_draft_logits, need_logits,
+                         work_b, aux_b);
     bool ok = true;
-    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_work(b.solo, g, verify_rows, context, a, true);
-    if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
-    if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
-    if (ok && rows > 0) {
-        lay_work(b.w, g, rows, context, a, true, true);
-        if (need_logits) b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
-        if (mtp) lay_batch_drafts(b, g, rows, a);
-        lay_row_kv(b, g, a);
-    }
+    auto* work_base = static_cast<uint8_t*>(core::device_take(b.bufs, work_b, ok));
+    auto* aux_base = aux_b > 0 ? static_cast<uint8_t*>(core::device_take(b.bufs, aux_b, ok)) : nullptr;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the sessions' shared scratch";
         return false;
+    }
+    Bump wb{work_base, 0};
+    if (rows > 0) {
+        lay_work(b.w, g, rows, context, wb, true, true, true);
+        if (verify_rows <= rows) {
+            b.solo = b.w;
+            b.solo.R = verify_rows;
+        } else {
+            Bump sb{work_base, 0};
+            lay_work(b.solo, g, verify_rows, context, sb, true, true, true);
+        }
+    } else {
+        lay_work(b.solo, g, verify_rows, context, wb, true, true, true);
+    }
+    if (mtp) {
+        Bump db{work_base, 0};
+        lay_work(b.draft.w, g, 1, context, db, false, false, true);
+    }
+    Bump ab{aux_base, 0};
+    if (mtp) lay_draft_shared(b.draft, g, ab, need_draft_screen, need_draft_logits);
+    if (need_lp) b.lp = (float*) ab(lp_floats(g, verify_rows) * 4);
+    if (rows > 0) {
+        if (need_logits) b.logits = (float*) ab((size_t) rows * g.n_vocab * 4);
+        if (mtp) lay_batch_drafts(b, g, rows, ab);
+        lay_row_kv(b, g, ab);
     }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
@@ -403,17 +433,18 @@ template <class A>
 static void lay_tp_batch_aux(BatchScratch& b, const Geometry& g, int rank, int batch_rows, int verify_rows, int slots,
                              int64_t draft_head_rows, bool mtp, bool vhead, A&& a) {
     const int head_cap = std::max(batch_rows, verify_rows);
+    // Keep rank 0 P2P-writable logits at offset 0 of the single bump arena.
+    if (rank == 0) b.logits = (float*) a((size_t) head_cap * (size_t) g.n_vocab * sizeof(float));
+    const int64_t hrows = rank == 0 ? (g.n_vocab / 2) : (g.n_vocab - g.n_vocab / 2);
+    if (rank == 1 || bk::tp_head_striped(g.n_vocab))
+        b.r0_logits = (float*) a((size_t) head_cap * (size_t) hrows * sizeof(float));
     const size_t ptrs = (size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*);
     b.row_idx = (const uint8_t**) a(ptrs);
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.tp_head_idx = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
     b.keep0_d = (int32_t*) a(sizeof(int32_t));
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
-    if (rank == 0) b.logits = (float*) a((size_t) head_cap * (size_t) g.n_vocab * sizeof(float));
     b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
-    const int64_t hrows = rank == 0 ? (g.n_vocab / 2) : (g.n_vocab - g.n_vocab / 2);
-    if (rank == 1 || bk::tp_head_striped(g.n_vocab))
-        b.r0_logits = (float*) a((size_t) head_cap * (size_t) hrows * sizeof(float));
     if (vhead) b.tp_vhead_scr = a(bk::mx_vhead_scratch_bytes());
     if (mtp && draft_head_rows > 0) {
         const int ds_cols = std::min(slots, kTpMaxSlots);
@@ -425,23 +456,24 @@ static void lay_tp_batch_aux(BatchScratch& b, const Geometry& g, int rank, int b
 uint64_t tp_batch_aux_bytes(const Geometry& g, int rank, int batch_rows, int verify_rows, int slots, int64_t draft_head_rows,
                             bool mtp, bool vhead) {
     if (batch_rows <= 0) return 0;
-    uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
-    const auto count = [&](size_t bytes) -> void* {
-        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
-        return mark;
-    };
+    Bump bump;
     BatchScratch b;
-    lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, count);
-    return sum;
+    lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, bump);
+    return core::cuda_malloc_bytes(bump.at);
 }
 
 bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int batch_rows, int verify_rows, int slots,
                        int64_t draft_head_rows, bool mtp, bool vhead, std::string& err) {
     if (batch_rows <= 0) return true;
+    Bump count;
+    BatchScratch tmp;
+    lay_tp_batch_aux(tmp, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, count);
     bool ok = true;
-    const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, a);
+    auto* base = static_cast<uint8_t*>(core::device_take(b.bufs, count.at, ok));
+    if (ok) {
+        Bump bump{base, 0};
+        lay_tp_batch_aux(b, g, rank, batch_rows, verify_rows, slots, draft_head_rows, mtp, vhead, bump);
+    }
     if (ok) ok = cudaMemset(b.keep0_d, 0, sizeof(int32_t)) == cudaSuccess;
     if (ok && b.tp_vhead_scr) ok = cudaMemset(b.tp_vhead_scr, 0, bk::mx_vhead_scratch_bytes()) == cudaSuccess;
     if (!ok) {

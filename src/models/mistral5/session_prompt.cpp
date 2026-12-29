@@ -153,8 +153,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             std::vector<int32_t> next((size_t) n);
             for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
             if (p0 > 0 && mtp_next_ == p0 - 1) {   // the row before: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
+                cudaMemcpyAsync(ds_.hin, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.hin, err)) return false;
             }
             if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
