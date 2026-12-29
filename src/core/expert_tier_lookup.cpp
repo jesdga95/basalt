@@ -95,10 +95,12 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        // the refill wait is the second card's transfer time: no extra timing in the path, only this span
-        const auto t0 = evict_auto_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // the refill wait is the second card's transfer time: no extra timing in the path, only this span. Prompt-phase
+        // transfers are not folded into the decode cost model, whose averages survive phase boundaries.
+        const bool price_peer = evict_auto_ && !evict_windows_.prompt_phase;
+        const auto t0 = price_peer ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         peers_[(size_t) m.card]->read_until(m.in_mark, err);
-        if (evict_auto_) {
+        if (price_peer) {
             const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                     std::chrono::steady_clock::now() - t0)
                                     .count();
@@ -192,11 +194,11 @@ void ExpertTier::begin_token(int n_tokens) {
         if (evict_windows_.take_full(done))
             close_evict_window(done);   // a full window is always scored
         if (evict_windows_.prompt_phase != was_prompt) {
-            // A phase change ends the price window too: a prompt's bulk reads and staged copies must not price
-            // decode. The pending file measurement of the old phase is discarded with the averaged costs.
+            // Keep the source averages and chooser history across requests: decode windows are the learning unit,
+            // and dropping them at every prompt would prevent auto from accumulating a decision. Only the pending
+            // file batch is phase-local and is discarded; prompt lookups stay apart and thin decode windows drop.
             uint64_t bytes = 0, ns = 0;
             if (reads_.is_open()) (void) reads_.take_measured(bytes, ns);
-            evict_costs_.reset();
             evict_choice_.reset(evict_policy_);
         }
     }
@@ -559,9 +561,15 @@ void ExpertTier::cpu_start_grouped(int layer, const float* x, const Lookup& lk, 
 // The join is where the CPU share's RAM reads and compute already take their time: timed once per batch.
 void ExpertTier::join_cpu_batch() {
     cpu_batch_active_ = false;
-    const auto t0 = evict_auto_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // Prompt-phase CPU work is not a decode RAM measurement. Its bytes are discarded rather than carried into the
+    // next decode batch; the retained source averages are only fed by decode-phase joins.
+    const bool price_ram = evict_auto_ && !evict_windows_.prompt_phase;
+    const auto t0 = price_ram ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     pool_->finish_split_multi_native();
-    if (!evict_auto_ || cpu_bytes_ == 0) return;
+    if (!price_ram || cpu_bytes_ == 0) {
+        cpu_bytes_ = 0;
+        return;
+    }
     const uint64_t ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();

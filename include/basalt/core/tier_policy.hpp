@@ -188,7 +188,7 @@ struct TransferCost {
         ns_per_transfer = samples == 1 ? pt : ns_per_transfer + kAlpha * (pt - ns_per_transfer);
     }
     bool measured() const { return samples > 0; }
-    /// Starts over: a changed topology or phase makes the old average a different cost.
+    /// Starts over explicitly, for example after a topology change.
     void reset() { *this = TransferCost{}; }
 };
 
@@ -209,8 +209,8 @@ struct EvictCosts {
         peer.reset();
     }
 
-    /// Starts every source's average over: a phase or topology change makes the old samples a
-    /// different cost. The peer link's topology stays as it is.
+    /// Starts every source's average over when the cost model is explicitly reset. Phase changes normally retain
+    /// these averages; the peer link's topology stays as it is.
     void reset() {
         peer.reset();
         ram.reset();
@@ -466,8 +466,15 @@ public:
     uint64_t windows() const { return window_; }
     /// Discards every sample scored under the old costs and returns to the cold-start state.
     void reset() { *this = EvictChooser(cold_); }
-    /// Starts a fresh phase with the policy that is actually running, without a cold-start fall-back.
-    void reset(EvictPolicy policy) { *this = EvictChooser(policy); }
+    /// Starts a phase with the policy that is actually running, retaining learned samples and the window clock.
+    /// Only aligning a different policy restarts the current warmup or probe; reset() still clears everything.
+    void reset(EvictPolicy policy) {
+        cold_ = policy;
+        if (incumbent_ == policy && running_ == policy) return;
+        incumbent_ = running_ = policy;
+        mode_ = Mode::Run;
+        left_ = 0;
+    }
 
 private:
     enum class Mode { Run, Warmup, Probe, ProbeWarmup };

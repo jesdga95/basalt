@@ -112,7 +112,7 @@ int main() {
         CHECK(ch.incumbent() == EvictPolicy::Lru);
         CHECK(flips == settled + 1);   // one switch, no thrash
 
-        // reset: a phase change discards every old cost sample and returns to the cold-start policy
+        // a full reset discards every old cost sample and returns to the cold-start policy
         CHECK(ch.stats(EvictPolicy::Freq).n > 0 && ch.stats(EvictPolicy::Lru).n > 0 && ch.windows() > 0);
         ch.reset();
         CHECK(ch.current() == EvictPolicy::Lru && ch.incumbent() == EvictPolicy::Lru);
@@ -120,7 +120,7 @@ int main() {
         CHECK(ch.stats(EvictPolicy::Freq).n == 0 && ch.stats(EvictPolicy::Lru).n == 0);
         CHECK(ch.stats(EvictPolicy::Freq).fresh(0) == 0 && ch.stats(EvictPolicy::Lru).fresh(0) == 0);
 
-        // a phase change after a window switch keeps the running policy, not the original cold start
+        // a phase change after a window switch keeps the running policy and learned windows, not the original cold start
         EvictChooser phase(EvictPolicy::Lru);
         EvictPolicy running = phase.current();
         for (int i = 0; i < 120; ++i)
@@ -130,10 +130,16 @@ int main() {
         EvictWindow ended;
         phase_windows.active().main = 1;   // a thin decode window is dropped at the phase boundary
         CHECK(!phase_windows.begin(kEvictPhaseRows + 1, ended) && phase_windows.prompt_phase);
-        phase.reset(running);   // the tier seeds the reset with evict_policy_ after close_evict_window
+        const uint64_t phase_window_count = phase.windows();
+        const int phase_freq_samples = phase.stats(EvictPolicy::Freq).n;
+        const int phase_lru_samples = phase.stats(EvictPolicy::Lru).n;
+        CHECK(phase_window_count > 0 && phase_freq_samples > 0 && phase_lru_samples > 0);
+        phase.reset(running);   // the tier aligns the phase with evict_policy_ after close_evict_window
         CHECK(phase.cold_start() == running);
         CHECK(phase.current() == running && phase.incumbent() == running);
-        CHECK(phase.windows() == 0 && phase.stats(EvictPolicy::Freq).n == 0 && phase.stats(EvictPolicy::Lru).n == 0);
+        CHECK(phase.windows() == phase_window_count);
+        CHECK(phase.stats(EvictPolicy::Freq).n == phase_freq_samples &&
+              phase.stats(EvictPolicy::Lru).n == phase_lru_samples);
 
         // hysteresis on noise: costs inside the band never switch, from either cold start
         for (EvictPolicy cold : {EvictPolicy::Freq, EvictPolicy::Lru}) {
@@ -200,7 +206,7 @@ int main() {
         CHECK(!topo.peer.measured() && topo.peer.samples == 0 && !topo.peer_p2p);
         topo.set_peer_p2p(false);   // unchanged: no further reset
         CHECK(!topo.peer.measured());
-        // a phase change resets every source but keeps the link's topology
+        // an explicit cost reset clears every source but keeps the link's topology
         topo.ram.add(1000, 2000);
         topo.reset();
         CHECK(!topo.peer.measured() && !topo.ram.measured() && !topo.peer_p2p);
