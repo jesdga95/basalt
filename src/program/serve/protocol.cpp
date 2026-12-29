@@ -49,6 +49,7 @@ void stall_report(std::FILE* f, uint64_t layers_during) {
         }
         if (auto fn = basalt::core::diag_pool_fn().load()) fn(f);
         if (auto fn = basalt::core::diag_verify_fn().load()) fn(f);
+        if (auto fn = basalt::core::diag_reads_fn().load()) fn(f);
         disk_wait_threads(f);
         const auto m = basalt::platform::process_memory();
         std::fputs(m.stall_line().c_str(), f);

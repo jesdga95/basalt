@@ -14,7 +14,7 @@ from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, media_of
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
-from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
 from serve.protocol import StreamingInput
 from serve.util.text import stop_strings
 from serve.handler_body import BodyInputStream, _checked_max_tokens
@@ -232,7 +232,7 @@ class RawRoutes:
                     tail = done
             d, full = tail
             stop_hit = d.get("stop_sequence")
-            body_text = prompt + full + suffix if echo and suffix else (prompt + full if echo else full)
+            body_text = prompt_text.body + full + prompt_text.tail if echo else full
             out = {"id": self.live.id, "object": "text_completion", "created": int(time.time()),
                    "model": self.svc.model,
                    "choices": [{"index": 0, "text": body_text, "finish_reason": finish_reason(d["finish"]),
@@ -242,8 +242,8 @@ class RawRoutes:
             return self._json(200, out)
         raw_gen = pieces()
         stream_gen = primed(raw_gen, prompt_text)
-        head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
-        tail = suffix if echo and suffix else ""
+        head = prompt_text.body if echo else ""        # with echo the prompt leads the stream and the suffix closes it
+        tail = prompt_text.tail if echo else ""
         try:
             self._sse()
             for piece, done in stream_gen:
@@ -455,7 +455,7 @@ class RawRoutes:
             raise ValueError("content: a string")
         if not isinstance(parse, bool):
             raise ValueError("parse_special: true or false")
-        self._json(200, {"tokens": self.svc.tok.encode(content, parse_special=parse)})
+        self._json(200, {"tokens": self.svc.tok.encode(replace_surrogates(content), parse_special=parse)})
 
     def _detokenize(self, req):
         """llama.cpp's /detokenize: the text of `tokens`, a list of the model's token ids."""

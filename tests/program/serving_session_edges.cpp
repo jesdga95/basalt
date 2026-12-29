@@ -199,6 +199,28 @@ void serving_session_edges() {
     }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
+    const std::string spill_dir = dir + "-spill";
+    {
+        size_t bytes = 0;
+        { Fixture sized(false); bytes = sized.image(prefix).bytes(); }
+        Fixture fixture(false, bytes * 3 / 2, 2);   // room for one image beside the few cells of the other tier's figures
+        auto& rt = *fixture.runtime;
+        check(rt.disk.open(spill_dir, 17, 16 << 20, fixture.error), "the spill test's disk tier opens");
+        rt.conversations->set_spill(true);
+        check(rt.conversations->put(fixture.image(prefix)), "the borrowed image parks");
+        // another conversation takes the borrowed image's room while the restore runs, so its return pushes that one out
+        fixture.sessions[0]->on_restore = [&] {
+            check(rt.conversations->put(fixture.image(std::vector<int32_t>(8192, 23))), "a second image parks meanwhile");
+        };
+        check(fixture.admit(0, fixture.hold(prompt)) == 8192, "the receiver restores the borrowed image");
+        fixture.sessions[0]->on_restore = {};
+        check(rt.conversations->take_spilled().empty(), "no conversation waits unseen between the two tiers");
+        rt.disk.flush();
+        check(rt.disk.stats().written == 1, "the conversation pushed out by a returning image reaches the disk");
+        fixture.finish();
+    }
+    std::error_code gone;
+    std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(spill_dir.c_str())), gone);
     {
         Fixture fixture(false, 0);
         auto& store = fixture.runtime->disk;

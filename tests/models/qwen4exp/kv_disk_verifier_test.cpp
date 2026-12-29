@@ -111,7 +111,7 @@ int main() {
 
     const k::QsaShapes s = k::qsa_real_shapes();
     const int64_t n_blocks = 2048, n_slots = 1024, ring_blocks = 64;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
     const size_t code_bytes = 2048, scale_elems = (size_t) s.n_head_kv * s.page_size * (s.head_dim / k::KV_Q8_GROUP);
 
     int8_t *sk = dalloc<int8_t>(4 * code_bytes), *sv = dalloc<int8_t>(4 * code_bytes);
