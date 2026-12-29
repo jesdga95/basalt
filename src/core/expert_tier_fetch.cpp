@@ -151,7 +151,15 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
 void ExpertTier::mark_gap(cudaStream_t main) {
     bool left = !queue_.empty();
     for (const PeerMove& m : peer_moves_) left = left || m.in_off < m.in_bytes;
-    gap_marked_ = left && cudaEventRecord(gap_ev_, main) == cudaSuccess;
+    gap_marked_ = false;
+    if (!left) return;
+    // Without the mark the copies could overwrite slots the window still reads: fail the tier instead.
+    if (const cudaError_t ce = cudaEventRecord(gap_ev_, main); ce != cudaSuccess) {
+        basalt::log::error(s_.area.c_str(), "tier gap mark: %s", cudaGetErrorString(ce));
+        tier_failed_ = true;
+        return;
+    }
+    gap_marked_ = true;
 }
 
 void ExpertTier::issue_peer(int layer, int pieces) {
@@ -487,7 +495,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                 lk.dev[i] = slot_ptr(slot);
                 lk.host[i] = nullptr;
                 ++started;
-            } else if (use_scratch) {
+            } else if (use_scratch && !tier_failed_) {
                 const uint64_t aligned = (e_bytes + 255ull) & ~uint64_t(255u);
                 if (scratch_off + aligned > fetch_scratch_bank_bytes_) continue;
                 if (!waited_scratch && fetch_scratch_released_[bank]) {
@@ -529,6 +537,8 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 }
 
 bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
+    // A failed tier may have no event behind this window's copies (fetch_impl).
+    if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
     if (direct_vram_ssd_) return await_direct_ssd(main, err);
     const cudaError_t ce = cudaStreamWaitEvent(main, fetch_ev_, 0);
     if (ce == cudaSuccess) return true;
@@ -550,8 +560,11 @@ void ExpertTier::release_fetch(cudaStream_t main) {
     if (!fetch_scratch_used_ || fetch_scratch_banks_ <= 0) return;
     const int bank = fetch_scratch_bank_;
     fetch_scratch_used_ = false;
-    if (fetch_done_ev_[bank])
+    // Without the event the next fetch into this bank would not wait for the window: wait for it here instead.
+    if (fetch_done_ev_[bank]) {
         fetch_scratch_released_[bank] = cudaEventRecord(fetch_done_ev_[bank], main) == cudaSuccess;
+        if (!fetch_scratch_released_[bank] && cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+    }
     if (fetch_scratch_banks_ > 1) fetch_scratch_bank_ ^= 1;
 }
 
