@@ -7,6 +7,7 @@ namespace basalt::core {
 struct Diag {
     bool profile = false;      ///< --profile: per-stage GPU stamps of the verify window (turns PDL off; not for A/B)
     bool wait_stats = false;   ///< --wait-stats: the MoE tail's wait counters, one report per 200 windows
+    bool send_stats = false;   ///< --send-stats: the window send-side timings (feed, execution, expert volume), one report per 256 windows
     bool decode_timing = false;   ///< --decode-timing: the per-request decode timing line
     bool gap_warnings = false;      ///< --gap-warnings[=N|all]: a warning line per decode gap over N ms (50), rate-limited; all: no per-slot limit
     double gap_warnings_bar_ms = 50;
