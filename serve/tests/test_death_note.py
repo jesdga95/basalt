@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextlib
 import io
 import signal
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +13,6 @@ from unittest import mock
 from serve.engine.process import ProcessEngine
 from serve.server import engine_echo
 from serve.service import Service
-from serve.util.logbuf import tail_file
 
 
 def note(log: str, rc, last_err: str = "") -> str:
@@ -107,6 +105,7 @@ class DeathNote(unittest.TestCase):
         got = note("basalt crash: error: EXCEPTION_ACCESS_VIOLATION (0xC0000005) in decode (17)\n", 0xC0000005)
         self.assertIn("crashed (0xC0000005 STATUS_ACCESS_VIOLATION)", got)
         self.assertIn("EXCEPTION_ACCESS_VIOLATION", got)
+        self.assertIn("crashed (0xC0000142 STATUS_DLL_INIT_FAILED)", note("", 0xC0000142))
 
     def test_multiline_stall_report_is_preserved(self):
         log = (
@@ -175,24 +174,14 @@ class EngineEcho(unittest.TestCase):
         got = self.echo(engine, ["basalt serve: error: stall", "  pool: 0 waiting", "basalt serve: info: fine"])
         self.assertEqual(got, "basalt serve: error: stall\n  pool: 0 waiting\n")
 
-    def test_a_lost_terminal_does_not_cut_the_tail_short(self):
+    def test_a_lost_terminal_never_raises_into_the_tail(self):
         engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=0)
-        lines = ["basalt serve: error: stall", "  pool: 0 waiting", "basalt serve: ready"]
-        gone, got = mock.Mock(spec=["write", "flush"]), []
-        gone.write.side_effect = OSError(22, "Invalid argument")
-        with tempfile.TemporaryDirectory() as d, mock.patch.object(sys, "stdout", gone):
-            log = Path(d) / "engine.log"
-            log.write_text("")
-
-            def pause(_):                               # the tail's first pause brings the report, the next one ends it
-                if log.stat().st_size:
-                    raise SystemExit
-                log.write_text("\n".join(lines) + "\n")
-
-            with mock.patch("serve.util.logbuf.time.sleep", pause), self.assertRaises(SystemExit):
-                tail_file(SimpleNamespace(add=lambda src, text: got.append(text)), str(log), on_line=engine_echo(engine))
-        gone.write.assert_called()
-        self.assertEqual(got, lines)
+        for call in ("write", "flush"):                 # a dead console fails in write, a closed pipe in flush
+            gone = mock.Mock(spec=["write", "flush"])
+            getattr(gone, call).side_effect = OSError(22, "Invalid argument")
+            with self.subTest(call=call), contextlib.redirect_stdout(gone):
+                engine_echo(engine)("basalt serve: error: stall", 100)      # raising would lose the lines after it
+                getattr(gone, call).assert_called()
 
     def test_nothing_is_echoed_before_ready(self):
         engine = SimpleNamespace(loading=False, known_ctx=4096, log_ready_pos=500)
