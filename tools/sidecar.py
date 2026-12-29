@@ -116,7 +116,13 @@ def plan_extents(
     total_blocks = aligned_total // ext_sz
     if total_blocks == 0:
         target = _align_down(int(aligned_total * ratio))
-        return [(0, target)] if target >= ALIGN else []
+        if target < ALIGN:
+            return []
+        start = _align_down(phase_index * aligned_total // num_phases)
+        end = start + target
+        if end <= aligned_total:
+            return [(start, target)]
+        return [(0, end - aligned_total), (start, aligned_total - start)]
 
     want = max(1, min(total_blocks, int(round(total_blocks * ratio))))
     while want > MAX_EXTENTS:
@@ -124,8 +130,9 @@ def plan_extents(
         total_blocks = max(1, aligned_total // ext_sz)
         want = max(1, min(total_blocks, int(round(total_blocks * ratio))))
 
-    shift = (phase_index * total_blocks) // (want * num_phases) if num_phases > 1 else 0
-    chosen = sorted({((k * total_blocks) // want + shift) % total_blocks for k in range(want)})
+    # Interleave the phases before rounding. Rounding a phase shift separately can put two
+    # drives on exactly the same blocks when the section does not divide evenly.
+    chosen = ((k * num_phases + phase_index) * total_blocks // (want * num_phases) for k in range(want))
 
     extents: list[tuple[int, int]] = []
     for idx in chosen:

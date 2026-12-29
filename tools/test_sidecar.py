@@ -76,6 +76,24 @@ class SidecarTest(unittest.TestCase):
         self.assertEqual(len(s0 & s2), 0)
         self.assertEqual(len(s0 | s1 | s2), 12)
 
+    def test_uneven_phases_maximize_distinct_blocks(self) -> None:
+        # Rounding 11 / 3 to four blocks per drive makes one duplicate unavoidable, not a whole phase.
+        for blocks, extent, count in ((11, 4096, 4), (10, 4096, 3), (11, 16 * 4096, 3)):
+            with self.subTest(blocks=blocks, extent=extent):
+                phases = []
+                for phase in range(3):
+                    plan = S.plan_extents(blocks * 4096, 1 / 3, extent, phase, 3)
+                    pages = [p for off, size in plan for p in range(off, off + size, 4096)]
+                    self.assertEqual(pages, sorted(set(pages)))
+                    self.assertEqual(len(pages), count)
+                    self.assertTrue(all(0 <= p < blocks * 4096 for p in pages))
+                    phases.extend(pages)
+                self.assertEqual(len(set(phases)), min(blocks, count * 3))
+
+    def test_small_section_wraps_the_last_phase_without_crossing_the_end(self) -> None:
+        plan = S.plan_extents(11 * 4096 + 17, 0.6, 16 * 4096, 2, 3)
+        self.assertEqual(plan, [(0, 2 * 4096), (7 * 4096, 4 * 4096)])
+
     def test_cli_inspect_ple_spill_verify(self) -> None:
         pack = self.tmp / "cli.basalt"
         _make_pack(pack, experts_bytes=16 * 4096)
