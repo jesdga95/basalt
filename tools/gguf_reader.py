@@ -73,7 +73,7 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, keep_dims: bool = False):
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
@@ -81,11 +81,11 @@ class GGUFFile:
         self.version = 0
         self.alignment = 32
         with self.path.open("rb") as fh:
-            self._parse(fh)
+            self._parse(fh, keep_dims)
         self.data_start = self._data_start
 
     # ------------------------------------------------------------------ internals
-    def _parse(self, fh) -> None:
+    def _parse(self, fh, keep_dims: bool = False) -> None:
         magic = struct.unpack("<I", fh.read(4))[0]
         if magic != GGUF_MAGIC:
             raise ValueError(f"{self.path.name}: not a GGUF file (magic {magic:#x})")
@@ -99,7 +99,7 @@ class GGUFFile:
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
             shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
-            while len(shape) > 2 and shape[-1] == 1:
+            while not keep_dims and len(shape) > 2 and shape[-1] == 1:
                 shape.pop()  # Drop trailing padding dimensions, keeping matrices two-dimensional.
             type_id, offset = struct.unpack("<IQ", fh.read(12))
             self.tensors.append(TensorInfo(name, shape, type_id,

@@ -390,15 +390,15 @@ class Inkling2GgufTest(unittest.TestCase):
             def deq(raw: bytes, type_name: str) -> np.ndarray:
                 if type_name == "Q2_0":                 # ggufq has no type 42
                     return dequantize_q2_0(raw).astype(np.float64)
-                return IG.ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
-                                           IG.ggufq.GGMLQuantizationType[type_name]).reshape(-1).astype(np.float64)
+                return ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
+                                           ggufq.GGMLQuantizationType[type_name]).reshape(-1).astype(np.float64)
 
             m = ModelFile(str(out))
             self.assertTrue(m.verify("experts"))
             hidden, inter, n_expert = 256, 64, 2
             gu_eb = 2 * inter * IG._row_bytes(gt, hidden)
             dn_eb = hidden * IG._row_bytes("Q2_0", inter)
-            gid = int(IG.ggufq.GGMLQuantizationType[gt])
+            gid = int(ggufq.GGMLQuantizationType[gt])
             lines = [f"{l} {gid} 42 {l * n_expert * (gu_eb + dn_eb)} {gu_eb + dn_eb}" for l in range(2)]
             self.assertEqual(m.read("experts.layout").decode().splitlines()[1:], lines)
 
@@ -457,7 +457,7 @@ class Inkling2GgufTest(unittest.TestCase):
                 self.assertTrue(m.verify("experts"))
                 gu_eb = 2 * inter * IG._row_bytes(gt, hidden)
                 blob_bytes = gu_eb + dn_eb + S.NVFP4_TAIL
-                gid = int(IG.ggufq.GGMLQuantizationType[gt])
+                gid = int(ggufq.GGMLQuantizationType[gt])
                 lines = [f"{l} {gid} 40 {l * n_expert * blob_bytes} {blob_bytes}" for l in range(2)]
                 self.assertEqual(m.read("experts.layout").decode().splitlines()[1:], lines)
 
@@ -475,13 +475,13 @@ class Inkling2GgufTest(unittest.TestCase):
                             src_b = np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8).reshape(-1, bb)
                             got_b = np.frombuffer(got_gu, np.uint8).reshape(-1, bb)
                             self.assertTrue(np.array_equal(src_b & ~d_mask, got_b & ~d_mask))
-                            ref = IG.ggufq.dequantize(
+                            ref = ggufq.dequantize(
                                 np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8),
-                                IG.ggufq.GGMLQuantizationType[gt],
+                                ggufq.GGMLQuantizationType[gt],
                             ).reshape(-1).astype(np.float64) * s_gu
-                            got = IG.ggufq.dequantize(
+                            got = ggufq.dequantize(
                                 np.frombuffer(got_gu, np.uint8),
-                                IG.ggufq.GGMLQuantizationType[gt],
+                                ggufq.GGMLQuantizationType[gt],
                             ).reshape(-1).astype(np.float64)
                             self.assertLessEqual(np.abs(got - ref).max(), np.abs(ref).max() * 2.0 ** -11)
                             self.assertEqual(got_dn, dn[e * dn_eb:(e + 1) * dn_eb])

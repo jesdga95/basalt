@@ -333,7 +333,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     paths = source_paths(a.gguf)
 
-    shards = [GGUFFile(p) for p in paths]
+    shards = [GGUFFile(p, keep_dims=True) for p in paths]
     src_kv = shards[0].metadata
     src_arch = src_kv.get("general.architecture", "")
     if src_arch not in ("inkling2_loop", "inkling2"):
