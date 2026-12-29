@@ -150,6 +150,8 @@ bool Dflash2Drafter::draft_graph(int sess, int32_t anchor, int64_t pos, cudaStre
         draw = *draw_in;
         bind_draw_bank(draw, nullptr, 0, B - 1, c_.top_k, q_ids_, q_p_);
     }
+    if (B == 8 && c_.top_k == 16 && pair_weight_ && pairs_ && !draw.q_ids)
+        draw.alternate = m_solo_->alt;
     h_solo_->draw = draw;
     if (++h_solo_->seq == 0u) ++h_solo_->seq;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -252,6 +254,7 @@ bool Dflash2Drafter::take(cudaStream_t s, int32_t* ids, float* conf, int max_n, 
         return false;
     }
     const int n = std::min(drafts(), max_n);
+    alt_ready_ = signalled && h_solo_->draw.alternate;
     std::copy_n(signalled ? h_solo_->ids : h_ids_, n, ids);
     std::copy_n(signalled ? h_solo_->conf : h_conf_, n, conf);
     out_n = n;

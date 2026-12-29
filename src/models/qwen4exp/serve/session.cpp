@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -649,6 +650,19 @@ int Session::own_window(const float* chance, int n) const {
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
+    // On a short, resident window with a second choice, widen the primary
+    // only while its joint confidence pays for the next verification row.
+    if (solo_now() && e_.df_on && shape_index() == kA3bShape && e_.dflash2.has_alternates() &&
+        !e_.multi_gpu && !e_.solo_sp_.draw_drafts &&
+        e_.ver.can_fork(3, e_.solo_pos_ + e_.solo_kept_)) {
+        float joint = 1.0f;
+        while (T < cap && T - 1 < n) {
+            joint *= chance[T - 1];
+            if (joint < .24f + .035f * (T - 1)) break;
+            ++T;
+        }
+        return T;
+    }
     const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;

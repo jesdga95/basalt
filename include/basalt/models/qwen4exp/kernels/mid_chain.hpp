@@ -39,6 +39,7 @@ struct MidChainArgs {
     bool in_place = false;
     /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
     bool rec_flags = false;
+    const int32_t* last_depth = nullptr;   ///< device index of the last row's logical position (null for a chain)
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
