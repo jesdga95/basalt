@@ -29,8 +29,6 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
-constexpr int kTypeMxfp4 = 39;
-constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 64 * kMiB;
 constexpr int kTpMaxChunk = 16384;
 

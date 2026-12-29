@@ -50,8 +50,8 @@ def _schemas() -> dict:
          "required": ["type", "image_url"]}]}}
     return {
         "Error": {"type": "object", "properties": {"error": {"type": "object", "properties": {
-            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": "string"},
-            "code": {"type": "string"}}}}},
+            "message": {"type": "string"}, "type": {"type": "string"}, "param": {"type": ["string", "null"]},
+            "code": {"type": ["string", "null"]}}}}},
         "Usage": {"type": "object", "properties": {
             "prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"},
             "total_tokens": {"type": "integer"},
@@ -256,7 +256,7 @@ def _schemas() -> dict:
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
                                               "name": {"type": "string"}, "input": {"type": "object"}}},
             {"type": "object", "properties": {"type": {"const": "tool_result"}, "tool_use_id": {"type": "string"},
-                                              "content": {}}}]},
+                                              "is_error": {"type": "boolean"}, "content": {}}}]},
         "MessagesInputBlock": {"anyOf": [
             {"allOf": [_ref("MessagesBlock"), without_uuid_images]}, *uuid_images]},
         "MessagesRequest": {"type": "object", "properties": {
@@ -296,14 +296,35 @@ def _schemas() -> dict:
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
                                                        "output_tokens": {"type": "integer"},
                                                        "reasoning_wrap_up": _WRAP_UP}}}},
-        "Model": {"type": "object", "properties": {
+        "Model": {"type": "object", "required": ["id", "object", "created", "owned_by", "status", "meta"], "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
-            "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
+            "owned_by": {"type": "string"}, "source": {"type": "string"},
+            "status": {"type": "object", "required": ["value"], "properties": {
+                "value": {"type": "string", "enum": ["starting", "loading", "loaded", "unloaded", "failed"],
+                          "description": "starting while the server checks the model; loading while it loads or wakes"},
+                "error": {"type": "string", "description": "why the check or load failed"}}},
+            "asleep": {"type": "boolean"},
+            "parked_mib": {"type": ["integer", "null"], "description": "RAM held for a parked model, null if not parked"},
+            "running": {"type": "integer", "description": "requests granted to this model with max-loaded-models above one"},
+            "queued": {"type": "integer", "description": "requests waiting for this model with max-loaded-models above one"},
+            "basalt": {"type": "object", "properties": {
+                "gpus": {"type": "integer"}, "gpu_ids": {"type": "array", "items": {"type": "integer"}},
+                "kv": {"type": "string"}, "slots": {"type": "integer"}, "video": {"type": "boolean"}}},
+            "context_length": {"type": "integer", "description": "omitted when the context is not yet known"},
+            "meta": {"type": "object", "required": ["n_ctx"], "properties": {
+                "n_ctx": {"type": "integer", "description": "context length, or 0 if unknown"}}},
+            "architecture": {"type": "object", "required": ["input_modalities", "output_modalities"], "properties": {
+                "input_modalities": {"type": "array", "items": {"type": "string", "enum": ["text", "image", "video"]}},
+                "output_modalities": {"type": "array", "items": {"type": "string", "enum": ["text"]}}}},
+            "kv": {"type": "object", "properties": {
+                "supported": {"type": "array", "items": {"type": "string"}},
+                "default": {"type": "string"},
+                "experimental": {"type": "array", "items": {"type": "string"}}}},
             "parent": {"type": "string", "description": "an adapter entry: the id of the model whose engine it runs on"},
             "reasoning": {"type": "object", "properties": {
                 "supported_efforts": {"type": "array", "items": {"type": "string"}},
                 "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
-        "ModelList": {"type": "object", "properties": {
+        "ModelList": {"type": "object", "required": ["object", "data", "models"], "properties": {
             "object": {"const": "list"}, "data": {"type": "array", "items": _ref("Model")},
             "models": {"type": "array", "items": _ref("Model")}}},
         "TokenizeRequest": {"type": "object", "properties": {
@@ -364,13 +385,12 @@ def _paths() -> dict:
         "/v1/completions/stream": {"post": {
             "tags": ["Chat"], "summary": "a streaming-input session: the body's lines feed it as it runs",
             "operationId": "createCompletionStream",
-            "requestBody": {"required": True, "content": {"application/x-ndjson": {
-                "schema": _ref("SessionRequest"),
+            "requestBody": {"required": True, "content": {"application/x-ndjson": {"schema": _ref("SessionRequest")}},
                 "description": "NDJSON: the first line is the request object (SessionRequest); every line after "
                                "is one input chunk, {\"prompt\": text} or {\"prompt_tokens\": [ids]}, optionally "
                                "with \"sampling\" overrides or a \"max_tokens\" cap; each chunk continues the "
                                "session's context. The body's end ends the session's input. Chunked or by "
-                               "Content-Length."}}},
+                               "Content-Length."},
             "responses": {"200": {"description": "the session: text/event-stream events (\"chunk\"/\"text\", "
                                                   "\"chunk\"/\"done\", \"done\", keep-alives) by default, or one "
                                                   "JSON object under \"stream\": false",
@@ -398,11 +418,12 @@ def _paths() -> dict:
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
                                                                           "text/event-stream": {"schema": {"type": "string"}}}},
                                                       "400": _err(), "401": _err()}})},
-        "/v1/models": {"get": {"tags": ["Models"], "summary": "the loaded models", "operationId": "listModels",
+        "/v1/models": {"get": {"tags": ["Models"], "summary": "the configured models and their status", "operationId": "listModels",
+                               "description": "Includes models still starting and those whose checks failed. Their capabilities are not yet known.",
                                "responses": {"200": {"description": "the list",
                                                      "content": {"application/json": {"schema": _ref("ModelList")}}},
                                              "401": _err()}}},
-        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one loaded model", "operationId": "getModel",
+        "/v1/models/{model}": {"get": {"tags": ["Models"], "summary": "one configured model by id and its status", "operationId": "getModel",
                                        "parameters": [{"name": "model", "in": "path", "required": True,
                                                        "schema": {"type": "string"}}],
                                        "responses": {"200": {"description": "the model",

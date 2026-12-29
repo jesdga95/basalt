@@ -5,6 +5,7 @@
 #include "basalt/program/conv_cache.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <cstdio>
 #include <string_view>
 #include <vector>
@@ -28,6 +29,17 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 }  // namespace
 
 int run_prompt_parts_test() {
+    {
+        using basalt::program::serve::image_gap_tokens;
+        check(!image_gap_tokens(400, 800, 400, 650), "a checkpoint inside the text keeps separate reads");
+        check(image_gap_tokens(400, 800, 400, 800) == 400, "a checkpoint before the next picture admits all the text");
+        check(!image_gap_tokens(400, 800, 400, 900), "a checkpoint inside the second picture keeps separate reads");
+        check(image_gap_tokens(400, 800, 400, 1200) == 400, "a complete second picture can share the pass");
+        check(!image_gap_tokens(400, 400, 400, 1000), "adjacent pictures have no intervening tokens");
+        constexpr auto end = std::numeric_limits<int64_t>::max();
+        check(!image_gap_tokens(10, end, 400, end), "a text span must fit an int");
+        check(!image_gap_tokens(end - 2, end - 1, 400, end), "checking the row extent does not overflow");
+    }
     {
         using basalt::program::serve::fixed_prefix_span_start;
         const std::vector<int64_t> planned{-1, 4096, 12288, 30000, 300000};

@@ -3,8 +3,8 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <string>
 
@@ -80,6 +80,8 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
 // The commit graph is two launches, its GDN part from 32 persistent blocks so it trickles beside the draft instead of
 // filling the card
 constexpr int kCommitBlocks = 32;
+// where every expert is resident: no expert copies or peer rows wait beside it, so twice as many
+constexpr int kCommitBlocksResident = 64;
 // the blocks of a window's GDN commit: few enough that the drafts beside it find SMs free
 constexpr int kCommitSegBlocks = 128;
 // the segment tables reach the device as int32 words (copy_i32_from_mapped): a row's words follow its struct's size

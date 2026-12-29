@@ -1,6 +1,7 @@
 // src/models/hy4flash/model.cpp - loads a Hy4-flash pack: the dense tensors to the main card, the embedding to host memory,
 // the routed experts to RAM.
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/hy4flash/model.hpp"
@@ -22,11 +23,11 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "models/hy4flash/context_policy.hpp"
+#include "models/hy4flash/session_bufs.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <numeric>
@@ -229,6 +230,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     s.lend_segment = kExpertLendSegment;
     if (has_stq_layers()) {   // the STQ decode's non-evicting fetch slots for cold RAM misses, and the peer card's
         s.fetch_scratch = 24;                 // reserved prefill buffers beside its decode tier (the tier caps them at 10% of its free VRAM)
+        s.fetch_spill_hits = gpus_.cards.size() <= 1;   // stage ready pinned RAM hits through non-evicting scratch while spilling
         // StqPeerPrefill's exact footprint on the peer at its largest chunk (2048 rows, 1536x1536): 99,237,440 B
         // beside the chunk's token rows and activations (6208 B per prompt row) -- 288.6 MiB at the 32768-row cap,
         // plus the 64 MiB its open() keeps back for streams and driver overhead: 384 MiB covers the worst chunk.
@@ -305,8 +307,7 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     }
     s.fixed = {kSplitPromptFloor, kSplitPromptFloor + head_side};
     if (has_stq_layers()) {   // the STQ prompt path's per-card scratch: the FP16 dequant ring, the gate/up intermediate,
-        const uint64_t stq_room =                               // the fused path and the staging (session's build_scratch)
-            6ull * (uint64_t) g.n_latent * (uint64_t) g.n_ff_exp * 2ull + 2ull * (uint64_t) 2048 * (uint64_t) g.n_ff_exp * 4ull + (64ull << 20);
+        const uint64_t stq_room = ctxp::stq_split_room_bytes(g.n_latent, g.n_ff_exp);   // the fused path and the staging (session's build_scratch)
         for (uint64_t& f : s.fixed) f += stq_room;
     }
     split_room_.clear();

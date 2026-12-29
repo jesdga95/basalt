@@ -4,6 +4,8 @@
 #include "prefix_anchor.hpp"
 #include "state.hpp"
 
+#include <span>
+
 namespace basalt::program::serve {
 
 class Request {
@@ -111,6 +113,7 @@ protected:
     std::optional<basalt::core::SavedConversation> incoming{};
     bool incoming_lent{};   ///< the incoming RAM image remains available to other requests
     void return_incoming();
+    void put_incoming_back();
     /// The incoming image's K/V while a disk read has left it in its files (see disk_kv_in_files).
     std::unique_ptr<basalt::core::ConversationKvRead> incoming_kv{};
     /// The incoming image goes, with what holds its K/V.
@@ -193,9 +196,9 @@ protected:
     Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
     /// The net prompt read: from that RESUME to the read's end, without the restore's time.
     double read_ms{};
-    bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
+    bool starts_with(std::span<const int32_t> pre, const std::vector<ImgKey>& pre_imgs);
     /// How a held conversation and its pictures meet this prompt; `shared`: the ids the two share from the start.
-    HeldMeet meets(const std::vector<int32_t>& held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
+    HeldMeet meets(std::span<const int32_t> held, const std::vector<ImgKey>& held_imgs, int64_t& shared) const;
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();
     /// respell_prompt() has moved the pictures (`req_imgs`): a request's own list of them follows.

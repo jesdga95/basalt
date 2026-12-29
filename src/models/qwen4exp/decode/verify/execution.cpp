@@ -1,5 +1,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
+#include "basalt/platform/clock.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "expert_plan.hpp"
@@ -23,7 +25,6 @@
 #include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -134,8 +135,13 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
-        qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
-        const int32_t rope_pos = (int32_t) (pos0 + t) + solo_rope_off_;
+        const int logical = fork_row_ && t == T - 1 ? fork_row_ : t;
+        if (fork_offsets(T)) h_tok_[T + t] = logical;
+        qsa_step_fill(h_step_ + t * kStepCount, pos0 + logical, s);
+        // Only the append address is physical. Attention length, RoPE, n-grams
+        // and the target sampler counter all follow the logical prefix.
+        if (logical != t) h_step_[t * kStepCount + kStepPos] = (int32_t) (pos0 + t);
+        const int32_t rope_pos = (int32_t) (pos0 + logical) + solo_rope_off_;
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
@@ -161,7 +167,12 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
 // reference with both on CUDA0, --diag-gpu-same) launch each once the one before has ended: a later stage's wait for
 // the hand-off would hold the card its predecessor's layers need, and the window would never reach its first ring.
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
-                   std::string& err) {
+                   std::string& err, int sibling) {
+    struct ResetFork {
+        int& row;
+        ~ResetFork() { row = 0; }
+    } reset{fork_row_};
+    fork_row_ = sibling;
     const std::function<void()> served = std::move(served_hook_);
     served_hook_ = nullptr;
     if (tp_peer_ != nullptr) {
@@ -284,6 +295,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
+            if (fork_row_ && t == T - 1) {
+                prev[0] = fork_row_ > 1 ? tokens[fork_row_ - 2] : ss.ple_prev[1];
+                prev[1] = tokens[fork_row_ - 1];
+            }
             ngram_rows(&tokens[t], prev, 1, ss.ple.consts, ple_rows + t * PLE_N_HEADS);
             prev[0] = prev[1];
             prev[1] = tokens[t];
@@ -386,11 +401,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
     if (tp_sync_ == nullptr) (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        if (df_taps_event() != nullptr) f();   // (set before refresh_ar chose the graph: this one may record no event)
-    }
+    std::function<void()> on_taps = std::exchange(taps_hook_, nullptr);
+    if (df_taps_event() == nullptr) on_taps = nullptr;   // (set before refresh_ar chose the graph: this one may record no event)
+    // the taps come after the layers: where the graph only waits for the n-gram rows, those go first
+    const bool rows_first = ar_on() && tp_sync_ == nullptr;
+    if (on_taps && !rows_first) on_taps();
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -414,6 +429,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+            if (on_taps) on_taps();
         }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
@@ -464,18 +480,18 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
                 if (q != cudaErrorNotReady && *seq < want) {
-                    const bool drained = release_gpu_waits(5000);
+                    const cudaError_t release_status = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
-                          released_note(drained) + peer_released();
+                          released_note(release_status) + peer_released();
                     return -1;
                 }
             }
             if (now - fl_.wait_t0 > std::chrono::seconds(20)) {
                 // the caller ends the engine; no spin kernel may outlive it
                 const std::string words = dm_note();   // read before the release overwrites them
-                const bool drained = release_gpu_waits(5000);
-                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(drained) + peer_released();
+                const cudaError_t release_status = release_gpu_waits(5000);
+                err = "verify: timed out at layer " + std::to_string(l) + words + released_note(release_status) + peer_released();
                 return -1;
             }
             return 0;
@@ -591,6 +607,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         if (phase_.active()) { sp.temperature = phase_.think_temperature; sp.greedy = false; }
         sp.counter = (uint64_t) pos0;
+        if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (!needs_exact_head(sp, (int) n_vocab_, sampled) || exact_head_rows(T, head_err))
             sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_,
@@ -663,6 +680,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         SamplerParams sp = sampling_;
         if (phase_.active()) sp.temperature = phase_.think_temperature;
         sp.counter = (uint64_t) pos0;
+        if (fork_row_) sp.row_offsets = fork_offsets(T);
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
         if (needs_exact_head(sp, (int) n_vocab_, sampled) && !exact_head_rows(T, err))
             return false;

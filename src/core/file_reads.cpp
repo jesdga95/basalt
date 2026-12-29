@@ -7,12 +7,13 @@
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
 
 namespace basalt::core {
 namespace {
 
-constexpr uint32_t kPiece = 1u << 20;    // one unbuffered read
-constexpr int kDepth = 32;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
+constexpr uint32_t kPiece = 256u << 10;  // split even a single routed expert across the issuing threads
+constexpr int kDepth = 96;               // pieces in flight: dst-aligned pieces hold no staging buffer to wait behind
 constexpr int kReaders = 8;              // threads issuing the reads
 constexpr uint64_t kAlign = platform::DirectFile::alignment();
 constexpr size_t kStage = kPiece + kAlign;   // a piece and the alignment its ends round out to
@@ -34,14 +35,16 @@ FileReads::~FileReads() {
     platform::free_aligned(stage_);
 }
 
-bool FileReads::open(const std::string& path, int fd, std::string& err, bool mapped_elsewhere) {
+bool FileReads::open(const std::string& path, int fd, std::string& err, platform::FileCache cache) {
     fd_ = fd;
     std::string why;
-    if (direct_.open(path, why, kReaders, mapped_elsewhere)) {
-        stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
-        if (stage_ == nullptr) {
-            err = "cannot allocate the file read buffers";
-            return false;
+    if (direct_.open(path, why, kReaders, cache, fd)) {
+        if (direct_.needs_alignment()) {   // otherwise every piece lands in its place
+            stage_ = (uint8_t*) platform::alloc_aligned(kStage * kDepth, kAlign);
+            if (stage_ == nullptr) {
+                err = "cannot allocate the file read buffers";
+                return false;
+            }
         }
     } else {
         basalt::log::warn("basalt", "file experts read through the file cache: %s", why.c_str());
@@ -87,6 +90,32 @@ bool FileReads::wait_one(const ReadState& state, std::string& err) {
     return false;
 }
 
+int FileReads::next_landed(const ReadState* states, const int* index, bool* reading, bool* landed, int n) {
+    for (;;) {
+        const ReadState* first_pending = nullptr;
+        int count = 0;
+        for (int i = 0; i < n; ++i) {
+            landed[i] = false;
+            if (!reading[i]) continue;
+            const ReadState& state = states[index[i]];
+            switch (state.load(std::memory_order_acquire)) {
+                case State::Pending:
+                    if (!first_pending) first_pending = &state;
+                    break;
+                case State::Ready:
+                    reading[i] = false;
+                    landed[i] = true;
+                    ++count;
+                    break;
+                case State::Failed:
+                    return -1;
+            }
+        }
+        if (count > 0 || !first_pending) return count;
+        if (std::string err; !wait_one(*first_pending, err)) return -1;
+    }
+}
+
 void FileReads::complete(const Blob& blob, bool ok) {
     if (!blob.state) return;
     {
@@ -121,15 +150,18 @@ bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
     return ok;
 }
 
-// Each blob in aligned pieces; a landed piece's wanted bytes are copied to their place and its buffer takes the next piece.
+// Each blob in pieces split at page boundaries. If the file needs no alignment, a piece's exact bytes land in their place.
+// Otherwise a piece rounds out to whole pages: one that cannot land in place goes to a staging buffer, its wanted bytes
+// are copied to their place and the buffer takes the next piece.
 // A blob is ready only if all its pieces land.
-// A piece the unbuffered read fails goes through the file cache.
+// A piece the direct read fails goes through the file cache.
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     struct Progress {
         size_t pending = 0;
         bool ok = true;
     };
     std::vector<Progress> progress(blobs.size());
+    const bool aligned = direct_.needs_alignment();
     pieces_.clear();
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
@@ -137,11 +169,13 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         const uint64_t end = b.off + b.bytes;
         for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
             const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
-            const uint64_t stop = (hi + kAlign - 1) / kAlign * kAlign;
+            const uint64_t from = aligned ? at : lo;
+            const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
             uint8_t* dst = b.dst + (lo - b.off);
-            // the O_DIRECT contract holds: land the piece in its slot, no staging copy
-            const bool direct = at == lo && stop == hi && (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0;
-            pieces_.push_back({at, (uint32_t) (stop - at), (uint32_t) (lo - at), (uint32_t) (hi - lo), dst, direct, i});
+            // the read is exactly the wanted bytes and dst may take it: land the piece in its slot, no staging copy
+            const bool direct = from == lo && stop == hi &&
+                                (!aligned || (reinterpret_cast<uintptr_t>(dst) % kAlign) == 0);
+            pieces_.push_back({from, (uint32_t) (stop - from), (uint32_t) (lo - from), (uint32_t) (hi - lo), dst, direct, i});
             ++progress[i].pending;
         }
     }
@@ -158,21 +192,31 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     int piece_of[kDepth] = {};
     bool active[kDepth] = {};
     std::string err;
-    const auto submit = [&](int buf) {
-        while (next < pieces_.size()) {
-            const size_t i = next++;
-            const Piece& pc = pieces_[i];
-            uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
-            if (direct_.submit(pc.at, into, pc.length, (uint64_t) buf, err)) {
-                piece_of[buf] = (int) i;
+    // Queue the free destinations together. A partial submission owns exactly its accepted prefix.
+    int free_buf[kDepth];
+    int available = kDepth;
+    for (int i = 0; i < kDepth; ++i) free_buf[i] = i;
+    const auto refill = [&]() {
+        while (available && next < pieces_.size()) {
+            platform::ReadRequest requests[kDepth];
+            const size_t count = std::min((size_t) available, pieces_.size() - next);
+            for (size_t j = 0; j < count; ++j) {
+                const int buf = free_buf[available - 1 - (int) j];
+                const Piece& pc = pieces_[next + j];
+                uint8_t* into = pc.direct ? pc.dst : stage_ + (size_t) buf * kStage;
+                requests[j] = {pc.at, into, pc.length, (uint64_t) buf};
+            }
+            const size_t queued = direct_.submit_batch(requests, count, err);
+            for (size_t j = 0; j < queued; ++j) {
+                const int buf = free_buf[--available];
+                piece_of[buf] = (int) next++;
                 active[buf] = true;
                 ++in_flight;
-                return;
             }
-            by_cache(pieces_[i]);
+            if (queued < count) by_cache(pieces_[next++]);
         }
     };
-    for (int buf = 0; buf < kDepth; ++buf) submit(buf);
+    refill();
     platform::Completion done[kDepth];
     while (in_flight > 0) {
         const int n = direct_.wait(done, kDepth, -1);
@@ -201,8 +245,9 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                 landed(p, true);
             }
             else by_cache(p);
-            submit(buf);
+            free_buf[available++] = buf;
         }
+        refill();
     }
     return ok;
 }
