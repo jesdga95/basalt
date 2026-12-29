@@ -2,9 +2,9 @@
 // guard's thread is detached and still runs while exit() destroys static-duration objects; an object constructed
 // before all others, so destroyed after them, gives it time to sample during exit(). "paused": the guard is paused
 // before main returns.
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/memory.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <thread>
