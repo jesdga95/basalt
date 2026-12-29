@@ -543,4 +543,47 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
     return best;
 }
 
+// Orders a layer's peer experts identically for `prepare_peer` and `routed_ahead`.
+// Under zero-copy peer experts, each PeerShare group holds up to `ram_per` RAM experts alongside up to
+// `launch_experts - ram_per` zero-copy peer-resident (`home`) experts: interleaving RAM and home experts from
+// group 0 fills every prepared staging buffer to `ram_per` while avoiding small RAM-only MMQ launches when
+// dynamic staging expands `stage_capacity()`. Without zero-copy, home experts also occupy staging slots, so up to
+// `pre_stage` RAM experts lead to hide host-to-device transfers during pre-route attention.
+inline std::vector<int> order_peer_experts(const std::vector<int>& ram, const std::vector<int>& home,
+                                           size_t pre_stage, bool zero_copy, int launch_experts, int ram_per) {
+    if (ram.empty()) return home;
+    if (home.empty()) return ram;
+    std::vector<int> out;
+    out.reserve(ram.size() + home.size());
+    if (zero_copy && ram_per > 0 && launch_experts > ram_per) {
+        const size_t max_home_mix = (ram.size() * (size_t) (launch_experts - ram_per)) / (size_t) ram_per;
+        const size_t nh_mix = std::min(home.size(), max_home_mix);
+        size_t ri = 0, hi = 0;
+        while (ri < ram.size() || hi < nh_mix) {
+            if (hi == nh_mix || (ri < ram.size() && (ri + 1) * nh_mix <= (hi + 1) * ram.size()))
+                out.push_back(ram[ri++]);
+            else
+                out.push_back(home[hi++]);
+        }
+        out.insert(out.end(), home.begin() + (ptrdiff_t) hi, home.end());
+        return out;
+    }
+    const size_t lead = std::min(ram.size(), pre_stage);
+    out.insert(out.end(), ram.begin(), ram.begin() + (ptrdiff_t) lead);
+    const size_t rem_ram = ram.size() - lead;
+    const size_t nh = home.size();
+    if (rem_ram == 0) {
+        out.insert(out.end(), home.begin(), home.end());
+    } else {
+        size_t ri = 0, hi = 0;
+        while (ri < rem_ram || hi < nh) {
+            if (hi == nh || (ri < rem_ram && (ri + 1) * nh <= (hi + 1) * rem_ram))
+                out.push_back(ram[lead + ri++]);
+            else
+                out.push_back(home[hi++]);
+        }
+    }
+    return out;
+}
+
 }  // namespace basalt::models::deepseek41::prefillp
