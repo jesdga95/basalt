@@ -77,6 +77,77 @@ void restore_that_hangs(const std::string& dir, bool stop) {
     std::filesystem::remove_all(dir, error);
 }
 
+using Reads = std::vector<std::pair<int64_t, int>>;
+
+// A lone read's chunks are wider than the boundary at which they can end early. Nobody asks: each is read whole. A request that
+// arrives while one runs ends it at that boundary; the read then goes on from there to the state of one that was not cut.
+void wide_chunk_gives_way(int slot, int tokens) {
+    constexpr int kWide = 16384, kHome = 8192;
+    std::vector<int32_t> ids((size_t) tokens);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i % 199) + 1;
+    const int last = tokens - 1;   // the first window reads the prompt's last token
+    const Reads whole = last > kWide ? Reads{{0, kWide}, {kWide, last - kWide}} : Reads{{0, last}};
+    const std::string ask = "BYIELD " + std::to_string(slot);
+    const auto prepare = [&](Fixture& fixture, bool cuts, const std::string& line) -> Session& {
+        Session& s = *fixture.sessions[(size_t) slot];
+        s.window_rows_ = 4096;
+        s.alone_rows_ = kWide;
+        s.cut_rows_ = cuts ? kHome : 0;
+        s.leaves_rows = true;
+        if (!line.empty())
+            s.on_layer = [&fixture, line](int layer) {
+                if (layer == 1) fixture.runtime->in_lines.push_back(line);
+            };
+        return s;
+    };
+    const auto waits = [](Fixture& fixture, int b) {
+        auto& lines = fixture.runtime->in_lines;
+        return admission_yield_line(lines, b) != lines.end();
+    };
+
+    Fixture lone(true, 0, 2);
+    const Session& straight = prepare(lone, true, "");
+    check(lone.admit(slot, lone.hold(ids)) == 0 && straight.reads == whole, "with nobody waiting every chunk is as wide as the grid");
+    lone.finish();
+
+    Fixture met(true, 0, 2);
+    Session& session = prepare(met, true, ask);
+    const auto owner = met.hold(ids);
+    met.admit(slot, owner);
+    const auto& held = met.runtime->bs[(size_t) slot];
+    check(session.reads == Reads{{0, kHome}}, "a request that arrives inside the chunk ends it at the boundary");
+    check(met.runtime->burst_held == kHome && met.runtime->pp_reached == kHome && met.counts.read_tokens == kHome,
+          "the burst and prompt progress count only the completed rows");
+    check(held.partial && !held.active && held.ids.size() == (size_t) kHome && session.cells.size() == (size_t) kHome,
+          "the slot holds the rows before the boundary, no more");
+    check(met.runtime->last_yielded_slot == slot && met.runtime->last_yielded_at == kHome,
+          "the engine reports the boundary the read gave way at");
+    check(!waits(met, slot), "the parked read has taken its line");
+    session.on_layer = {};
+    session.reads.clear();
+    check(met.admit(slot, owner) == kHome, "the request goes on from the boundary");
+    check(session.reads == (last > kWide ? Reads{{kHome, kWide - kHome}, {kWide, last - kWide}} : Reads{{kHome, last - kHome}}),
+          "only the rows after the boundary are read, on the same grid");
+    met.finish();
+    check(session.cells == straight.cells && session.state.hash == straight.state.hash,
+          "the cut read and its reply end in the state of a read in one go");
+
+    Fixture aside(true, 0, 2);
+    const Session& untouched = prepare(aside, true, "BYIELD " + std::to_string(1 - slot));
+    aside.admit(slot, aside.hold(ids));
+    check(untouched.reads == whole && aside.runtime->bs[(size_t) slot].active, "a line for another slot does not end the chunk");
+    check(waits(aside, 1 - slot), "a chunk that looks for its own line leaves the others queued");
+    aside.runtime->in_lines.clear();
+    aside.finish();
+
+    Fixture bound(true, 0, 2);
+    const Session& uncut = prepare(bound, false, ask);
+    bound.admit(slot, bound.hold(ids));
+    check(uncut.reads == Reads{whole.front()}, "a model whose chunks run whole reads this one to its end");
+    check(bound.runtime->bs[(size_t) slot].partial == (last > kWide), "it gives way there when more follows");
+    bound.runtime->in_lines.clear();
+    bound.finish();
+}
 }  // namespace
 
 void serving_session_edges() {
@@ -623,6 +694,8 @@ void serving_session_edges() {
             fixture.finish();
         }
     }
+    for (const int slot : {0, 1})
+        for (const int tokens : {15434, 16383, 16384, 30844}) wide_chunk_gives_way(slot, tokens);
     std::error_code error;
     check(std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(dir.c_str())), error) > 0 && !error,
           "all streaming file readers close before the store directory is removed");

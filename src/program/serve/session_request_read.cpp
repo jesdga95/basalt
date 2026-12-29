@@ -159,6 +159,11 @@ Flow SessionRequest::read_to(int64_t to) {
         return admission_can_yield(runtime_.admit_slot, rt_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache) &&
                (rt_.batch_running() ? rt_.session().prefill_window_rows() > 0 : rt_.session().prefill_alone_rows() > 0);
     };
+    // Once a lagged turn read reaches `ck_to`, it finishes its remaining <= lag rows so the checkpoint at `ck_to` is saved.
+    const auto past_lagged_ck = [&](int64_t pos) {
+        return (ck_to >= 0 && ck_to < to && pos >= ck_to) ||
+               std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && pos >= c; });
+    };
     const bool cap_span = can_yield || admission_yieldable() || blocks_.size() > 64;
     if (!rt_.batch_running()) runtime_.burst_held = 0;
     const bool one_part = part_end - part_from < rt_.session().prefill_between_min_rows() ||
@@ -327,6 +332,14 @@ Flow SessionRequest::read_to(int64_t to) {
                     return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
                 };
                 pr.yield = &give_way;
+            } else if (alone_rows > 0 && pr.n_images == 0 && admission_yieldable() && rt_.session().prefill_alone_cuts()) {
+                // a wide chunk ends early for a waiting request; yield_admission() below then parks the read there
+                give_way.requested = [&](int read, int) {
+                    std::lock_guard<std::mutex> lock(runtime_.in_mu);
+                    return !past_lagged_ck(base + read) &&
+                           admission_yield_line(runtime_.in_lines, runtime_.admit_slot) != runtime_.in_lines.end();
+                };
+                pr.yield = &give_way;
             }
             const auto start = Clock::now();
             chunk_start = start;
@@ -373,24 +386,21 @@ Flow SessionRequest::read_to(int64_t to) {
                 emit_engine_exit("saving a conversation checkpoint failed: " + runtime_.err);
                 return Flow::error;
             }
-            if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
+            if (r.ok() && can_yield && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
             }
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
-                runtime_.burst_held += end - at;
-                at = end;
+                at = give_way.tokens > 0 ? base + give_way.tokens : end;
+                if (r.ok()) runtime_.burst_held += at - base;
                 if (as_text) pass_blocks(true);
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 // A lone grid can be withdrawn after its part (for example, if a room check succeeded but the
                 // prompt had to borrow expert slots). In that case finish the read without giving way.
-                // Once a lagged turn read reaches `ck_to`, finish its remaining <= lag rows so the checkpoint at `ck_to` is saved.
-                const bool past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
-                                            std::any_of(std::begin(late_media_), std::end(late_media_), [&](int64_t c) { return c >= 0 && at >= c; });
                 const bool mid_image = as_text && next_block_ < blocks_.size() && blocks_[next_block_].at < at;
-                if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck && !mid_image &&
+                if (r.ok() && grid > 0 && at < text_end && !past_lagged_ck(at) && !mid_image &&
                     (batch_running || rt_.session().prefill_alone_rows() > 0) && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
                     mark_first_phase(FirstTokenTiming::Other);
@@ -432,10 +442,7 @@ Flow SessionRequest::read_to(int64_t to) {
         progress_line("PP", at);
         // The full projected block has landed. Keep the image and its state together.
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
-        const bool image_past_lagged_ck = (ck_to >= 0 && ck_to < to && at >= ck_to) ||
-                                          std::any_of(std::begin(late_media_), std::end(late_media_),
-                                                      [&](int64_t c) { return c >= 0 && at >= c; });
-        if (image && at < to && !image_past_lagged_ck && admission_yieldable() && n - 1 - at > kWindowReadMax &&
+        if (image && at < to && !past_lagged_ck(at) && admission_yieldable() && n - 1 - at > kWindowReadMax &&
             yield_admission())
             return Flow::quit;
     }
@@ -600,8 +607,7 @@ bool SessionRequest::yield_admission() {
     if (!admission_can_yield(b, runtime_.bs.size(), ppl != nullptr, runtime_.o.prompt_cache)) return false;
     {
         std::lock_guard<std::mutex> lk(runtime_.in_mu);
-        const std::string want = "BYIELD " + std::to_string(b);
-        auto it = std::find(runtime_.in_lines.begin(), runtime_.in_lines.end(), want);
+        const auto it = admission_yield_line(runtime_.in_lines, b);
         if (it == runtime_.in_lines.end()) return false;
         runtime_.in_lines.erase(it);
     }

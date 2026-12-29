@@ -37,6 +37,12 @@ public:
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Only the compressor of a kv-source layer over T tokens: their compressed latents and index keys.
     virtual bool compress_only(int layer, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) = 0;
+    /// A chunk that may end early at position `cut` (-1: none): run() keeps the window rows before it, which the chunk's later
+    /// rows push out of the rings, for the first cut_layers() layers.
+    virtual void keep(int64_t cut) = 0;
+    virtual int cut_layers() const = 0;
+    /// Ends the chunk at that position for layers [0, layers): their rings hold the kept rows again.
+    virtual bool cut(int layers, void* stream, std::string& err) = 0;
     /// The scratch of an adapter's step over up to kAttnBatchRows rows, free between its calls.
     virtual float* adapter_scratch() const = 0;
     /// Rebinds to another session's caches without reallocating the scratch workspaces.

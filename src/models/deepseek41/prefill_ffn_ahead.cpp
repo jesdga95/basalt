@@ -267,7 +267,8 @@ bool PrefillFfnImpl::start_ahead() {
     std::fill(std::begin(ahead_slot_owner_), std::end(ahead_slot_owner_), -1);
     if (pf_base_.back() > 0) {
         pf_on_ = true;
-        pf_th_ = std::thread([this] { prefetch_loop(run_layers_); });
+        pf_layers_ = nl;
+        pf_th_ = std::thread([this] { prefetch_loop(); });
     }
     prepare_peer(tier_lo_);
     return true;
@@ -755,8 +756,8 @@ const uint8_t* PrefillFfnImpl::take_file(LayerFiles& files, int tl, int e, std::
     return files.data + at * files.stride + file_place(tl, e).skip;
 }
 
-void PrefillFfnImpl::prefetch_loop(int nl) {
-    for (int l = 0; l < nl; ++l) {
+void PrefillFfnImpl::prefetch_loop() {
+    for (int l = 0; l < (int) pf_list_.size(); ++l) {
         const ExpertLayer& el = m_.pack().experts[(size_t) (tier_lo_ + l)];
         const std::vector<int>& list = pf_list_[(size_t) l];
         for (size_t i0 = 0; i0 < list.size();) {
@@ -764,8 +765,8 @@ void PrefillFfnImpl::prefetch_loop(int nl) {
             int64_t room = 0;
             {
                 std::unique_lock<std::mutex> lk(pf_mu_);
-                pf_cv_.wait(lk, [&] { return pf_stop_ || s0 < pf_released_ + ring_pieces_; });
-                if (pf_stop_) return;
+                pf_cv_.wait(lk, [&] { return pf_stop_ || l >= pf_layers_ || s0 < pf_released_ + ring_pieces_; });
+                if (pf_stop_ || l >= pf_layers_) return;
                 room = pf_released_ + ring_pieces_ - s0;
             }
             const size_t i1 = std::min(list.size(), i0 + (size_t) room);

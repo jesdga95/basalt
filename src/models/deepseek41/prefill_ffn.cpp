@@ -135,6 +135,16 @@ void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     if (!has_stq_) recent_.resize(tokens.size());
 }
 
+void PrefillFfnImpl::shorten(const std::vector<int>& tokens) {
+    run_layers_ = (int) tokens.size();
+    layer_tokens_ = tokens;
+    {
+        std::lock_guard<std::mutex> lk(pf_mu_);
+        pf_layers_ = std::min(pf_layers_, run_layers_);
+    }
+    pf_cv_.notify_all();
+}
+
 static bool stage_ok(cudaError_t rc, std::string& err) {
     if (rc == cudaSuccess) return true;
     err = std::string("deepseek41: staging prompt experts: ") + cudaGetErrorString(rc);
@@ -183,7 +193,7 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
 // Give the next layer's first groups a head start while attention runs. Only pinned RAM can supply an early copy.
 bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     const int next = il + 1 - tier_lo_;
-    if (!tier_ || (size_t) next >= recent_.size()) return true;
+    if (!tier_ || next >= run_layers_ || (size_t) next >= recent_.size()) return true;
     if (all_vram_iq(il + 1, layer_tokens_[(size_t) next])) return true;
     const ExpertLayer& layer = m_.pack().experts[(size_t) (il + 1)];
     const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next], layer.has_per_expert());

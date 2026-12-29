@@ -158,6 +158,25 @@ public:
         return true;
     }
 
+    void keep(int64_t cut) override { cut_ = cut; }
+
+    int cut_layers() const override {
+        int n = 0;
+        while (n < g_.n_layers && index_mode(n) == IndexMode::Full) ++n;
+        return (int) std::min<size_t>((size_t) n, (size_t) cap_ * kMaxCandBlocks * 4 / ring_bytes());
+    }
+
+    bool cut(int layers, void* stream, std::string& err) override {
+        if (layers > cut_layers()) {
+            err = "deepseek41: a prompt chunk cannot end early past the layers whose window rows it kept";
+            return false;
+        }
+        for (int il = 0; il < layers; ++il)
+            if (!copy_rows(kept(il), kWindowSlots, (*c_.ring)[(size_t) il], stream, err)) return false;
+        cut_ = -1;
+        return true;
+    }
+
     float* adapter_scratch() const override { return ad_z_; }
 
     void rebind(const AttnCaches& caches) override {
@@ -177,6 +196,7 @@ public:
         }
         slot_ = 0;
         c_ = {};
+        cut_ = -1;
     }
 
     bool enable_dual(std::string& err) override {
@@ -200,6 +220,25 @@ public:
     void set_slot(int slot) override { slot_ = (slot == 1 && slots_[1].d_pos_buf) ? 1 : 0; }
 
 private:
+    size_t ring_bytes() const { return (size_t) kWindowSlots * win_row_bytes(c_.format); }
+    // The kept rows lie in the candidate lists, which no layer below cut_layers() reads or writes: a chunk ends early before the
+    // first layer that does.
+    uint8_t* kept(int il) const { return (uint8_t*) cand_ + (size_t) il * ring_bytes(); }
+
+    // The window rows [kept_lo_, cut_) from a ring of `slots` slots to one of kWindowSlots.
+    bool copy_rows(const uint8_t* from, int slots, uint8_t* to, void* stream, std::string& err) {
+        const size_t row = win_row_bytes(c_.format);
+        cudaError_t rc = cudaSuccess;
+        prefillp::ring_runs(kept_lo_, cut_, slots, kWindowSlots, [&](int a, int b, int n) {
+            if (rc == cudaSuccess)
+                rc = cudaMemcpyAsync(to + (size_t) b * row, from + (size_t) a * row, (size_t) n * row, cudaMemcpyDeviceToDevice,
+                                     (cudaStream_t) stream);
+        });
+        if (rc == cudaSuccess) return true;
+        err = std::string("deepseek41: copying a prompt chunk's window rows: ") + cudaGetErrorString(rc);
+        return false;
+    }
+
     // the steps of the conversation's adapter, behind the products that read x
     void adapt(int il, std::initializer_list<std::pair<At, float*>> to, const float* x, int S, void* stream) {
         if (!c_.adapter || *c_.adapter < 0) return;
@@ -431,6 +470,10 @@ private:
         window_stage_copy(ring, (uint8_t*) stage_, kStageSlots, lo, (int) (p0 - lo), c_.format, stream);
         kv_window_stage(kvraw_, (const float*) kvn->ptr, d_pos, S, g_.rms_eps, c_.freq[kind], (uint8_t*) stage_, kStageSlots, ring,
                         std::max(0, S - kWindowSlots), c_.format, stream);
+        if (cut_ > p0 && cut_ <= p0 + S && il < cut_layers()) {
+            kept_lo_ = std::max(lo, cut_ - kWindowSlots);
+            if (!copy_rows((const uint8_t*) stage_, kStageSlots, kept(il), stream, err)) return false;
+        }
 
         int sel = 0;
         if (ratio) {
@@ -514,6 +557,7 @@ private:
     int cap_, max_pos_;
     ChunkSlot slots_[2];
     int slot_ = 0;
+    int64_t cut_ = -1, kept_lo_ = 0;   // where the chunk may end early, and the first window row kept before it
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;

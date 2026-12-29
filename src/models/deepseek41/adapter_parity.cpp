@@ -450,7 +450,7 @@ int run() {
     {
         struct SharedSentinel final : Prefill {
             bool run(const int32_t*, int, int64_t, int64_t, std::vector<int32_t>&, std::string&,
-                     const model::PrefillCallbacks&, const int32_t*, int) override { return false; }
+                     const model::PrefillCallbacks&, const int32_t*, int, model::PrefillYield*) override { return false; }
             bool left_rows() const override { return false; }
             bool run_embeddings(const float*, int, int64_t, std::vector<int32_t>&, std::string&,
                                 const model::PrefillCallbacks&) override { return false; }
@@ -487,6 +487,27 @@ int run() {
         s.m.clear_shared_prefill();
         v.expect(s.m.shared_attn_batch(0) == nullptr && s.m.shared_attn_batch_cap(0) == 0,
                  "clear_shared_prefill releases shared AttnBatch");
+    }
+    // A chunk that ends early leaves the window rings of one that ended there, though its later rows went through them.
+    {
+        constexpr int kEnd = kAttnBatchRows, kWide = kEnd + 300;
+        ops.set_adapter(-1);
+        need(ops.ensure_positions(kWide, err) && ops.open_batch(kWide, err), "a wide chunk's operations");
+        dstest::Dev<float> chunk(dstest::randn((size_t) kWide * E, 21)), chunk_out((size_t) kWide * E);
+        enum class Read { Ended, Cut, Whole };
+        const auto next_rows = [&](Read read) {
+            ops.reset();
+            ops.keep_batch(read == Read::Cut ? kEnd : -1);
+            need(ops.attention_batch(0, 0, read == Read::Ended ? kEnd : kWide, nullptr, chunk.p, chunk_out.p, (int) E, s.st, err) &&
+                 (read != Read::Cut || ops.cut_batch(1, s.st, err)) &&
+                 ops.attention_batch(0, kEnd, kRows, nullptr, dx.p, dy.p, (int) E, s.st, err) &&
+                 cudaDeviceSynchronize() == cudaSuccess, "the rows after a chunk");
+            return dy.down();
+        };
+        const std::vector<float> ended = next_rows(Read::Ended), cut = next_rows(Read::Cut), whole = next_rows(Read::Whole);
+        v.expect(std::memcmp(ended.data(), cut.data(), ended.size() * 4) == 0, "the rows after a cut chunk have the bits of one that ended there");
+        v.expect(std::memcmp(ended.data(), whole.data(), ended.size() * 4) != 0, "without the cut its later rows show");
+        ops.close_batch();
     }
     Synthetic::test_expert_down(v);
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);

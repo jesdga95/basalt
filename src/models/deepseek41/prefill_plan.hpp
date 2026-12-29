@@ -363,8 +363,47 @@ inline int plan_chunk_tokens(int reopen_plan, int total_tokens, int n_tokens, bo
 
 /// The chunk grid of a slot's prompt read while no other slot runs: an upper bound, as `plan_chunk` still fits the
 /// workspaces to the free memory. Every chunk reads the experts only the file holds again, so with any there (`spills`)
-/// the grid is the widest chunk; with none, the narrower one lets a read give way to a shorter request sooner.
-constexpr int alone_chunk(bool spills) { return spills ? kMaxChunk : kHomeChunk; }
+/// the grid is the widest chunk, which a shorter request can still end at the home boundary inside it (rows_to_home).
+/// A chunk's rows decide its arithmetic, so a `reproducible` run keeps the home chunk wherever the experts are.
+constexpr int alone_chunk(bool spills, bool reproducible) { return spills && !reproducible ? kMaxChunk : kHomeChunk; }
+
+/// The rows of a chunk of `tokens` at `pos` before the home boundary inside it; 0 without one.
+constexpr int rows_to_home(int64_t pos, int tokens) {
+    const int64_t rows = kHomeChunk - pos % kHomeChunk;
+    return rows < tokens ? (int) rows : 0;
+}
+
+/// The layers a chunk runs when its rows before some position stop at layer `skip`'s compressor.
+struct ChunkLayers {
+    int cut = 0;             ///< the rows that stop there
+    int run = 0;             ///< layers that run: with every row stopped, none past `skip`
+    std::vector<int> ffn;    ///< the rows each layer's experts take, for the layers whose experts run
+};
+
+/// `tokens` rows at `pos`, those before position `below` stopping at layer `skip` (-1: none does). Nothing in a prompt reads
+/// the last layer's experts: they run only with `last_ffn`.
+inline ChunkLayers chunk_layers(int64_t pos, int tokens, int64_t below, int skip, int n_layers, bool last_ffn) {
+    ChunkLayers c;
+    c.cut = skip > 0 && below > pos ? (int) std::min<int64_t>(below - pos, tokens) : 0;
+    const bool stops = c.cut == tokens;
+    c.run = stops ? skip + 1 : n_layers;
+    c.ffn.assign((size_t) (stops ? skip : n_layers - (last_ffn ? 0 : 1)), tokens);
+    if (skip > 0)
+        for (size_t il = (size_t) skip; il < c.ffn.size(); ++il) c.ffn[il] = tokens - c.cut;
+    return c;
+}
+
+/// The contiguous copies that take positions [lo, hi) from a ring of `from` slots to one of `to`, each position in the slot
+/// of its remainder: copy(source slot, destination slot, slots).
+template <class Copy>
+void ring_runs(int64_t lo, int64_t hi, int from, int to, Copy copy) {
+    while (lo < hi) {
+        const int a = (int) (lo % from), b = (int) (lo % to);
+        const int n = (int) std::min<int64_t>(hi - lo, std::min(from - a, to - b));
+        copy(a, b, n);
+        lo += n;
+    }
+}
 
 /// Active STQ/EXL3 expert descriptor for peer-prefill load balancing (free of CUDA so unit tests drive it directly).
 struct StqPeerItem {

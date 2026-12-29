@@ -108,7 +108,7 @@ public:
 
     bool run_rows(const int32_t* tokens, const float* embd, int n, int64_t pos0, std::vector<int32_t>& hist,
                   std::string& err, const model::PrefillCallbacks& callbacks,
-                  const int32_t* next_tokens = nullptr, int next_n = 0) {
+                  const int32_t* next_tokens = nullptr, int next_n = 0, model::PrefillYield* yield = nullptr) {
         if (pos0 == 0) {
             cancel_ahead();
             hist.clear();
@@ -122,19 +122,20 @@ public:
         const int yl = skip_layer();
         const prefillp::Dims pd = m_.prompt_dims();
         for (int off = 0; off < n;) {
-            const int T = std::min(cap_, n - off);
+            const int asked = std::min(cap_, n - off);
+            int T = asked;   // chunk() may end sooner, at a home boundary
             err_.clear();
             // Pair two consecutive chunks layer-major across 0..yl-1 when chunk 0 stops at layer yl, halving cold-expert H2D.
             const int rem0 = n - off - T;
             const int T1 = rem0 > 0 ? std::min(cap_, rem0) : 0;
             const bool pair_ok = dual_ready_ && nc_ == 1 && tokens && !embd && dump_dir_.empty() &&
+                                 (!yield || !prefillp::rows_to_home(pos0 + off, T + T1)) &&
                                  prefillp::dual_pair_shape_ok(pd, cap_, T, T1, cut_ - (pos0 + off), yl) &&
                                  cd_[0].ffn && cd_[0].ffn->can_dual_ahead(T);
-            int step = T;
             const int32_t* next_ptr = nullptr;
             int next_T = 0;
             if (pair_ok) {
-                step = T + T1;
+                const int step = T + T1;
                 const int rem1 = n - off - step;
                 if (rem1 > 0) {
                     next_ptr = tokens + off + step;
@@ -163,17 +164,19 @@ public:
                                              hist, next_ptr, next_T, callbacks.live)
                                 : chunk(tokens ? tokens + off : nullptr,
                                         embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off, off, hist,
-                                        next_ptr, next_T, callbacks.live);
+                                        next_ptr, next_T, callbacks.live, yield);
             if (!ok) {
                 err = err_.empty() ? "deepseek41: prefill failed" : err_;
                 return false;
             }
             drain.owner = nullptr;
-            off += step;
+            off += pair_ok ? T + T1 : T;
             if (callbacks.progress) callbacks.progress(off);
-            if (callbacks.stop && callbacks.stop()) {
-                finish_reads(ahead_);
-                ahead_ = EngramReads{};
+            const bool home = (pos0 + off) % prefillp::kHomeChunk == 0;
+            const bool gives_way = yield && off < n && (T < asked || (home && yield->requested(off, cap_)));
+            if (gives_way) yield->tokens = off;
+            if (gives_way || (callbacks.stop && callbacks.stop())) {
+                cancel_ahead();
                 break;
             }
         }
@@ -367,36 +370,30 @@ private:
 
     // `embd` set: the chunk is input embeddings, not tokens (picture rows).
     // `next` and `next_T`: the chunk after this one, whose Engram reads start now.
-    bool chunk(const int32_t* tokens_in, const float* embd, int T, int64_t pos0, int off, std::vector<int32_t>& hist,
-               const int32_t* next, int next_T, const std::function<void(int)>& live) {
+    // `yield`: asked before each layer whose predecessors can still be cut to the home boundary inside the chunk; T is then the
+    // rows before it. Every row's streams, mixes, routes and Engram rows stand in token order, so the first T are those of a
+    // chunk that ended there, and so are the compressed rows, which later reads overwrite. Only the window rings lose rows.
+    bool chunk(const int32_t* tokens_in, const float* embd, int& T, int64_t pos0, int off, std::vector<int32_t>& hist,
+               const int32_t* next, int next_T, const std::function<void(int)>& live, const model::PrefillYield* yield) {
         const size_t n = (size_t) g_.n_embd;
         std::string err;
         const std::vector<int32_t> dead((size_t) (embd ? T : 0), -1);
         const int32_t* tokens = embd ? dead.data() : tokens_in;
         const size_t hist_before = hist.size();
-        struct HistRollback {
-            std::vector<int32_t>& h;
-            size_t before;
-            bool commit = false;
-            ~HistRollback() {
-                if (!commit) h.resize(before);
-            }
-        } rollback{hist, hist_before, false};
+        prefill_detail::HistRollback rollback{hist, hist_before};
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
         const int yl = skip_layer();
-        const int cut = yl > 0 && cut_ > pos0 ? (int) std::min<int64_t>(cut_ - pos0, T) : 0;
-        const int n_run = cut == T ? yl + 1 : g_.n_layers;
         // Nothing reads what leaves the last layer here (the prompt's last token runs as a decode step): once its
         // attention has written the cache, the chunk is done. A dump still gets all of it.
-        const int n_ffn = cut == T ? yl : g_.n_layers - (dump_dir_.empty() ? 1 : 0);
+        prefillp::ChunkLayers plan = prefillp::chunk_layers(pos0, T, cut_, yl, g_.n_layers, !dump_dir_.empty());
 
         // Engram rows for every Engram layer: reuse lookahead if it matches, else issue only the first Engram layer
         // before embedding lookup so its SSD reads overlap embeddings and layer 0 without mutex or I/O contention from
         // later layers or the next chunk. Later Engram layers and `ahead_` are queued after GPU work is in flight.
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
-        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, n_run, embd != nullptr);
+        const std::vector<size_t> eng_order = prefillp::engram_layer_order(en.layers, plan.run, embd != nullptr);
         EngramReads cur;
         struct Close {
             PrefillImpl* s;
@@ -444,9 +441,11 @@ private:
         }
         hist.insert(hist.end(), tokens, tokens + T);
 
+        int home = yield && nc_ == 1 ? prefillp::rows_to_home(pos0, T) : 0;
+        const int last_cut = std::min(op_[0]->cut_layers(), yl > 0 ? yl : g_.n_layers - 1);
+        op_[0]->keep_batch(home > 0 ? pos0 + home : -1);
         {
-            std::vector<int> layer_tokens((size_t) n_ffn);
-            for (size_t il = 0; il < layer_tokens.size(); ++il) layer_tokens[il] = T - (yl > 0 && (int) il >= yl ? cut : 0);
+            const std::vector<int>& layer_tokens = plan.ffn;
             // the FFNs take their card's layers in its order: card 0's entries are layer 0 up, card 1's the cut up
             const size_t n0 = std::min(layer_tokens.size(), nc_ > 1 ? (size_t) xcut_ : layer_tokens.size());
             if (cd_[0].ffn && n0 > 0)
@@ -523,13 +522,24 @@ private:
         }
 
         // a host function queued after each layer reports the layers done when the GPU gets there: no synchronization
-        ticks_.resize((size_t) n_run);
-        for (int il = 0; il < n_run; ++il) {
+        ticks_.resize((size_t) plan.run);
+        bool tapped = true;
+        for (int il = 0; il < plan.run; ++il) {
             core::progress_at("deepseek41 prefill: submitting layer", il, pos0);
             const int card = m_.card_of(il);
             core::OnDevice here(dev_[(size_t) card]);
             Card& cd = cd_[(size_t) card];
             cudaStream_t st = st_[(size_t) card];
+            if (home > 0 && il <= last_cut && yield->requested(off + home, cap_)) {
+                if (!op_[card]->cut_batch(il, st, err)) return fail(err);
+                T = std::exchange(home, 0);
+                hist.resize(hist_before + (size_t) T);
+                ahead_pending = false;   // the next span no longer follows this shortened chunk
+                plan = prefillp::chunk_layers(pos0, T, cut_, yl, g_.n_layers, !dump_dir_.empty());
+                if (cd.ffn) cd.ffn->shorten(plan.ffn);
+                tapped = false;
+            }
+            const int cut = plan.cut, n_ffn = (int) plan.ffn.size();
             if (nc_ > 1 && il == xcut_ && !hand_off(T, pre_prev)) return false;   // the layers from here run on card 1
             // A later Engram layer's rows are dequantized and copied as soon as their reads have landed, under the
             // layers before it: the CPU never waits on the SSD to start them, and the layer only waits for the rest.
@@ -618,8 +628,8 @@ private:
                 pre_prev = coef_f;
             }
             cudaEventRecord(ev_[(size_t) il * 3 + 2], st);
-            if (live && il + 1 < n_run) {   // the chunk's end is reported by `progress`
-                ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / n_run)};
+            if (live && il + 1 < plan.run) {   // the chunk's end is reported by `progress`
+                ticks_[(size_t) il] = {&live, off + (int) ((int64_t) T * (il + 1) / plan.run)};
                 DS_CUDA(cudaLaunchHostFunc(st, &prefill_detail::tick, &ticks_[(size_t) il]));
             }
             if (!embd) issue_deferred_engram();
@@ -634,20 +644,14 @@ private:
             DS_CUDA(cudaStreamSynchronize(st_[c]));
         }
         core::progress_at("deepseek41 prefill: finishing chunk from token", pos0);
-        auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
-            float ms = 0.f;
-            if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
-                (void) cudaGetLastError();   // best-effort telemetry must never leave a sticky CUDA error
-                return 0.f;
-            }
-            return ms;
-        };
+        using prefill_detail::elapsed_ms;
+        const int n_run = plan.run;
         for (size_t i : eng_order) {   // the GPU's wait for each Engram layer's rows, from the marks at the layer
             const int c = m_.card_of(en.layers[i]);
             core::OnDevice there(dev_[(size_t) c]);
             timing.wait += elapsed_ms(cd_[(size_t) c].wait_ev[2 * i], cd_[(size_t) c].wait_ev[2 * i + 1]);
         }
-        if (chunk_done && !chunk_done(T, pos0, err)) return fail(err);
+        if (chunk_done && !chunk_done(T, pos0, tapped, err)) return fail(err);
         {
             float attn_ms = 0, ffn_ms = 0, all_ms = 0;
             for (int il = 0; il < n_run; ++il) {
@@ -667,7 +671,7 @@ private:
             }
             const float pass_ms = n_run > 1 ? rest_ms * (float) n_run / (float) (n_run - 1) : all_ms;
             char far_note[48] = "";   // not `far`: a macro on Windows
-            if (cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", cut, yl);
+            if (plan.cut > 0) std::snprintf(far_note, sizeof far_note, ", %d of them to layer %d", plan.cut, yl);
             basalt::log::info("basalt deepseek41", "prefill chunk of %d tokens%s: attention %.0f ms, ffn %.0f ms, engram %.0f ms "
                          "(wait %.0f, io %.0f, dequant %.0f, host %.0f), other %.0f ms; layers 1.. %.0f ms (%.0f ms per pass)\n",
                          T, far_note, attn_ms, ffn_ms, timing.wait + timing.io + timing.dequant + timing.host, timing.wait, timing.io,

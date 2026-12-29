@@ -15,6 +15,55 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+// A wide chunk that ends at the home boundary inside it: where that lies, the layers left to run, the window rows put back.
+static void chunk_ends_early() {
+    for (const int rows : {kHomeChunk + 1, 15433, kMaxChunk - 1, kMaxChunk}) CHECK(rows_to_home(0, rows) == kHomeChunk);
+    CHECK(rows_to_home(0, kHomeChunk) == 0 && rows_to_home(0, 1) == 0);
+    CHECK(rows_to_home(kHomeChunk, kHomeChunk) == 0 && rows_to_home(kMaxChunk, kMaxChunk) == kHomeChunk);
+    CHECK(rows_to_home(kGridChunk, kMaxChunk - kGridChunk) == kHomeChunk - kGridChunk);
+    CHECK(rows_to_home(kGridChunk, kHomeChunk - kGridChunk) == 0 && rows_to_home(kHomeChunk - 1, 2) == 1);
+
+    constexpr int layers = 40, skip = 20, window = 128;
+    const auto plan = [&](int tokens, int64_t below, int from, bool last) { return chunk_layers(0, tokens, below, from, layers, last); };
+    for (const int stop : {kHomeChunk + 2, 9000, 15433, kMaxChunk}) {
+        const int64_t below = far_below(stop, layers, skip, window);
+        const ChunkLayers wide = plan(stop, below, skip, false), home = plan(kHomeChunk, below, skip, false);
+        CHECK(wide.cut == (int) below && wide.run == layers && (int) wide.ffn.size() == layers - 1);
+        CHECK(wide.ffn[skip - 1] == stop && wide.ffn[skip] == stop - (int) below && wide.ffn.back() == wide.ffn[skip]);
+        // The rows that stop at `skip` do so by their distance from the read's stop, wherever the chunk ends.
+        CHECK(home.cut == std::min((int) below, kHomeChunk) && home.ffn[0] == kHomeChunk);
+        CHECK(home.run <= wide.run && home.ffn.size() <= wide.ffn.size());
+        if (below >= kHomeChunk) CHECK(home.run == skip + 1 && (int) home.ffn.size() == skip);
+        else CHECK(home.run == layers && home.ffn[skip] == kHomeChunk - (int) below);
+    }
+    CHECK(plan(100, 0, -1, false).run == layers && (int) plan(100, 0, -1, true).ffn.size() == layers);
+    CHECK(plan(100, 50, -1, false).cut == 0 && plan(100, -5, skip, false).cut == 0);
+
+    // The rows before the boundary survive the chunk's later rows through a kept copy, whatever the slots wrap to.
+    constexpr int stage = 1152, ring = 136;
+    for (const int64_t cut : {(int64_t) kHomeChunk, (int64_t) kMaxChunk, (int64_t) 3 * kHomeChunk, (int64_t) 100}) {
+        const int64_t lo = std::max<int64_t>(0, cut - ring);
+        std::vector<int64_t> staged(stage, -1), kept(ring, -1), rows(ring, -1);
+        for (int64_t p = std::max<int64_t>(0, cut - 1000); p < cut + 100; ++p) staged[(size_t) (p % stage)] = p;
+        for (int64_t p = cut; p < cut + 5 * ring; ++p) rows[(size_t) (p % ring)] = p;
+        int moved = 0;
+        const auto copy = [&](const std::vector<int64_t>& from, std::vector<int64_t>& to) {
+            ring_runs(lo, cut, (int) from.size(), (int) to.size(), [&](int a, int b, int n) {
+                CHECK(n > 0 && a >= 0 && b >= 0 && a + n <= (int) from.size() && b + n <= (int) to.size());
+                std::copy_n(from.begin() + a, n, to.begin() + b);
+                moved += n;
+            });
+        };
+        copy(staged, kept);
+        copy(kept, rows);
+        CHECK(moved == 2 * (int) (cut - lo));
+        for (int64_t p = lo; p < cut; ++p) CHECK(rows[(size_t) (p % ring)] == p);
+    }
+    int calls = 0;
+    ring_runs(5, 5, stage, ring, [&](int, int, int) { ++calls; });
+    CHECK(calls == 0);
+}
+
 static void early_experts() {
     using Plan = EarlyExperts;
     constexpr int n = Plan::kSlots;
@@ -545,21 +594,25 @@ int main() {
 
     // The alone grid: the widest chunk once the file holds experts, whole canonical chunks either way.
     {
-        CHECK(alone_chunk(false) == kHomeChunk && alone_chunk(true) == kMaxChunk);
-        CHECK(alone_chunk(false) % kGridChunk == 0 && alone_chunk(true) % kGridChunk == 0);
+        CHECK(alone_chunk(false, false) == kHomeChunk && alone_chunk(true, false) == kMaxChunk);
+        CHECK(alone_chunk(false, false) % kGridChunk == 0 && alone_chunk(true, false) % kGridChunk == 0);
+        // A reproducible run's chunk boundaries do not depend on where the experts are.
+        CHECK(alone_chunk(false, true) == kHomeChunk && alone_chunk(true, true) == kHomeChunk);
         // The first chunk plans its workspaces for the whole read, so the wider grid asks for no larger ones.
         for (const int total : {kGridChunk, kHomeChunk, kHomeChunk + 1, kMaxChunk, 4 * kMaxChunk}) {
             const auto planned = [total](bool spills) {
-                const int n = std::min(total, alone_chunk(spills));
+                const int n = std::min(total, alone_chunk(spills, false));
                 return plan_chunk_tokens(0, total, n, n < total);
             };
             CHECK(planned(true) == total && planned(false) == total);
         }
         // Memory for the narrower chunk alone: a part of the wider grid is read in chunks that fit.
-        const uint64_t home = chunk_bytes(d, kHomeChunk, alone_chunk(true)) + kMargin;
-        CHECK(plan_chunk(d, home, kMargin, alone_chunk(true)).chunk == kHomeChunk);
-        CHECK(plan_chunk(d, home - 1, kMargin, alone_chunk(true)).chunk == kGridChunk);
+        const int wide = alone_chunk(true, false);
+        const uint64_t home = chunk_bytes(d, kHomeChunk, wide) + kMargin;
+        CHECK(plan_chunk(d, home, kMargin, wide).chunk == kHomeChunk);
+        CHECK(plan_chunk(d, home - 1, kMargin, wide).chunk == kGridChunk);
     }
+    chunk_ends_early();
 
     // STQ peer prefill load balancing: symmetric peer-heavy pulls largest-ne experts to main;
     // main-heavy hands smallest-ne RAM experts to peer; zero/invalid rates safely no-op.

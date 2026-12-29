@@ -108,13 +108,13 @@
 
     bool run(const int32_t* tokens, int n, int64_t pos0, int64_t rows_after, std::vector<int32_t>& hist,
              std::string& err, const model::PrefillCallbacks& callbacks,
-             const int32_t* next_tokens = nullptr, int next_n = 0) override {
+             const int32_t* next_tokens = nullptr, int next_n = 0, model::PrefillYield* yield = nullptr) override {
         // the layers past the first ratio-1 layer read earlier positions through its compressed rows only, and each looks
         // back one window more than the one before: rows further from the prompt's last token than that need nothing else
         const int yl = skip_layer();
         cut_ = yl > 0 && rows_after >= 0 ? prefillp::far_below(pos0 + n + rows_after, g_.n_layers, yl, kWindow) : 0;
         left_rows_ = cut_ > pos0;
-        return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n);
+        return run_rows(tokens, nullptr, n, pos0, hist, err, callbacks, next_tokens, next_n, yield);
     }
     bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,
                         const model::PrefillCallbacks& callbacks) override {

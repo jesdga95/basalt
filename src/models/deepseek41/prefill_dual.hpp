@@ -360,7 +360,7 @@ bool PrefillImpl::chunk_pair(const int32_t* tok0, int T0, int64_t pos0, const in
 
     core::progress_at("deepseek41 prefill: waiting for CUDA device", dev_[0], pos0);
     DS_CUDA(cudaStreamSynchronize(st));
-    if (chunk_done && !chunk_done(T1, pos1, err)) return fail(err);
+    if (chunk_done && !chunk_done(T1, pos1, /*tapped=*/true, err)) return fail(err);
     {
         auto elapsed_ms = [](cudaEvent_t a, cudaEvent_t b) -> float {
             float ms = 0.f;

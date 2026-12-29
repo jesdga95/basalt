@@ -268,8 +268,14 @@ rings, compressor state, logits and drafter rows are one region of the card's KV
 compressed caches come from the same pool as the conversation grows; the expert tier is sized beside one conversation of the whole
 context, as with one slot. A slot's prompt reads in 4,096-token chunks of the canonical grid with the other slots' windows between
 them ([continuous batching](../architecture/continuous.md#experts-in-ram)). With no other slot running, the chunks are up to
-8,192 tokens, or 16,384 when some experts stay in the file, since each chunk reads those from the SSD again. With experts in RAM
-a batch's rows reach other experts than one slot's window, so a request's tokens are not the same alone and batched.
+8,192 tokens. On one card without a peer they are up to 16,384 when some experts stay in the file, since each chunk reads those
+from the SSD again. Such a chunk can still give way to a shorter request at the 8,192-token boundary inside it. If the request
+arrives before the chunk has started layer 20, the chunk drops the rows past the boundary, ends there, and reads them again when
+its turn comes back. A request that arrives later waits for the chunk's end.
+`--reproducible` keeps the 8,192-token chunks wherever the experts are: the chunk size changes rounding, so a prompt's boundaries
+must not depend on the placement or on when another request arrives.
+With experts in RAM a batch's rows reach other experts than one slot's window, so a request's tokens are not the same alone and
+batched.
 
 ## Lossy flags
 

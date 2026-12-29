@@ -74,6 +74,9 @@ public:
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
     /// split, the card's own layers, in its order (the first is the model's layer tier_lo(card)).
     virtual void chunk_layers(const std::vector<int>& tokens) = 0;
+    /// The running chunk ends early: the tokens each of its layers takes from the next one on. No layer past them is read
+    /// ahead any more. Between two layers only.
+    virtual void shorten(const std::vector<int>& tokens) = 0;
     /// The shared expert over T tokens.
     virtual bool shared(int layer, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;
     /// Attaches an optional temporary split-mode PeerShare borrowing the idle partner GPU during --gpu-mode split

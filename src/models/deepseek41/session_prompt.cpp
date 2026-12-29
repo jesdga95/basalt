@@ -70,11 +70,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
             kv_valid_ = std::min(kv_valid_, r.pos);
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
+            model::PrefillYield* const yield = r.yield && r.yield->requested && prefill_alone_cuts() ? r.yield : nullptr;
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n, yield))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-            if (!r.more) {
+            const bool more = r.more || (yield && yield->tokens > 0);   // a read that gave way has its other rows to come
+            in_prompt_ = more;
+            if (!more) {
                 close_prompt_path();
             } else if (r.between) {   // the windows run on the whole tier between the chunks
                 reopen_plan_ = plan_tokens;
@@ -98,7 +101,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 int Session::prefill_alone_rows() const {
     bool spills = false;
     for (const core::ExpertTier* t : tiers()) spills = spills || (t && t->spill().experts > 0);
-    return prefillp::alone_chunk(spills);
+    return prefillp::alone_chunk(spills && prefill_alone_cuts(), m_.tiers().reproducible);
+}
+
+bool Session::prefill_alone_cuts() const {
+    if (nc_ != 1) return false;
+    const core::ExpertTier* t = tiers()[0];
+    return t && !t->peer();
 }
 
 model::Result Session::prepare() {
@@ -622,10 +631,10 @@ void Session::tap_features() {
         dspark_hc_mean(x + (size_t) (T - tap_rows_) * kHcMult * n, tap_rows_, (int) n,
                        dfeat_on(card) + (size_t) slot * n, drafter_->feature_floats(), st);
     };
-    prefill_->chunk_done = [this](int T, int64_t pos0, std::string& err) {
+    prefill_->chunk_done = [this](int T, int64_t pos0, bool tapped, std::string& err) {
         staged_ = false;
         feat_pos0_ = pos0 + T - tap_rows_;
-        feat_n_ = tap_rows_;
+        feat_n_ = tapped ? tap_rows_ : 0;   // without them the drafter's window starts at the read's next rows
         tap_rows_ = 0;
         return flush_features(pos0 + T, err);
     };

@@ -242,6 +242,9 @@ public:
     void disable_batch_dual() override;
     void set_batch_slot(int slot) override;
     bool batch_open(std::string& err) const;
+    void keep_batch(int64_t cut) override { if (batch_) batch_->keep(cut); }
+    int cut_layers() const override { return batch_ ? batch_->cut_layers() : 0; }
+    bool cut_batch(int layers, void* stream, std::string& err) override { return batch_open(err) && batch_->cut(layers, stream, err); }
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);

@@ -65,6 +65,25 @@ struct Card {
     }
 };
 
+// A chunk's tokens leave the history again unless it ran to its end.
+struct HistRollback {
+    std::vector<int32_t>& h;
+    size_t before;
+    bool commit = false;
+    ~HistRollback() {
+        if (!commit) h.resize(before);
+    }
+};
+
+inline float elapsed_ms(cudaEvent_t a, cudaEvent_t b) {
+    float ms = 0.f;
+    if (cudaEventElapsedTime(&ms, a, b) != cudaSuccess) {
+        (void) cudaGetLastError();   // best-effort telemetry must never leave a sticky CUDA error
+        return 0.f;
+    }
+    return ms;
+}
+
 struct Tick {
     const std::function<void(int)>* fn = nullptr;
     int tokens = 0;
