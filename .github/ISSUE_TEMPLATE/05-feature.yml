@@ -17,8 +17,7 @@ body:
         <details>
         <summary>How to describe a proposal</summary>
 
-        > [!TIP]
-        > Search for related requests first. Describe one concrete task, the current workaround and what should change for the user.
+        **Tip** — Search for related requests first. Describe one concrete task, the current workaround and what should change for the user.
 
         [Current configuration options](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)
 

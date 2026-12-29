@@ -17,8 +17,7 @@ body:
         <details>
         <summary>How to isolate a failure</summary>
 
-        > [!TIP]
-        > Try the smallest input that still fails. Record the first error and whether a fresh session changes the result. For a crash, note which process exited.
+        **Tip** — Try the smallest input that still fails. Record the first error and whether a fresh session changes the result. For a crash, note which process exited.
 
         [Crash diagnostics](https://github.com/jesdga95/basalt/blob/main/docs/configuration/diagnostics.md)
 

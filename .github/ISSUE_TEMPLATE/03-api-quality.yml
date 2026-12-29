@@ -17,8 +17,7 @@ body:
         <details>
         <summary>How to share a minimal request</summary>
 
-        > [!TIP]
-        > Use a synthetic prompt and remove authentication headers. Include the endpoint, streaming mode and expected output. For tool calls, include the schema and returned arguments.
+        **Tip** — Use a synthetic prompt and remove authentication headers. Include the endpoint, streaming mode and expected output. For tool calls, include the schema and returned arguments.
 
         [API reference](https://github.com/jesdga95/basalt/blob/main/docs/api.md)
 

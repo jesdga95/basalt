@@ -17,8 +17,7 @@ body:
         <details>
         <summary>How to compare two runs</summary>
 
-        > [!IMPORTANT]
-        > Keep the pack, device placement, power limit, context and token counts fixed. Note other GPU workloads and separate cold and warm runs. Report repeated measurements when available.
+        **Important** — Keep the pack, device placement, power limit, context and token counts fixed. Note other GPU workloads and separate cold and warm runs. Report repeated measurements when available.
 
         [Community benchmark guide](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run)
 

@@ -17,8 +17,7 @@ body:
         <details>
         <summary>How to narrow down a setup failure</summary>
 
-        > [!TIP]
-        > Identify the first failing step. For a build, include the compiler and toolkit versions. For conversion, include the source revision, format and target quantization.
+        **Tip** — Identify the first failing step. For a build, include the compiler and toolkit versions. For conversion, include the source revision, format and target quantization.
 
         [Build guide](https://github.com/jesdga95/basalt/blob/main/docs/building.md)
 
