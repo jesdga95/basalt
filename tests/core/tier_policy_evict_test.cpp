@@ -131,6 +131,7 @@ int main() {
         phase_windows.active().main = 1;   // a thin decode window is dropped at the phase boundary
         CHECK(!phase_windows.begin(kEvictPhaseRows + 1, ended) && phase_windows.prompt_phase);
         phase.reset(running);   // the tier seeds the reset with evict_policy_ after close_evict_window
+        CHECK(phase.cold_start() == running);
         CHECK(phase.current() == running && phase.incumbent() == running);
         CHECK(phase.windows() == 0 && phase.stats(EvictPolicy::Freq).n == 0 && phase.stats(EvictPolicy::Lru).n == 0);
 
