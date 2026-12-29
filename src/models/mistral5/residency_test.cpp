@@ -143,9 +143,30 @@ void test_decode_plan() {
           "already resident draft, skip partly pinned layer without reserving it");
 }
 
+void test_resident_routes() {
+    basalt::models::mistral5::ResidentRoutes routes;
+    routes.reset(2);
+    auto sample = [&](uint32_t a, uint32_t b, bool complete = true) {
+        return routes.sample([&](uint32_t* dst, size_t n) {
+            if (n != 2) return false;
+            dst[0] = a;
+            if (!complete) return false;
+            dst[1] = b;
+            return true;
+        });
+    };
+    check(sample(0xfffffffeu, 7) && routes.delta == std::vector<uint32_t>{0xfffffffeu, 7}, "first route counts");
+    check(!sample(0, 0, false), "a partial read publishes no interval");
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{3, 2}, "wrap and missed interval counted once");
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{0, 0}, "idle interval does not replay routes");
+    routes.reset(2);
+    check(sample(1, 9) && routes.delta == std::vector<uint32_t>{1, 9}, "reset drops the previous counters");
+}
+
 }  // namespace
 
 int main() {
+    test_resident_routes();
     test_peer_window();
     test_decode_plan();
     for (int64_t bucket : {1024, 2048, 8192, 16384, 262144}) {
