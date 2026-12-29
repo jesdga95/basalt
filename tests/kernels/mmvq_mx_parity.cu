@@ -353,14 +353,17 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
     cudaStreamDestroy(s);
 }
 
-void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
+// frozen_sm89: the hash of every grouped call's output as the kernels before 16 warps gave it on sm_89.
+void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench, uint64_t frozen_sm89 = 0) {
     if (bench) max_cols = std::max(max_cols, 16);
     const Matrix m = make_matrix(46, n_groups * n_out, n_in, 100 + n_groups * 17 + n_out);
     std::mt19937 rng(70 + n_in + n_groups);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     const int total_in = n_groups * n_in, total_out = n_groups * n_out;
     std::vector<float> x((size_t) max_cols * total_in);
-    for (float& f : x) f = nd(rng);
+    // The frozen case uses exact binary fractions, as native_case does.
+    for (float& f : x) f = frozen_sm89 ? (int(rng() % 2049) - 1024) * (1.0f / 512) : nd(rng);
+    uint64_t hash = 14695981039346656037ULL;
     uint8_t* d_w = dev(m.bytes);
     float* d_x = dev(x);
     const size_t qgrp = basalt::kernels::native_q8_1_bytes(n_in, 1);
@@ -398,6 +401,11 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
         if (T > max_cols) continue;
         native_mxfp8_mmvq_grouped(d_w, d_q, d_y, n_in, n_out, n_groups, T, s);
         const std::vector<float> y = host(d_y, (size_t) total_out * T);
+        for (float f : y) {
+            uint32_t word;
+            std::memcpy(&word, &f, sizeof word);
+            hash = (hash ^ word) * 1099511628211ULL;
+        }
         for (int c = 0; c < T; ++c) {
             const float* yc = y.data() + (size_t) c * total_out;
             if (std::memcmp(yc, single[c].data(), 4 * (size_t) total_out) != 0) same = false;
@@ -436,6 +444,15 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
                   "MXFP8 grouped %dx[%d x %d] vs fp64 CPU (max abs %.2e, rel %.2e)",
                   n_groups, n_out, n_in, cpu_max_abs, cpu_max_rel);
     check(cpu_max_rel < std::ldexp(1.0, -20), what);
+#if BASALT_CUDA_CC == 89
+    if (frozen_sm89) {
+        std::snprintf(what, sizeof what, "MXFP8 grouped %dx[%d x %d]: frozen output (hash %llu)", n_groups, n_out, n_in,
+                      (unsigned long long) hash);
+        check(hash == frozen_sm89, what);
+    }
+#else
+    (void) frozen_sm89;
+#endif
     if (bench) {
         for (int T : {1, 2, 4, 6, 8, 16}) {
             if (T > max_cols) continue;
@@ -642,7 +659,7 @@ int main(int argc, char** argv) {
     pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (16-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);
-    grouped_case(8, 1024, 4096, 33, bench);
+    grouped_case(8, 1024, 4096, 33, bench, 18123734588602835749ULL);
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
