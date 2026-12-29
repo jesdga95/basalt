@@ -57,6 +57,7 @@ static_assert(sizeof(block_q8_1_mmq) == 4*sizeof(block_q8_1),      "Unexpected b
 
 static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     switch (type_x) {
+        case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
             return MMQ_Q8_1_DS_LAYOUT_D4;
         case GGML_TYPE_Q8_0:
@@ -253,7 +254,12 @@ struct ggml_cuda_mmq_util_funcs {
 // `if constexpr`: a switch would instantiate every format's functions for each tile of this one.
 template <ggml_type type, int J, bool fallback>
 static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_funcs() {
-    if constexpr (type == GGML_TYPE_Q2_0) {
+    if constexpr (type == GGML_TYPE_Q1_0) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q1_0<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+            ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+    } else if constexpr (type == GGML_TYPE_Q2_0) {
         return ggml_cuda_mmq_util_funcs(
             ggml_cuda_mmq_load_tiles_q2_0<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
@@ -945,6 +951,7 @@ void mul_mat_q_load(int64_t nrows_x) {
     prefix template void mul_mat_q_load<type>(int64_t nrows_x)
 #define DECL_MMQ_CASE(type) MMQ_INSTANCES(, type)
 
+MMQ_INSTANCES(extern, GGML_TYPE_Q1_0);
 MMQ_INSTANCES(extern, GGML_TYPE_Q2_0);
 MMQ_INSTANCES(extern, GGML_TYPE_Q8_0);
 MMQ_INSTANCES(extern, GGML_TYPE_Q5_0);

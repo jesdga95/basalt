@@ -66,6 +66,16 @@ inline uint16_t read_u16(const uint8_t* p) {
     return (uint16_t)(p[0] | (p[1] << 8));
 }
 
+// ---- Q1_0: 128 elements from an 18-byte block. Bit 1 -> +d, bit 0 -> -d.
+inline void dequantize_q1_0(const uint8_t* block, float* out) {
+    const float d = fp16_to_fp32(read_u16(block));
+    const float neg_d = -d;
+    const uint8_t* qs = block + 2;
+    for (int j = 0; j < 128; ++j) {
+        out[j] = ((qs[j >> 3] >> (j & 7)) & 1) ? d : neg_d;
+    }
+}
+
 // ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0 (ggml master 3cf03257).
 inline void dequantize_q2_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));

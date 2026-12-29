@@ -199,6 +199,17 @@ __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 template<typename dst_t>
+__device__ void dq_q1_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    // one "superblock" = 256 values = 2 blocks of 128; thread tid writes 8 values
+    const block_q1_0* x = (const block_q1_0*) vx + ibs * 2;
+    const int b = tid / 16, part = tid % 16;          // block 0..1, 8 values each
+    const float d = (float) x[b].d;
+    const uint8_t bits = x[b].qs[part];
+    for (int j = 0; j < 8; ++j) {
+        yy[b * 128 + part * 8 + j] = cvt<dst_t>(((bits >> j) & 1) ? d : -d);
+    }
+}
+template<typename dst_t>
 __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     // one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values
     const block_q2_0* x = (const block_q2_0*) vx + ibs * 4;
@@ -377,6 +388,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 23: dq_iq4_xs(vx, ibs, y, tid); break;
         case 10: dq_q2_k(vx, ibs, y, tid); break;
         case 11: dq_q3_k(vx, ibs, y, tid); break;
+        case 41: dq_q1_0(vx, ibs, y, tid); break;
         case 42: dq_q2_0(vx, ibs, y, tid); break;
         case 12: dq_q4_k(vx, ibs, y, tid); break;
         case 13: dq_q5_k(vx, ibs, y, tid); break;

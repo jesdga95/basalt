@@ -43,6 +43,7 @@ enum ggml_type {
     GGML_TYPE_IQ1_M = 29,
     GGML_TYPE_MXFP4 = 39,
     GGML_TYPE_NVFP4 = 40,
+    GGML_TYPE_Q1_0 = 41,
     GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_MXFP8 = 46,
     GGML_TYPE_COUNT = 47,
