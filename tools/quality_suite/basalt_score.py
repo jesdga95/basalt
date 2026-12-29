@@ -30,26 +30,55 @@ try:
 except ValueError as e:
     ap.error(f"--engine-args: {e}")
 # Reject flags the collector owns, so passthrough cannot silently override the pack/GPU selection.
-# Bare --model is rejected in any position: the engine's startup pre-scan reads every such token;
-# --model=... is rejected only in option position. Other owned flags likewise: option position only,
-# following the engine's own consumption (src/model/flag_table.cpp read_flag): value kinds consume the
-# next token, Switch/Custom do not. _noconsume mirrors the Switch/Custom names in
-# include/basalt/model/flag_table.inc at this commit (unknown flags error out in the engine anyway).
+# Two layers: the collector's own flags are emitted AFTER the passthrough (the engine assigns
+# left-to-right, last wins, and its --model pre-scan takes the last match), and the walk below
+# rejects owned flags in option position outright. Bare --model is rejected in any position (the
+# pre-scan reads every such token); --model=... only in option position. Consumption follows the
+# engine's read_flag (src/model/flag_table.cpp): value kinds and required-value customs consume the
+# next token; Switch and peek-style customs (_noconsume) and unknown flags (the engine rejects them)
+# do not. Sets mirror include/basalt/model/flag_table.inc kinds plus the required-value customs in
+# src/program/cli/arguments.cpp at this commit.
 _owned = {"--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
+_consume = {
+    "--adapt-decay", "--adapt-every", "--adapt-swaps", "--adapter",
+    "--checkpoint-pool-mib", "--conversation-cache-dir", "--conversation-cache-disk-mib", "--conversation-cache-disk-min-tokens",
+    "--conversation-cache-disk-queue-mib", "--conversation-cache-eviction", "--conversation-cache-mib", "--conversation-cache-min-free-mib",
+    "--conversation-cache-min-tokens", "--conversation-cache-page-lock", "--conversation-cache-park-mode", "--conversation-cache-prefault-mib",
+    "--conversation-cache-slots", "--conversation-idle-seconds", "--diag-drafter-gpu", "--diag-dump",
+    "--diag-gpu-cut", "--diag-gpu-ref", "--diag-gpu-trace", "--diag-logits",
+    "--diag-rows", "--diag-tensor-link", "--diag-tier-ram", "--diag-tier-vram",
+    "--dmtp-weights", "--draft-experts", "--draft-log", "--draft-vocab",
+    "--drafter", "--dump-final-r", "--dump-mixed", "--dump-residual",
+    "--dump-routing", "--eos-ids", "--expert-cache", "--expert-profile",
+    "--expert-profile-save", "--expert-profile-save-every", "--gpu", "--gpu-mode",
+    "--gpu-share", "--grammar", "--image", "--image-at",
+    "--image-pad-id", "--kv", "--kv-disk", "--kv-pool",
+    "--kv-resident", "--max-context", "--max-new", "--max-running",
+    "--model", "--more-samplers", "--mtp-max-t", "--mtp-window",
+    "--peer-adapt-swaps", "--peer-reserve-mib", "--plan-reclaim-mib", "--ple-delay-us",
+    "--ple-inflight", "--ple-io", "--ple-row-cache", "--pool-affinity",
+    "--pool-workers", "--ppl-base", "--ppl-out", "--prefill-cpu-share",
+    "--prefill-until", "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root",
+    "--ram-reserve-mib", "--resident-budget-gib", "--rope-freq-base", "--rope-freq-scale",
+    "--rope-scaling", "--script-filter", "--seed",
+    "--shared-expert-arena", "--short-read", "--spec", "--spec-corrupt",
+    "--spec-oracle", "--stall-seconds", "--suffix-draft", "--tail-role-token",
+    "--temperature", "--tokens", "--tokens-file", "--top-k",
+    "--top-p", "--trace-dir", "--turn-token", "--vram-reserve-mib",
+    "--vram-segment-mib", "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow",
+    "--yarn-ext-factor", "--yarn-orig-ctx",
+}
 _noconsume = {
     "--decode-timing", "--diag-batch-check", "--diag-fixed-experts", "--diag-gpu-check",
     "--diag-gpu-same", "--diag-main-card-bits", "--diag-serial-prompt", "--diag-sleep-refuse",
-    "--diag-teacher", "--diag-tier-frozen", "--diag-tree-verify", "--eos-ids",
-    "--exp", "--expert-cache", "--force-zero-doorbell", "--gap-warnings",
-    "--gpu-only-full", "--gpu-plan", "--gpu-stages", "--graph-only",
-    "--greedy", "--help", "--kv-pool", "--kv-resident",
+    "--diag-teacher", "--diag-tier-frozen", "--diag-tree-verify", "--exp",
+    "--force-zero-doorbell", "--gap-warnings", "--gpu-only-full", "--gpu-plan",
+    "--gpu-stages", "--graph-only", "--greedy", "--help",
     "--late-edit-checkpoint", "--mmap-experts", "--no-capture", "--no-pool",
-    "--no-prompt-skip", "--no-prompt-split", "--peer-exclusive", "--peer-reserve-mib",
-    "--plan-reclaim-mib", "--prefill", "--profile", "--relaxed-drafting",
-    "--reproducible", "--resident-budget-gib", "--resident-cpu-experts", "--resident-experts",
-    "--route-prior", "--route-tail-skip", "--seed", "--serve",
-    "--stage-timing", "--stats", "--stop-eos", "--temperature",
-    "--tokens", "--tokens-file", "--top-p", "--trace-gap-ms",
+    "--no-prompt-skip", "--no-prompt-split", "--peer-exclusive", "--prefill",
+    "--profile", "--relaxed-drafting", "--reproducible", "--resident-cpu-experts",
+    "--resident-experts", "--route-prior", "--route-tail-skip", "--serve",
+    "--stage-timing", "--stats", "--stop-eos", "--trace-gap-ms",
     "--trace-ring", "--vision", "--vision-external", "--vram-elastic",
     "--wait-stats",
 }
@@ -65,7 +94,7 @@ for _t in extra:
     elif _name in _owned or _name == "--model":
         _bad.add(_name)
     else:
-        _expect_val = _t.startswith("--") and "=" not in _t and _name not in _noconsume
+        _expect_val = _t.startswith("--") and "=" not in _t and _name in _consume
 if _bad:
     ap.error(f"--engine-args must not set collector-owned flags {', '.join(sorted(_bad))}; use the collector's --gpu/--gpu-mode/--max-context options")
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
@@ -77,9 +106,8 @@ os.makedirs(a.out, exist_ok=True)
 rows = os.path.join(a.out, "rows.txt")
 if os.path.exists(rows): os.remove(rows)
 log = open(os.path.join(a.out, "engine.log"), "w")
-cmd = [a.engine, "--serve", "--model", a.pack, "--gpu", a.gpu]
+cmd = [a.engine, "--serve"] + extra + ["--model", a.pack, "--gpu", a.gpu]
 if a.gpu_mode: cmd += ["--gpu-mode", a.gpu_mode]
-cmd += extra
 cmd += ["--max-context", str(a.max_context), "--prompt-cache", "0", "--ppl-out", rows]
 eng = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
 for line in eng.stdout:
