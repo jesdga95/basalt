@@ -173,11 +173,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.first_continuation = sl.produced == 1 && sl.drawn0 == 0;
-    if (w.d.first_continuation && o.lptune) {
-        sl.lptune_edited = true;
-        sl.lptune_pending = false;
-    } else if (o.lptune && sl.produced == 0 && !sl.lptune_edited)
-        sl.lptune_pending = true;   // the first window that produces the reply leaves the edit pending; the boundary replay must catch it
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);

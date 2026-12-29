@@ -525,8 +525,6 @@ public:
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
-        bool lptune_edited = false;    ///< this reply's state already carries the LPTune edit
-        bool lptune_pending = false;   ///< the reply has tokens but the edit has not applied yet
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
         std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
