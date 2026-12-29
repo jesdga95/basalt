@@ -19,6 +19,7 @@ import urllib.parse
 import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
 
@@ -29,9 +30,13 @@ MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is 
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
 MAX_PAGE_FIELDS = 4096              # annotations looked at on one page for its form fields
+MAX_PDF_TEXT_CHARS = 16 << 20       # total extracted text + form chars across read pages of one PDF
+MAX_PDF_IMAGE_BYTES = 64 << 20      # total encoded image bytes across read pages of one PDF
 _CACHE_ENTRIES = 32
+_CACHE_MAX_BYTES = 128 << 20
 
 _cache: OrderedDict[str, tuple] = OrderedDict()
+_cache_bytes = 0
 _cache_lock = threading.Lock()
 _request = threading.local()                # the image-source policy of the request this thread serves
 _parses = threading.Semaphore(2)            # PDFs are parsed outside the request turn: this bounds the CPU and memory
@@ -218,17 +223,28 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         if not pdf:
             raise ValueError(f"document {name!r} is not a PDF (it does not start with %PDF-)")
         key = f"pdf:{hashlib.sha256(data).hexdigest()}:{want!r}"
+        global _cache_bytes
         with _cache_lock:
-            hit = _cache.get(key)
-            if hit is not None:
+            cached = _cache.get(key)
+            if cached is not None:
                 _cache.move_to_end(key)
+                hit = cached[0]
+            else:
+                hit = None
         if hit is None:
             with _parses:
                 hit = _read_pdf(data, name, want)
-            with _cache_lock:
-                _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
-                    _cache.popitem(last=False)
+            item_bytes = _items_byte_size(hit[2])
+            if item_bytes <= _CACHE_MAX_BYTES:
+                with _cache_lock:
+                    old = _cache.pop(key, None)
+                    if old is not None:
+                        _cache_bytes -= old[1]
+                    _cache[key] = (hit, item_bytes)
+                    _cache_bytes += item_bytes
+                    while len(_cache) > _CACHE_ENTRIES or _cache_bytes > _CACHE_MAX_BYTES:
+                        _, (_, evicted_bytes) = _cache.popitem(last=False)
+                        _cache_bytes -= evicted_bytes
         pages, read, items = hit
         return _framed(name, pages, read, context, items)
     if want is not None:
@@ -247,6 +263,17 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         return (_text_item(_wrap(name, None, context, _clean(text))),)
     raise ValueError(f"document {name!r}: media type {media!r} is not read (PDF, Word, PowerPoint, Excel and text "
                      "documents are)")
+
+
+def _items_byte_size(items: tuple) -> int:
+    total = 0
+    for item in items:
+        if item.get("type") == "text":
+            total += len(item.get("text", "").encode("utf-8", "replace"))
+        elif item.get("type") == "image_url":
+            url = item.get("image_url", "")
+            total += len(url) if isinstance(url, str) else len(url.get("url", ""))
+    return total
 
 
 def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
@@ -272,7 +299,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars, filled = [], [], 0, 0, 0
+    items, text, scans, chars, image_bytes, filled = [], [], 0, 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
@@ -283,10 +310,16 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
         fields = _filled_fields(page)
         filled += len(fields)
         form = f"[page {k + 1}: filled form fields]\n" + "\n".join(fields) + "\n" if fields else ""
+        chars += len(form)
+        if chars > MAX_PDF_TEXT_CHARS:
+            raise ValueError(f"document {name!r}: extracted text exceeds {MAX_PDF_TEXT_CHARS >> 20} MiB limit")
         image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
         if image is None:
             text.append((f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n") + form)
             continue
+        image_bytes += len(image)
+        if image_bytes > MAX_PDF_IMAGE_BYTES:
+            raise ValueError(f"document {name!r}: embedded images exceed {MAX_PDF_IMAGE_BYTES >> 20} MiB limit")
         scans += 1
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
@@ -603,7 +636,19 @@ def _xml(z: zipfile.ZipFile, path: str, state: list[int] | None = None):
         raise ValueError(f"an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB unpacked")
     if state is not None:
         state[0] += len(raw)
+    _refuse_dtd(raw)
     return ElementTree.fromstring(raw)
+
+
+def _refuse_dtd(raw: bytes) -> None:
+    def refuse(*_args):
+        raise ValueError("an Office XML part must not contain a document type declaration")
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = refuse
+    parser.EntityDeclHandler = refuse
+    parser.UnparsedEntityDeclHandler = refuse
+    parser.Parse(raw, True)
 
 
 def _resolve_ooxml_target(base: str, target: str) -> str:

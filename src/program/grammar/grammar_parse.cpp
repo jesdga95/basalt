@@ -17,6 +17,10 @@ namespace basalt::program::grammar {
 namespace {
 
 constexpr uint32_t kMaxRepetition = 2000;
+constexpr int kMaxParseDepth = 200;
+constexpr size_t kMaxGrammarRules = 65536;
+constexpr size_t kMaxGrammarElements = 500000;
+constexpr size_t kMaxGrammarBytes = 4u << 20;
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
 bool is_word(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || is_digit(c); }
@@ -214,6 +218,8 @@ public:
 
 private:
     const char* src_ = nullptr;
+    int parse_depth_ = 0;
+    size_t total_elems_ = 0;
 
     std::string name_of(uint32_t id) const {
         for (const auto& kv : ids) if (kv.second == id) return kv.first;
@@ -234,7 +240,10 @@ private:
         return next;
     }
     void set_rule(uint32_t id, const Rule& r) {
+        if (id >= kMaxGrammarRules) throw std::runtime_error("grammar exceeds rule limit");
         if (rules.size() <= id) rules.resize(id + 1);
+        total_elems_ = total_elems_ - rules[id].size() + r.size();
+        if (total_elems_ > kMaxGrammarElements) throw std::runtime_error("grammar exceeds size limit");
         rules[id] = r;
     }
 
@@ -350,9 +359,16 @@ private:
     }
 
     const char* alternates(const char* p, const std::string& rule_name, uint32_t id, bool nested) {
+        struct DepthGuard {
+            int& d;
+            explicit DepthGuard(int& depth) : d(depth) { ++d; }
+            ~DepthGuard() { --d; }
+        } guard{parse_depth_};
+        if (parse_depth_ > kMaxParseDepth) throw std::runtime_error("grammar nesting depth exceeds limit");
         Rule rule;
         const char* pos = sequence(p, rule_name, rule, nested);
         while (*pos == '|') {
+            if (total_elems_ + rule.size() > kMaxGrammarElements) throw std::runtime_error("grammar exceeds size limit");
             rule.push_back({ElemType::Alt, 0});
             pos = space(pos + 1, true);
             pos = sequence(pos, rule_name, rule, nested);
@@ -558,6 +574,10 @@ std::shared_ptr<const Grammar> Grammar::parse(const std::string& gbnf, std::stri
 std::shared_ptr<const Grammar> Grammar::parse(const std::string& gbnf, std::string& err, const ParseOptions& opt) {
     // The parser walks the text as a C string; a raw NUL (a generator that forgot to escape, e.g. a decoded \u0000
     // from a JSON pattern) would otherwise surface as a cryptic "unexpected end of input" at the byte.
+    if (gbnf.size() > kMaxGrammarBytes) {
+        err = "grammar: grammar text exceeds size limit";
+        return nullptr;
+    }
     if (gbnf.find('\0') != std::string::npos) {
         err = "grammar: the grammar text contains a raw NUL byte";
         return nullptr;

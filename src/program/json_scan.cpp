@@ -1,6 +1,8 @@
 // src/program/json_scan.cpp - the request line's JSON scanner (json_scan.hpp).
 #include "basalt/program/json_scan.hpp"
 
+#include <limits>
+
 namespace basalt::program::json {
 
 bool Scan::finish_escaped_str(std::string& out) {
@@ -92,9 +94,11 @@ bool Scan::integer(int64_t& v) {
     if (i < n && (unsigned) (unsigned char) data[i] - (unsigned) '0' > 9u) ws();
     const size_t b = i;
     uint64_t acc = 0;
+    constexpr uint64_t kMax = (uint64_t) std::numeric_limits<int64_t>::max();
     while (i < n) {
         const unsigned d = (unsigned) (unsigned char) data[i] - (unsigned) '0';
         if (d > 9u) break;
+        if (acc > (kMax - d) / 10u) return false;
         acc = acc * 10u + d;
         ++i;
     }

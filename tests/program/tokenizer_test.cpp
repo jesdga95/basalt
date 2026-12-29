@@ -849,6 +849,11 @@ void memo_and_map_edges() {
     CHECK(t.encode("ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{2}));
     CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{10}));
     CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
+
+    // Overflowing / oversized token IDs in vocab.json must be rejected cleanly
+    CHECK(!t.load("{\"a\":18446744073709551615}", "", "[]", err));
+    CHECK(!t.load("{\"a\":999999999999}", "", "[]", err));
+    CHECK(!t.load("{\"a\":16777217}", "", "[]", err));
 }
 
 }  // namespace

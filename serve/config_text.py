@@ -23,8 +23,9 @@ from serve.util.config_json import without_comments
 
 DOTS = "•" * 8
 SALT, BOOT = os.urandom(16), os.urandom(4).hex()    # dots and revisions of an earlier run of the server are not this one's
-# a key and its value: a string, a list or a bare word
-PAIR = re.compile(r'("((?:[^"\\\n]|\\.)*)"\s*:\s*)("(?:[^"\\\n]|\\.)+"|\[[^\]]*\]|[^\s,"\[\]{}/]+)')
+# Match a key and colon first so non-secret list keys (such as "models": [...]) are not swallowed as a single value.
+KEY_COLON = re.compile(r'"((?:[^"\\\n]|\\.)*)"\s*:\s*')
+VALUE = re.compile(r'"(?:[^"\\\n]|\\.)+"|\[[^\]]*\]|[^\s,"\[\]{}/]+')
 # what the config may hold in each block, for the page to complete
 KEYS = {"server": sorted(SERVER_KEYS), "engine": sorted(ENGINE_KEYS), "entry": sorted(ENTRY_KEYS)}
 # the JSON reader's words, for a person
@@ -48,20 +49,47 @@ def _dots(value: str) -> str:
 def hide(text: str) -> tuple[str, list[str]]:
     """`text` with its secret values as dots, and the values as written."""
     values: list[str] = []
-
-    def dots(m):
-        if not _hides(m[2]):
-            return m[0]
-        values.append(m[3])
-        return f'{m[1]}"{_dots(m[3])}"'
-    return PAIR.sub(dots, text), values
+    out: list[str] = []
+    pos = 0
+    while (km := KEY_COLON.search(text, pos)) is not None:
+        if not _hides(km[1]):
+            out.append(text[pos:km.end()])
+            pos = km.end()
+            continue
+        vm = VALUE.match(text, km.end())
+        if vm is None:
+            out.append(text[pos:km.end()])
+            pos = km.end()
+            continue
+        values.append(vm[0])
+        out.append(text[pos:km.end()])
+        out.append(f'"{_dots(vm[0])}"')
+        pos = vm.end()
+    out.append(text[pos:])
+    return "".join(out), values
 
 
 def unhide(text: str, values: list[str]) -> str:
     """`text` with the values of `values` in place of their dots. Only under a key that hides its value: anywhere else the
     dots stay, and a check refuses them, or a move to another key would show the value."""
     of = {f'"{_dots(v)}"': v for v in values}
-    return PAIR.sub(lambda m: m[1] + of[m[3]] if m[3] in of and _hides(m[2]) else m[0], text)
+    out: list[str] = []
+    pos = 0
+    while (km := KEY_COLON.search(text, pos)) is not None:
+        if not _hides(km[1]):
+            out.append(text[pos:km.end()])
+            pos = km.end()
+            continue
+        vm = VALUE.match(text, km.end())
+        if vm is None:
+            out.append(text[pos:km.end()])
+            pos = km.end()
+            continue
+        out.append(text[pos:km.end()])
+        out.append(of.get(vm[0], vm[0]))
+        pos = vm.end()
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def bare(text: str) -> str:

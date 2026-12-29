@@ -78,6 +78,12 @@ class Text(unittest.TestCase):
             hidden, values = hide(text)
             self.assertEqual((unhide(hidden, values), len(values)), (text, 2))
             self.assertNotIn("12]", hidden.replace("}", "]"))
+        # commented-out secret inside a non-secret list key ("models": [...]) must still be hidden
+        commented = '{\n  "models": [\n    {\n      // "api-key": "top-secret"\n      "pack": "a.basalt"\n    }\n  ],\n  "key": ["s1", "s2"]\n}'
+        chidden, cvals = hide(commented)
+        self.assertNotIn("top-secret", chidden)
+        self.assertNotIn("s1", chidden)
+        self.assertEqual(unhide(chidden, cvals), commented)
         # a value that changed on disk is the new one, not what the dots stood for
         got = self.merged(lambda t: t.replace("8080", "8082"), lambda t: t.replace("s3cret", "n3w"))
         self.tab.save(got["text"], got["revision"], True)

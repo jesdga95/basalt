@@ -246,7 +246,10 @@ def _parts_of(content):
             text = part.get("text")
             if text is not None and not isinstance(text, str):
                 raise ValueError("content text must be a string")
-            items.append({"type": "text", "text": text or ""})
+            if items and items[-1]["type"] == "text":
+                items[-1]["text"] += text or ""
+            else:
+                items.append({"type": "text", "text": text or ""})
     return items
 
 

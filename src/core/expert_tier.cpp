@@ -108,6 +108,75 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
 
 bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p,
                             std::string& err) {
+    // Validate layer/expert offsets and sizes against range and file bounds before touching any bytes.
+    if (s_.n_layers <= 0 || s_.n_expert <= 0 || s_.layers.size() != (size_t) s_.n_layers) {
+        err = s_.name + ": invalid expert tier geometry";
+        return false;
+    }
+    uint64_t file_bytes = 0;
+    const bool have_file_bytes = !s_.path.empty() && platform::file_size(s_.path, file_bytes);
+    if (have_file_bytes && (s_.range.offset > file_bytes || s_.range.bytes > file_bytes - s_.range.offset)) {
+        err = s_.name + ": experts section lies outside the pack file";
+        return false;
+    }
+    const auto& lay = kernels::cpu::expert_layout();
+    for (int l = 0; l < s_.n_layers; ++l) {
+        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
+        if (el.has_per_expert()) {
+            const size_t ne = (size_t) s_.n_expert;
+            if (el.expert_bytes.size() != ne || el.expert_offset.size() != ne ||
+                el.expert_gu_type.size() != ne || el.expert_d_type.size() != ne ||
+                (!el.expert_up_type.empty() && el.expert_up_type.size() != ne)) {
+                err = s_.name + ": per-expert metadata length mismatch at layer " + std::to_string(l);
+                return false;
+            }
+            for (int e = 0; e < s_.n_expert; ++e) {
+                const uint64_t rel = el.expert_offset[(size_t) e];
+                const uint64_t b = el.expert_bytes[(size_t) e];
+                if (b == 0 || b > el.blob_bytes || rel > UINT64_MAX - b || el.offset > UINT64_MAX - (rel + b)) {
+                    err = s_.name + ": invalid per-expert offset or size at layer " + std::to_string(l);
+                    return false;
+                }
+                const uint64_t end = el.offset + rel + b;
+                if ((s_.range.bytes > 0 && end > s_.range.bytes) ||
+                    (have_file_bytes && (s_.range.offset > file_bytes || end > file_bytes - s_.range.offset))) {
+                    err = s_.name + ": per-expert blob exceeds pack bounds at layer " + std::to_string(l);
+                    return false;
+                }
+            }
+        } else if (!lay.expert_bytes.empty() && lay.n_layers == s_.n_layers && lay.has_per_expert(l)) {
+            for (int e = 0; e < s_.n_expert; ++e) {
+                const uint64_t rel = lay.expert_off[(size_t) l][(size_t) e];
+                const uint64_t b = lay.blob_size(l, e);
+                if (b == 0 || rel > UINT64_MAX - b || el.offset > UINT64_MAX - (rel + b)) {
+                    err = s_.name + ": invalid expert layout offset or size at layer " + std::to_string(l);
+                    return false;
+                }
+                const uint64_t end = el.offset + rel + b;
+                if ((s_.range.bytes > 0 && end > s_.range.bytes) ||
+                    (have_file_bytes && (s_.range.offset > file_bytes || end > file_bytes - s_.range.offset))) {
+                    err = s_.name + ": expert layout blob exceeds pack bounds at layer " + std::to_string(l);
+                    return false;
+                }
+            }
+        } else if (el.blob_bytes > 0) {
+            if ((uint64_t) s_.n_expert > UINT64_MAX / el.blob_bytes) {
+                err = s_.name + ": layer expert size overflow at layer " + std::to_string(l);
+                return false;
+            }
+            const uint64_t total = (uint64_t) s_.n_expert * el.blob_bytes;
+            if (el.offset > UINT64_MAX - total) {
+                err = s_.name + ": layer expert offset overflow at layer " + std::to_string(l);
+                return false;
+            }
+            const uint64_t end = el.offset + total;
+            if ((s_.range.bytes > 0 && end > s_.range.bytes) ||
+                (have_file_bytes && (s_.range.offset > file_bytes || end > file_bytes - s_.range.offset))) {
+                err = s_.name + ": layer experts exceed pack bounds at layer " + std::to_string(l);
+                return false;
+            }
+        }
+    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) dev = s_.gpus.cards.empty() ? 0 : s_.gpus.cards[0].device;
     device_ = dev;
@@ -605,6 +674,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                              : platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
+        if (s_.range.offset > file_.size() || s_.range.bytes > file_.size() - s_.range.offset) {
+            err = s_.name + ": mapped experts section lies outside the file";
+            return false;
+        }
         platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
     auto uniform_scales = [&](int gu, int down) {
@@ -622,6 +695,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         if (!uniform_scales(el.gu_type, el.d_type) ||
             !kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
             return false;
+        if (f.bytes > el.blob_bytes) {
+            err = s_.name + ": expert format size exceeds declared blob size at layer " + std::to_string(l);
+            return false;
+        }
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
@@ -643,6 +720,10 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 kernels::cpu::NativeFmt f;
                 if (!uniform_scales(gu, dt) ||
                     !kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
+                if (f.bytes > blob_bytes_at(l, e)) {
+                    err = s_.name + ": per-expert format size exceeds declared blob size at layer " + std::to_string(l);
+                    return false;
+                }
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;

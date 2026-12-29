@@ -132,26 +132,25 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
         rule += " (";
         if (!required_kv_rules.empty()) rule += " \",\" space ( ";
 
-        std::function<std::string(size_t, bool)> get_recursive_refs = [&](size_t idx, bool first_is_optional) {
-            std::string res;
-            if (idx >= optional_props.size()) return res;
+        const size_t n_opt = optional_props.size();
+        const std::string pre = name + (name.empty() ? "" : "-");
+        // Build optional-property rest chains bottom-up (O(N) time, O(1) stack).
+        std::vector<std::string> rest_ref(n_opt);
+        for (size_t idx = n_opt; idx-- > 0;) {
             const OptProp& p = optional_props[idx];
-            std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
-            if (first_is_optional) {
-                res = comma_ref + (p.is_additional ? "*" : "?");
-            } else {
-                res = p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
+            const std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
+            std::string opt_seq = comma_ref + (p.is_additional ? "*" : "?");
+            if (idx + 1 < n_opt) opt_seq += " " + rest_ref[idx + 1];
+            if (idx > 0) {
+                rest_ref[idx] = add_rule(pre + optional_props[idx - 1].name + "-rest", opt_seq);
             }
-            if (idx + 1 < optional_props.size()) {
-                res += " " + add_rule(name + (name.empty() ? "" : "-") + p.name + "-rest",
-                                      get_recursive_refs(idx + 1, true));
-            }
-            return res;
-        };
-
-        for (size_t i = 0; i < optional_props.size(); i++) {
+        }
+        for (size_t i = 0; i < n_opt; i++) {
             if (i > 0) rule += " | ";
-            rule += get_recursive_refs(i, false);
+            const OptProp& p = optional_props[i];
+            const std::string comma_ref = "( \",\" space " + p.kv_rule + " )";
+            rule += p.kv_rule + (p.is_additional ? " " + comma_ref + "*" : "");
+            if (i + 1 < n_opt) rule += " " + rest_ref[i + 1];
         }
         if (!required_kv_rules.empty()) rule += " )";
         rule += " )?";
@@ -201,6 +200,9 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
     }
 
     std::unordered_set<const SchemaNode*> active{&schema};
+    std::unordered_map<const SchemaNode*, uint8_t> visited;   // bit 0: optional, bit 1: required
+    size_t all_of_steps = 0;
+    static constexpr size_t kMaxAllOfSteps = 16384;
     std::unordered_set<std::string> required;
     std::vector<std::pair<std::string, const SchemaNode*>> properties;
     std::unordered_map<std::string, size_t> prop_idx;
@@ -211,6 +213,7 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
     std::vector<const SchemaNode*> other_branches;
 
     std::function<void(const SchemaNode&, bool)> add_component = [&](const SchemaNode& comp, bool is_required) {
+        if (saw_cycle) return;
         if (!active.insert(&comp).second) {
             errors.push_back("Cyclic $ref in allOf");
             saw_cycle = true;
@@ -221,6 +224,17 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
             const SchemaNode* p;
             ~EraseGuard() { s.erase(p); }
         } guard{active, &comp};
+
+        const uint8_t prev = visited[&comp];
+        const uint8_t need = is_required ? 2u : 1u;
+        if ((prev & (is_required ? 2u : 3u)) != 0) return;
+        const bool first_visit = prev == 0;
+        visited[&comp] = prev | need;
+        if (++all_of_steps > kMaxAllOfSteps) {
+            errors.push_back("allOf exceeds complexity limit");
+            saw_cycle = true;
+            return;
+        }
 
         if (comp.kind == SchemaNode::Ref) {
             if (!comp.target) {
@@ -250,14 +264,16 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
                 if (is_required && prop.required) required.insert(prop.name);
             }
         } else if (comp.kind == SchemaNode::Enum) {
-            ++enum_branches;
-            std::unordered_set<std::string> branch_vals;
-            for (const auto& v : comp.values) {
-                std::string r = generate_constant_rule(v);
-                if (branch_vals.insert(r).second) enum_values[r] += 1;
+            if (first_visit) {
+                ++enum_branches;
+                std::unordered_set<std::string> branch_vals;
+                for (const auto& v : comp.values) {
+                    std::string r = generate_constant_rule(v);
+                    if (branch_vals.insert(r).second) enum_values[r] += 1;
+                }
             }
         } else if (comp.kind != SchemaNode::Any) {
-            other_branches.push_back(&comp);
+            if (first_visit) other_branches.push_back(&comp);
         }
     };
     for (const auto& child : schema.children) {
@@ -370,6 +386,12 @@ std::string SchemaConverter::Impl::visit_all_of(const SchemaNode& schema, const 
 }
 
 std::string SchemaConverter::Impl::visit(const SchemaNode& schema, const std::string& name) {
+    struct DepthGuard {
+        int& d;
+        explicit DepthGuard(int& depth) : d(depth) { ++d; }
+        ~DepthGuard() { --d; }
+    } guard{visit_depth_};
+    if (visit_depth_ > kMaxConvertDepth) throw std::invalid_argument("schema nesting depth exceeds limit");
     std::string rule_name = is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
     std::string sub_name = name + (name.empty() ? "" : "-");
 

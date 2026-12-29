@@ -605,6 +605,65 @@ static void test_required_text_or_object() {
 
 using namespace grammar_schema_test;
 
+static void test_schema_dos_limits() {
+    std::string err;
+    // 1. Deep $ref chain (1000 refs -> depth limit error, no stack overflow)
+    {
+        std::string s = "{\"$ref\":\"#/$defs/r0\",\"$defs\":{";
+        for (int i = 0; i < 1000; ++i) {
+            if (i > 0) s += ",";
+            s += "\"r" + std::to_string(i) + "\":";
+            s += (i + 1 < 1000) ? "{\"$ref\":\"#/$defs/r" + std::to_string(i + 1) + "\"}" : "{\"type\":\"string\"}";
+        }
+        s += "}}";
+        CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
+    }
+    // 2. Many optional properties (10000 -> iterative rest chain + rule limit, no stack overflow)
+    {
+        std::string s = "{\"type\":\"object\",\"properties\":{";
+        for (int i = 0; i < 10000; ++i) {
+            if (i > 0) s += ",";
+            s += "\"p" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        s += "}}";
+        CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
+    }
+    // 3. Very long property name with additionalProperties: true (trie depth limit, no stack overflow)
+    {
+        std::string name(1000, 'a');
+        std::string s = "{\"type\":\"object\",\"properties\":{\"" + name + "\":{\"type\":\"string\"}},\"additionalProperties\":true}";
+        CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
+    }
+    // 4. Exponential allOf diamond (40 levels -> memoized in O(N), finishes instantly)
+    {
+        std::string s = "{\"$ref\":\"#/$defs/d0\",\"$defs\":{";
+        for (int i = 0; i < 40; ++i) {
+            if (i > 0) s += ",";
+            s += "\"d" + std::to_string(i) + "\":";
+            if (i + 1 < 40)
+                s += "{\"allOf\":[{\"$ref\":\"#/$defs/d" + std::to_string(i + 1) + "\"},{\"$ref\":\"#/$defs/d" + std::to_string(i + 1) + "\"}]}";
+            else
+                s += "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}";
+        }
+        s += "}}";
+        CHECK(!json_schema_to_gbnf(s, err).empty());
+    }
+    // 5. Duplicate type array nested 16 levels (deduplicated, small grammar)
+    {
+        std::string s = "{\"type\":\"string\"}";
+        for (int i = 0; i < 16; ++i) {
+            s = "{\"type\":[\"object\",\"object\"],\"properties\":{\"a\":" + s + "}}";
+        }
+        const std::string gbnf = json_schema_to_gbnf(s, err);
+        CHECK(!gbnf.empty() && gbnf.size() < 65536);
+    }
+    // 6. Deeply nested GBNF parentheses (no stack overflow)
+    {
+        std::string g = "root ::= " + std::string(400, '(') + "\"a\"" + std::string(400, ')');
+        CHECK(!Grammar::parse(g, err) && !err.empty());
+    }
+}
+
 int run_grammar_schema_test() {
     set_test_tool_form();
     test_json_args();
@@ -635,6 +694,7 @@ int run_grammar_schema_test() {
     test_mixed_union_and_param_close_exclusion();
     test_strict_keeps_required_enum();
     test_required_text_or_object();
+    test_schema_dos_limits();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

@@ -401,8 +401,14 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
         return out.str();
     }
 
+    static constexpr size_t kMaxNotStringsDepth = 256;
+    static constexpr size_t kMaxNotStringsNodes = 4096;
+    if (trie.nodes.size() > kMaxNotStringsNodes)
+        throw std::invalid_argument("schema property names in additionalProperties exclusion exceed complexity limit");
     out << "[\"] ( ";
-    std::function<void(size_t, bool, int)> walk = [&](size_t idx, bool after_bs, int hex_rem) {
+    std::function<void(size_t, bool, int, size_t)> walk = [&](size_t idx, bool after_bs, int hex_rem, size_t depth) {
+        if (depth > kMaxNotStringsDepth)
+            throw std::invalid_argument("schema property names in additionalProperties exclusion exceed complexity limit");
         const auto& node = trie.nodes[idx];
         std::string rejects;
         bool has_backslash_child = false;
@@ -420,19 +426,19 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
             out << "[" << c << "]";
             if (!after_bs && hex_rem == 0 && cp == '\\') {
                 out << " (";
-                walk(child, true, 0);
+                walk(child, true, 0, depth + 1);
                 out << ")";
             } else if (after_bs && cp == 'u') {
                 out << " (";
-                walk(child, false, 4);
+                walk(child, false, 4, depth + 1);
                 out << ")";
             } else if (hex_rem > 1) {
                 out << " (";
-                walk(child, false, hex_rem - 1);
+                walk(child, false, hex_rem - 1, depth + 1);
                 out << ")";
             } else if (!trie.nodes[child].children.empty()) {
                 out << " (";
-                walk(child, false, 0);
+                walk(child, false, 0, depth + 1);
                 out << ")";
                 if (trie.nodes[child].pattern < 0) out << "?";
             } else {
@@ -471,7 +477,7 @@ std::string SchemaConverter::Impl::not_strings(const std::vector<std::string>& s
             }
         }
     };
-    walk(0, false, 0);
+    walk(0, false, 0, 0);
 
     out << " )";
     if (trie.nodes[0].pattern < 0) out << "?";

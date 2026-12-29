@@ -285,11 +285,10 @@ class Scans(unittest.TestCase):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(pdf, "scan.pdf"), {"type": "text", "text": "Read it."}]}]})
         items = messages[0]["content"]
-        self.assertEqual([i["type"] for i in items], ["text", "image", "text", "text"])
+        self.assertEqual([i["type"] for i in items], ["text", "image", "text"])
         self.assertTrue(items[0]["text"].endswith("[page 2: scanned, as an image]\n"), items[0]["text"])
         self.assertEqual(items[1]["source"], "data:image/jpeg;base64," + b64(scan))   # the scan's own bytes
-        self.assertEqual(items[2]["text"], "[page 3]\nLast page\n</document>\n\n")
-        self.assertEqual(items[3]["text"], "Read it.")
+        self.assertEqual(items[2]["text"], "[page 3]\nLast page\n</document>\n\nRead it.")
 
     def test_a_page_with_little_text_keeps_its_picture(self):
         """A slide or a stamped scan: its few words, then its main image; a small picture stays out."""
@@ -505,8 +504,7 @@ class TextDocuments(unittest.TestCase):
                 {"type": "text", "text": "slide one"},
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}]}}]}]})
         self.assertEqual(messages[0]["content"], [
-            {"type": "text", "text": '<document name="deck">\n'},
-            {"type": "text", "text": "slide one"},
+            {"type": "text", "text": '<document name="deck">\nslide one'},
             {"type": "image", "source": "data:image/png;base64,AA=="},
             {"type": "text", "text": "\n</document>"}])
 
@@ -888,6 +886,49 @@ class OverHttp(unittest.TestCase):
             {"type": "file", "file": {"filename": "x.pdf", "file_data": "data:application/pdf;base64," + b64(b"%PDF-1.4 x")}}]}]})
         self.assertEqual(status, 400, reply)
         self.assertIn("could not be read as a PDF", reply["error"]["message"])
+
+    def test_office_xml_dtd_and_entity_bomb_refused(self):
+        bomb = (b'<?xml version="1.0"?>'
+                b'<!DOCTYPE lolz [<!ENTITY a "xxxxxxxxxx"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>'
+                b'<w:document ' + W.encode() + b'><w:body><w:p><w:r><w:t>&b;</w:t></w:r></w:p></w:body></w:document>')
+        data = office({"word/document.xml": bomb})
+        with self.assertRaisesRegex(ValueError, "document type declaration"):
+            documents.expand_documents([anthropic_doc(data, "bomb.docx", "")])
+
+    def test_pdf_text_and_image_budgets_and_byte_cache(self):
+        pdf = make_pdf(["A" * 50, "B" * 50])
+        old_text = documents.MAX_PDF_TEXT_CHARS
+        documents.MAX_PDF_TEXT_CHARS = 60
+        try:
+            with self.assertRaisesRegex(ValueError, "extracted text exceeds"):
+                documents._read_pdf(pdf, "big.pdf", None)
+        finally:
+            documents.MAX_PDF_TEXT_CHARS = old_text
+
+        scan = jpeg()
+        spdf = make_pdf([scan, scan])
+        old_img = documents.MAX_PDF_IMAGE_BYTES
+        documents.MAX_PDF_IMAGE_BYTES = 100
+        try:
+            with self.assertRaisesRegex(ValueError, "embedded images exceed"):
+                documents._read_pdf(spdf, "imgs.pdf", None)
+        finally:
+            documents.MAX_PDF_IMAGE_BYTES = old_img
+
+        old_cap = documents._CACHE_MAX_BYTES
+        documents._cache.clear()
+        documents._cache_bytes = 0
+        documents._CACHE_MAX_BYTES = 180
+        try:
+            documents.expand_documents([anthropic_doc(make_pdf(["1" * 100]), "p1.pdf", "application/pdf")])
+            self.assertEqual(len(documents._cache), 1)
+            documents.expand_documents([anthropic_doc(make_pdf(["2" * 100]), "p2.pdf", "application/pdf")])
+            self.assertEqual(len(documents._cache), 1)
+            self.assertLessEqual(documents._cache_bytes, documents._CACHE_MAX_BYTES)
+        finally:
+            documents._cache.clear()
+            documents._cache_bytes = 0
+            documents._CACHE_MAX_BYTES = old_cap
 
 
 if __name__ == "__main__":

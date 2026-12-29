@@ -490,13 +490,25 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
         return false;
     }
     const uint64_t n_embd = t->shape[0];
+    if (n_embd != (uint64_t) cfg_.n_embd) {
+        err = "token_embd.weight width does not match model geometry";
+        return false;
+    }
     if (token < 0 || (uint64_t) token >= t->shape[1]) {
         err = "token id out of range";
         return false;
     }
     const bool q8 = t->type == 8, bf16 = t->type == 30;
+    if ((q8 && n_embd % 32 != 0) || (!bf16 && !q8 && n_embd % 256 != 0)) {
+        err = "token_embd.weight width is not block-aligned";
+        return false;
+    }
     const uint64_t q5_block = 176;
     const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
+    if (row_bytes == 0 || row_bytes > t->bytes || (uint64_t) token > (t->bytes - row_bytes) / row_bytes) {
+        err = "token_embd.weight row is outside the tensor bounds";
+        return false;
+    }
     std::vector<uint8_t> row(row_bytes);
     if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
         err = "cannot read the embedding row";

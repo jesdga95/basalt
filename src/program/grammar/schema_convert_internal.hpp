@@ -123,6 +123,11 @@ struct SchemaConverter::Impl {
     std::vector<std::string> errors;
     bool skipped_pattern = false;
     size_t max_permute = 1;
+    int visit_depth_ = 0;
+    size_t grammar_bytes_ = 0;
+    static constexpr int kMaxConvertDepth = 200;
+    static constexpr size_t kMaxGrammarRules = 16384;
+    static constexpr size_t kMaxGrammarBytes = 2u << 20;
     std::vector<uint32_t> excl_tag_pts;
     std::string excl_string_rule, excl_string1_rule, excl_object_rule, excl_array_rule, excl_value_rule;
 

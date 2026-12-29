@@ -316,6 +316,12 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
                     err = "vocab.json: bad entry";
                     return false;
                 }
+                if (id < 0 || id > 16 * 1024 * 1024) {
+                    raw_.clear();
+                    special_.clear();
+                    err = "vocab.json: token id out of range";
+                    return false;
+                }
                 max_id = std::max(max_id, id);
                 const size_t uid = (size_t) id;
                 if (uid >= raw_.size()) {
