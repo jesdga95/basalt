@@ -523,7 +523,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     }
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
-        // Without the event await_fetch() would pass a stale one: wait for the copies here instead.
+        // Without the event nothing marks the end of these copies: wait for them here (await_fetch() then errors).
         if (refused("event", cudaEventRecord(fetch_ev_, fetch_stream_))) (void) cudaStreamSynchronize(fetch_stream_);
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
