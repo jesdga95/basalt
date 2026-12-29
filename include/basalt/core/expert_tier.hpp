@@ -372,6 +372,7 @@ public:
     void append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const;
 
 private:
+
     /// Per-stage GPU/layout probe shared by open() and open_split(); owns any temporary early VRAM guard.
     struct OpenProbe {
         Reserve reserve{};
@@ -401,6 +402,8 @@ private:
     bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, int ram_cap, uint64_t avail,
                      uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
                      bool ram_given, bool log_ram_floor, bool commit_short, core::LoadPlan& reads, std::string& err);
+
+    friend struct TierLandTestAccess;
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.

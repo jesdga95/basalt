@@ -79,8 +79,13 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            // the copy may not have landed: do not apply it, and do not free the home's RAM place or the slot
+            tier_failed_ = true;
             basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            pending_.erase(pending_.begin() + (ptrdiff_t) keep, pending_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(p);
     }
     pending_.resize(keep);
@@ -93,13 +98,18 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
+        if (!peers_[(size_t) m.card]->read_until(m.in_mark, err)) {
+            tier_failed_ = true;
+            peer_moves_.erase(peer_moves_.begin() + (ptrdiff_t) keep, peer_moves_.begin() + (ptrdiff_t) i);
+            return;
+        }
         apply(m);
     }
     peer_moves_.resize(keep);
 }
 
 void ExpertTier::land_all() {
+
     const bool bulk_ok = finish_bulk();
     if (!bulk_ok) tier_failed_ = true;
     if (!tier_failed_) issue(-1, kAllPieces);
@@ -132,6 +142,7 @@ void ExpertTier::land_all() {
     pending_.clear();
     claims_ = 0;
     if (peer_moves_.empty()) return;
+
     bool peer_ok = true;
     for (const auto& p : peers_) {
         std::string err;
