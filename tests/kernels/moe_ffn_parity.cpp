@@ -7,6 +7,7 @@
 //     F=256 tensor-parallel shard width.
 //   - router and top_k: a token's rows are bitwise the same in a window of 1, 8 and 12 rows and at any position in it.
 //   - a microbench line per kernel: microseconds per call, and the weight bytes the pairs read per second.
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/moe_ffn.hpp"
@@ -455,19 +456,24 @@ int main(int argc, char** argv) {
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         const bool is_compact = integrated != 0 && sms > 0 && sms <= 64;
         // the gate/up rows_kernel launch is skipped only inside the FP32-row band: 8 pairs at both widths
-        const auto skips_rows = [&](int n) { return !is_compact && n * K <= 8; };
-        // extended width invariance: row 5 alone vs windows of 2, 8, 31, 64, 128 and 160 rows
+        const auto expected_pdl = [&](int n, bool first_plain) -> long {
+            if (BASALT_CUDA_CC < 90) return 0;
+            return (!is_compact && n * K <= 8 ? 2 : 3) - int(first_plain);
+        };
+        // extended width invariance: row 5 alone vs windows of 2 to 160 rows, on both sides of the tile shapes' limits
         std::printf("tile extended width invariance (2..160 rows, isolated RNG):\n");
         {
             int bad_ext = 0;
+            uint64_t bits = 0;
             for (const int spread : {E, 12}) {
                 const auto all = choices_from(rng_ext, RW_EXT, spread);
                 std::vector<float> y1, h1;
                 run_for(ex, dtb, dgx_ext, F, 5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-                for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 8}, {0, 31}, {0, 64}, {0, 128}, {0, 160}}) {
+                for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 4}, {2, 5}, {2, 8}, {0, 15}, {0, 31}, {0, 64}, {0, 127}, {0, 128}, {0, 160}}) {
                     std::vector<float> yy, hh;
                     run_for(ex, dtb, dgx_ext, F, t0, n,
                             std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
+                    for (const auto* v : {&yy, &hh}) bits = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(v->data()), v->size() * 4, bits);
                     const int row = 5 - t0;
                     const bool same = !std::memcmp(&yy[(size_t) row * K * H], y1.data(), (size_t) K * H * 4) &&
                                       !std::memcmp(&hh[(size_t) row * K * F], h1.data(), (size_t) K * F * 4);
@@ -476,7 +482,15 @@ int main(int argc, char** argv) {
                     bad_ext += !same;
                 }
             }
-            fails += bad_ext != 0;
+            // every row's h and y, held to the bits the tile gave when all widths took one shape (the draws are libstdc++'s)
+#if defined(__GLIBCXX__)
+            constexpr uint64_t kFrozen = 0x2665bb1c3d5c4fb7ull;
+            const bool held = BASALT_CUDA_CC >= 90 || H != 2048 || bits == kFrozen;
+#else
+            const bool held = true;
+#endif
+            std::printf("  all windows, h and y: hash %016llx, %s\n", (unsigned long long) bits, held ? "ok" : "not the frozen one");
+            fails += bad_ext != 0 || !held;
         }
         // PDL parity: PdlScope(true) and PdlScope(true, true) must match plain bit for bit with exact pdl_count()
         std::printf("tile PDL parity (PdlScope(true) and PdlScope(true, true) vs plain, spread %d and 12):\n", E);
@@ -494,8 +508,8 @@ int main(int argc, char** argv) {
                     basalt::kernels::pdl_count() = 0;
                     run_for(ex, dtb, dgx_ext, F, 0, n, gi, y_fp, h_fp, true, true);
                     const long c_fp = basalt::kernels::pdl_count();
-                    const long exp_pdl = skips_rows(n) ? 2 : 3;
-                    const long exp_fp = exp_pdl - 1;
+                    const long exp_pdl = expected_pdl(n, false);
+                    const long exp_fp = expected_pdl(n, true);
                     const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                         !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                     const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
@@ -592,8 +606,8 @@ int main(int argc, char** argv) {
                 basalt::kernels::pdl_count() = 0;
                 run_for(ex256, dtb256, dgx_ext, F256, 0, n, gi, y_fp, h_fp, true, true);
                 const long c_fp = basalt::kernels::pdl_count();
-                const long exp_pdl = skips_rows(n) ? 2 : 3;
-                const long exp_fp = exp_pdl - 1;
+                const long exp_pdl = expected_pdl(n, false);
+                const long exp_fp = expected_pdl(n, true);
                 const bool eq_pdl = c_pdl == exp_pdl && !std::memcmp(y_pdl.data(), y_plain.data(), y_plain.size() * 4) &&
                                     !std::memcmp(h_pdl.data(), h_plain.data(), h_plain.size() * 4);
                 const bool eq_fp = c_fp == exp_fp && !std::memcmp(y_fp.data(), y_plain.data(), y_plain.size() * 4) &&
