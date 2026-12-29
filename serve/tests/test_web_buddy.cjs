@@ -128,6 +128,16 @@ async function page({ still = false, luck } = {}) {
   assert.ok(p.hit.classList.contains("held") && p.log.scrollTop === 520, "held for a moment first, he is picked up");
   touch("pointerup", 100, 500, finger); await p.run(3000);
 
+  // Typing on a second line wakes the idle figure. Hiding him stops the reaction to later edits.
+  p = await page({ luck: .1 }); p.tell({ empty: false, talk: false }); await p.run(100); p.reset();
+  await p.run(500); assert.equal(p.count(), 0, "standing still before typing");
+  p.ctx.BTBuddy.typed({ value: "one\ntwo", selectionStart: 7 });
+  await p.run(500);
+  assert.ok(p.count() > 0);
+  p.ctx.BTBuddy.hide(true);
+  p.ctx.BTBuddy.typed({ value: "one\ntwo!", selectionStart: 8 });
+  await quiet("typing while hidden");
+
   // reduced motion: one still picture for each state
   p = await page({ still: true });
   p.tell({}); await p.run(5000); assert.ok(p.speaks()); p.reset();

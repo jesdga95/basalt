@@ -142,4 +142,16 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   assert.equal(b.doc.title, "Solicitudes de Basalt");
 }
 
+// A direct view switch leaves the URL alone. Navigation updates it even within the same view.
+{
+  const t = boot("/proxy/"), shell = t.ctx.BTShell;
+  assert.equal(shell.current(), "console");
+  shell.show("requests", false);
+  assert.equal(t.loc.pathname, "/proxy/");
+  assert.equal(shell.current(), "requests");
+  shell.go("requests", "http://h/proxy/api-monitor");
+  assert.equal(t.loc.pathname, "/proxy/api-monitor");
+  assert.equal(t.n.requests.start, 1);
+}
+
 console.log("Web shell: passed");

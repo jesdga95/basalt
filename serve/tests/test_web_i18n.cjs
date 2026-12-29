@@ -165,6 +165,12 @@ function loadLoader({ stored, language, hold = false, missing = [] } = {}) {
 const { BTI18N } = loadLoader({ language: "de-DE" });   // no dictionary for the browser language: English
 assert.equal(BTI18N.lang, "en");
 assert.equal(BTI18N.tag, "en-US");
+{
+  const title = { nodeType: 1, childNodes: [], hasAttribute: attr => attr === "data-i18n", getAttribute: () => "topbar.console", querySelectorAll: () => [] };
+  BTI18N.apply(title);
+  assert.equal(title.textContent, "Console");
+  assert.equal(BTI18N.date(Date.UTC(2025, 11, 31, 23), { year: "numeric", timeZone: "UTC" }), "2025");
+}
 assert.equal(BTI18N.t("hero.decode"), "Decode");
 assert.equal(BTI18N.stateLabel("queued"), "Queued");
 assert.equal(BTI18N.stateLabel("completed"), "Completed");   // completed and error are dictionary states
@@ -429,6 +435,12 @@ for (const f of ["index.html"]) {
   assert.deepEqual(got, ["secret-1", "secret-2"]);
   assert.equal(ctx.BTLock.key(), "secret-2");
   assert.equal(sess["basalt.key"], "secret-2");
+  ctx.BTLock.show(true);
+  assert.equal(els[".note"].textContent, ctx.BTI18N.t("lock.refused"));
+  els["#key"].oninput();
+  assert.equal(els[".note"].textContent, "");
+  ctx.BTLock.hide();
+  assert.ok(lockHost.hidden);
 }
 
 // Only the language in use loads at start, named by the file list; the others load when picked.
@@ -531,4 +543,40 @@ for (const f of fs.readdirSync(webDir).filter(f => f.endsWith(".js") && f !== "m
 for (const f of ["app.js", "monitor.js", "topbar.js", "chat.js", "bench.js", "share.js", "lock.js", "shell.js"]) {
   assert.ok(/BTI18N\.onChange\(/.test(fs.readFileSync(path.join(webDir, f), "utf8")), `${f} does not subscribe to the language signal`);
 }
-console.log("Web i18n in-place switch: passed");
+// Model controls follow the named model, even if a different one is asleep or busy.
+(async () => {
+  const ctx = loadLoader({ language: "en-US" }), posts = [], copied = [];
+  const bar = { addEventListener() {}, contains: () => false };
+  ctx.BTLock = { key: () => "" };
+  ctx.fetch = async (url, opts) => { posts.push([url, JSON.parse(opts.body)]); return { ok: true }; };
+  ctx.isSecureContext = true; ctx.navigator.clipboard = { writeText: async text => copied.push(text) };
+  vm.runInNewContext(fs.readFileSync(path.join(webDir, "topbar.js"), "utf8") + "\nglobalThis.BTBar = BTBar;", ctx);
+  const awake = { id: "A", status: { value: "loaded" }, running: 0, queued: 0 };
+  const asleep = { ...awake, id: "B", asleep: true };
+  const snapshot = { engine: { model: "B" }, models: [asleep, awake], live: { state: "idle", queued: 1 } };
+  ctx.BTBar.init(bar, "console");
+  ctx.BTBar.update(snapshot);
+  assert.equal(ctx.BTBar.snapshot(), snapshot);
+  assert.equal(ctx.BTBar.model(), "A");
+  const rig = ctx.BTBar.rig();
+  assert.deepEqual([rig.model, rig.ready, rig.busy], ["A", true, true]);
+  ctx.BTBar.setPage("requests");
+  assert.match(bar.innerHTML, /data-view="requests" aria-current="page"/);
+  ctx.BTChat = { isOpen: () => true };
+  ctx.BTBar.refresh();
+  assert.match(bar.innerHTML, /data-act="chat" aria-expanded="true"/);
+  assert.ok(await ctx.BTBar.copy("A"));
+  assert.deepEqual(copied, ["A"]);
+  const busy = ctx.BTBar.rowView({ ...awake, queued: 1 }, {});
+  assert.ok(busy.power.off && busy.sleep.off);
+  const adapter = ctx.BTBar.rowView({ ...awake, parent: "base" }, {});
+  assert.deepEqual([adapter.power, adapter.sleep], [null, null]);
+  ctx.BTBar.control("sleep", "A");
+  ctx.BTBar.control("wake", "B");
+  assert.deepEqual(posts, [["sleep", { model: "A" }]]);
+  ctx.BTBar.settle([asleep, awake]);
+  assert.equal(ctx.BTBar.state().pending.id, "A");
+  ctx.BTBar.settle([asleep, { ...awake, asleep: true }]);
+  assert.equal(ctx.BTBar.state().pending, null);
+  console.log("Web i18n in-place switch: passed");
+})().catch(e => { console.error(e); process.exit(1); });
