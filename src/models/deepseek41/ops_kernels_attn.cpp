@@ -82,7 +82,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
         return false;
     }
-    // the output's low-rank matrix: the eight sliced dense EXL3 groups of the repack, or the legacy single matrix
+    // the output's low-rank matrix: the eight dense EXL3 slices of the repack, or the legacy single matrix (non-dense only)
     const DevTensor* oa_slice[kAttnGroups];
     int n_slices = 0;
     for (int g = 0; g < kAttnGroups; ++g) {
@@ -104,6 +104,14 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const bool a_dense = sliced ? is_dense_exl3(oa_slice[0]) : is_dense_exl3(oa);
     if (sliced && !a_dense) {
         err = "deepseek41: layer " + std::to_string(il) + " has sliced attn_output_a of a type no decode kernel reads";
+        return false;
+    }
+    if (!sliced && a_dense) {
+        // a single dense EXL3 attn_output_a.weight is the old grouped block-diagonal blob [8192 rows][4096]: decode
+        // cannot multiply it as one [K, 8192] matrix; the dense pack carries the eight slices
+        err = "deepseek41: decode cannot use the single dense EXL3 blk." + std::to_string(il) +
+              ".attn_output_a.weight: the dense EXL3 pack carries the eight dense EXL3 attn_output_a.slice.<g>.weight "
+              "tensors (a single block-diagonal blob cannot be multiplied as one [K, 8192] matrix)";
         return false;
     }
     if (sliced) {
@@ -295,18 +303,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     if (dense_out) {
-        // dense EXL3 output projection: the grouped low-rank step (sliced groups or the legacy single matrix) and
-        // attn_output_b on the tensor cores
+        // dense EXL3 output projection: the eight grouped low-rank slices and attn_output_b on the tensor cores
         const int ld_o = kAttnGroups * kAttnOutRank;
-        if (sliced) {
-            const int k2_a = kernels::dense_exl3_k2(oa_slice[0]->type);
-            for (int g = 0; g < kAttnGroups; ++g)
-                kernels::dense_mul1_gemm(oa_slice[g]->ptr, attn_ + g * kAttnGroupIn, oa_ + g * kAttnOutRank, kAttnGroupIn,
-                                         kAttnOutRank, R, k2_a, exl3_, exl3_bytes_, stream, kAttnHeads * kAttnHeadDim, ld_o);
-        } else {
-            kernels::dense_mul1_gemm(oa->ptr, attn_, oa_, kAttnGroupIn, ld_o, R, kernels::dense_exl3_k2(oa->type), exl3_,
-                                     exl3_bytes_, stream, kAttnHeads * kAttnHeadDim, ld_o);
-        }
+        const int k2_a = kernels::dense_exl3_k2(oa_slice[0]->type);
+        for (int g = 0; g < kAttnGroups; ++g)
+            kernels::dense_mul1_gemm(oa_slice[g]->ptr, attn_ + g * kAttnGroupIn, oa_ + g * kAttnOutRank, kAttnGroupIn,
+                                     kAttnOutRank, R, k2_a, exl3_, exl3_bytes_, stream, kAttnHeads * kAttnHeadDim, ld_o);
         kernels::dense_mul1_gemm(ob->ptr, oa_, out, ld_o, kAttnEmbd, R, kernels::dense_exl3_k2(ob->type), exl3_,
                                  exl3_bytes_, stream);
     } else {
