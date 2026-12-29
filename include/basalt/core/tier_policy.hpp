@@ -446,6 +446,8 @@ public:
     EvictPolicy cold_start() const { return cold_; }
     const EvictStats& stats(EvictPolicy p) const { return stats_[index(p)]; }
     uint64_t windows() const { return window_; }
+    /// Discards every sample scored under the old costs and returns to the cold-start state.
+    void reset() { *this = EvictChooser(cold_); }
 
 private:
     enum class Mode { Run, Warmup, Probe, ProbeWarmup };

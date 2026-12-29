@@ -112,6 +112,14 @@ int main() {
         CHECK(ch.incumbent() == EvictPolicy::Lru);
         CHECK(flips == settled + 1);   // one switch, no thrash
 
+        // reset: a phase change discards every old cost sample and returns to the cold-start policy
+        CHECK(ch.stats(EvictPolicy::Freq).n > 0 && ch.stats(EvictPolicy::Lru).n > 0 && ch.windows() > 0);
+        ch.reset();
+        CHECK(ch.current() == EvictPolicy::Lru && ch.incumbent() == EvictPolicy::Lru);
+        CHECK(ch.windows() == 0);
+        CHECK(ch.stats(EvictPolicy::Freq).n == 0 && ch.stats(EvictPolicy::Lru).n == 0);
+        CHECK(ch.stats(EvictPolicy::Freq).fresh(0) == 0 && ch.stats(EvictPolicy::Lru).fresh(0) == 0);
+
         // hysteresis on noise: costs inside the band never switch, from either cold start
         for (EvictPolicy cold : {EvictPolicy::Freq, EvictPolicy::Lru}) {
             EvictChooser h(cold);

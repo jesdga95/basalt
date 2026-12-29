@@ -244,7 +244,7 @@
 "                       included); unset, each model leaves its own spare. A model\n"
 "                       raises a value below the floor it needs (128 MiB; 256 on Windows and WSL2)\n"
 "                       and the start log says so\n"
-"  --expert-evict P     which expert a full VRAM tier gives way for: auto (default)\n"
+"  --expert-evict auto|freq|lru  which expert a full VRAM tier gives way for: auto (default)\n"
 "                       starts from the card - freq (fewest lookups, decayed) on a\n"
 "                       48 GiB card or more, lru (least recently used) below - and\n"
 "                       then switches on the measured hit rate and fetch cost per\n"

@@ -77,13 +77,9 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
             }
         }
         if (ok) {
-            // Whether the main card reaches this one device to device: CUDA peer access, enabled at startup
-            // (card_link.cpp). Without it every second-card copy crosses pinned host memory.
-            int can = 0;
-            if (cudaDeviceCanAccessPeer(&can, device_, device) != cudaSuccess || !can) {
-                (void) cudaGetLastError();
-                evict_costs_.set_peer_p2p(false);
-            }
+            // The tier's peer exchanges are host-staged (PeerExperts::slot_out/slot_in through pinned memory), so
+            // price the peer path conservatively as host memory until a tier path proves direct P2P copies.
+            evict_costs_.set_peer_p2p(false);
             peers_.push_back(std::move(p));
             ok = open_share(card - 1, pe);
         }
@@ -223,7 +219,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+    if (s_.admit_margin > 0 && admit_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);

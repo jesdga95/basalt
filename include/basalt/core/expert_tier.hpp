@@ -545,6 +545,8 @@ private:
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
                   bool later = false, uint64_t recent_span = 0);
     bool vram_by_use() const { return freq_evict(); }
+    /// Whether admission uses the lookup-count margin: independent of the victim policy (freq or lru).
+    bool admit_by_use() const { return victim_half_life_ > 0; }
     /// Pick a fitting VRAM victim by recency or use, returning its stamp in best. Exact swaps must preserve size.
     /// A nonzero recent_span boosts recent hits. A stamp of tick_ protects the current lookup.
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes = 0, uint64_t recent_span = 0,
