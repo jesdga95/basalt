@@ -649,7 +649,7 @@ private:
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     policy::EvictPolicy evict_policy_ = policy::EvictPolicy::Auto;  ///< the running policy, resolved from the spec and the card's VRAM at open
-    uint64_t victim_half_life_ = 0;         ///< the spec's half-life, or kFreqHalfLife on a freq card without one
+    uint64_t victim_half_life_ = 0;         ///< the model's half-life, or kFreqHalfLife for freq without one
     bool freq_evict() const { return evict_policy_ == policy::EvictPolicy::Freq; }
     bool evict_auto_ = false;               ///< --expert-evict auto: the policy follows the measured windows (EvictChooser)
     policy::EvictChooser evict_choice_{policy::EvictPolicy::Lru};  ///< the measured choice (cold start from the card's VRAM)
@@ -661,7 +661,7 @@ private:
     /// The eviction model in one clause for report(): the policy, the windows and each source's measured price
     /// (empty unless --expert-evict auto).
     std::string evict_report() const;
-    /// Switches the running policy, allocating the use counts when freq first runs.
+    /// Switches the running policy and initializes lookup counts when the selected policy needs them.
     void use_evict_policy(policy::EvictPolicy p);
     /// Scores a finished decode window with the measured costs and switches to the policy it returns.
     void close_evict_window(const policy::EvictWindow& w);

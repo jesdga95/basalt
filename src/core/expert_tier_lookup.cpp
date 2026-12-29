@@ -245,10 +245,10 @@ std::string ExpertTier::evict_report() const {
 
 void ExpertTier::use_evict_policy(core::policy::EvictPolicy p) {
     if (p == evict_policy_) return;
-    if (p == core::policy::EvictPolicy::Freq && looks_.empty()) {
-        looks_.assign((size_t) n_layers_ * n_expert_, 0);
-        if (victim_half_life_ == 0) victim_half_life_ = (uint64_t) core::policy::kFreqHalfLife;
-    }
+    // A freq fallback must not survive a switch to lru and leave its admission margin enabled. The model's explicit
+    // half-life remains the lru start value; freq alone gets the default when the model does not provide one.
+    victim_half_life_ = core::policy::evict_half_life(p, s_.victim_half_life);
+    if (victim_half_life_ > 0 && looks_.empty()) looks_.assign((size_t) n_layers_ * n_expert_, 0);
     basalt::log::info(s_.area.c_str(), "expert eviction: %s -> %s after %llu windows",
                       core::policy::evict_policy_name(evict_policy_), core::policy::evict_policy_name(p),
                       (unsigned long long) evict_choice_.windows());

@@ -29,6 +29,10 @@ int main() {
     CHECK(resolve_evict_policy(EvictPolicy::Auto, 24 * GiB) == EvictPolicy::Lru);
     CHECK(resolve_evict_policy(EvictPolicy::Lru, 96 * GiB) == EvictPolicy::Lru);
     CHECK(resolve_evict_policy(EvictPolicy::Freq, 24 * GiB) == EvictPolicy::Freq);
+    CHECK(evict_half_life(EvictPolicy::Freq, 0) == kFreqHalfLife);
+    CHECK(evict_half_life(EvictPolicy::Lru, 0) == 0);
+    CHECK(evict_half_life(EvictPolicy::Freq, 64) == 64);
+    CHECK(evict_half_life(EvictPolicy::Lru, 64) == 64);
     {
         EvictPolicy p = EvictPolicy::Auto;
         CHECK(evict_policy_from_name("freq", p) && p == EvictPolicy::Freq);

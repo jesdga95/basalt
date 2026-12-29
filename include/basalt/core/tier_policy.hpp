@@ -83,6 +83,13 @@ inline constexpr uint64_t kFreqVramThreshold = 48ull << 30;
 /// Tokens after which the use counts halve when a freq card's model set no victim_half_life of its own.
 inline constexpr int kFreqHalfLife = 256;
 
+/// The lookup-count half-life for a resolved victim policy. The model's value is independent of the policy; only
+/// freq supplies the default when the model leaves it at zero.
+inline uint64_t evict_half_life(EvictPolicy p, int configured) {
+    if (configured > 0) return (uint64_t) configured;
+    return p == EvictPolicy::Freq ? (uint64_t) kFreqHalfLife : 0;
+}
+
 inline EvictPolicy resolve_evict_policy(EvictPolicy p, uint64_t total_b) {
     if (p != EvictPolicy::Auto) return p;
     return total_b >= kFreqVramThreshold ? EvictPolicy::Freq : EvictPolicy::Lru;

@@ -151,9 +151,7 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     evict_policy_ = core::policy::resolve_evict_policy(s_.evict_policy, total_b);
     evict_auto_ = s_.evict_policy == core::policy::EvictPolicy::Auto;
     evict_choice_ = core::policy::EvictChooser(evict_policy_);
-    victim_half_life_ = s_.victim_half_life > 0 ? (uint64_t) s_.victim_half_life
-                        : freq_evict() ? (uint64_t) core::policy::kFreqHalfLife
-                                       : 0;
+    victim_half_life_ = core::policy::evict_half_life(evict_policy_, s_.victim_half_life);
     if (evict_auto_)
         basalt::log::info(s_.area.c_str(), "expert eviction: auto, cold start %s (%.0f MiB VRAM); switches on measured windows",
                           core::policy::evict_policy_name(evict_policy_), (double) total_b / (1 << 20));
