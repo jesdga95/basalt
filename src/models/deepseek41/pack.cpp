@@ -4,6 +4,8 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/models/deepseek41/attn.hpp"
+#include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
@@ -55,7 +57,24 @@ bool validate_dense_exl3(const std::string& path, const Json& meta, const Geomet
         return false;
     }
 
-    // (2) shape and blob bytes of every dense EXL3 tensor; (3) allowed names first, then the pack-wide geometry below.
+    // (1b) the dense projections are read with the model's fixed attention dims (kAttnEmbd in ops_kernels_attn.cpp and
+    // ops_kernels_routed.cpp) beside g.n_embd in the prompt shared-expert and head calls: the packing geometry's
+    // embedding_length must be the same width.
+    if ((uint64_t) g.n_embd != (uint64_t) kAttnEmbd) {
+        err = path + ": a dense EXL3 pack needs geometry embedding_length " + std::to_string(kAttnEmbd) + ", not " +
+              std::to_string(g.n_embd);
+        return false;
+    }
+    // Per-name dims every dense EXL3 tensor must have (the callsites' K, rows):
+    //   attn_*        kAttnEmbd / kLatent / kAttnQRank / kAttnHeads*kAttnHeadDim / kAttnGroups / kAttnGroupIn /
+    //                 kAttnOutRank (attn.hpp, attn_index.hpp; ops_kernels_attn.cpp reads them as constants)
+    //   *_shexp       [n_embd, nf] and [nf, n_embd] with nf = g.n_ff_exp * max(g.n_shared, 1) (prefill_ffn.cpp
+    //                 shared(), ops_kernels_routed.cpp)
+    //   output.weight [n_embd, g.n_vocab] (session_step.cpp head: dense_f32(*head, ..., n, g_.n_vocab, T))
+    const uint64_t n_embd = (uint64_t) g.n_embd;
+    const uint64_t n_ff = (uint64_t) g.n_ff_exp * (uint64_t) (g.n_shared > 1 ? g.n_shared : 1);
+
+    // (2) shape, blob bytes and per-name geometry of every dense EXL3 tensor; (3) pack-wide slices and uniformity below.
     const auto layer_suffix = [](const std::string& name, int& layer, std::string& suf) {
         if (name.compare(0, 4, "blk.") != 0) return false;
         size_t i = 4;
@@ -84,30 +103,61 @@ bool validate_dense_exl3(const std::string& path, const Json& meta, const Geomet
                   std::to_string(want);
             return false;
         }
-        if (name == "output.weight") continue;
+        if (name == "output.weight") {
+            if (K != n_embd || rows != (uint64_t) g.n_vocab) {
+                err = path + ": dense EXL3 tensor output.weight has shape [" + std::to_string(K) + ", " +
+                      std::to_string(rows) + "], expected [" + std::to_string(n_embd) + ", " + std::to_string(g.n_vocab) + "]";
+                return false;
+            }
+            continue;
+        }
         int l = -1;
         std::string suf;
         if (!layer_suffix(name, l, suf) || l < 0 || l >= g.n_layers) {
             err = path + ": dense EXL3 tensor " + name + " is not a dense EXL3 projection of the deepseek41 contract";
             return false;
         }
-        bool allowed = suf == "attn_kv.weight" || suf == "attn_q_a.weight" || suf == "attn_q_b.weight" ||
-                       suf == "attn_output_a.weight" || suf == "attn_output_b.weight" || suf == "ffn_gate_shexp.weight" ||
-                       suf == "ffn_up_shexp.weight" || suf == "ffn_down_shexp.weight";
-        const std::string_view kSlice = "attn_output_a.slice.";
-        if (!allowed && suf.compare(0, kSlice.size(), kSlice) == 0) {
-            const std::string_view rest(suf.data() + kSlice.size(), suf.size() - kSlice.size());
-            allowed = rest.size() == 8 && rest[0] >= '0' && rest[0] <= '7' && rest.substr(1) == ".weight";
+        // The single attn_output_a.weight is the old grouped layout [8 groups x 1024 rows][4096]: no dense gemm serves
+        // it, so a dense EXL3 pack carries the eight attn_output_a.slice.0..7.weight slices and never the single weight.
+        if (suf == "attn_output_a.weight") {
+            err = path + ": tensor " + name + " is a single dense EXL3 attn_output_a.weight; dense EXL3 packs carry the "
+                  "eight attn_output_a.slice.0..7.weight slices (never the single weight)";
+            return false;
         }
-        if (!allowed) {
+        uint64_t wk = 0, wr = 0;
+        const std::string_view kSlice = "attn_output_a.slice.";
+        if (suf == "attn_kv.weight") {
+            wk = (uint64_t) kAttnEmbd, wr = (uint64_t) kLatent;
+        } else if (suf == "attn_q_a.weight") {
+            wk = (uint64_t) kAttnEmbd, wr = (uint64_t) kAttnQRank;
+        } else if (suf == "attn_q_b.weight") {
+            wk = (uint64_t) kAttnQRank, wr = (uint64_t) (kAttnHeads * kAttnHeadDim);
+        } else if (suf == "attn_output_b.weight") {
+            wk = (uint64_t) (kAttnGroups * kAttnOutRank), wr = (uint64_t) kAttnEmbd;
+        } else if (suf == "ffn_gate_shexp.weight" || suf == "ffn_up_shexp.weight") {
+            wk = n_embd, wr = n_ff;
+        } else if (suf == "ffn_down_shexp.weight") {
+            wk = n_ff, wr = n_embd;
+        } else if (suf.compare(0, kSlice.size(), kSlice) == 0) {
+            const std::string_view rest(suf.data() + kSlice.size(), suf.size() - kSlice.size());
+            if (!(rest.size() == 8 && rest[0] >= '0' && rest[0] <= '7' && rest.substr(1) == ".weight")) {
+                err = path + ": dense EXL3 tensor " + name + " is not a dense EXL3 projection of the deepseek41 contract";
+                return false;
+            }
+            wk = (uint64_t) kAttnGroupIn, wr = (uint64_t) kAttnOutRank;
+        } else {
             err = path + ": dense EXL3 tensor " + name + " is not a dense EXL3 projection of the deepseek41 contract";
+            return false;
+        }
+        if (K != wk || rows != wr) {
+            err = path + ": dense EXL3 tensor " + name + " has shape [" + std::to_string(K) + ", " +
+                  std::to_string(rows) + "], expected [" + std::to_string(wk) + ", " + std::to_string(wr) + "]";
             return false;
         }
     }
 
-    // (3) pack-wide uniformity over the geometry: every layer carries the seven common dense projections and exactly
-    // one attn_output_a form (the legacy single weight or the 8 slices, the same for every layer); output.weight is
-    // the dense EXL3 head.
+    // (3) pack-wide uniformity over the geometry: every layer carries the seven common dense projections and the eight
+    // attn_output_a slices (the single attn_output_a.weight is refused above); output.weight is the dense EXL3 head.
     const TensorRef* head = nullptr;
     {
         auto it = tensors.find("output.weight");
@@ -121,29 +171,27 @@ bool validate_dense_exl3(const std::string& path, const Json& meta, const Geomet
         auto it = tensors.find(name);
         return it != tensors.end() && kernels::dense_exl3_k2(it->second.type) != 0;
     };
-    int form = -1;   // 0: legacy single attn_output_a.weight; 1: the 8 slices
     for (int l = 0; l < g.n_layers; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
+        if (tensors.count(b + "attn_output_a.weight")) {
+            err = path + ": layer " + std::to_string(l) + " has " + b + "attn_output_a.weight; a dense EXL3 pack carries "
+                  "the eight dense EXL3 attn_output_a.slice.0..7.weight slices (never the single weight)";
+            return false;
+        }
         for (const char* s : {"attn_kv.weight", "attn_q_a.weight", "attn_q_b.weight", "attn_output_b.weight",
                               "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
             if (!dense(b + s)) {
                 err = path + ": layer " + std::to_string(l) + " lacks dense EXL3 " + s;
                 return false;
             }
-        const bool single = dense(b + "attn_output_a.weight");
-        int slices = 0;
-        for (int gi = 0; gi < 8; ++gi) slices += dense(b + "attn_output_a.slice." + std::to_string(gi) + ".weight") ? 1 : 0;
-        const int this_form = single && slices == 0 ? 0 : (!single && slices == 8 ? 1 : -1);
-        if (this_form < 0) {
-            err = path + ": layer " + std::to_string(l) + " attn_output_a must be either the single dense EXL3 "
-                  "attn_output_a.weight or exactly the 8 dense EXL3 slices 0..7";
-            return false;
+        for (int gi = 0; gi < kAttnGroups; ++gi) {
+            const std::string sl = b + "attn_output_a.slice." + std::to_string(gi) + ".weight";
+            if (!dense(sl)) {
+                err = path + ": layer " + std::to_string(l) + " lacks dense EXL3 attn_output_a.slice." + std::to_string(gi) +
+                      ".weight (a dense EXL3 pack carries the eight attn_output_a.slice.0..7.weight slices)";
+                return false;
+            }
         }
-        if (form >= 0 && form != this_form) {
-            err = path + ": layer " + std::to_string(l) + " uses the other attn_output_a form (the pack is not uniform)";
-            return false;
-        }
-        form = this_form;
     }
 
     // (4) the load receipt: dense EXL3 tensor count, per-rate counts, bytes and the head.

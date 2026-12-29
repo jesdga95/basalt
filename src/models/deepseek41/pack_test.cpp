@@ -153,34 +153,57 @@ void expect_reject(const Spec& sp, const char* label, const std::string& needle)
 }
 
 // Dense EXL3 (mul1) pack cases: type 224 + k2, blobs [trellis output_major | suh fp16 | svh fp16], meta.exl3.
-constexpr uint64_t kExl3K = 256, kExl3Rows = 64;   // K a multiple of 128, rows of 64 (rows_p 128)
+// Synthetic geometry: 2 layers, embedding_length 5120 (= kAttnEmbd), 64 tokens (the head's rows are whole 64), n_ff_exp
+// 256 with one shared expert (nf = 256). Each dense tensor carries the per-name dim the loader enforces; every tensor
+// sits at offset 0 so the section is sized for the largest single blob (the tests validate the table, not the payloads).
+constexpr uint64_t kExl3NEmbd = 5120, kExl3NFf = 256, kExl3Vocab = 64;
 const char* kExl3Meta =
     R"({"format":"exl3 dense mul1 v1","codebook":"mul1","tile_order":"output_major","hadamard":128,"mult":"83dcd12d"})";
 
-std::string dense_exl3_tensor(const std::string& name, int type, uint64_t& off, bool short_bytes = false) {
-    using namespace basalt::kernels;
-    const int k2 = dense_exl3_k2(type);
-    uint64_t bytes = k2 ? dense_exl3_blob_bytes((int64_t) kExl3K, dense_exl3_rows_padded((int64_t) kExl3Rows), k2) : 64;
-    if (short_bytes) bytes -= 2;
-    std::string s = "\"" + name + "\":{\"type_id\":" + std::to_string(type) + ",\"shape\":[" + std::to_string(kExl3K) +
-                    "," + std::to_string(kExl3Rows) + "],\"offset\":" + std::to_string(off) +
-                    ",\"bytes\":" + std::to_string(bytes) + "}";
-    off += bytes;
-    return s;
+struct Exl3Dim {
+    uint64_t k, rows;
+};
+
+// The per-name dims of the dense EXL3 contract (real pack): attn_kv [5120,512], attn_q_a [5120,1280],
+// attn_q_b [1280,32768], attn_output_b [8192,5120], slices [4096,1024], shexp gate/up [5120,256], down [256,5120],
+// output.weight [5120,64].
+Exl3Dim dense_exl3_dim(const std::string& name) {
+    if (name == "output.weight") return {kExl3NEmbd, kExl3Vocab};
+    if (name.compare(0, 4, "blk.") != 0) return {256, 64};
+    const std::string suf = name.substr(name.find('.', 4) + 1);
+    if (suf == "attn_kv.weight") return {kExl3NEmbd, 512};
+    if (suf == "attn_q_a.weight") return {kExl3NEmbd, 1280};
+    if (suf == "attn_q_b.weight") return {1280, 32768};
+    if (suf == "attn_output_b.weight") return {8192, kExl3NEmbd};
+    if (suf == "attn_output_a.weight") return {4096, 8192};   // legacy single layout: refused under dense EXL3
+    if (suf.rfind("attn_output_a.slice.", 0) == 0) return {4096, 1024};
+    if (suf == "ffn_gate_shexp.weight" || suf == "ffn_up_shexp.weight") return {kExl3NEmbd, kExl3NFf};
+    if (suf == "ffn_down_shexp.weight") return {kExl3NFf, kExl3NEmbd};
+    return {256, 64};
 }
 
-// The full dense EXL3 set at the synthetic geometry (2 layers): slices form when `slices` else the legacy single
-// attn_output_a.weight; `l1_attn_kv_type` overrides layer 1's attn_kv type; `corrupt_bytes` names a tensor whose
-// declared bytes are short by 2; `omit_slice_of` omits slice 7 of that layer; `both_forms` emits single + slices;
-// `extra` adds one tensor member.
-std::string dense_exl3_tensors(bool slices = true, int l1_attn_kv_type = 236, const char* corrupt_bytes = nullptr,
-                               int omit_slice_of = -1, bool both_forms = false, const std::string& extra = {},
-                               int head_type = 236) {
+std::string dense_exl3_tensor(const std::string& name, int type, bool short_bytes = false, Exl3Dim dim = {0, 0}) {
+    using namespace basalt::kernels;
+    const Exl3Dim d = dim.k ? dim : dense_exl3_dim(name);
+    const int k2 = dense_exl3_k2(type);
+    uint64_t bytes = k2 ? dense_exl3_blob_bytes((int64_t) d.k, dense_exl3_rows_padded((int64_t) d.rows), k2) : 64;
+    if (short_bytes) bytes -= 2;
+    return "\"" + name + "\":{\"type_id\":" + std::to_string(type) + ",\"shape\":[" + std::to_string(d.k) + "," +
+           std::to_string(d.rows) + "],\"offset\":0,\"bytes\":" + std::to_string(bytes) + "}";
+}
+
+// The full dense EXL3 set (2 layers): the eight attn_output_a slices, or the legacy single attn_output_a.weight when
+// `single_form`; `l1_attn_kv_type` overrides layer 1's attn_kv type; `corrupt_bytes` names a tensor whose declared bytes
+// are short by 2; `omit_slice_of` omits slice 7 of that layer; `wrong` names a tensor whose shape is overridden to
+// [wk, wr] with self-consistent blob bytes; `extra` adds one tensor member; `head_type` overrides output.weight's type.
+std::string dense_exl3_tensors(bool single_form = false, int l1_attn_kv_type = 236, const char* corrupt_bytes = nullptr,
+                               int omit_slice_of = -1, const char* wrong = nullptr, uint64_t wk = 0, uint64_t wr = 0,
+                               const std::string& extra = {}, int head_type = 236) {
     std::vector<std::string> v;
-    v.push_back(R"("token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":64})");
-    uint64_t off = 64;
+    v.push_back(R"("token_embd.weight":{"type_id":14,"shape":[5120,64],"offset":0,"bytes":64})");
     const auto tens = [&](const std::string& name, int type) {
-        return dense_exl3_tensor(name, type, off, corrupt_bytes && name == corrupt_bytes);
+        const Exl3Dim d = wrong && name == wrong ? Exl3Dim{wk, wr} : Exl3Dim{0, 0};
+        return dense_exl3_tensor(name, type, corrupt_bytes && name == corrupt_bytes, d);
     };
     for (int l = 0; l < 2; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -188,11 +211,13 @@ std::string dense_exl3_tensors(bool slices = true, int l1_attn_kv_type = 236, co
         v.push_back(tens(b + "attn_q_a.weight", 236));
         v.push_back(tens(b + "attn_q_b.weight", 236));
         v.push_back(tens(b + "attn_output_b.weight", 240));
-        if (slices || both_forms)
+        if (single_form) {
+            v.push_back(tens(b + "attn_output_a.weight", 236));
+        } else {
             for (int g = 0; g < 8; ++g)
                 if (!(l == omit_slice_of && g == 7))
                     v.push_back(tens(b + "attn_output_a.slice." + std::to_string(g) + ".weight", 236));
-        if (!slices || both_forms) v.push_back(tens(b + "attn_output_a.weight", 236));
+        }
         v.push_back(tens(b + "ffn_gate_shexp.weight", 240));
         v.push_back(tens(b + "ffn_up_shexp.weight", 240));
         v.push_back(tens(b + "ffn_down_shexp.weight", 240));
@@ -206,8 +231,15 @@ std::string dense_exl3_tensors(bool slices = true, int l1_attn_kv_type = 236, co
 
 Spec dense_exl3_spec(const std::string& tensors) {
     Spec sp;
+    sp.geometry =
+        R"({"block_count":2,"embedding_length":5120,"expert_count":4,"expert_used_count":2,)"
+        R"("expert_feed_forward_length":256,"expert_shared_count":1,"attention.compress_ratios":[0,2]})";
+    std::string toks = "[";
+    for (int i = 0; i < (int) kExl3Vocab; ++i) toks += std::string(i ? ",\"t" : "\"t") + std::to_string(i) + "\"";
+    toks += "]";
+    sp.gguf_kv = "{\"tokenizer.ggml.tokens\":" + toks + ",\"deepseek41.engram.token_map\":[0,1,2,3]}";
     sp.tensors = tensors;
-    sp.gguf_bytes = 1 << 20;
+    sp.gguf_bytes = 48ull << 20;   // the largest dense blob (attn_output_b [8192,5120] k2=16) is ~40 MiB
     sp.include_exl3_meta = true;
     sp.exl3_meta = kExl3Meta;
     return sp;
@@ -576,15 +608,17 @@ int main() {
                   !old,
               "dense EXL3 slices pack types carried in p.tensors");
     }
-    {
-        Spec sp = dense_exl3_spec(dense_exl3_tensors(/*slices=*/false));
-        Pack p;
-        std::string err;
-        check(try_open(sp, p, err) && p.find("blk.1.attn_output_a.weight") &&
-                  p.find("blk.1.attn_output_a.weight")->type == 236 &&
-                  !p.find("blk.1.attn_output_a.slice.0.weight"),
-              "dense EXL3 legacy single attn_output_a.weight pack opens", err);
-    }
+    // The legacy single attn_output_a.weight is the old grouped layout: refused whenever dense EXL3 is present.
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(/*single_form=*/true)),
+                  "dense EXL3 rejects single attn_output_a.weight", "attn_output_a.slice.0..7.weight slices");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0,
+                                                     "\"blk.0.attn_output_a.weight\":{\"type_id\":236,"
+                                                     "\"shape\":[4096,8192],\"offset\":0,\"bytes\":25190400}")),
+                  "dense EXL3 rejects single dense attn_output_a beside slices", "attn_output_a.slice.0..7.weight slices");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0,
+                                                     "\"blk.0.attn_output_a.weight\":{\"type_id\":8,"
+                                                     "\"shape\":[4096,1024],\"offset\":0,\"bytes\":64}")),
+                  "dense EXL3 rejects single non-dense attn_output_a beside slices", "blk.0.attn_output_a.weight");
     {
         Spec sp = dense_exl3_spec(dense_exl3_tensors());
         sp.include_exl3_meta = false;
@@ -606,25 +640,31 @@ int main() {
         sp.exl3_meta = R"({"format":"exl3 dense mul1 v1","codebook":"mul1","tile_order":"output_major","hadamard":64,"mult":"83dcd12d"})";
         expect_reject(sp, "dense EXL3 wrong hadamard", "hadamard");
     }
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, "blk.1.attn_q_a.weight")), "dense EXL3 wrong blob bytes",
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, "blk.1.attn_q_a.weight")), "dense EXL3 wrong blob bytes",
                   "blk.1.attn_q_a.weight");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, 0)), "dense EXL3 7 of 8 slices", "attn_output_a");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, -1, true)), "dense EXL3 single + slices both", "attn_output_a");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 8)), "dense EXL3 non-uniform layer 1", "layer 1");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, -1, false,
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, 0)), "dense EXL3 7 of 8 slices", "attn_output_a");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 8)), "dense EXL3 non-uniform layer 1", "layer 1");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0,
                                                      "\"blk.0.attn_output_a.slice.8.weight\":{\"type_id\":236,"
                                                      "\"shape\":[256,64],\"offset\":0,\"bytes\":25344}")),
                   "dense EXL3 forbidden slice 8", "attn_output_a.slice.8.weight");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, -1, false,
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0,
                                                      "\"blk.0.engram_kv.weight\":{\"type_id\":236,"
                                                      "\"shape\":[256,64],\"offset\":0,\"bytes\":25344}")),
                   "dense EXL3 forbidden engram_kv", "engram_kv.weight");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, -1, false,
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0,
                                                      "\"blk.0.attn_compressor_kv.weight\":{\"type_id\":236,"
                                                      "\"shape\":[256,64],\"offset\":0,\"bytes\":25344}")),
                   "dense EXL3 forbidden compressor_kv", "expected BF16 (type 30)");
-    expect_reject(dense_exl3_spec(dense_exl3_tensors(true, 236, nullptr, -1, false, {}, 8)), "dense EXL3 head not EXL3",
-                  "output.weight");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, nullptr, 0, 0, {}, 8)),
+                  "dense EXL3 head not EXL3", "output.weight");
+    // Self-consistent blob bytes but the wrong per-name shape against the geometry (aligned dims).
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, "blk.0.attn_kv.weight", 5120, 1024)),
+                  "dense EXL3 attn_kv wrong rows", "expected [5120, 512]");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, "blk.1.ffn_up_shexp.weight", 5120, 512)),
+                  "dense EXL3 ffn_up_shexp wrong rows", "expected [5120, 256]");
+    expect_reject(dense_exl3_spec(dense_exl3_tensors(false, 236, nullptr, -1, "output.weight", 5120, 128)),
+                  "dense EXL3 output.weight wrong rows", "expected [5120, 64]");
 
     // validate_mmq_expert_layer: uniform layers, per-expert uniform layers, unsupported per-expert types, mixed types, malformed tables
     {
