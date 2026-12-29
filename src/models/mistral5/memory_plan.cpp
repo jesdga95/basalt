@@ -225,7 +225,9 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
     // the expert store (TpExpertStore::open): full-RAM when it fits, else unbacked VRAM homes (+2 swap spares/shared dynamic layer)
-    const uint64_t state_slack = kvs.state_slack * (uint64_t) slots;
+    // Reserve 4 MiB slack per slot plus one lazy 4-way VRAM tail cache upfront; extra slots allocate lazily on demand.
+    const uint64_t tail_one = kvs.state_slack > (4ull << 20) ? kvs.state_slack - (4ull << 20) : 0;
+    const uint64_t state_slack = kvs.state_slack > 0 ? (4ull << 20) * (uint64_t) slots + tail_one : 0;
     const uint64_t ws[2] = {logits[0] + scratch[0] + vhead_scr + state_slack,
                             logits[1] + scratch[1] + vhead_scr + state_slack};
     const uint64_t base_kv = kvs.cells + slot_fixed;

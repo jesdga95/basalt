@@ -415,7 +415,9 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     kv_host_bytes_ = kvs.host_bytes;
     const uint64_t per_slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     const uint64_t slot_fixed = per_slot_fixed * (uint64_t) slots_;
-    const uint64_t state_slack = kvs.state_slack * (uint64_t) slots_;
+    // Reserve 4 MiB slack per slot plus one lazy 4-way VRAM tail cache upfront; extra slots allocate lazily on demand.
+    const uint64_t tail_one = kvs.state_slack > (4ull << 20) ? kvs.state_slack - (4ull << 20) : 0;
+    const uint64_t state_slack = kvs.state_slack > 0 ? (4ull << 20) * (uint64_t) slots_ + tail_one : 0;
     const uint64_t base_kv = kvs.cells + slot_fixed + (4ull << 20);
     const bool vhead_on = vproxy_[0] && vproxy_[1];
     const uint64_t logits_r0 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;

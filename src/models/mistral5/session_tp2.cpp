@@ -161,7 +161,6 @@ bool Session::init_tp2(std::string& err) {
             cs = kv_layer_cs[0];
             cells = kv_layers[0];
             idx_cells = (uint8_t*) *std::min_element(idx_at.begin(), idx_at.end());
-            const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
             const size_t tag_bytes = kv_tail_tag_bytes();
             size_t data_bytes = 0;
             for (int i = 0; i < n_kv; ++i) {
@@ -169,31 +168,15 @@ bool Session::init_tp2(std::string& err) {
                 data_bytes += kv_tail_data_bytes(fmt);
             }
             const size_t all_tag_bytes = (size_t) n_kv * tag_bytes;
-            const size_t total_tail = data_bytes + all_tag_bytes;
-            uint8_t* tail_base = nullptr;
-            if (total_tail > 0) {
-                bool ok = true;
-                tail_base = (uint8_t*) core::device_take(rank == 0 ? bufs_ : r1_.bufs, total_tail, ok);
-                if (!ok || cudaMemsetAsync(tail_base + data_bytes, 0xff, all_tag_bytes, st) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    er = "cannot allocate the host-VMM KV VRAM cache";
-                    return false;
-                }
-            }
-            size_t data_off = 0;
+            tail_data_bytes_ = data_bytes;
+            tail_bytes_ = data_bytes + all_tag_bytes;
+            // Allocate per-slot 4-way VRAM tail caches lazily in ensure_tail_tp2 so idle slots leave VRAM for experts.
             caches.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-            for (size_t i = 0; i < caches.size(); ++i) {
-                uint8_t* td = tail_base ? tail_base + data_off : nullptr;
-                int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + i * tag_bytes) : nullptr;
-                data_off += kv_tail_data_bytes(m_.kv_fmt());
-                caches[i] = SdsaCache{kv_layers[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs[i], idx_cs, td, tt};
-            }
-            if (mtp) {
-                uint8_t* td = tail_base ? tail_base + data_off : nullptr;
-                int32_t* tt = tail_base ? reinterpret_cast<int32_t*>(tail_base + data_bytes + caches.size() * tag_bytes) : nullptr;
+            for (size_t i = 0; i < caches.size(); ++i)
+                caches[i] = SdsaCache{kv_layers[i], (uint8_t*) idx_at[i], m_.kv_fmt(), kv_layer_cs[i], idx_cs, nullptr, nullptr};
+            if (mtp)
                 mtp_cache = SdsaCache{kv_layers[caches.size()], (uint8_t*) idx_at[caches.size()],
-                                      KvFmt::Bf16, kv_layer_cs[caches.size()], idx_cs, td, tt};
-            }
+                                      KvFmt::Bf16, kv_layer_cs[caches.size()], idx_cs, nullptr, nullptr};
         } else {
             std::vector<void*> at;
             cs = pk.add_cells(sizes, m_.context(), at, er);
@@ -385,6 +368,7 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
         m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
     }
     backed_ = positions;
+    if (!ensure_tail_tp2(lent, err)) return false;
     if (lent) {
         std::string re;
         if (!ex->reclaim(m_.tp_worker(), re, true))
@@ -395,6 +379,113 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
     return true;
 }
 
+
+bool Session::ensure_tail_tp2(bool& lent, std::string& err) {
+    if (!m_.kv_host_vmm() || tail_buf_ != nullptr || tail_bytes_ == 0) return true;
+    TpExpertStore* const ex = m_.tp_experts();
+    const uint64_t floor = ex->free_floor();
+    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+    bool q0 = false, q1 = false;
+    m_.tp_worker().run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
+                            [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
+    if (!q0 || !q1) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    if (free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
+        if (ex->frozen()) return true;
+        if (!lent) {
+            if (!prompt_end(err)) return false;
+            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+        }
+        if (ex->lend(tail_bytes_, tail_bytes_, m_.tp_worker())) {
+            lent = true;
+            if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), err)) return false;
+            m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+        }
+        m_.tp_worker().run_pair([&] { q0 = cudaMemGetInfo(&free0, &tot0) == cudaSuccess; },
+                                [&] { q1 = cudaMemGetInfo(&free1, &tot1) == cudaSuccess; });
+        if (!q0 || !q1 || free0 < floor + tail_bytes_ || free1 < floor + tail_bytes_) {
+            basalt::log::warn("basalt mistral5", "tensor-mode slot skipping lazy host-VMM KV tail cache (%zu MiB/card; %zu/%zu MiB free)",
+                              tail_bytes_ >> 20, free0 >> 20, free1 >> 20);
+            return true;
+        }
+    }
+    m_.tp_worker().run_pair([&] { cudaStreamSynchronize(stream_); }, [&] { cudaStreamSynchronize(r1_.stream); });
+    const size_t tag_bytes = kv_tail_tag_bytes();
+    const size_t all_tag_bytes = tail_bytes_ - tail_data_bytes_;
+    uint8_t* p0 = nullptr;
+    uint8_t* p1 = nullptr;
+    bool ok0 = false, ok1 = false;
+    m_.tp_worker().run_pair(
+        [&] {
+            ok0 = cudaMalloc(&p0, tail_bytes_) == cudaSuccess &&
+                  cudaMemsetAsync(p0 + tail_data_bytes_, 0xff, all_tag_bytes, stream_) == cudaSuccess &&
+                  cudaStreamSynchronize(stream_) == cudaSuccess;
+        },
+        [&] {
+            ok1 = cudaMalloc(&p1, tail_bytes_) == cudaSuccess &&
+                  cudaMemsetAsync(p1 + tail_data_bytes_, 0xff, all_tag_bytes, r1_.stream) == cudaSuccess &&
+                  cudaStreamSynchronize(r1_.stream) == cudaSuccess;
+        });
+    if (!ok0 || !ok1) {
+        (void) cudaGetLastError();
+        if (p0) cudaFree(p0);
+        if (p1) m_.tp_worker().run([&] { (void) cudaGetLastError(); cudaFree(p1); });
+        basalt::log::warn("basalt mistral5", "tensor-mode lazy host-VMM KV tail cache alloc (%zu MiB/card) failed; reading uncached",
+                          tail_bytes_ >> 20);
+        return true;
+    }
+    tail_buf_ = p0;
+    r1_.tail_buf = p1;
+    auto attach = [&](uint8_t* base, std::vector<SdsaCache>& caches, SdsaCache& mtp_cache) {
+        size_t data_off = 0;
+        for (size_t i = 0; i < caches.size(); ++i) {
+            caches[i].tail_data = base + data_off;
+            caches[i].tail_tags = reinterpret_cast<int32_t*>(base + tail_data_bytes_ + i * tag_bytes);
+            data_off += kv_tail_data_bytes(m_.kv_fmt());
+        }
+        if (mtp_cache.kv) {
+            mtp_cache.tail_data = base + data_off;
+            mtp_cache.tail_tags = reinterpret_cast<int32_t*>(base + tail_data_bytes_ + caches.size() * tag_bytes);
+        }
+    };
+    attach(tail_buf_, caches_, mtp_cache_);
+    attach(r1_.tail_buf, r1_.caches, r1_.mtp_cache);
+    // Solo graphs bake tail_data/tail_tags directly; batch graphs read staged pointer tables and stay valid.
+    graphs_.clear();
+    graph_lru_.clear();
+    ds_.graphs.clear();
+    m_.tp_worker().run([&] { r1_.graphs.clear(); r1_.ds.graphs.clear(); });
+    return true;
+}
+
+void Session::free_tail_tp2() {
+    if (!tail_buf_ && !r1_.tail_buf) return;
+    auto detach = [](std::vector<SdsaCache>& caches, SdsaCache& mtp_cache) {
+        for (SdsaCache& c : caches) { c.tail_data = nullptr; c.tail_tags = nullptr; }
+        mtp_cache.tail_data = nullptr;
+        mtp_cache.tail_tags = nullptr;
+    };
+    if (m_.tp_worker().active() && r1_.tail_buf) {
+        m_.tp_worker().run([this] {
+            if (r1_.stream) cudaStreamSynchronize(r1_.stream);
+            cudaFree(r1_.tail_buf);
+            r1_.tail_buf = nullptr;
+            r1_.graphs.clear();
+            r1_.ds.graphs.clear();
+        });
+    }
+    if (tail_buf_) {
+        cudaFree(tail_buf_);
+        tail_buf_ = nullptr;
+    }
+    detach(caches_, mtp_cache_);
+    detach(r1_.caches, r1_.mtp_cache);
+    graphs_.clear();
+    graph_lru_.clear();
+    ds_.graphs.clear();
+}
 
 void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;

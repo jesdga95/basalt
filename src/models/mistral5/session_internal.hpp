@@ -468,6 +468,7 @@ private:
         std::vector<int64_t> kv_layer_cs;
         std::vector<SdsaCache> caches;
         SdsaCache mtp_cache;
+        uint8_t* tail_buf = nullptr;
         float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
         float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
         float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
@@ -479,6 +480,8 @@ private:
     bool init_tp2(std::string& err);
     void destroy_tp2();
     bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
+    bool ensure_tail_tp2(bool& lent, std::string& err);
+    void free_tail_tp2();
     void kv_trim_tp2(int64_t positions);
     bool settle_tp2(int64_t pos, std::string& err);
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
@@ -581,6 +584,9 @@ private:
     std::vector<int64_t> kv_layer_cs_;        // per-layer KV row stride in bytes
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
+    uint8_t* tail_buf_ = nullptr;
+    size_t tail_data_bytes_ = 0;
+    size_t tail_bytes_ = 0;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
     // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][record stride][...])
     float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;

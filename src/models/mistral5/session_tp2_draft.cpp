@@ -439,6 +439,7 @@ void Session::destroy_tp2() {
             r1_.graphs.clear();
             r1_.ds.graphs.clear();
             r1_.settle_graphs.clear();
+            if (r1_.tail_buf) { cudaFree(r1_.tail_buf); r1_.tail_buf = nullptr; }
             for (void* p : r1_.bufs) cudaFree(p);
             r1_.bufs.clear();
         });
@@ -452,6 +453,7 @@ void Session::destroy_tp2() {
     graph_lru_.clear();
     ds_.graphs.clear();
     settle_graphs_.clear();
+    if (tail_buf_) { cudaFree(tail_buf_); tail_buf_ = nullptr; }
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -476,7 +478,11 @@ void Session::kv_trim_tp2(int64_t positions) {
         basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on tensor-mode trim");
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
-    if (positions == 0) { stale_ = false; batch_logits_ = nullptr; }
+    if (positions == 0) {
+        free_tail_tp2();
+        stale_ = false;
+        batch_logits_ = nullptr;
+    }
 }
 
 
