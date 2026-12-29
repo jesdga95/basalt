@@ -612,10 +612,11 @@ void run_bench() {
 
 // The AVX-512 rows against what an AVX-512 CPU ran before them: the ggml dot at one token and for IQ4_XS, else the
 // AVX2 / AVX-VNNI rows this CPU dispatches to.  `rows` x `cols` stays in L2.
-void run_bench_512() {
+void run_bench_512(bool avx512, bool avx512_novbmi) {
     const int rows = 64, cols = 2560;
+    const char* gb_hdr = avx512 ? "avx512_GB/s" : "novbmi_GB/s";
     std::printf("\n=== AVX-512 rows (rows=%d, cols=%d, in cache, 1 thread, best of 400) ===\n", rows, cols);
-    std::printf("%-8s %3s %9s %9s %9s %9s %11s %8s %9s\n", "Format", "nt", "ggml_us", "avx2_us", "avx512_us", "novbmi_us", "avx512_GB/s", "vs_ggml",
+    std::printf("%-8s %3s %9s %9s %9s %9s %11s %8s %9s\n", "Format", "nt", "ggml_us", "avx2_us", "avx512_us", "novbmi_us", gb_hdr, "vs_ggml",
                 "vs_avx2");
     for (ggml_type type : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_IQ4_XS}) {
         const auto* tc = ggml_get_type_traits_cpu(type);
@@ -645,13 +646,19 @@ void run_bench_512() {
             });
             const double a = kq256_supported((int) type)
                                  ? best_us([&] { kq256_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); }) : 0.0;
-            const double z = best_us([&] { kq512_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); });
-            const double nv = best_us([&] { kq512_novbmi_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); });
+            const double z = avx512 ? best_us([&] { kq512_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); }) : 0.0;
+            const double nv = avx512_novbmi ? best_us([&] { kq512_novbmi_rows((int) type, w.data(), rb, cols, ap, nt, op, 0, rows); }) : 0.0;
+            const double ref = z > 0.0 ? z : nv;
             std::printf("%-8s %3d %9.2f ", ggml_type_name(type), nt, g);
             if (a > 0.0) std::printf("%9.2f", a);
             else std::printf("%9s", "-");
-            std::printf(" %9.2f %9.2f %11.2f %7.2fx", z, nv, (double) rows * (double) rb / (z * 1e3), g / z);
-            if (a > 0.0) std::printf(" %8.2fx\n", a / z);
+            if (z > 0.0) std::printf(" %9.2f", z);
+            else std::printf(" %9s", "-");
+            if (nv > 0.0) std::printf(" %9.2f", nv);
+            else std::printf(" %9s", "-");
+            if (ref > 0.0) std::printf(" %11.2f %7.2fx", (double) rows * (double) rb / (ref * 1e3), g / ref);
+            else std::printf(" %11s %8s", "-", "-");
+            if (a > 0.0 && ref > 0.0) std::printf(" %8.2fx\n", a / ref);
             else std::printf(" %9s\n", "-");
         }
     }
@@ -768,7 +775,7 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) run_bench();
-        if (std::strcmp(argv[i], "--bench-avx512") == 0 && avx512) run_bench_512();
+        if (std::strcmp(argv[i], "--bench-avx512") == 0 && (avx512 || avx512_novbmi)) run_bench_512(avx512, avx512_novbmi);
     }
     return 0;
 }
