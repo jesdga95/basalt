@@ -210,6 +210,10 @@ Flow Runtime::dispatch() {
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
         if (!asleep) {
+            {
+                const BusyScope busy_scope("idle VRAM commit");
+                vram_commit_sweep();
+            }
             const BusyScope busy_scope("idle KV ceiling");
             kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         }

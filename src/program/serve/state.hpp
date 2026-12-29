@@ -249,6 +249,7 @@ public:
     virtual double next_park_due() const { return -1.0; }
     /// Idle conversations without a turn for --conversation-idle-seconds leave VRAM. True when one left.
     virtual bool expire_idle_conversations() { return false; }
+    virtual void vram_commit_sweep() {}   // a model on Windows gives back the commit its GPU allocations are charged
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
