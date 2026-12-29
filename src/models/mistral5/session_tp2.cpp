@@ -886,7 +886,8 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     head_full_ = (head == 0 || keep_mode == 0);
     head_exact_ = (head == 0 || !use_vhead);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
-    win_pos_ = pos0, win_rows_ = rows, win_row0_ = 0, win_seq_ = ex->last_window_seq();
+    win_pos_ = pos0, win_rows_ = rows, win_inplace_ = false, win_conv_inplace_ = false, win_row0_ = 0,
+    win_seq_ = ex->last_window_seq();
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
     return !ex->failed(err);
