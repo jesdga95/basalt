@@ -5,7 +5,9 @@
 namespace basalt::kernels {
 
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
+#endif
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
                      const SegDst* dst, size_t off_c, size_t off_hv) {
@@ -15,10 +17,16 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
         basalt::log::error("basalt", "dec_gdn_rec_seg: invalid arguments");
         std::exit(1);
     }
+#if !DM_REC_NO_CLUSTERS
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
+#else
+    (void) dst; (void) off_c; (void) off_hv;
+    basalt::log::error("basalt", "dec_gdn_rec_seg: clusters unavailable on this GPU");
+    std::exit(1);
+#endif
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {

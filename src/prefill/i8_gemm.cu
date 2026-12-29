@@ -12,18 +12,16 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 
+#include "basalt/kernels/i8p.cuh"
 #include "basalt/log.hpp"
 
 namespace basalt::prefill::i8 {
-void gemm_planes_dispatch(const Segment& s, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi,
-                          cudaStream_t stream, const float* act_scales, int group);
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -48,6 +46,7 @@ struct Seg {
     int rows, tile0;
     int part_off;         // split K: the segment's first row in a split's sums
     int wide;             // the tile epilogue stores 16-byte runs (wide_stores)
+    int planes;           // the weights are the int8 head's bit planes (i8p.cuh): each stage decoded before its reads
 };
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
@@ -108,7 +107,6 @@ struct Cfg {
     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
-using Big16 = Cfg<128, 256, 4, 4, 2>;   // 128x256x128, warps 4x4, two stages (used with L2 tile raster)
 using Mid = Cfg<128, 128, 4, 2, 2>;     // 128x128x128, warps 4x2
 using Small = Cfg<64, 128, 2, 4, 3>;    // 64x128x128, warps 2x4, three stages
 using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
@@ -122,6 +120,7 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if BASALT_CUDA_CC >= 90
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -152,6 +151,25 @@ template <class C> __device__ __forceinline__ void consumers_sync() {
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+
+// A stage's [BR][128] weight tile of the int8 head's bit planes (a 128-value tile of a row keeps its 128 bytes) decoded in
+// place into the int8 codes: four adjacent lanes a row, each its block of 32 values; a row's reads end before its writes.
+template <class C>
+__device__ __forceinline__ void decode_planes(unsigned char* ws, int tid) {
+    static_assert((C::BR * 4) % (C::NT - 32) == 0, "every lane runs the same rounds");
+    for (int it = tid; it < C::BR * 4; it += C::NT - 32) {
+        const int row = it >> 2, j = it & 3;
+        basalt::kernels::i8p::Block b;
+        b.nib = *reinterpret_cast<const uint4*>(ws + sw(row, 16 * j));
+        b.top = *reinterpret_cast<const uint2*>(ws + sw(row, 64 + 8 * j));
+        b.low = *reinterpret_cast<const uint2*>(ws + sw(row, 96 + 8 * j));
+        uint32_t q[8];
+        basalt::kernels::i8p::codes(b, q);
+        __syncwarp();
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j)) = make_uint4(q[0], q[1], q[2], q[3]);
+        *reinterpret_cast<uint4*>(ws + sw(row, 32 * j + 16)) = make_uint4(q[4], q[5], q[6], q[7]);
+    }
+}
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
@@ -197,23 +215,15 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
     };
     // the pieces in order: a stream-K share's units u0..u1, tile by tile (row tiles fastest)
     auto for_pieces = [&](auto&& f) {
-        int b = (int) blockIdx.x, u = u0;
-        for (;;) {
-            Piece pc;
-            if (!skc) {
-                if (p.persist && b >= p.tiles) break;
-                pc = piece_of(b);
-            } else {
-                if (u >= u1) break;
-                const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
-                pc = tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn);
-                u += kn;
-            }
-            f(pc);
-            if (!skc) {
-                if (!p.persist) break;
-                b += (int) gridDim.x;
-            }
+        if (!skc) {
+            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
+            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
+            return;
+        }
+        for (int u = u0; u < u1;) {
+            const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
+            f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
+            u += kn;
         }
     };
     if (threadIdx.x == 0) {
@@ -278,51 +288,30 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             }
             const unsigned char* as = act + st * C::BT * BK;
             const unsigned char* ws = wt + st * C::BR * BK;
-            if constexpr (C::WT * C::WR >= 16) {
-                // 16 consumer warps: pipeline two B-pair fragments to stay within the per-thread register budget
-#pragma unroll 1
-                for (int ks = 0; ks < BK / 32; ++ks) {
-                    unsigned af[C::MT][4];
+            if (p.seg[pc.si].planes) {   // every consumer decodes its share of the stage, then all of them read it
+                decode_planes<C>(wt + st * C::BR * BK, tid);
+                consumers_sync<C>();
+            }
+            unsigned af[2][C::MT][4], bf[2][C::MR][2];
+            auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
-                    for (int mt = 0; mt < C::MT; ++mt)
-                        ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
-                    unsigned bf[2][2][2];
-                    ldsm4(bf[0][0][0], bf[0][0][1], bf[0][1][0], bf[0][1][1], su(ws + sw(wrw * C::WROW + b_row, ks * 32 + b_col)));
+                for (int mt = 0; mt < C::MT; ++mt)
+                    ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; mr += 2) {
-                        const int bs = (mr >> 1) & 1;
-                        if (mr + 2 < C::MR)
-                            ldsm4(bf[bs ^ 1][0][0], bf[bs ^ 1][0][1], bf[bs ^ 1][1][0], bf[bs ^ 1][1][1],
-                                  su(ws + sw(wrw * C::WROW + (mr + 2) * 8 + b_row, ks * 32 + b_col)));
+                for (int mr = 0; mr < C::MR; mr += 2)
+                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+            };
+            load(0, af[0], bf[0]);
 #pragma unroll
-                        for (int mt = 0; mt < C::MT; ++mt) {
-                            mma_s8(acc[mt][mr], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[bs][0][0], bf[bs][0][1]);
-                            mma_s8(acc[mt][mr + 1], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[bs][1][0], bf[bs][1][1]);
-                        }
-                    }
-                }
-            } else {
-                unsigned af[2][C::MT][4], bf[2][C::MR][2];
-                auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+            for (int ks = 0; ks < BK / 32; ++ks) {
+                const int slot = ks & 1;
+                if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
 #pragma unroll
-                    for (int mt = 0; mt < C::MT; ++mt)
-                        ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+                for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; mr += 2)
-                        ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
-                };
-                load(0, af[0], bf[0]);
-#pragma unroll
-                for (int ks = 0; ks < BK / 32; ++ks) {
-                    const int slot = ks & 1;
-                    if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
-#pragma unroll
-                    for (int mt = 0; mt < C::MT; ++mt)
-#pragma unroll
-                        for (int mr = 0; mr < C::MR; ++mr)
-                            mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
-                                   bf[slot][mr][1]);
-                }
+                    for (int mr = 0; mr < C::MR; ++mr)
+                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                               bf[slot][mr][1]);
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -349,18 +338,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                     // a token or row past the end takes a defined scale: its copy was skipped
                     const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
                     const int rw = pc.row0 + wrw * C::WROW;
-                    auto scaled = [&](int mr) {
+                    float2 v[C::MR];
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
                         const float2 swv = rw + mr * 8 < sg.rows
                                                ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
                                                : make_float2(0.0f, 0.0f);
-                        return make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
-                    };
-                    // Only the 16-warp BF16 store needs to stream its row pairs to save registers.
-                    constexpr bool stream_pairs = C::WT * C::WR >= 16;
-                    float2 v[C::MR];
-                    if (!stream_pairs || !bf) {
-#pragma unroll
-                        for (int mr = 0; mr < C::MR; ++mr) v[mr] = scaled(mr);
+                        v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                     }
                     static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
                     if (bf) {
@@ -369,8 +353,7 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             unsigned w[4];
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const float2 pair = stream_pairs ? scaled(j + i) : v[j + i];
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(pair.x, pair.y);
+                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
                                 w[i] = *reinterpret_cast<const unsigned*>(&b);
                             }
                             quad_transpose(w, q);
@@ -448,6 +431,7 @@ __global__ void __launch_bounds__(256) finish_kernel(const int* __restrict__ par
     const float2 swv = *reinterpret_cast<const float2*>(w_scale + r);
     i8_store2(dst, ld, tk, r, make_float2(i8_value(s.x, sa, swv.x), i8_value(s.y, sa, swv.y)), epi);
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // The few-token form (decode and verify windows): one warp per weight row, the row read once for every token, the
 // exact int32 dot product and then the GEMM's own epilogue arithmetic, so the bits are the GEMM's.
@@ -533,6 +517,25 @@ __global__ void __launch_bounds__(QT) quantize_kernel(const T* __restrict__ x, i
 
 size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
+void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows) {
+    if (nseg > kMaxSegments || w_cols % BK != 0) {
+        basalt::log::error("basalt", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
+        std::exit(1);
+    }
+    rows = 0;
+    for (int i = 0; i < nseg; ++i) {
+        const Segment& s = seg[i];
+        if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 ||
+            s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
+            basalt::log::error("basalt", "i8 gemm: segment %d: [%lld x %lld] matrix, ld %lld, %lld tokens", i,
+                               (long long) s.rows, (long long) w_cols, (long long) s.ld_dst, (long long) tokens);
+            std::exit(1);
+        }
+        rows += s.rows;
+    }
+}
+
+#if BASALT_CUDA_CC >= 90
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -576,53 +579,25 @@ int sm_count() {
     return v;
 }
 
-void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t& rows) {
-    if (nseg > kMaxSegments || w_cols % BK != 0) {
-        basalt::log::error("basalt", "i8 gemm: %d segments of %lld columns", nseg, (long long) w_cols);
-        std::exit(1);
-    }
-    rows = 0;
-    for (int i = 0; i < nseg; ++i) {
-        const Segment& s = seg[i];
-        if (s.rows <= 0 || s.rows % 128 != 0 || ((uintptr_t) s.w & 15) != 0 || ((uintptr_t) s.dst & 7) != 0 ||
-            s.ld_dst % 2 != 0 || s.ld_dst < s.rows) {
-            basalt::log::error("basalt", "i8 gemm: segment %d: [%lld x %lld] matrix, ld %lld, %lld tokens", i,
-                               (long long) s.rows, (long long) w_cols, (long long) s.ld_dst, (long long) tokens);
-            std::exit(1);
-        }
-        rows += s.rows;
-    }
-}
-
-struct Raster {
-    int group;
-    int l2;
-    // The wider tile helps at 24 and 32 MiB. Keep the original tile on larger caches.
-    bool wide_tile_cache() const { return l2 == (24 << 20) || l2 == (32 << 20); }
-};
-
-Raster raster_group_cfg() {
-    static std::atomic<Raster> cached[64]{};
+// The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
+// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
+int raster_group(int tok_tiles) {
+    static std::atomic<int> cached[64];
     int dev = 0;
     cudaGetDevice(&dev);
-    Raster cfg = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : Raster{};
-    auto& [g, l2] = cfg;
+    int g = dev >= 0 && dev < 64 ? cached[dev].load(std::memory_order_relaxed) : 0;
     if (g == 0) {
+        int l2 = 0;
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
         const char* e = std::getenv("BASALT_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
-        const bool grouped = l2 >= (64 << 20) || cfg.wide_tile_cache();
-        g = set ? std::atoi(e) : grouped ? 4 : -1;
+        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
         if (g <= 0) g = -1;   // tokens fastest
         basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
                           g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
                           set ? " (BASALT_I8_RASTER)" : "");
-        if (dev >= 0 && dev < 64) cached[dev].store(cfg, std::memory_order_relaxed);
+        if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
     }
-    return cfg;
-}
-int raster_group(int tok_tiles) {
-    const int g = raster_group_cfg().group;
     return g < 0 || g > tok_tiles ? tok_tiles : g;
 }
 
@@ -663,7 +638,7 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
         const Segment& s = seg[i];
         tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
-                    tiles, p.part_ld, wide_stores(s, epi)};
+                    tiles, p.part_ld, wide_stores(s, epi), s.planes ? 1 : 0};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
@@ -707,32 +682,6 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
 }
 
 }  // namespace
-
-size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
-float* plane_scales(void* plane, int64_t rows, int64_t cols) {
-    return reinterpret_cast<float*>(static_cast<uint8_t*>(plane) + scale_off(rows, cols));
-}
-
-void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, int8_t* codes, float* sc, void* stream) {
-    if (rows <= 0) return;
-    if (cols % 4 != 0 || ld % 4 != 0) {
-        basalt::log::error("basalt", "i8 gemm: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
-        std::exit(1);
-    }
-    const cudaStream_t s = (cudaStream_t) stream;
-    const unsigned grid = (unsigned) rows;
-    if (in == In::F32)
-        quantize_kernel<float><<<grid, QT, 0, s>>>(static_cast<const float*>(x), cols, ld, codes, sc);
-    else if (in == In::F16)
-        quantize_kernel<__half><<<grid, QT, 0, s>>>(static_cast<const __half*>(x), cols, ld, codes, sc);
-    else
-        quantize_kernel<__nv_bfloat16><<<grid, QT, 0, s>>>(static_cast<const __nv_bfloat16*>(x), cols, ld, codes, sc);
-    ck("quantize");
-}
-
-void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void* plane, void* stream) {
-    quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
-}
 
 namespace {
 // gemm_segmented's schedule for a product of more than kGemvMaxT tokens: the tile (bt x br), its K splits, stream-K,
@@ -826,12 +775,6 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int64_t rows = 0;
     check(seg, nseg, w_cols, tokens, rows);
     const cudaStream_t st = (cudaStream_t) stream;
-    bool any_planes = false;
-    for (int i = 0; i < nseg; ++i) any_planes |= seg[i].planes;
-    if (any_planes) {
-        if (nseg != 1) { basalt::log::error("basalt", "i8 gemm: bit-plane segment must be single"); std::exit(1); }
-        return gemm_planes_dispatch(seg[0], w_cols, act, tokens, epi, st, act_scales, raster_group((int) ((tokens + 127) / 128)));
-    }
     int* part = static_cast<int*>(ws);
     Plan pl = plan_of(seg, nseg, w_cols, tokens, rows, part != nullptr ? ws_bytes : 0);
     if (pl.sk.ctas > 0) {
@@ -841,11 +784,39 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
-    const Raster raster = raster_group_cfg();
-    if (pl.splits == 1 && raster.group > 0 && raster.wide_tile_cache())
-        launch<Big16>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+}
+#else
+}  // namespace
+}  // namespace basalt::prefill::i8
+#include "i8_gemm_ada.cuh"
+namespace basalt::prefill::i8 {
+#endif  // BASALT_CUDA_CC >= 90
+
+size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
+float* plane_scales(void* plane, int64_t rows, int64_t cols) {
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(plane) + scale_off(rows, cols));
+}
+
+void quantize_into(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, int8_t* codes, float* sc, void* stream) {
+    if (rows <= 0) return;
+    if (cols % 4 != 0 || ld % 4 != 0) {
+        basalt::log::error("basalt", "i8 gemm: rows of %lld values (ld %lld)", (long long) cols, (long long) ld);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const unsigned grid = (unsigned) rows;
+    if (in == In::F32)
+        quantize_kernel<float><<<grid, QT, 0, s>>>(static_cast<const float*>(x), cols, ld, codes, sc);
+    else if (in == In::F16)
+        quantize_kernel<__half><<<grid, QT, 0, s>>>(static_cast<const __half*>(x), cols, ld, codes, sc);
     else
-        launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+        quantize_kernel<__nv_bfloat16><<<grid, QT, 0, s>>>(static_cast<const __nv_bfloat16*>(x), cols, ld, codes, sc);
+    ck("quantize");
+}
+
+void quantize(const void* x, In in, int64_t rows, int64_t cols, int64_t ld, void* plane, void* stream) {
+    quantize_into(x, in, rows, cols, ld, static_cast<int8_t*>(plane), plane_scales(plane, rows, cols), stream);
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,

@@ -1,6 +1,7 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
@@ -73,6 +74,24 @@ struct CachingPool : ggml_cuda_pool {
     struct Buf { void * p; size_t size; bool used; };
     std::vector<Buf> bufs;
     std::mutex mu;
+    bool reserve(size_t size) override {
+        void * p = nullptr;
+        size_t actual = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto & b : bufs)
+                if (!b.used && b.size >= size) return true;
+            const basalt::core::OnDevice od(device);
+            const cudaError_t e = cudaMalloc(&p, size);
+            if (e != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            actual = size;
+            bufs.push_back({p, actual, false});
+        }
+        return true;
+    }
     void * alloc(size_t size, size_t * actual_size) override {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)
@@ -115,3 +134,19 @@ ggml_cuda_pool * ggml_backend_cuda_context::new_pool_for_device(int device) { re
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     for (ggml_cuda_pool * pool : pools) delete pool;
 }
+
+namespace basalt::prefill::mmq {
+
+size_t Context::fixup_bytes(int device) {
+    const auto& info = ggml_cuda_info();
+    if (device < 0 || device >= info.device_count) return 0;
+    return (size_t) info.devices[device].nsm * kMaxFixupElements * sizeof(float);
+}
+
+bool Context::reserve_fixup() {
+    auto& ctx = *static_cast<ggml_backend_cuda_context*>(ctx_);
+    const size_t bytes = fixup_bytes(ctx.device);
+    return bytes != 0 && ctx.pool().reserve(bytes);
+}
+
+}  // namespace basalt::prefill::mmq

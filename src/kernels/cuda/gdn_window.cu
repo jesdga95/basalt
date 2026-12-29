@@ -26,6 +26,7 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
 
 bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
+#if !DM_REC_NO_CLUSTERS
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
@@ -54,6 +55,7 @@ static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block,
     }
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
+#endif  // !DM_REC_NO_CLUSTERS
 
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     gdn_files::load_modules();
@@ -61,6 +63,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         basalt::log::error("basalt", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
+#if !DM_REC_NO_CLUSTERS
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
@@ -73,6 +76,10 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
+#else
+    dec_gdn_rec_split(a, n_tok, stream);
+    dec_gdn_rec_norm(a, n_tok, stream);
+#endif
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {

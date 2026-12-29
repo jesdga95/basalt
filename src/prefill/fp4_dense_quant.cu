@@ -37,10 +37,29 @@ __device__ __forceinline__ void quant_group(int64_t r, int b, int cols, int64_t 
     uint32_t w2[2] = {0, 0};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
         unsigned short c;
         asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
             : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));
-        w2[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
+        const uint32_t byte = (uint32_t) (c & 0xff);
+#else
+        auto e2m1_one = [](float x) -> uint32_t {
+            const uint32_t sign = signbit(x) ? 8u : 0u;
+            const float a = fabsf(x);
+            uint32_t m;
+            if (a <= 0.25f) m = 0u;
+            else if (a < 0.75f) m = 1u;
+            else if (a <= 1.25f) m = 2u;
+            else if (a < 1.75f) m = 3u;
+            else if (a <= 2.5f) m = 4u;
+            else if (a < 3.5f) m = 5u;
+            else if (a <= 5.0f) m = 6u;
+            else m = 7u;
+            return sign | m;
+        };
+        const uint32_t byte = e2m1_one(v[2 * j] * inv) | (e2m1_one(v[2 * j + 1] * inv) << 4);
+#endif
+        w2[j >> 2] |= byte << (8 * (j & 3));
     }
     *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w2[0], w2[1]);
     srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;

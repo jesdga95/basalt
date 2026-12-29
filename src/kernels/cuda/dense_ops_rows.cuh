@@ -424,7 +424,9 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES - its
 // bf16_gdn_gating_proj_gemm_mma fuses the same gating into the a/b projection's epilogue over a split K.
 constexpr int GP_AHEAD = 1;   // K / GP_S must be a multiple of 32 GP_AHEAD
-constexpr int GP_S = 8, GP_TT = 64;
+constexpr int GP_TT = 64;
+#if BASALT_CUDA_CC >= 90
+constexpr int GP_S = 8;
 // In: FP32 x (two BF16 terms) or BF16 x (exact: one term); GP_HV the value heads (32, 48 or 64)
 template <class In, int GP_HV>
 __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
@@ -533,6 +535,104 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
     cluster.sync();   // no block leaves while another still reads its partial sums
 }
+#else
+template <class In, int GP_HV>
+__global__ void __launch_bounds__(128)
+    gdn_gating_proj_ada_kernel(const In* __restrict__ x, const uint16_t* __restrict__ w, const float* __restrict__ dt,
+                               const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta,
+                               int64_t T, int64_t K) {
+    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+    __shared__ __align__(16) float part[GP_TT * GP_LD];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int64_t tile0 = (int64_t) blockIdx.x * GP_TT, t0 = tile0 + warp * 16;
+    const int64_t ta = min(t0 + g, T - 1), tb = min(t0 + g + 8, T - 1);
+    const In* xa = x + ta * K + 8 * c;
+    const In* xb = x + tb * K + 8 * c;
+    const uint16_t* wp = w + (int64_t) g * K + 8 * c;
+    float acc[GP_NF][4] = {};
+    float4 qx[GP_AHEAD][4];
+    uint4 qw[GP_AHEAD][GP_NF];
+    auto fetch = [&](int d, int64_t k) {
+        if constexpr (sizeof(In) == 4) {
+            qx[d][0] = *reinterpret_cast<const float4*>(xa + k);
+            qx[d][1] = *reinterpret_cast<const float4*>(xa + k + 4);
+            qx[d][2] = *reinterpret_cast<const float4*>(xb + k);
+            qx[d][3] = *reinterpret_cast<const float4*>(xb + k + 4);
+        } else {
+            const uint4 ua = *reinterpret_cast<const uint4*>(xa + k), ub = *reinterpret_cast<const uint4*>(xb + k);
+            qx[d][0] = *reinterpret_cast<const float4*>(&ua);
+            qx[d][2] = *reinterpret_cast<const float4*>(&ub);
+        }
+#pragma unroll
+        for (int j = 0; j < GP_NF; ++j) qw[d][j] = *reinterpret_cast<const uint4*>(wp + (int64_t) 8 * j * K + k);
+    };
+    auto bf2 = [](float lo, float hi) { return __floats2bfloat162_rn(lo, hi); };
+    auto bits = [](__nv_bfloat162 v) { return *reinterpret_cast<unsigned*>(&v); };
+#pragma unroll
+    for (int d = 0; d < GP_AHEAD; ++d) fetch(d, 32 * d);
+    for (int64_t k = 0; k < K; k += 32 * GP_AHEAD) {
+#pragma unroll
+        for (int d = 0; d < GP_AHEAD; ++d) {
+            float4 fx[4];
+            uint4 wv[GP_NF];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) fx[i] = qx[d][i];
+#pragma unroll
+            for (int j = 0; j < GP_NF; ++j) wv[j] = qw[d][j];
+            if (k + 32 * (GP_AHEAD + d) < K) fetch(d, k + 32 * (GP_AHEAD + d));
+#pragma unroll
+            for (int step = 0; step < 2; ++step) {
+                if constexpr (sizeof(In) == 2) {
+                    const uint4 ua = *reinterpret_cast<const uint4*>(&fx[0]), ub = *reinterpret_cast<const uint4*>(&fx[2]);
+                    const unsigned h0 = step ? ua.z : ua.x, h1 = step ? ub.z : ub.x, h2 = step ? ua.w : ua.y, h3 = step ? ub.w : ub.y;
+#pragma unroll
+                    for (int j = 0; j < GP_NF; ++j) {
+                        const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                     : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                     : "r"(h0), "r"(h1), "r"(h2), "r"(h3), "r"(b0), "r"(b1));
+                    }
+                    continue;
+                }
+                const float4 xa4 = fx[step], xb4 = fx[2 + step];
+                const __nv_bfloat162 ha0 = bf2(xa4.x, xa4.y), ha1 = bf2(xa4.z, xa4.w);
+                const __nv_bfloat162 hb0 = bf2(xb4.x, xb4.y), hb1 = bf2(xb4.z, xb4.w);
+                const unsigned hi0 = bits(ha0), hi1 = bits(hb0), hi2 = bits(ha1), hi3 = bits(hb1);
+                const unsigned lo0 = bits(bf2(xa4.x - __low2float(ha0), xa4.y - __high2float(ha0)));
+                const unsigned lo1 = bits(bf2(xb4.x - __low2float(hb0), xb4.y - __high2float(hb0)));
+                const unsigned lo2 = bits(bf2(xa4.z - __low2float(ha1), xa4.w - __high2float(ha1)));
+                const unsigned lo3 = bits(bf2(xb4.z - __low2float(hb1), xb4.w - __high2float(hb1)));
+#pragma unroll
+                for (int j = 0; j < GP_NF; ++j) {
+                    const unsigned b0 = step ? wv[j].z : wv[j].x, b1 = step ? wv[j].w : wv[j].y;
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                 : "r"(lo0), "r"(lo1), "r"(lo2), "r"(lo3), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                                 : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                                 : "r"(hi0), "r"(hi1), "r"(hi2), "r"(hi3), "r"(b0), "r"(b1));
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < GP_NF; ++j) {
+        *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
+        *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
+    }
+    __syncthreads();
+    for (int idx = tid; idx < GP_TT * GP_HV; idx += 128) {
+        const int tl = idx / GP_HV, h = idx % GP_HV;
+        const int64_t t = tile0 + tl;
+        if (t >= T) continue;
+        const float a = part[tl * GP_LD + h];
+        const float b = part[tl * GP_LD + GP_HV + h];
+        const float v = a + dt[h];
+        gate[t * GP_HV + h] = (v > 20.0f ? v : log1pf(__expf(v))) * ssm_a[h];
+        beta[t * GP_HV + h] = 1.0f / (1.0f + __expf(-b));
+    }
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 }  // namespace
 }  // namespace basalt::kernels
