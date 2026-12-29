@@ -673,7 +673,7 @@ void test_second_conversation_parks_in_ram(const std::string& dir, int64_t queue
         e.run_gen(32, make_tokens(1024, 703));   // another prefix takes the slot: A's park is decided here
         CHECK(parked == 1055);
         CHECK(e.rt->conversations->size() == 1u);
-        CHECK(e.rt->conversations->best(back, {}, 0).tokens == (size_t) parked);   // the whole conversation, reply included
+        CHECK(e.rt->conversations->best(back, {}, 0).tokens == parked);   // the whole conversation, reply included
         CHECK(e.rt->disk.stats().written == 0u);
         CHECK(e.sess->cells_source_calls == 0);
         e.run_gen(32, back);
