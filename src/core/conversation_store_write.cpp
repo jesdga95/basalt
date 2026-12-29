@@ -87,10 +87,11 @@ void ConversationStore::stamp_entry_locked(Entry& e) {
 }
 
 // A rewrite replaces only the same snapshot. Other checkpoint sets still serve older branches.
-void ConversationStore::drop_previous_locked(const Entry& fresh, bool keep_file) {
+void ConversationStore::drop_previous_locked(Entry& fresh, bool keep_file) {
     for (size_t i = 0; i < entries_.size(); ++i) {
         const Entry& old = *entries_[i];
         if (&old != &fresh && old.mine && old.name == fresh.name) {
+            if (old.hits > fresh.hits) fresh.hits = old.hits;
             drop_locked(i, keep_file);
             return;
         }
@@ -139,6 +140,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     if (!projected_budget_locked(bytes, counted)) return refuse_budget(counted);
     auto job = std::make_shared<Job>();
     auto fresh = entry_of(image_source(image), 0);
+    fresh->hits = image.hits;
     job->key = fresh->key;
     job->name = fresh->name;
     job->bytes = bytes;
@@ -366,7 +368,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
         stats_.whole_bytes += whole;
         try {   // indexed: an allocation that fails from here leaves the rest to a later write's eviction
             drop_previous_locked(e, true);
-            evict_locked();
+            evict_locked(0, entry_id);
         } catch (const std::bad_alloc&) {
         }
         ok = std::any_of(entries_.begin(), entries_.end(), [&](const auto& k) { return k->id == entry_id; });
@@ -420,6 +422,7 @@ void ConversationStore::writer() {
         writing_bytes_ = 0;
         active_write_ = nullptr;
         stats_.written_bytes += wrote;
+        uint64_t published_id = 0;
         Entry* mine = nullptr;
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
@@ -457,7 +460,10 @@ void ConversationStore::writer() {
             } catch (const std::bad_alloc&) {
                 indexed = false;
             }
-            if (indexed) drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            if (indexed) {
+                published_id = mine->id;
+                drop_previous_locked(*mine, true);   // the replacement landed: the previous copy goes now
+            }
             if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
@@ -471,7 +477,7 @@ void ConversationStore::writer() {
         lk.lock();
         try {
             if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-            evict_locked();
+            evict_locked(0, published_id);
             unlink_unread_locked();
         } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);

@@ -547,4 +547,93 @@ void kept_apart_by_adapter(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// Under value eviction the disk tier evicts a newer lower-value conversation ahead of an older reused one (both from
+// disk restores and from RAM-spill hits) without evicting the newly written conversation, while default LRU evicts
+// the older one first.
+void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t id) {
+    auto make_conv = [](int32_t seed) {
+        std::vector<int32_t> ids(48);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = seed * 1000 + (int32_t) i;
+        return image(ids, {});
+    };
+    const SavedConversation a = make_conv(1), b = make_conv(2), c = make_conv(3);
+    // Measure one written conversation's on-disk footprint so budget holds 2 conversations but not 3.
+    uint64_t one_bytes = 0;
+    {
+        const std::string probe_dir = dir + "-probe";
+        remove_dir(probe_dir);
+        Store probe;
+        std::string err;
+        CHECK(probe.open(probe_dir, id, 1ull << 30, err));
+        CHECK(probe.write(source(a), err));
+        one_bytes = probe.stats().counted;
+        CHECK(one_bytes > 0);
+        remove_dir(probe_dir);
+    }
+    const uint64_t two_budget = one_bytes * 2 + one_bytes / 2;
+    const std::vector<int32_t> pa = prompt_at(a.live.ids, a.live.ids.size());
+    const std::vector<int32_t> pb = prompt_at(b.live.ids, b.live.ids.size());
+
+    // 1. Default LRU vs value eviction after disk restores (load() increments hits and propagates out.hits).
+    // Also verifies that writing a new 0-hit conversation C when both A (4 hits) and B (1 hit) have hits keeps C
+    // and the higher-value A while evicting the lower-value existing entry B.
+    for (bool val : {false, true}) {
+        const std::string d = dir + (val ? "-val" : "-lru");
+        remove_dir(d);
+        Store st;
+        std::string err;
+        CHECK(st.open(d, id, two_budget, err, val));
+        CHECK(st.write(source(a), err));
+        const auto m = st.best(pa.data(), pa.size(), {}, 0);
+        CHECK(m.tokens == (int64_t) a.live.ids.size());
+        SavedConversation got;
+        for (uint32_t r = 1; r <= 4; ++r) {
+            CHECK(st.load(m, got, err));
+            CHECK(got.hits == r);
+        }
+        // Write B after A's restores (so B is more recently used than A) and give B 1 hit, then write C (0 hits).
+        CHECK(st.write(source(b), err));
+        const auto mb = st.best(pb.data(), pb.size(), {}, 0);
+        CHECK(mb.tokens == (int64_t) b.live.ids.size());
+        CHECK(st.load(mb, got, err) && got.hits == 1);
+        CHECK(st.write(source(c), err));
+        CHECK(st.stats().evicted >= 1);
+        if (val) {
+            CHECK(st.holds(a.live.ids, {}, 0));
+            CHECK(!st.holds(b.live.ids, {}, 0));
+            CHECK(st.holds(c.live.ids, {}, 0));
+        } else {
+            CHECK(!st.holds(a.live.ids, {}, 0));
+            CHECK(st.holds(b.live.ids, {}, 0));
+            CHECK(st.holds(c.live.ids, {}, 0));
+        }
+        remove_dir(d);
+    }
+
+    // 2. RAM-tier reuse hits carried through put() survive into disk value eviction.
+    {
+        const std::string d = dir + "-spill";
+        remove_dir(d);
+        Store st;
+        std::string err;
+        CHECK(st.open(d, id, two_budget, err, true));
+        SavedConversation hot = make_conv(11);
+        hot.hits = 5;
+        SavedConversation cold = make_conv(12);
+        SavedConversation third = make_conv(13);
+        const auto hot_ids = hot.live.ids, cold_ids = cold.live.ids, third_ids = third.live.ids;
+        CHECK(st.put(std::move(hot), 1ull << 30));
+        st.flush();
+        CHECK(st.put(std::move(cold), 1ull << 30));
+        st.flush();
+        CHECK(st.put(std::move(third), 1ull << 30));
+        st.flush();
+        CHECK(st.stats().evicted >= 1);
+        CHECK(st.holds(hot_ids, {}, 0));
+        CHECK(!st.holds(cold_ids, {}, 0));
+        CHECK(st.holds(third_ids, {}, 0));
+        remove_dir(d);
+    }
+}
+
 }  // namespace conversation_store_test

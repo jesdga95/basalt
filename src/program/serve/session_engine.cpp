@@ -38,13 +38,14 @@ int SessionRuntime::init_before_input() {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
     }
+    const bool value_eviction = o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value;
     conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
-                          o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+                          value_eviction);
     conversations->on_drop([](const basalt::core::SavedConversation& gone, basalt::core::ConversationDrop cause) {
         basalt::log::info("basalt serve", "conversation cache: dropped a parked conversation of %zu tokens (%.0f MiB): %s",
                           gone.live.ids.size(), (double) gone.bytes() / 1048576.0, basalt::core::conversation_drop_text(cause));
     });
-    if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
+    if ((o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0) && value_eviction)
         basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB leaves first");
     // Parked conversations are the one host region here nothing else pins, so left alone the OS compresses them
     // and every restore is paid for in major faults.
@@ -66,7 +67,8 @@ int SessionRuntime::init_before_input() {
                 const uint64_t identity = basalt::core::conversation_store_hash_file(
                     o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
                 std::string de;
-                if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                if (!disk.open(o.conversation_cache_dir, identity, (uint64_t) o.conversation_cache_disk_mib << 20, de,
+                               value_eviction)) {
                     basalt::log::warn("basalt serve", "conversation cache on disk off: %s", de.c_str());
                 } else {
                     conversations->set_spill(true);

@@ -152,6 +152,15 @@ bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
                           const std::vector<int32_t>& prompt, const std::vector<ConversationImageKey>& images,
                           int64_t restored);
 
+/// Value-eviction score shared by the RAM and disk tiers: expected prefill tokens saved per MiB kept, damped by idle
+/// time in hours.
+inline double conversation_eviction_score(size_t tokens, uint64_t bytes, uint32_t hits, double idle_hours) {
+    const double h = idle_hours > 0.0 ? idle_hours : 0.0;
+    const double weight = (double) (1u + hits) / (1.0 + h);
+    const double mib = (double) bytes / (1024.0 * 1024.0);
+    return mib > 0.0 ? weight * (double) tokens / mib : 0.0;
+}
+
 class ConversationCache {
 public:
     struct Match {

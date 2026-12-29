@@ -62,7 +62,8 @@ bool ConversationStore::another_writes_locked() {
     return basalt::platform::lock_failed_on_contention();
 }
 
-bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
+bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error,
+                             bool value_eviction) {
     if (open_) { error = "conversation store: already open"; return false; }
     if (dir.empty() || !basalt::platform::make_dirs(dir)) {
         error = "conversation store: cannot create the directory " + dir;
@@ -71,6 +72,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
+    value_eviction_ = value_eviction;
     if (!basalt::platform::make_dirs(dir_ + "/" + kShared)) {
         error = "conversation store: cannot create " + dir_ + "/" + kShared;
         return false;
@@ -501,7 +503,15 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
-void ConversationStore::evict_locked(uint64_t need) {
+uint64_t ConversationStore::entry_total_bytes_locked(const Entry& e) const {
+    uint64_t total = e.bytes;
+    for (const std::string& r : e.refs) {
+        if (const auto it = parts_.find(r); it != parts_.end()) total += it->second.bytes;
+    }
+    return total;
+}
+
+void ConversationStore::evict_locked(uint64_t need, uint64_t protect_id) {
     if (need > budget_) return;
     if (counted_bytes_locked() <= budget_ - need) return;
     DirLock dl(*this);
@@ -514,16 +524,59 @@ void ConversationStore::evict_locked(uint64_t need) {
         for (const auto& [n, p] : parts_) if (p.refs == 0 && !reading_.count(n)) unused += p.bytes;
         return counted_bytes_locked() - unused > budget_ - need;
     };
-    while (over()) {
-        // the least recently used, by the files' times (every process's use) and then this process's own order
+    const auto pick_victim = [&](bool skip_protected) -> size_t {
         size_t victim = SIZE_MAX;
-        for (size_t i = 0; i < entries_.size(); ++i) {
-            const Entry& e = *entries_[i];
-            if (e.job || reading_.count(e.name)) continue;
-            if (victim == SIZE_MAX || e.mtime < entries_[victim]->mtime ||
-                (e.mtime == entries_[victim]->mtime && e.used < entries_[victim]->used))
-                victim = i;
+        if (value_eviction_) {
+            const int64_t now_s = basalt::platform::file_time_now();
+            // Foreign-identity files carry no parsed token count or hit count; score them as 0-hit entries at the
+            // average tokens-per-MiB of this store's own entries so fresh foreign files are not evicted ahead of
+            // stale local ones while old foreign files still age out cleanly.
+            double tpm_sum = 0.0;
+            size_t own_n = 0;
+            for (const auto& ep : entries_) {
+                const Entry& e = *ep;
+                if (e.job || reading_.count(e.name) || !e.mine) continue;
+                const uint64_t b = entry_total_bytes_locked(e);
+                if (b > 0) {
+                    tpm_sum += (double) e.ids.size() / ((double) b / (1024.0 * 1024.0));
+                    ++own_n;
+                }
+            }
+            const double foreign_tpm = own_n > 0 ? tpm_sum / (double) own_n : 1.0;
+            double victim_score = 0.0;
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                const Entry& e = *entries_[i];
+                if (e.job || reading_.count(e.name)) continue;
+                if (skip_protected && protect_id != 0 && e.id == protect_id) continue;
+                const double idle_hours = now_s > e.mtime ? (double) (now_s - e.mtime) / 3600.0 : 0.0;
+                const double score = e.mine
+                    ? conversation_eviction_score(e.ids.size(), entry_total_bytes_locked(e), e.hits, idle_hours)
+                    : foreign_tpm / (1.0 + idle_hours);
+                const bool worse = victim == SIZE_MAX || score < victim_score ||
+                    (score == victim_score &&
+                     (e.mtime < entries_[victim]->mtime ||
+                      (e.mtime == entries_[victim]->mtime && e.used < entries_[victim]->used)));
+                if (worse) {
+                    victim = i;
+                    victim_score = score;
+                }
+            }
+        } else {
+            // the least recently used, by the files' times (every process's use) and then this process's own order
+            for (size_t i = 0; i < entries_.size(); ++i) {
+                const Entry& e = *entries_[i];
+                if (e.job || reading_.count(e.name)) continue;
+                if (skip_protected && protect_id != 0 && e.id == protect_id) continue;
+                if (victim == SIZE_MAX || e.mtime < entries_[victim]->mtime ||
+                    (e.mtime == entries_[victim]->mtime && e.used < entries_[victim]->used))
+                    victim = i;
+            }
         }
+        return victim;
+    };
+    while (over()) {
+        size_t victim = pick_victim(true);
+        if (victim == SIZE_MAX) victim = pick_victim(false);
         if (victim == SIZE_MAX) break;
         drop_locked(victim);
         gc_locked(0);

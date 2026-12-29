@@ -620,6 +620,7 @@ int main() {
     bad_block_after_its_reader_left(dir + "-reader-left", id);
     shared_by_stores(dir + "-shared", id);
     kept_apart_by_adapter(dir + "-shared", id);
+    value_eviction_keeps_reused_conversation(dir + "-valevict", id);
     continued_by_another_store(dir + "-continued", id);
     full_of_another_stores(dir + "-full", id);
     full_while_another_writes(dir + "-writing", id);
