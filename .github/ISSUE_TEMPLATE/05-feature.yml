@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest an improvement to Basalt or describe a missing capability.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the outcome you want and how you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: What have you tried and where does it fall short?
+  - type: textarea
+    id: scope
+    attributes:
+      label: Affected setups and references
+      description: Mention relevant models, platforms, related issues or documentation.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

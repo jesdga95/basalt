@@ -1,0 +1,88 @@
+name: Build, installation or conversion
+description: Report an engine installation, compilation, dependency or model conversion failure.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Failing step
+      description: >-
+        For the Desktop installer, use [Basalt Desktop
+        issues](https://github.com/jesdga95/basalt-desktop/issues).
+      options:
+        - Installation or dependencies
+        - Configuration or compilation
+        - Model conversion
+        - Other setup
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Give the release or commit and installation method (archive, source, container or other).
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: >-
+        Include OS, architecture, native or WSL/VM/container, GPU models in device order, VRAM per GPU, RAM
+        and driver version. Mention shared memory on integrated systems.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the shortest sequence of commands or UI actions that shows the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect? What happened instead? Include the exact error if available.
+    validations:
+      required: true
+  - type: textarea
+    id: toolchain
+    attributes:
+      label: Build environment
+      description: >-
+        For builds, include compiler, CUDA toolkit and CMake versions, configure flags and the first
+        compiler error.
+  - type: textarea
+    id: source
+    attributes:
+      label: Conversion details
+      description: >-
+        For conversion, include source URL and revision, input format, converter version, full command and
+        target quantization.
+  - type: input
+    id: history
+    attributes:
+      label: Version history
+      description: Did this ever work? Give the last working version and whether you tried the latest release.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        Include the startup summary and lines around the failure. Redact private paths, prompts and
+        credentials.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

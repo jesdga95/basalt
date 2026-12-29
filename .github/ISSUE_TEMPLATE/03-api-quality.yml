@@ -1,0 +1,114 @@
+name: API, tool calling or generation quality
+description: Report client incompatibility, malformed tool calls, incorrect output or vision failures.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+  - type: dropdown
+    id: behavior
+    attributes:
+      label: Affected behavior
+      description: Choose the closest match.
+      options:
+        - API compatibility or streaming
+        - Tool calling or structured output
+        - Generation or reasoning quality
+        - Image, audio or video input
+        - Other output problem
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: What did you expect? What happened instead? Include the exact error if available.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal example
+      description: >-
+        Share a sanitized prompt, request or steps. For API calls include endpoint and streaming mode. For
+        tools include the schema and returned arguments. Use synthetic data where needed.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Give the release or commit and installation method (archive, source, container or other).
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: Client or frontend
+      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: >-
+        Include OS, architecture, native or WSL/VM/container, GPU models in device order, VRAM per GPU, RAM
+        and driver version. Mention shared memory on integrated systems.
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and pack
+      description: >-
+        Give the model, quantization and pack link or revision. Mention community or custom conversions,
+        adapters and any drafter.
+  - type: textarea
+    id: config
+    attributes:
+      label: Launch command or configuration
+      description: >-
+        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
+        decoding. Remove secrets.
+  - type: textarea
+    id: sampling
+    attributes:
+      label: Generation settings
+      description: >-
+        Include temperature, seed, context length, reasoning settings and whether a fresh conversation
+        behaves differently.
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Frequency
+      description: How often does this happen?
+      options:
+        - Every time
+        - Often
+        - Occasionally
+        - Once
+        - Unknown
+    validations:
+      required: true
+  - type: input
+    id: history
+    attributes:
+      label: Version history
+      description: Did this ever work? Give the last working version and whether you tried the latest release.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        Include the startup summary and lines around the failure. Redact private paths, prompts and
+        credentials.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

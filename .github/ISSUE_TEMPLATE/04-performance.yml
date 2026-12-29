@@ -1,0 +1,102 @@
+name: Performance or field report
+description: Share a regression, hardware observation, benchmark comparison or quality measurement.
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report type
+      description: >-
+        For a standard leaderboard entry, [submit a community
+        run](https://github.com/jesdga95/basalt/blob/main/docs/community.md).
+      options:
+        - Performance regression
+        - Unexpected performance
+        - Hardware compatibility
+        - Benchmark comparison
+        - Optimization findings
+        - Generation quality measurements
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Finding
+      description: What did you observe? For regressions, include the last known good release or commit if available.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Give the release or commit and installation method (archive, source, container or other).
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: >-
+        Include OS, architecture, native or WSL/VM/container, GPU models in device order, VRAM per GPU, RAM
+        and driver version. Mention shared memory on integrated systems.
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and pack
+      description: >-
+        Give the model, quantization and pack link or revision. Mention community or custom conversions,
+        adapters and any drafter.
+  - type: textarea
+    id: config
+    attributes:
+      label: Launch command or configuration
+      description: >-
+        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
+        decoding. Remove secrets.
+  - type: textarea
+    id: method
+    attributes:
+      label: Measurement conditions
+      description: >-
+        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
+        other GPU workloads. For comparisons, identify both revisions and any changed settings.
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: >-
+        Share measurements with units and run-to-run variation. Adapt the table or replace it with your own
+        results. A single run is welcome.
+      placeholder: |
+        | Metric | Baseline | Current |
+        | --- | --- | --- |
+        | Prefill (tok/s) | | |
+        | Decode (tok/s) | | |
+        | Time to first token (ms) | | |
+        | Peak VRAM (GiB) | | |
+        | Peak RAM (GiB) | | |
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Supporting evidence
+      description: Attach sanitized raw logs, traces or quality examples if available.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true
