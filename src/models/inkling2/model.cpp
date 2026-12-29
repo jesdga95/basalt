@@ -505,6 +505,11 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
         const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
         const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
+        // Q8 block buffers the drafter holds until attach() -> finish() folds them to NVFP4 planes. Counted only without a KV
+        // floor (floor_tok == 0): plan() then maps no pool pages before finish().
+        const auto reclaim_on = [&](int c) -> uint64_t {
+            return c == 0 && dspark_ && floor_tok == 0 ? dspark_->fold_reclaim_bytes() : 0;
+        };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
@@ -560,7 +565,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             }
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
-                if (model::Result r = size_pool(c, fb[(size_t) c]); !r.ok()) {
+                if (model::Result r = size_pool(c, fb[(size_t) c] + reclaim_on(c)); !r.ok()) {
                     cudaSetDevice(device_);
                     return r;
                 }
@@ -594,7 +599,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             // follows the bytes the pool backs, so a small run is not charged a big card's figure
             const auto short_now = [&] {
                 const uint64_t want_b = full + kept_on(0) + pool_on(0) + (vmm ? vmm_margin(pool_on(0)) : 0);
-                return want_b > free_b ? want_b - free_b : 0;
+                const uint64_t avail_b = free_b + reclaim_on(0);
+                return want_b > avail_b ? want_b - avail_b : 0;
             };
             const int64_t keep = req.expert_cache > 0 ? req.expert_cache : -1;
             std::vector<std::pair<int32_t, int32_t>> rank;
@@ -668,7 +674,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                         // say what would fit: with every expert in RAM the card keeps the staging and the slots, and the pool
                         // and its margin must fit what is left
                         const uint64_t kept = kept_on(0);
-                        const uint64_t room = free_b > kept + spill_.device ? free_b - kept - spill_.device : 0;
+                        const uint64_t avail_b = free_b + reclaim_on(0);
+                        const uint64_t room = avail_b > kept + spill_.device ? avail_b - kept - spill_.device : 0;
                         const int64_t step = 1024;
                         const int64_t fits = fit_context(want, room, step, [&](int64_t positions) { return pool_at(0, positions); });
                         std::string hint = " (--max-context " + std::to_string(want) + ")";
@@ -701,7 +708,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                     if (model::Result r = load_experts(reads, file, experts); !r.ok()) return r;
                     if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
                         return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
-                    if (model::Result r = size_pool(0, free_b); !r.ok()) return r;
+                    if (model::Result r = size_pool(0, free_b + reclaim_on(0)); !r.ok()) return r;
                     break;
                 }
                 core::LoadPlan expert_reads;
@@ -709,13 +716,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 if (model::Result r = load_experts(expert_reads, expert_file, experts); !r.ok()) return r;
                 if (const cudaError_t e = basalt::core::gpu_mem_info(&free_b, &total_b); e != cudaSuccess)
                     return fail(std::string("cannot read the card's memory: ") + cudaGetErrorString(e));
-                const model::Result budget = size_pool(0, free_b);
+                const model::Result budget = size_pool(0, free_b + reclaim_on(0));
                 if (budget.ok()) {
                     reads.append(expert_reads);
                     break;
                 }
                 if (attempt == 3) return budget;
-                const uint64_t shortfall = kept_on(0) + pool_on(0) - free_b;
+                const uint64_t need_b = kept_on(0) + pool_on(0), avail_b = free_b + reclaim_on(0);
+                const uint64_t shortfall = need_b > avail_b ? need_b - avail_b : 0;
                 short_b = retry_spill_need(full, has_spill_ ? spill_.device : full, shortfall, pool_on(0));
                 basalt::log::warn("basalt inkling2",
                                   "startup placement: %llu MiB short beside the requested context; replanning fixed experts (%d/3)",
