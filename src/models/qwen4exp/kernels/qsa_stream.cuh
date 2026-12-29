@@ -2,12 +2,12 @@
 // Streaming BF16 index scores, adapted from the NInfer scorer (Apache-2.0, see THIRD_PARTY_LICENSES).
 // A sample sets a gate, never a final selection. Underfilled, overflowing, or crowded rows replay all blocks.
 // Supports arbitrary context lengths (no fixed block bitmap cap) via adaptive 1-in-S strided sampling,
-// SMEM bitonic sorting of the <=513 selected block IDs, and general-depth exact fallback recovery.
+// SMEM bitonic sorting of the <=512 selected complete block IDs, and general-depth exact fallback recovery.
 namespace basalt::kernels::qsa_stream {
 constexpr int W = 2051, MaxQ = 256;
 constexpr int Bins = 2048, Base = 122 * 128, Limit = 128;
 constexpr int Local = 96;
-constexpr int SortN = 1024;   // power of 2 >= ceil(W / 4) = 513
+constexpr int SortN = 512;   // power of 2 == idx_top_k / 4 = 512 complete blocks
 
 struct Work {
     int hist[Bins];
@@ -15,7 +15,7 @@ struct Work {
     unsigned sel_id[SortN];
     unsigned boundary[Limit];
     unsigned value[Limit];
-    int cut, count, needed, found, last, sel_n, rem;
+    int cut, count, needed, found, sel_n, rem;
 };
 
 __device__ __forceinline__ int inclusive(int x) {
@@ -113,38 +113,36 @@ __device__ __forceinline__ int physical(int b, const Data& d) {
     return b;
 }
 
-// In-place ascending bitonic sort of w.sel_id[0..k-1] using 512 threads over SortN=1024 slots.
+// In-place ascending bitonic sort of w.sel_id[0..k-1] using 512 threads over SortN=512 slots.
 __device__ __forceinline__ void sort_sel_ids_512(Work& w, int k) {
     const int t = threadIdx.x;
     if (t >= k) w.sel_id[t] = 0xffffffffu;
-    if (t + 512 >= k) w.sel_id[t + 512] = 0xffffffffu;
     __syncthreads();
     for (int size = 2; size <= SortN; size <<= 1) {
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
-            const int idx = ((t & ~(stride - 1)) << 1) | (t & (stride - 1));
-            const int partner = idx + stride;
-            const bool asc = (idx & size) == 0;
-            const unsigned a = w.sel_id[idx];
-            const unsigned b = w.sel_id[partner];
-            if ((a > b) == asc) {
-                w.sel_id[idx] = b;
-                w.sel_id[partner] = a;
+            if (t < SortN / 2) {
+                const int idx = ((t & ~(stride - 1)) << 1) | (t & (stride - 1));
+                const int partner = idx + stride;
+                const bool asc = (idx & size) == 0;
+                const unsigned a = w.sel_id[idx];
+                const unsigned b = w.sel_id[partner];
+                if ((a > b) == asc) {
+                    w.sel_id[idx] = b;
+                    w.sel_id[partner] = a;
+                }
             }
             __syncthreads();
         }
     }
 }
 
-__device__ __forceinline__ void emit_sorted_512(const Work& w, int k, int take, int nv, int tail, int* dst) {
+__device__ __forceinline__ void emit_sorted_512(const Work& w, int k, int width, int nv, int tail, int* dst) {
     const int t = threadIdx.x;
-    const unsigned last = static_cast<unsigned>(w.last);
-    for (int i = t; i < k; i += 512) {
-        const unsigned b = w.sel_id[i];
-        const int off = 4 * i - (b > last ? 4 - take : 0);
-        const int cnt = (b == last) ? take : 4;
-        for (int j = 0; j < cnt; ++j) dst[off + j] = static_cast<int>(4u * b + static_cast<unsigned>(j));
+    if (t < k) {
+        const int b = static_cast<int>(w.sel_id[t]);
+        for (int j = 0; j < 4; ++j) dst[4 * t + j] = 4 * b + j;
     }
-    if (t < tail) dst[W - tail + t] = nv - tail + t;
+    if (t < tail) dst[width - tail + t] = nv - tail + t;
 }
 
 template <Pass P>
@@ -328,18 +326,18 @@ __global__ __launch_bounds__(256) void gate_rows(Data d) {
 __global__ __launch_bounds__(512) void merge_rows(Data d, int* ids) {
     constexpr int T = 512;
     __shared__ Work w;
-    const int r = blockIdx.x, t = threadIdx.x, nv = d.step[4 * r + 1], tail = nv % 4;
-    const int k = (W - tail + 3) / 4, take = W - tail - 4 * (k - 1);
+    const int r = blockIdx.x, t = threadIdx.x, nv = d.step[4 * r + 1], width = d.step[4 * r + 3], tail = nv % 4;
+    const int k = (width - tail) / 4;
     int* dst = ids + (int64_t) r * W;
     if (d.state[r].reason != Accepted) {
-        if (nv <= W) {
+        if (nv <= width) {
             if (!t) d.state[r].reason = Identity;
             for (int j = t; j < nv; j += T) dst[j] = j;
         }
         return;
     }
     const int count = d.state[r].count;
-    const int reason = nv <= W ? Identity : count > d.pair_cap ? RowFull : count < k ? TooFew : Accepted;
+    const int reason = nv <= width ? Identity : count > d.pair_cap ? RowFull : count < k ? TooFew : Accepted;
     if (reason) {
         if (!t) d.state[r].reason = reason;
         if (reason == Identity) {
@@ -385,11 +383,10 @@ __global__ __launch_bounds__(512) void merge_rows(Data d, int* ids) {
             const int p = atomicAdd(&w.sel_n, 1);
             w.sel_id[p] = id;
         }
-        if (rank + 1 == w.needed) w.last = static_cast<int>(id);
     }
     __syncthreads();
     sort_sel_ids_512(w, k);
-    emit_sorted_512(w, k, take, nv, tail, dst);
+    emit_sorted_512(w, k, width, nv, tail, dst);
 }
 
 // Wide or bottom bin fallback: exact 4-pass radix order statistic, then lowest-ID tie fill up to k.
@@ -437,10 +434,7 @@ __device__ __noinline__ void full_wide_512(const float* sc, int n, int k, Work& 
         const int i = base + t;
         const bool eq = i < n && bits(sc[i]) == prefix;
         const int rank = before<T>(eq ? 1 : 0, w);
-        if (eq && rank < rem_now) {
-            w.sel_id[base_sel + rank] = static_cast<unsigned>(i);
-            if (rank + 1 == rem_now) w.last = i;
-        }
+        if (eq && rank < rem_now) w.sel_id[base_sel + rank] = static_cast<unsigned>(i);
         if (t == T - 1) {
             const int chunk_eq = rank + (eq ? 1 : 0);
             const int took = chunk_eq < rem_now ? chunk_eq : rem_now;
@@ -456,14 +450,14 @@ __global__ __launch_bounds__(512) void recovery_wide(const float* __restrict__ s
     if (state[blockIdx.x].reason == Accepted || state[blockIdx.x].reason == Identity) return;
     constexpr int T = 512;
     __shared__ Work w;
-    const int row = blockIdx.x, t = threadIdx.x, nv = step[row * 4 + 1], n = nv / 4, tail = nv % 4;
+    const int row = blockIdx.x, t = threadIdx.x, nv = step[row * 4 + 1], width = step[row * 4 + 3], n = nv / 4, tail = nv % 4;
     const float* sc = scores + (int64_t) row * pitch;
     int* dst = ids + (int64_t) row * W;
-    if (nv <= W) {
+    if (nv <= width) {
         for (int j = t; j < nv; j += T) dst[j] = j;
         return;
     }
-    const int k = (W - tail + 3) / 4, take = W - tail - 4 * (k - 1);
+    const int k = (width - tail) / 4;
     for (int i = t; i < Bins; i += T) w.hist[i] = 0;
     __syncthreads();
     for (int i = t; i < n; i += T) {
@@ -502,12 +496,11 @@ __global__ __launch_bounds__(512) void recovery_wide(const float* __restrict__ s
                 const int p = atomicAdd(&w.sel_n, 1);
                 w.sel_id[p] = i;
             }
-            if (rank + 1 == w.needed) w.last = static_cast<int>(i);
         }
     }
     __syncthreads();
     sort_sel_ids_512(w, k);
-    emit_sorted_512(w, k, take, nv, tail, dst);
+    emit_sorted_512(w, k, width, nv, tail, dst);
 }
 
 }  // namespace basalt::kernels::qsa_stream

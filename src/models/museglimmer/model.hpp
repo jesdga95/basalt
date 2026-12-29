@@ -205,6 +205,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 /// shared_bytes' uncounted slack. With several slots the measured cost can exceed that estimate (134 MiB over on a 5090).
 /// The spilling path keeps this allowance for its KV floor check as well.
 inline constexpr uint64_t kAutoUncounted = 192ull << 20;
+/// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
+/// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
+inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
@@ -374,7 +377,7 @@ inline void embed_tokens(const MuseGlimmerModel& m, const int32_t* tokens, int r
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0, bool split = false);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);

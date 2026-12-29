@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "admission.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
@@ -77,18 +78,15 @@ struct Engine::LoanEvents {
 // its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
 // holding an expert it does not own, which is silent and produces plausible tokens.
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
+bool PromptRead::refill_issue(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->refill_queued(*rt_.srcp, p.lent, e)) return false;
-    if (assign)
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-    return true;
+    return p.cache->refill_queued(*rt_.srcp, p.lent, e);
 }
 
 bool PromptRead::refill_wait(PfPart& p, std::string& e) {
     const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
-    p.lent.clear();
+    // the table names the slots once the copies are there: a failure leaves the loan as it was, to be tried again
+    if (!basalt::program::return_loan(p.lent, rt_.host_res, [&] { return p.cache->sync_queued(e); })) return false;
     p.lent_chunk = 0;
     return true;
 }
@@ -327,7 +325,7 @@ uint64_t Engine::read_room_wanted(int64_t tokens) {
     if (tokens <= o.short_read) return 0;
     // A parked conversation only releases room for the prompt above the held KV floor.
     if (!park_frees_vram(0)) return 0;
-    return own_chunk_shortfall(admission_chunk(tokens, read_cap(), prompt_head(false))).value_or(0);
+    return own_chunk_shortfall(admission_chunk(tokens, read_cap(), prompt_head(false)), tokens).value_or(0);
 }
 
 // What a cold prompt of `prompt_tokens` tokens (backing up to `positions` positions; 0 before a read) needs from
@@ -424,7 +422,7 @@ uint64_t Engine::slot_preempt_room_wanted(int b, int64_t positions, int64_t prom
     return want;
 }
 
-std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
+std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk, int64_t tokens) {
     if (pf_parts.empty()) return 0;
     if (pf_parts.size() != 1 || !stages.empty()) return std::nullopt;
     if (pf_parts[0].first < 0) return 0;
@@ -434,7 +432,8 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     const basalt::core::OnDevice on(p.dev);
     const uint64_t need = chunk > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk) : 0;
     if (need == 0) return std::nullopt;
-    if (p.own_bytes >= need) return 0;
+    // a held region passes unless a read of several chunks may have taken it with the one-chunk headroom
+    if (p.own_bytes >= need && (o.batch > 1 || tokens <= chunk)) return 0;
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         (void) cudaGetLastError();
@@ -442,7 +441,8 @@ std::optional<uint64_t> Engine::own_chunk_shortfall(int64_t chunk) {
     }
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
-    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) +
+                           own_headroom(o.batch, tokens, chunk);
     return own_buffers_fit(free_now, floor, need) ? 0 : floor + need - std::min<uint64_t>(free_now, floor + need);
 }
 
@@ -540,10 +540,11 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             bool mem_read = false;
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
-            const uint64_t own_floor = reserve + rt_.kOwnHeadroom;
+            const uint64_t own_floor = reserve + own_headroom(rt_.o.batch, tokens, want);
             // a bigger region than the part holds: the held one goes back first, so its bytes count as free below
             // (the prompt path is idle inside `lend`, and `relayout` needs nothing of an earlier layout)
-            if (p.own != nullptr && p.own_bytes < need) free_own(p);
+            // With one slot a held region may come from a part of one chunk: a longer part tests the free memory again.
+            if (p.own != nullptr && (p.own_bytes < need || (rt_.o.batch <= 1 && tokens > want))) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
@@ -616,8 +617,9 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
-            if (!refill_one(p, e)) return false;
+            const bool refilled = refill_one(p, e);
             for (const auto& t : again) p.lent.emplace_back(t);
+            if (!refilled) return false;
         }
         const basalt::core::OnDevice on(p.dev);
         if (beside_ && &p == &rt_.pf_parts[0] && p.lent.empty()) {

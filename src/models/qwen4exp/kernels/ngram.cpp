@@ -10,6 +10,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <cerrno>
 #include <cmath>
@@ -397,11 +398,12 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
+        const auto file = impl_->file->file();
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err,
-                                impl_->rb)) {
+                                impl_->rb, file ? file->fd() : -1)) {
             close();
             return false;
         }
@@ -414,12 +416,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         // start's pass (io.reads), or with a pass of their own here.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
+        const auto file = impl_->file->file();
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr, file)) {
             close();
             return false;
         }

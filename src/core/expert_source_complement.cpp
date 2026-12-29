@@ -56,10 +56,11 @@ basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemor
 
 namespace {
 
-uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
+uint64_t complement_fingerprint(const std::string& path, const std::string& identity, uint64_t file_off, uint64_t bytes,
                                 const std::vector<uint64_t>& offsets) {
     uint64_t h = 14695981039346656037ull;
     h = mix_canonical_path(h, path);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(identity.data()), identity.size(), h);
     h = fnv1a64(reinterpret_cast<const uint8_t*>(&file_off), sizeof(file_off), h);
     h = fnv1a64(reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes), h);
     if (!offsets.empty())
@@ -428,7 +429,7 @@ bool FileExpertSource::plan_cache_complement(
     if (bytes > 0) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
         if (!should_keep_page_cache(mapped_bytes_, bytes))
-            basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+            basalt::platform::advise_dontneed(file_ ? file_->fd() : -1, file_off_, mapped_bytes_);
     }
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
@@ -449,9 +450,10 @@ bool FileExpertSource::plan_cache_complement(
         else basalt::platform::free_aligned(arena);
         arena = nullptr;
     };
-    if (bytes > 0 && !share_group.empty()) {
+    std::string identity;
+    if (bytes > 0 && !share_group.empty() && file_->identity(identity)) {
         const std::string key = SharedRamRegion::make_key(
-            share_group, "exp", complement_fingerprint(path_, file_off_, bytes, offsets));
+            share_group, "exp", complement_fingerprint(path_, identity, file_off_, bytes, offsets));
         if (complement_shared_.open(key, ram_padded(bytes), "cache complement")) {
             arena = complement_shared_.data();
             host = static_cast<const uint8_t*>(arena);
@@ -528,7 +530,7 @@ bool FileExpertSource::plan_cache_complement(
     // on the file are not placed at all.
     uint64_t read_bytes = 0;
     if (!attached_shared) {
-        const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+        const int load_file = load_plan.file(path_, file_);
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -670,7 +672,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
     if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
-        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        basalt::platform::advise_dontneed(file_ ? file_->fd() : -1, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.

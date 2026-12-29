@@ -409,7 +409,7 @@ bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, 
         const auto* row = host + i * kStepCount;
         const int n = row[kStepNKv];
         if (n <= qs::W || n != host[kStepNKv] + i || row[kStepPos] != n - 1 ||
-            row[kStepNBid] != n / 4 || row[kStepNBid] >= pitch || row[kStepWidth] != qs::W) return false;
+            row[kStepNBid] != n / 4 || row[kStepNBid] >= pitch || row[kStepWidth] != qsa_selection_width(n, s)) return false;
         if (row[kStepNBid] > max_nbid) max_nbid = row[kStepNBid];
     }
     if (max_nbid < 16384) return false;
@@ -525,7 +525,7 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
     const int64_t parts = (reach + PART - 1) / PART;
-    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || reach > 0x7fffffff)
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_capacity(s) || reach > 0x7fffffff)
         return false;
     // the candidates of as many queries at a time as the scratch holds
     const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;

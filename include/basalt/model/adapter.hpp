@@ -209,8 +209,8 @@ struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
-    /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
-    /// may leave rows further back short of its last layers.
+    /// Positions between these tokens and the read's stop, -1 unknown. A model may leave rows further back short of its last
+    /// layers, which limits where the state can be saved and where the read can go on (ModelSession::can_resume).
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
@@ -235,6 +235,9 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
+    /// given up before its own stop may have left some short (PrefillRequest::rows_after).
+    virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.

@@ -238,6 +238,28 @@ public:
     /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
     void destroy_batch_graphs();
 
+    /// Minimum free VRAM (MiB) required before capturing a draft graph. Batch graphs keep headroom for multi-slot
+    /// caches; a solo graph follows the driver's VRAM floor (paging drivers 256 MiB, non-paging 128 MiB).
+    static constexpr int64_t kBatchGraphMinMib = 450;
+    static constexpr int64_t kSoloGraphFloorPagingMib = 256;
+    static constexpr int64_t kSoloGraphFloorMib = 128;
+    struct GraphRoom {
+        bool ok = false;
+        cudaError_t status = cudaSuccess;
+        size_t free_bytes = 0;
+        int64_t min_mib = 0;
+    };
+    static constexpr int64_t graph_default_min_mib(bool solo, bool paging) {
+        return solo ? (paging ? kSoloGraphFloorPagingMib : kSoloGraphFloorMib) : kBatchGraphMinMib;
+    }
+    static constexpr bool graph_room_ok(size_t free_bytes, int64_t min_mb) {
+        return min_mb <= 0 || (free_bytes >> 20) >= (uint64_t) min_mb;
+    }
+    static constexpr GraphRoom graph_room_from(cudaError_t status, size_t free_bytes, int64_t min_mb) {
+        return {status == cudaSuccess && graph_room_ok(free_bytes, min_mb), status,
+                status == cudaSuccess ? free_bytes : 0, min_mb};
+    }
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -265,7 +287,7 @@ private:
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     static bool draft_ok(cudaError_t rc, std::string& err);
-    static bool graph_room();
+    static GraphRoom graph_room(bool solo = false);
     void emit_solo(int sess, cudaStream_t s);
     bool solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err);
     bool draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in, bool& launched,
