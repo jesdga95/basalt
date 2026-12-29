@@ -470,6 +470,20 @@ int main() {
         CHECK(use_half_life(kUseHalfLife - 1, 1));
     }
 
+    // A sudden miss after a perfect hit rate must wait for enough nonempty windows, then subside.
+    {
+        MissDrift d;
+        for (int i = 0; i < MissDrift::kSettle - 2; ++i) d.observe(0, 20);
+        d.observe(1, 20);
+        CHECK(d.now > d.usual && !d.drifting());
+        d.observe(0, 0);
+        CHECK(!d.drifting());
+        d.observe(0, 20);
+        CHECK(d.drifting());
+        for (int i = 0; i < MissDrift::kSettle; ++i) d.observe(0, 20);
+        CHECK(!d.drifting());
+    }
+
     // A layer's misses against its usual rate, including empty windows and a downward shift.
     {
         MissDrift d;
