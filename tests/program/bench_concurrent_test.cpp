@@ -55,6 +55,20 @@ int main() {
     CHECK(stats.decode_ts < 0);
     CHECK(stats.peak_active == 1);
 
+    // Two slots hand off at the same instant while a third spans both. There is pairwise
+    // overlap, but never three active decoders and no common interval for a batch rate.
+    SlotResult c;
+    c.submitted_s = 0; c.completed_s = 6; c.d.generated = 3;
+    c.bursts = {{0.25, 1}, {2, 1}, {5, 1}};
+    b.bursts = {{1.5, 2}, {4, 2}};
+    for (const auto& order : {std::vector<SlotResult>{a, b, c}, std::vector<SlotResult>{c, b, a}}) {
+        stats = bench_detail::concurrent_stats(order);
+        CHECK(stats.peak_active == 2);
+        CHECK(near(stats.overlap_s, 0) && stats.decode_ts < 0);
+        CHECK(near(stats.e2e_ts, 1.5));
+        CHECK(stats.prefill_submitted_ts < 0);   // c has no first-token timing
+    }
+
     stats = bench_detail::concurrent_stats({});
     CHECK(stats.decode_ts < 0);
     CHECK(near(stats.e2e_ts, 0));
