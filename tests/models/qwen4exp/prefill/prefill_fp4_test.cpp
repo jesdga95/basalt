@@ -524,7 +524,24 @@ bool split_equivalence(const char* name, const Layer& L, const float* x_dev, con
         std::printf("  %s: cap %lld rows: %d runs over %zu groups, bitwise equal to the absolute-row sequence: %s, guards: %s\n",
                     name, (long long) std::min<int64_t>(cap, rows), runs, groups, same ? "yes" : "NO", guards ? "clear" : "WRITTEN");
         ok &= same && guards;
-        if (cap == 1) ok &= runs == (int) n;
+        if (cap != 1) continue;
+        ok &= runs == (int) n;
+        // H still holds the last expert's rows, in the form an adapter's step is told (group_h_f16)
+        const int64_t r0 = L.bh[n - 1], nr = L.bh[n] - r0;
+        Dev abs_h((size_t) rows * FF * 4);
+        run_fused_h(f, b, L, x_dev, src_dev.as<int32_t>(), blob, abs_h.as<float>(), s);
+        ck(cudaStreamSynchronize(s), "sync h");
+        const std::vector<float> want = download(abs_h, (size_t) rows * FF), raw = download(r.h, (size_t) nr * FF);
+        const auto* half = reinterpret_cast<const uint16_t*>(raw.data());
+        double off = 0, all = 0;
+        for (size_t i = 0; i < (size_t) nr * FF; ++i) {
+            const double v = want[(size_t) r0 * FF + i], d = (fp4::group_h_f16() ? ggml_fp16_to_fp32(half[i]) : raw[i]) - v;
+            off += d * d, all += v * v;
+        }
+        const bool h_ok = nr > 0 && all > 0 && off <= 1e-6 * all;
+        std::printf("  %s: H of the last run, %lld rows in %s: RMS %.2g: %s\n", name, (long long) nr,
+                    fp4::group_h_f16() ? "FP16" : "FP32", std::sqrt(off / all), h_ok ? "yes" : "NO");
+        ok &= h_ok;
     }
     ok &= runs_unsplit == (int) groups && runs_small > (int) groups;   // the split really happened, and only when capped
     return ok;

@@ -146,7 +146,7 @@ bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
             const float* scale[MMQ_GROUP];
             for (int i = 0; i < n; ++i) scale[i] = reinterpret_cast<const float*>(fg.blob[i0 + i] + fg.tail_off) + 2;   // s_down
             chunk.adapt_experts(l, order.data() + fp4_j0 + (size_t) i0, n, fg.bounds_host[i0 + n] - fg.bounds_host[i0], fg.bounds_dev + i0, m.H,
-                                basalt::adapter::Num::F32, fg.bounds_host[i0], m.Dm, basalt::adapter::Num::F32, scale);
+                                fp4::group_h_f16() ? basalt::adapter::Num::F16 : basalt::adapter::Num::F32, fg.bounds_host[i0], m.Dm, basalt::adapter::Num::F32, scale);
             i0 += n;
         }
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back

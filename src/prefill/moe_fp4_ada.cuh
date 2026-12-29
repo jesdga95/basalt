@@ -822,6 +822,7 @@ int run_length(const Group& g, int i0, int64_t row_cap) {
     }
     return n;
 }
+bool group_h_f16() { return true; }
 void run_experts(const Group& g, int i0, int n, void* stream) {
     const int64_t kN = g.n_embd, kFF = g.ff;
     if (kN <= 0 || kFF <= 0) { basalt::log::error("basalt", "prefill fp4: the group names no expert widths"); std::exit(1); }

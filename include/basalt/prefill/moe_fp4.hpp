@@ -117,12 +117,14 @@ struct Group {
     const float* gsx = nullptr;
     int64_t tokens = 0;
     size_t down_off = 0, tail_off = 0;      ///< the down matrix and the 16-byte scale tail inside a blob
-    float *h = nullptr, *dm = nullptr;
+    float *h = nullptr, *dm = nullptr;      ///< (h: see group_h_f16)
     void* a4h = nullptr;                    ///< a run's H planes, token scales, tile table and relative bounds
     float* gsh = nullptr;
     int32_t *toh = nullptr, *rel = nullptr; ///< kMaxExperts + 1 entries each
     int n_embd = 0, ff = 0;                 ///< the expert's input and intermediate widths (the caller's)
 };
+/// Whether run_experts leaves a run's H rows in FP16 (compute capability 8.x) rather than FP32.
+bool group_h_f16();
 /// Runs consecutive experts [i0, i0 + n) of the group (n >= 1): rows of `bounds_host` rows [i0, i0 + n].
 void run_experts(const Group& g, int i0, int n, void* stream);
 /// How many experts from i0 form the next run: as many consecutive ones as hold at most `row_cap` rows, and at least
