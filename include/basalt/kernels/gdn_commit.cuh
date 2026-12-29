@@ -33,8 +33,8 @@ __device__ __forceinline__ void gdn_conv_commit_n(float* __restrict__ hist, cons
 }
 
 
-// Whether an item's inputs wait in registers: below sm_90, where a store into shared memory ahead of the item's turn gains
-// nothing, and for the narrow bucket alone (a wider one's inputs spill).
+// Whether an item's inputs wait in registers: where a store into shared memory ahead of the item's turn gains nothing, and
+// for the narrow bucket alone (a wider one's inputs spill).
 template <int MAXT>
 inline constexpr bool kCommitInRegs = BASALT_CUDA_CC < 90 && MAXT <= 8;
 
