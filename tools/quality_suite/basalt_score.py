@@ -35,9 +35,9 @@ except ValueError as e:
 # rejects owned flags in option position outright. Bare --model is rejected in any position (the
 # pre-scan reads every such token); --model=... only in option position. Consumption follows the
 # engine's read_flag (src/model/flag_table.cpp): value kinds and required-value customs consume the
-# next token; Switch and peek-style customs (_noconsume) and unknown flags (the engine rejects them)
-# do not. Sets mirror include/basalt/model/flag_table.inc kinds plus the required-value customs in
-# src/program/cli/arguments.cpp at this commit.
+# next token; Switch, peek-style customs and unknown flags (the engine rejects them) do not.
+# _consume mirrors flag_table.inc value kinds plus the required-value customs (union over models)
+# in src/program/cli/arguments.cpp and src/models/qwen4exp/flags.cpp at this commit.
 _owned = {"--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
 _consume = {
     "--adapt-decay", "--adapt-every", "--adapt-swaps", "--adapter",
@@ -49,38 +49,25 @@ _consume = {
     "--diag-rows", "--diag-tensor-link", "--diag-tier-ram", "--diag-tier-vram",
     "--dmtp-weights", "--draft-experts", "--draft-log", "--draft-vocab",
     "--drafter", "--dump-final-r", "--dump-mixed", "--dump-residual",
-    "--dump-routing", "--eos-ids", "--expert-cache", "--expert-profile",
-    "--expert-profile-save", "--expert-profile-save-every", "--gpu", "--gpu-mode",
-    "--gpu-share", "--grammar", "--image", "--image-at",
-    "--image-pad-id", "--kv", "--kv-disk", "--kv-pool",
-    "--kv-resident", "--max-context", "--max-new", "--max-running",
-    "--model", "--more-samplers", "--mtp-max-t", "--mtp-window",
-    "--peer-adapt-swaps", "--peer-reserve-mib", "--plan-reclaim-mib", "--ple-delay-us",
-    "--ple-inflight", "--ple-io", "--ple-row-cache", "--pool-affinity",
-    "--pool-workers", "--ppl-base", "--ppl-out", "--prefill-cpu-share",
-    "--prefill-until", "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root",
-    "--ram-reserve-mib", "--resident-budget-gib", "--rope-freq-base", "--rope-freq-scale",
-    "--rope-scaling", "--script-filter", "--seed",
-    "--shared-expert-arena", "--short-read", "--spec", "--spec-corrupt",
-    "--spec-oracle", "--stall-seconds", "--suffix-draft", "--tail-role-token",
-    "--temperature", "--tokens", "--tokens-file", "--top-k",
-    "--top-p", "--trace-dir", "--turn-token", "--vram-reserve-mib",
-    "--vram-segment-mib", "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow",
-    "--yarn-ext-factor", "--yarn-orig-ctx",
-}
-_noconsume = {
-    "--decode-timing", "--diag-batch-check", "--diag-fixed-experts", "--diag-gpu-check",
-    "--diag-gpu-same", "--diag-main-card-bits", "--diag-serial-prompt", "--diag-sleep-refuse",
-    "--diag-teacher", "--diag-tier-frozen", "--diag-tree-verify", "--exp",
-    "--force-zero-doorbell", "--gap-warnings", "--gpu-only-full", "--gpu-plan",
-    "--gpu-stages", "--graph-only", "--greedy", "--help",
-    "--late-edit-checkpoint", "--mmap-experts", "--no-capture", "--no-pool",
-    "--no-prompt-skip", "--no-prompt-split", "--peer-exclusive", "--prefill",
-    "--profile", "--relaxed-drafting", "--reproducible", "--resident-cpu-experts",
-    "--resident-experts", "--route-prior", "--route-tail-skip", "--serve",
-    "--stage-timing", "--stats", "--stop-eos", "--trace-gap-ms",
-    "--trace-ring", "--vision", "--vision-external", "--vram-elastic",
-    "--wait-stats",
+    "--dump-routing", "--eos-ids", "--exp", "--expert-cache",
+    "--expert-profile", "--expert-profile-save", "--expert-profile-save-every", "--gpu",
+    "--gpu-mode", "--gpu-share", "--grammar", "--image",
+    "--image-at", "--image-pad-id", "--kv", "--kv-disk",
+    "--kv-pool", "--kv-resident", "--max-context", "--max-new",
+    "--max-running", "--model", "--more-samplers", "--mtp-max-t",
+    "--mtp-window", "--peer-adapt-swaps", "--peer-reserve-mib", "--plan-reclaim-mib",
+    "--ple-delay-us", "--ple-inflight", "--ple-io", "--ple-row-cache",
+    "--pool-affinity", "--pool-workers", "--ppl-base", "--ppl-out",
+    "--prefill", "--prefill-cpu-share", "--prefill-until", "--prompt-cache",
+    "--prompt-cache-every", "--prompt-cache-root", "--ram-reserve-mib", "--resident-budget-gib",
+    "--rope-freq-base", "--rope-freq-scale", "--rope-scale", "--rope-scaling",
+    "--script-filter", "--seed", "--shared-expert-arena", "--short-read",
+    "--spec", "--spec-corrupt", "--spec-oracle", "--stall-seconds",
+    "--suffix-draft", "--tail-role-token", "--temperature", "--tokens",
+    "--tokens-file", "--top-k", "--top-p", "--trace-dir",
+    "--trace-gap-ms", "--turn-token", "--vram-reserve-mib", "--vram-segment-mib",
+    "--yarn-attn-factor", "--yarn-beta-fast", "--yarn-beta-slow", "--yarn-ext-factor",
+    "--yarn-orig-ctx",
 }
 _bad = set()
 _expect_val = False
@@ -95,6 +82,8 @@ for _t in extra:
         _bad.add(_name)
     else:
         _expect_val = _t.startswith("--") and "=" not in _t and _name in _consume
+if _expect_val:
+    ap.error("--engine-args ends with a flag that needs a value")
 if _bad:
     ap.error(f"--engine-args must not set collector-owned flags {', '.join(sorted(_bad))}; use the collector's --gpu/--gpu-mode/--max-context options")
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
