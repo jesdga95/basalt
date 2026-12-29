@@ -1,5 +1,6 @@
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/staged_rows.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -168,9 +170,18 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     auto run_settle = [&](int rank, std::string& er) -> bool {
         const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
         Work& rw = rank == 0 ? w_ : r1_.w;
-        if (m > 0) {
-            cudaMemcpyAsync(rw.io, mtp_io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
-            cudaEventRecord(mtp_io_ev_[rank][mslot], st);
+        if (m > 0) {   // the body reads rw.io: without this copy it would settle the rows staged last and report success
+            const cudaError_t ce = (cudaError_t) stage_rows(
+                [&] {
+                    return (int) cudaMemcpyAsync(rw.io, mtp_io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                },
+                [&] { return (int) cudaEventRecord(mtp_io_ev_[rank][mslot], st); },
+                [&] { (void) cudaStreamSynchronize(st); });
+            if (ce != cudaSuccess) {
+                (void) cudaGetLastError();   // reported here: the next window's check must not meet it again
+                er = "staging the MTP rows: " + core::cuda_error_text(ce);
+                return false;
+            }
         }
         try {
             const bk::PdlScope pdl(true, true);
