@@ -308,6 +308,105 @@ struct DynPairWin {
     }
 };
 
+// ---- Dense EXL3 (mul1 codebook) decode: runtime-k2 analogues of exl3_common.cuh's step_end / LaneWin and
+// exl3_rows.cuh's tile_frag<K2, 0>. Bit-identical to the compile-time exl3 kernels. k2 is the half-bit-rate (dense
+// EXL3 types 224+k2, k2 in {8,12}); a mul1 launch's DenseRowsArgs::n is rate_words = 8*k2.
+__host__ __device__ constexpr int mul1_step_end(int k2, int t) {
+    return k2 % 2 == 0 ? (t + 1) * (k2 / 2) : ((t + 1) / 2) * k2 + (t % 2 == 0 ? k2 / 2 : 0);
+}
+// The host-side kind of a rate (argument: k2, NOT rate_words): 1 (2 words), 2 (4 words) or 3 (6 words) per lane per
+// tile. k2=8 -> kind 2, k2=12 -> kind 3.
+__host__ __device__ constexpr int mul1_kind(int k2) {
+    return mul1_step_end(k2, 7) - mul1_step_end(k2, 0) + 16 <= 32 ? 1
+         : (mul1_step_end(k2, 3) - mul1_step_end(k2, 0) + 16 <= 32 &&
+            mul1_step_end(k2, 7) - mul1_step_end(k2, 4) + 16 <= 32) ? 2
+                                                                   : 3;
+}
+
+template<int KIND>
+struct Mul1Win {
+    static constexpr int NW = KIND == 1 ? 2 : KIND == 2 ? 4 : 6;   // words a lane reads per tile
+    int idx[NW];
+    int sh[2];
+    int k2;
+    __device__ __forceinline__ Mul1Win(int lane, int k2_) : k2(k2_) {
+        const int W = 4 * k2_;
+        const int e0 = mul1_step_end(k2, 8 * lane - 1);
+#pragma unroll
+        for (int g = 0; g < (KIND == 1 ? 1 : 2); ++g) {
+            const int e = e0 + (KIND == 1 ? mul1_step_end(k2, 7) : mul1_step_end(k2, 4 * g + 3));
+            const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
+            sh[g] = ((hi + 1) << 5) - e;
+            if constexpr (KIND == 3) {
+                idx[3 * g] = hi;
+                idx[3 * g + 1] = m1;
+                idx[3 * g + 2] = m1 == 0 ? W - 1 : m1 - 1;
+            } else {
+                idx[2 * g] = hi;
+                idx[2 * g + 1] = m1;
+            }
+        }
+    }
+    __device__ __forceinline__ void load(const uint32_t* tile, uint32_t (&w)[NW]) const {
+#pragma unroll
+        for (int j = 0; j < NW; ++j) w[j] = tile[idx[j]];
+    }
+    __device__ __forceinline__ void load_ldg(const uint32_t* tile, uint32_t (&w)[NW]) const {
+#pragma unroll
+        for (int j = 0; j < NW; ++j) w[j] = __ldg(tile + idx[j]);
+    }
+    static __device__ __forceinline__ uint32_t field16(uint32_t v, int o) {
+        return __byte_perm(v >> (o & 7), 0u, (o >> 3) == 0 ? 0x4410 : (o >> 3) == 1 ? 0x4421 : 0x4432);
+    }
+    __device__ __forceinline__ void states(const uint32_t (&w)[NW], int k2, uint32_t (&st)[8]) const {
+        if constexpr (KIND == 1) {
+            const uint32_t v = __funnelshift_r(w[0], w[1], sh[0]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) st[i] = field16(v, mul1_step_end(k2, 7) - mul1_step_end(k2, i));
+        } else if constexpr (KIND == 2) {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint32_t v = __funnelshift_r(w[2 * g], w[2 * g + 1], sh[g]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    st[4 * g + i] = field16(v, mul1_step_end(k2, 4 * g + 3) - mul1_step_end(k2, 4 * g + i));
+            }
+        } else {
+#pragma unroll
+            for (int g = 0; g < 2; ++g) {
+                const uint64_t x = ((uint64_t) w[3 * g + 1] << 32) | w[3 * g];
+                const uint64_t v = (x >> sh[g]) | (((uint64_t) w[3 * g + 2] << 32) << (32 - sh[g]));
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    st[4 * g + i] = (uint32_t) (v >> (mul1_step_end(k2, 4 * g + 3) - mul1_step_end(k2, 4 * g + i))) &
+                                    0xffffu;
+            }
+        }
+    }
+};
+
+// One tile's A fragment from a mul1 window's words: mul1 codebook value -> fp16 pair, bit-identical to
+// exl3_rows.cuh's tile_frag<K2, 0> (and exl3_codes.cuh's mul1()).
+template<int KIND>
+__device__ __forceinline__ void mul1_frag(const Mul1Win<KIND>& lw, const uint32_t (&w)[Mul1Win<KIND>::NW], int k2,
+                                          uint32_t (&af)[4]) {
+    uint32_t st[8], s[8];
+    lw.states(w, k2, st);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) s[j] = __dp4a(st[j] * 0x83DCD12Du, 0x01010101u, 0x6400u);
+    const __half2 k_inv =
+        __halves2half2(__ushort_as_half((unsigned short) 0x1eee), __ushort_as_half((unsigned short) 0x1eee));
+    const __half2 k_bias =
+        __halves2half2(__ushort_as_half((unsigned short) 0xc931), __ushort_as_half((unsigned short) 0xc931));
+    constexpr int kStep[4] = {0, 4, 2, 6};
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const uint32_t p = __byte_perm(s[kStep[r]], s[kStep[r] + 1], 0x5410);
+        const __half2 h = __hfma2(*(const __half2*) &p, k_inv, k_bias);
+        af[r] = *(const uint32_t*) &h;
+    }
+}
+
 // Normalized 128-point Sylvester-Hadamard transform over a 128-thread block (matches exl3_common.cuh bit-for-bit).
 __device__ __forceinline__ float fwht128(float v, float* sm, int i) {
 #pragma unroll

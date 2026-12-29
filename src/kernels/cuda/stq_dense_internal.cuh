@@ -46,7 +46,22 @@ struct DenseRowsArgs {
     uint32_t mult1, mask0_1, mask1_1;
     // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
     uint32_t cw_mask, cw_mask1;
+    // 0: PAIR1 codebook; 1: EXL3 mul1 codebook (n / n1 are then rate_words = 8 k2). Appended last so w0/w1 keep
+    // their parameter offsets.
+    int cb;
+    // Activation slots: 1 (single matrix, or dual gate/up where slot = matrix m) or n_parts (a single n_parts=4 matrix
+    // whose parts [part_end[0..3]) each carry their own suh). Appended last for the same reason.
+    int n_slots;
+    int part_end[4];
 };
+
+/// Activation slot of output row `row` (part index when n_slots > 1; the caller uses matrix index m when n_slots == 1).
+__device__ __forceinline__ int dense_slot_of(const DenseRowsArgs& a, int row) {
+    if (a.n_slots <= 1) return 0;
+    for (int i = 0; i < a.n_slots; ++i)
+        if (a.part_end[i] > row) return i;
+    return a.n_slots - 1;
+}
 
 /// Launches the T = 9..64 weight-stationary dense STQ decode kernels (implemented in stq_dense_ws.cu).
 void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st);

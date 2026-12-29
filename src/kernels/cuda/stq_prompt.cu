@@ -6,6 +6,7 @@
 #include "basalt/kernels/stq_dense.hpp"
 #include "stq_prompt_internal.cuh"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 
@@ -76,8 +77,9 @@ __global__ void __launch_bounds__(kNormThreads) stq_rms_norm_f32_kernel(const fl
 // ---- Stage 1: prompt input Hadamard-128 + per-128-block FP16 scaling (coalesced K-block-major inv) -------------------
 
 __global__ void __launch_bounds__(kHad) stq_prompt_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
-                                                             const uint16_t* suh1, __half* hi, float* inv, int K,
-                                                             int M) {
+                                                             const uint16_t* suh1, const uint16_t* suh2,
+                                                             const uint16_t* suh3, int n_slots, __half* hi, float* inv,
+                                                             int K, int M) {
     __shared__ float sm[kHad];
     __shared__ float smax[4];
     bk::pdl_launch_dependents();
@@ -86,7 +88,8 @@ __global__ void __launch_bounds__(kHad) stq_prompt_in_kernel(const void* x, bool
     const int m = (int) blockIdx.x / nb, b = (int) blockIdx.x % nb;
     const int t = (int) blockIdx.y, i128 = (int) threadIdx.x;
     const int i = b * kHad + i128;
-    const uint16_t* suh = m == 0 ? suh0 : suh1;
+    const uint16_t* sa[4] = {suh0, suh1, suh2, suh3};
+    const uint16_t* suh = sa[m < n_slots ? m : n_slots - 1];
     const float xv = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) i);
     const float sv = __half2float(__ushort_as_half(suh[i]));
     const float v = fwht128(xv * sv, sm, i128);
@@ -96,7 +99,7 @@ __global__ void __launch_bounds__(kHad) stq_prompt_in_kernel(const void* x, bool
 // Fused FP32 RMS norm + gate/up input Hadamard-128 + FP16 block scaling (Fp16 mode Stage-3 fusion).
 __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
     const float* x, const float* norm_w, float eps, const uint16_t* suh0, const uint16_t* suh1,
-    __half* hi, float* inv, int K, int M) {
+    const uint16_t* suh2, const uint16_t* suh3, int n_slots, __half* hi, float* inv, int K, int M) {
     __shared__ float sm[8][kHad];
     __shared__ float smax[8][4];
     bk::pdl_launch_dependents();
@@ -121,14 +124,15 @@ __global__ void __launch_bounds__(kNormThreads) stq_prompt_norm_fp16_in_kernel(
         }
     }
     const float inv_rms = 1.0f / sqrtf(block_sum_1024(ss) / (float) K + eps);
-    const int n_mat = suh1 ? 2 : 1;
+    const uint16_t* sa[4] = {suh0, suh1, suh2, suh3};
+    const int n_sl = n_slots;
     for (int j = 0; j < n_iter; ++j) {
         const int blk = j * 8 + grp;
         const bool live = blk < nb;
         const int idx = live ? (blk * kHad + i128) : 0;
         const float xn = live ? (xv[j] * inv_rms * norm_w[idx]) : 0.f;
-        for (int m = 0; m < n_mat; ++m) {
-            const uint16_t* suh = m == 0 ? suh0 : suh1;
+        for (int m = 0; m < n_sl; ++m) {
+            const uint16_t* suh = sa[m];
             const float sv = live ? __half2float(__ushort_as_half(suh[idx])) : 0.f;
             const float vh = fwht128(xn * sv, sm[grp], i128);
             const int w = i128 >> 5, lane = i128 & 31;
@@ -169,7 +173,18 @@ struct PromptGemmArgs {
     uint32_t mult, mask0, mask1;
     // Each matrix's codeword mask (0xFFFF for W16, 0x3FFFF for W18): a dual's two matrices may differ in window.
     uint32_t cw_mask, cw_mask1;
+    int cb;        ///< 0: PAIR1; 1: EXL3 mul1 (n is then rate_words = 8 k2)
+    int n_slots;   ///< activation slots: 1, or n_parts (4 for attn_qgkv)
+    int part_end[4];
 };
+
+/// Prompt output-row activation slot (part index when n_slots > 1; the caller uses matrix index m when n_slots == 1).
+__device__ __forceinline__ int prompt_slot_of(const PromptGemmArgs& a, int row) {
+    if (a.n_slots <= 1) return 0;
+    for (int i = 0; i < a.n_slots; ++i)
+        if (a.part_end[i] > row) return i;
+    return a.n_slots - 1;
+}
 
 constexpr int kPromptWarps = 8;
 
@@ -195,9 +210,21 @@ struct DynPromptPolicy {
     }
 };
 
+// Dense EXL3 mul1 codebook policy (KIND 1/2/3 by k2 = a.n / 8), no PAIR1 params.
+template<int KIND>
+struct Mul1PromptPolicy {
+    using LW = Mul1Win<KIND>;
+    static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n / 8); }
+    static __device__ __forceinline__ int rate_n(const PromptGemmArgs& a) { return a.n; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+                                                uint32_t (&af)[4]) {
+        mul1_frag<KIND>(lw, w, lw.k2, af);
+    }
+};
+
 template<class Policy, bool ACC_F16>
 __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsigned bx, unsigned by, unsigned tx,
-                                                  uint2 (*bsmem)[4][128][4], uint32_t (*wsmem)[2][256]) {
+                                                  uint2 (*bsmem)[4][128][4], uint32_t (*wsmem)[2][384]) {
     using LW = typename Policy::LW;
     const int n = Policy::rate_n(a);
     const int W = n >> 1;
@@ -231,7 +258,8 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
     if (nb > 0) issue_w(0, 0);
     bk::pdl_wait();
 
-    const __half* hi_m = a.hi + (size_t) m * (size_t) a.M * (size_t) a.K;
+    const int xs = a.n_slots > 1 ? prompt_slot_of(a, a.row0 + 64 * block_n) : m;
+    const __half* hi_m = a.hi + (size_t) xs * (size_t) a.M * (size_t) a.K;
     const int load_tok_local = tid >> 1;
     const int load_half = tid & 1;
     const int load_tok_global = min(128 * block_m + load_tok_local, a.M - 1);
@@ -291,7 +319,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                     __syncthreads();
                     stage ^= 1;
                 }
-                const float* inv_b = a.inv + ((size_t) m * (size_t) nb + (size_t) b) * (size_t) a.M;
+                const float* inv_b = a.inv + ((size_t) xs * (size_t) nb + (size_t) b) * (size_t) a.M;
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const int c0 = min(tok_base + 8 * g + 2 * tig, a.M - 1);
@@ -346,7 +374,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                     __syncthreads();
                     stage ^= 1;
                 }
-                const float* inv_b = a.inv + ((size_t) m * (size_t) nb + (size_t) b) * (size_t) a.M;
+                const float* inv_b = a.inv + ((size_t) xs * (size_t) nb + (size_t) b) * (size_t) a.M;
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     const int c0 = min(tok_base + 8 * g + 2 * tig, a.M - 1);
@@ -392,7 +420,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
 template<class Policy, bool ACC_F16>
 __global__ void __launch_bounds__(32 * kPromptWarps, 2) stq_prompt_gemm_kernel(PromptGemmArgs a) {
     alignas(16) __shared__ uint2 bsmem[2][4][128][4];   // 32 KiB
-    alignas(16) __shared__ uint32_t wsmem[2][2][256];   // 4 KiB
+    alignas(16) __shared__ uint32_t wsmem[2][2][384];   // 6 KiB (mul1 n up to 96 words)
     prompt_gemm_stage<Policy, ACC_F16>(a, blockIdx.x, blockIdx.y, threadIdx.x, bsmem, wsmem);
 }
 
@@ -436,18 +464,56 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
     if (!m.trellis || !m.suh || !m.svh) basalt::throw_invalid("stq_prompt: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
         basalt::throw_invalid("stq_prompt: shape not divisible by 128");
-    if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
-        basalt::throw_invalid("stq_prompt: invalid PAIR1 rate_n");
-    if (m.window != 16 && m.window != 18) basalt::throw_invalid("stq_prompt: window must be 16 or 18");
-    if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
-        basalt::throw_invalid("stq_prompt: W18 rate_n outside 44..64");
+    if (m.k2 != 0) {
+        if (!basalt::kernels::cpu::dense_exl3_supported(basalt::kernels::cpu::kDenseExl3TypeBase + m.k2))
+            basalt::throw_invalid("stq_prompt: invalid EXL3 k2");
+    } else {
+        if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
+            basalt::throw_invalid("stq_prompt: invalid PAIR1 rate_n");
+        if (m.window != 16 && m.window != 18) basalt::throw_invalid("stq_prompt: window must be 16 or 18");
+        if (m.window == 18 && (m.rate_n < 44 || m.rate_n > 64))
+            basalt::throw_invalid("stq_prompt: W18 rate_n outside 44..64");
+    }
+    if (m.rate_words() > 96) basalt::throw_invalid("stq_prompt: rate width exceeds 96 words (staging buffers hold 4*96)");
+    if (m.n_parts != 1 && m.n_parts != 4) basalt::throw_invalid("stq_prompt: n_parts must be 1 or 4");
+    if (m.n_parts > 1) {
+        for (int i = 0; i < m.n_parts; ++i) {
+            if (!m.suh_parts[i]) basalt::throw_invalid("stq_prompt: null suh part pointer");
+            if (i + 1 < m.n_parts && (m.part_end[i] % kHad != 0 || m.part_end[i] <= (i ? m.part_end[i - 1] : 0)))
+                basalt::throw_invalid("stq_prompt: part_end not increasing multiples of 128");
+        }
+        if (m.part_end[m.n_parts - 1] != m.rows) basalt::throw_invalid("stq_prompt: last part_end != rows");
+    } else if (m.part_end[0] != 0 && m.part_end[0] != m.rows) {
+        basalt::throw_invalid("stq_prompt: part_end[0] != rows");
+    }
     if (M < 1 || M > sc.max_rows) basalt::throw_invalid("stq_prompt: M outside 1..max_rows");
+}
+
+/// The up-to-4 suh pointers a prompt call stages, and its activation slot count (n_parts for a single n_parts=4 matrix).
+void prompt_suh_ptrs(const StqDenseMat& m, const uint16_t* (&out)[4], int& n_slots) {
+    out[0] = out[1] = out[2] = out[3] = nullptr;
+    if (m.n_parts > 1) {
+        n_slots = m.n_parts;
+        for (int i = 0; i < m.n_parts && i < 4; ++i) out[i] = m.suh_parts[i];
+    } else {
+        n_slots = 1;
+        out[0] = m.suh;
+    }
 }
 
 template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
     const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     const dim3 blk(32 * kPromptWarps);
+    if (a.cb) {
+        switch (mul1_kind(a.n / 8)) {   // a.n is rate_words = 8 k2; mul1_kind takes k2
+            case 1: bk::launch_pdl(stq_prompt_gemm_kernel<Mul1PromptPolicy<1>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 2: bk::launch_pdl(stq_prompt_gemm_kernel<Mul1PromptPolicy<2>, ACC_F16>, grd, blk, 0, st, a); break;
+            default: bk::launch_pdl(stq_prompt_gemm_kernel<Mul1PromptPolicy<3>, ACC_F16>, grd, blk, 0, st, a); break;
+        }
+        check_cuda("stq_prompt_gemm");
+        return;
+    }
     switch (a.n) {
         case 40: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<40>, ACC_F16>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<48>, ACC_F16>, grd, blk, 0, st, a); break;
@@ -463,7 +529,6 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
 
 PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, const __half* hi, const float* inv,
                                 float* out, int64_t ld_y, int M, int row0, int strip_rows) {
-    const PairRow pr = pair_row(m0.rate_n);
     PromptGemmArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
     a.w1 = m1 ? reinterpret_cast<const uint32_t*>(m1->trellis) : nullptr;
@@ -475,11 +540,17 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
     a.M = M;
     a.row0 = row0;
     a.strip_rows = strip_rows;
-    a.n = m0.rate_n;
+    a.cb = m0.k2 ? 1 : 0;
+    a.n = m0.rate_words();
     a.n_mat = m1 ? 2 : 1;
-    a.mult = pr.mult;
-    a.mask0 = pr.mask0;
-    a.mask1 = pair_mask1_rot3(pr);
+    a.n_slots = m1 ? 1 : (m0.n_parts > 1 ? m0.n_parts : 1);
+    for (int i = 0; i < 4; ++i) a.part_end[i] = (m0.n_parts > 1) ? m0.part_end[i] : (i == 0 ? (int) m0.rows : 0);
+    if (a.cb == 0) {
+        const PairRow pr = pair_row(m0.rate_n);
+        a.mult = pr.mult;
+        a.mask0 = pr.mask0;
+        a.mask1 = pair_mask1_rot3(pr);
+    }
     a.cw_mask = pair_cw_mask(m0.window);
     a.cw_mask1 = pair_cw_mask(m1 ? m1->window : m0.window);
     return a;
@@ -492,12 +563,12 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
     __half* hi_in = reinterpret_cast<__half*>(sc.hi_in);
     if (norm_w) {
         bk::launch_pdl(stq_prompt_norm_fp16_in_kernel, dim3((unsigned) M), dim3(kNormThreads), 0, st,
-                       static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, hi_in, sc.inv_in,
-                       (int) gate.K, M);
+                       static_cast<const float*>(x), norm_w, eps, gate.suh, up.suh, nullptr, nullptr, 2, hi_in,
+                       sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_norm_fp16_in");
     } else {
         bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (2 * (gate.K / kHad)), (unsigned) M), dim3(kHad), 0, st,
-                       x, x_bf16, gate.suh, up.suh, hi_in, sc.inv_in, (int) gate.K, M);
+                       x, x_bf16, gate.suh, up.suh, nullptr, nullptr, 2, hi_in, sc.inv_in, (int) gate.K, M);
         check_cuda("stq_prompt_in_gu");
     }
     const int F = (int) gate.rows;
@@ -505,7 +576,7 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
         float* ug = sc.u_gu;
         float* uu = sc.u_gu + (size_t) M * (size_t) strip;
-        if (gate.rate_n == up.rate_n) {
+        if (gate.k2 == up.k2 && (gate.k2 > 0 || gate.rate_n == up.rate_n)) {
             launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
         } else {
             launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);
@@ -549,10 +620,14 @@ void stq_prompt_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y,
     }
     const bool use_wide = m.K > sc.max_e;
     if (use_wide && m.K > sc.max_f) basalt::throw_invalid("stq_prompt_gemm: K exceeds scratch");
+    const uint16_t* sh[4];
+    int nsl = 1;
+    prompt_suh_ptrs(m, sh, nsl);
+    if (use_wide && m.n_parts > 1) basalt::throw_invalid("stq_prompt_gemm: n_parts > 1 needs the attention pool");
     __half* hi = reinterpret_cast<__half*>(use_wide ? sc.hi_down : sc.hi_in);
     float* inv = use_wide ? sc.inv_down : sc.inv_in;
-    bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st, x, x_bf16,
-                   m.suh, m.suh, hi, inv, (int) m.K, M);
+    bk::launch_pdl(stq_prompt_in_kernel, dim3((unsigned) (nsl * (m.K / kHad)), (unsigned) M), dim3(kHad), 0, st, x,
+                   x_bf16, sh[0], sh[1], sh[2], sh[3], nsl, hi, inv, (int) m.K, M);
     check_cuda("stq_prompt_in");
     const PromptGemmArgs args = make_prompt_args(m, nullptr, hi, inv, y, ld_y, M, 0, (int) m.rows);
     if (mode == StqPromptMode::Hybrid) launch_prompt_gemm_t<true>(args, st);
@@ -569,6 +644,8 @@ void stq_prompt_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const voi
     validate_prompt_mat(up, M, sc);
     if (gate.rows != up.rows || gate.K != up.K || gate.K > sc.max_e)
         basalt::throw_invalid("stq_prompt_swiglu: gate/up shape or scratch mismatch");
+    if (gate.n_parts != 1 || up.n_parts != 1)
+        basalt::throw_invalid("stq_prompt_swiglu: gate/up must have n_parts == 1");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_swiglu(gate, up, x, x_bf16, y_f32, act_h, M, sc, st);
@@ -585,6 +662,8 @@ void stq_prompt_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDen
     validate_prompt_mat(down, M, sc);
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f)
         basalt::throw_invalid("stq_prompt_mlp: gate/up/down shape or scratch mismatch");
+    if (gate.n_parts != 1 || up.n_parts != 1 || down.n_parts != 1)
+        basalt::throw_invalid("stq_prompt_mlp: gate/up/down must have n_parts == 1");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, x_bf16, nullptr, 0.f, y, ld_y, M, sc, st);
@@ -608,6 +687,8 @@ void stq_prompt_norm_mlp(const StqDenseMat& gate, const StqDenseMat& up, const S
     if (gate.rows != up.rows || gate.K != up.K || down.K != gate.rows || gate.K > sc.max_e || down.K > sc.max_f ||
         gate.K > kNormHeld * kNormThreads)
         basalt::throw_invalid("stq_prompt_norm_mlp: shape or scratch mismatch");
+    if (gate.n_parts != 1 || up.n_parts != 1 || down.n_parts != 1)
+        basalt::throw_invalid("stq_prompt_norm_mlp: gate/up/down must have n_parts == 1");
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (stq_prompt_mode() != StqPromptMode::Fp16) {
         stq_prompt_mxfp8_mlp(gate, up, down, x, false, norm_w, eps, y, ld_y, M, sc, st);

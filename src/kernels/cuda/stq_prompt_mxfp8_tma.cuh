@@ -60,7 +60,8 @@ __device__ __forceinline__ void stq_mxfp8_tma_stage(const TmaGemmArgs& p, uint8_
     const int n_tiles = (a.strip_rows + kTmBR - 1) / kTmBR;
     const int m = by / n_tiles, row_l = (by % n_tiles) * kTmBR;   // the matrix, its first row
     const int tok0 = bx * kTmBT;
-    const int nkt = a.K / kTmBK, act0 = a.act_row0 + m * a.M + tok0, wgt0 = m * a.strip_rows + row_l;
+    const int xs = a.n_slots > 1 ? mx_slot_of(a, a.row0 + row_l) : m;
+    const int nkt = a.K / kTmBK, act0 = a.act_row0 + xs * a.M + tok0, wgt0 = m * a.strip_rows + row_l;
 
     if (tid == 0) {
 #pragma unroll

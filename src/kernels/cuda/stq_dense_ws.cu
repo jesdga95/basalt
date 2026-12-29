@@ -47,13 +47,27 @@ struct DynWsPolicy {
     }
 };
 
+// Dense EXL3 mul1 codebook policy (KIND 1/2/3 by k2 = a.n / 8), no PAIR1 params.
+template<int KIND>
+struct Mul1WsPolicy {
+    using LW = Mul1Win<KIND>;
+    static constexpr bool kStatic = false;
+    static constexpr int kN = 0;
+    static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n / 8); }
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+                                                uint32_t (&af)[4]) {
+        mul1_frag<KIND>(lw, w, lw.k2, af);
+    }
+};
+
 // ---- WS16 (T = 9..16) / WS32 (T = 17..64 via grid.y = 1 or 2): unified 4-warp 32-row band-pair kernel ---------------
 // Each warp owns one K-slice (b0..b1) and G_MAX * 8 tokens starting at tok0 = blockIdx.y * T_MAX, decoding every weight
-// tile once with no cross-warp barriers inside the K-loop (ws16: 4 blk/SM, 8 KiB SMEM; ws32: 4 blk/SM, 16 KiB SMEM).
+// tile once with no cross-warp barriers inside the K-loop (ws16: 4 blk/SM, 12 KiB SMEM; ws32: 4 blk/SM, 16 KiB SMEM).
 
 template<int T_MAX>
 union Ws4Smem {
-    uint32_t wsmem[kDecodeWarps][2][256];    // 8 KiB (live during the K-loop)
+    uint32_t wsmem[kDecodeWarps][2][384];    // 12 KiB (live during the K-loop; mul1 n up to 96 words)
     float part[2][kDecodeWarps][T_MAX][16];  // 8 KiB (ws16) or 16 KiB (ws32), live after the K-loop
 };
 
@@ -78,10 +92,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) sm.wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane, pol);
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32, pol);
-        }
+        for (int c = lane; c < n; c += 32) cp_async_cg_16(dst4 + c, src4 + c, pol);
         cp_async_commit();
     };
     if (b0 < b1) issue_half(0, 2 * b0);
@@ -89,8 +100,9 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 
     const int gid = lane >> 2, tig = lane & 3;
     const int kt_stride = a.T * 4;
-    const uint2* __restrict__ hi_m = (const uint2*) a.hi + (size_t) m * (size_t) kt_n * (size_t) kt_stride + tig;
-    const float* __restrict__ inv_m = a.inv + (size_t) m * (size_t) nb * (size_t) a.T;
+    const int xs = a.n_slots > 1 ? dense_slot_of(a, 32 * pb) : m;
+    const uint2* __restrict__ hi_m = (const uint2*) a.hi + (size_t) xs * (size_t) kt_n * (size_t) kt_stride + tig;
+    const float* __restrict__ inv_m = a.inv + (size_t) xs * (size_t) nb * (size_t) a.T;
     int t_off[G_MAX];
 #pragma unroll
     for (int g = 0; g < G_MAX; ++g) t_off[g] = 4 * min(tok0 + 8 * g + gid, a.T - 1);
@@ -558,7 +570,13 @@ struct LaunchWs64 {
 
 template<class Launcher>
 void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st) {
-    if (a.n_mat == 2 && a.n != a.n1) {
+    if (a.cb) {
+        switch (mul1_kind(a.n / 8)) {   // a.n is rate_words = 8 k2; mul1_kind takes k2
+            case 1: Launcher::template run<Mul1WsPolicy<1>>(grd, blk, blk_per_sm, st, a); break;
+            case 2: Launcher::template run<Mul1WsPolicy<2>>(grd, blk, blk_per_sm, st, a); break;
+            default: Launcher::template run<Mul1WsPolicy<3>>(grd, blk, blk_per_sm, st, a); break;
+        }
+    } else if (a.n_mat == 2 && a.n != a.n1) {
         // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
         if (a.n <= 42 && a.n1 <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);
         else Launcher::template run<DynWsPolicy<2>>(grd, blk, blk_per_sm, st, a);

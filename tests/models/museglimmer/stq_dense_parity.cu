@@ -102,6 +102,95 @@ struct HostStqMat {
     }
 };
 
+// Dense EXL3 (mul1 codebook) matrix: pair-major trellis [rows/32][K/16][2][4 k2] u32, n_parts suh[K] fp16, svh[rows].
+struct HostMul1Mat {
+    std::vector<uint8_t> trellis;
+    std::vector<uint16_t> suh_all, svh;
+    int64_t rows = 0, K = 0;
+    int k2 = 12, n_parts = 1;
+    int part_end[4] = {};
+    uint8_t* d_trellis = nullptr;
+    uint16_t *d_suh = nullptr, *d_svh = nullptr;
+
+    void fill_random(int64_t r, int64_t k, int k2_, uint32_t seed, const std::vector<int>& part_rows = {}) {
+        rows = r;
+        K = k;
+        k2 = k2_;
+        n_parts = part_rows.empty() ? 1 : (int) part_rows.size();
+        std::mt19937 rng(seed);
+        const size_t tbytes = (size_t) rows * (size_t) K * (size_t) k2 / 16u;
+        trellis.resize(tbytes);
+        for (size_t i = 0; i < tbytes; i += 4) {
+            const uint32_t v = rng();
+            std::memcpy(trellis.data() + i, &v, std::min<size_t>(4, tbytes - i));
+        }
+        std::uniform_real_distribution<float> sd(0.25f, 1.5f);
+        suh_all.resize((size_t) n_parts * (size_t) K);
+        svh.resize((size_t) rows);
+        for (uint16_t& v : suh_all) v = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+        for (uint16_t& v : svh) v = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+        int acc = 0;
+        for (int i = 0; i < 4; ++i) {
+            if (i < n_parts) {
+                acc += part_rows.empty() ? (int) rows : part_rows[(size_t) i];
+                part_end[i] = acc;
+            } else {
+                part_end[i] = 0;
+            }
+        }
+    }
+
+    void upload() {
+        need_cuda(cudaMalloc(&d_trellis, trellis.size()), "malloc mul1 trellis");
+        need_cuda(cudaMalloc(&d_suh, suh_all.size() * 2), "malloc mul1 suh");
+        need_cuda(cudaMalloc(&d_svh, svh.size() * 2), "malloc mul1 svh");
+        need_cuda(cudaMemcpy(d_trellis, trellis.data(), trellis.size(), cudaMemcpyHostToDevice), "copy mul1 trellis");
+        need_cuda(cudaMemcpy(d_suh, suh_all.data(), suh_all.size() * 2, cudaMemcpyHostToDevice), "copy mul1 suh");
+        need_cuda(cudaMemcpy(d_svh, svh.data(), svh.size() * 2, cudaMemcpyHostToDevice), "copy mul1 svh");
+    }
+
+    sk::StqDenseMat dev() const {
+        sk::StqDenseMat m;
+        m.trellis = d_trellis;
+        m.suh = d_suh;
+        m.svh = d_svh;
+        m.rows = rows;
+        m.K = K;
+        m.rate_n = 0;
+        m.window = 16;
+        m.k2 = k2;
+        m.n_parts = n_parts;
+        for (int i = 0; i < n_parts && i < 4; ++i) m.suh_parts[i] = d_suh + (size_t) i * (size_t) K;
+        for (int i = 0; i < 4; ++i) m.part_end[i] = part_end[i];
+        return m;
+    }
+
+    ~HostMul1Mat() {
+        if (d_trellis) cudaFree(d_trellis);
+        if (d_suh) cudaFree(d_suh);
+        if (d_svh) cudaFree(d_svh);
+    }
+};
+
+// CPU f64 reference for a dense EXL3 matrix with n_parts suh parts: each part's rows are a contiguous band-pair slice of
+// the pair-major trellis (parts start at multiples of 128 rows).
+void mul1_ref_f64(const HostMul1Mat& m, const float* x, int ld_x, int nt, float* y, int ld_y) {
+    const int n = 8 * m.k2;
+    const int kt_n = (int) (m.K / 16);
+    for (int part = 0; part < m.n_parts; ++part) {
+        const int r0 = part ? m.part_end[part - 1] : 0, r1 = m.part_end[part];
+        const int pr = r1 - r0;
+        const size_t off = (size_t) (r0 / 32) * (size_t) kt_n * (size_t) n * 4u;
+        const size_t bytes = (size_t) (pr / 32) * (size_t) kt_n * (size_t) n * 4u;
+        std::vector<uint8_t> slice(m.trellis.begin() + (ptrdiff_t) off, m.trellis.begin() + (ptrdiff_t) (off + bytes));
+        for (int t = 0; t < nt; ++t)
+            cpu::stq_dense_ref_f64(cpu::kDenseExl3TypeBase + m.k2, slice.data(),
+                                   m.suh_all.data() + (size_t) part * (size_t) m.K, m.svh.data() + r0, (int) m.K, pr,
+                                   x + (size_t) t * (size_t) ld_x, ld_x, 1,
+                                   y + (size_t) t * (size_t) ld_y + r0, (int) ld_y);
+    }
+}
+
 struct ErrorStats {
     double agg_rel = 0.0;
     double max_abs = 0.0;
@@ -643,6 +732,136 @@ void test_attn_merge_stq_fusion(const sk::StqDecodeScratch& sc, cudaStream_t st)
     cudaFree(d_pos);
 }
 
+void test_dense_exl3(const sk::StqDecodeScratch& sc, cudaStream_t st) {
+    // 1. Small k2 = 8 and 12: GPU decode vs the f64 and CPU SIMD references (types 224+k2).
+    {
+        constexpr int rows = 256, K = 256, T = 4;
+        const std::vector<float> x = make_inputs(T, K, 301);
+        float *d_x = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+        need_cuda(cudaMalloc(&d_y, (size_t) T * rows * 4), "malloc y");
+        need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x");
+        std::vector<float> y_gpu((size_t) T * rows), y_f64((size_t) T * rows), y_cpu((size_t) T * rows);
+        for (int k2 : {8, 12}) {
+            HostMul1Mat m;
+            m.fill_random(rows, K, k2, (uint32_t) (310 + k2));
+            m.upload();
+            sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, T, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "sync mul1");
+            need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy mul1 y");
+            const int tid = cpu::kDenseExl3TypeBase + k2;
+            cpu::stq_dense_ref_f64(tid, m.trellis.data(), m.suh_all.data(), m.svh.data(), K, rows, x.data(), K, T,
+                                   y_f64.data(), rows);
+            cpu::stq_dense_rows_cpu(cpu::exl3_isa(), tid, m.trellis.data(), m.suh_all.data(), m.svh.data(), K, rows,
+                                    x.data(), K, T, y_cpu.data(), rows);
+            const ErrorStats e64 = compare_vecs(y_gpu.data(), y_f64.data(), y_gpu.size());
+            const ErrorStats ec = compare_vecs(y_gpu.data(), y_cpu.data(), y_gpu.size());
+            check(e64.agg_rel < 1.0e-3 && ec.agg_rel < 1.2e-3,
+                  "dense EXL3 k2=" + std::to_string(k2) + " 256x256 T=4: GPU vs CPU f64 (agg_rel=" +
+                      std::to_string(e64.agg_rel) + ") and CPU SIMD (" + std::to_string(ec.agg_rel) + ")");
+        }
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+    // 2. Muse Glimmer attn_o geometry 6656x4096 k2=12: f64 parity at T=4 and bitwise row identity across T=1, 4, 16
+    //    (the T <= 8 band-pair kernel against the T >= 9 weight-stationary kernel).
+    {
+        const int64_t rows = 6656, K = 4096;
+        HostMul1Mat m;
+        m.fill_random(rows, K, 12, 321);
+        m.upload();
+        const std::vector<float> x = make_inputs(16, K, 322);
+        float *d_x = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x2");
+        need_cuda(cudaMalloc(&d_y, (size_t) 16 * (size_t) rows * 4), "malloc y2");
+        need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x2");
+        std::vector<float> y16((size_t) 16 * rows), y4((size_t) 4 * rows), y1(rows);
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 16, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync y16");
+        need_cuda(cudaMemcpy(y16.data(), d_y, y16.size() * 4, cudaMemcpyDeviceToHost), "copy y16");
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 4, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync y4");
+        need_cuda(cudaMemcpy(y4.data(), d_y, y4.size() * 4, cudaMemcpyDeviceToHost), "copy y4");
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 1, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync y1");
+        need_cuda(cudaMemcpy(y1.data(), d_y, y1.size() * 4, cudaMemcpyDeviceToHost), "copy y1");
+        std::vector<float> y_f64((size_t) 4 * rows);
+        mul1_ref_f64(m, x.data(), (int) K, 4, y_f64.data(), (int) rows);
+        const ErrorStats e64 = compare_vecs(y4.data(), y_f64.data(), y_f64.size());
+        check(e64.agg_rel < 1.0e-3,
+              "dense EXL3 attn_o 6656x4096 k2=12 T=4: vs CPU f64 (agg_rel=" + std::to_string(e64.agg_rel) + ")");
+        check(std::memcmp(y16.data(), y4.data(), y4.size() * 4) == 0 &&
+                  std::memcmp(y16.data(), y1.data(), y1.size() * 4) == 0,
+              "dense EXL3 attn_o k2=12: bitwise row identity across T=1, 4, 16 (t8 and ws kernels)");
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+    // 3. Hybrid attn_qgkv 8704x6656 k2=12 n_parts=4 (q, attn-gate, k, v suh parts): the output rows of each part use that
+    //    part's suh and activation slot; parity per suh part against f64, and ditto across T=1, 4, 16.
+    {
+        const int64_t rows = 8704, K = 6656;
+        HostMul1Mat m;
+        m.fill_random(rows, K, 12, 331, {4096, 4096, 256, 256});
+        m.upload();
+        const std::vector<float> x = make_inputs(16, K, 332);
+        float *d_x = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x3");
+        need_cuda(cudaMalloc(&d_y, (size_t) 16 * (size_t) rows * 4), "malloc y3");
+        need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x3");
+        std::vector<float> y16((size_t) 16 * rows), y4((size_t) 4 * rows), y1(rows);
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 16, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync qgkv16");
+        need_cuda(cudaMemcpy(y16.data(), d_y, y16.size() * 4, cudaMemcpyDeviceToHost), "copy qgkv16");
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 4, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync qgkv4");
+        need_cuda(cudaMemcpy(y4.data(), d_y, y4.size() * 4, cudaMemcpyDeviceToHost), "copy qgkv4");
+        sk::stq_dense_gemm(m.dev(), d_x, false, d_y, rows, 1, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync qgkv1");
+        need_cuda(cudaMemcpy(y1.data(), d_y, y1.size() * 4, cudaMemcpyDeviceToHost), "copy qgkv1");
+        std::vector<float> y_f64((size_t) 4 * rows);
+        mul1_ref_f64(m, x.data(), (int) K, 4, y_f64.data(), (int) rows);
+        const ErrorStats e64 = compare_vecs(y4.data(), y_f64.data(), y_f64.size());
+        check(e64.agg_rel < 1.0e-3,
+              "dense EXL3 attn_qgkv 8704x6656 k2=12 n_parts=4 T=4: vs CPU f64 per suh part (agg_rel=" +
+                  std::to_string(e64.agg_rel) + ")");
+        check(std::memcmp(y16.data(), y4.data(), y4.size() * 4) == 0 &&
+                  std::memcmp(y16.data(), y1.data(), y1.size() * 4) == 0,
+              "dense EXL3 attn_qgkv n_parts=4: bitwise row identity across T=1, 4, 16");
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+    // 4. Dual mul1 gate+up SwiGLU (256x256 k2=12): the same-k2 dual launch path.
+    {
+        constexpr int rows = 256, K = 256, T = 4;
+        HostMul1Mat g, u;
+        g.fill_random(rows, K, 12, 341);
+        u.fill_random(rows, K, 12, 342);
+        g.upload();
+        u.upload();
+        const std::vector<float> x = make_inputs(T, K, 343);
+        float *d_x = nullptr, *d_act = nullptr, *d_y = nullptr;
+        need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x4");
+        need_cuda(cudaMalloc(&d_act, (size_t) T * rows * 2), "malloc act4");
+        need_cuda(cudaMalloc(&d_y, (size_t) T * rows * 4), "malloc y4");
+        need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x4");
+        sk::stq_dense_swiglu(g.dev(), u.dev(), d_x, false, (uint16_t*) d_act, d_y, T, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "sync swiglu mul1");
+        std::vector<float> y_gpu((size_t) T * rows), g_ref((size_t) T * rows), u_ref((size_t) T * rows);
+        need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "copy swiglu y");
+        mul1_ref_f64(g, x.data(), K, T, g_ref.data(), rows);
+        mul1_ref_f64(u, x.data(), K, T, u_ref.data(), rows);
+        std::vector<float> ref((size_t) T * rows);
+        for (size_t i = 0; i < ref.size(); ++i)
+            ref[i] = (float) (((double) g_ref[i] / (1.0 + std::exp(-(double) g_ref[i]))) * (double) u_ref[i]);
+        const ErrorStats e = compare_vecs(y_gpu.data(), ref.data(), ref.size());
+        check(e.agg_rel < 2.0e-3,
+              "dense EXL3 mul1 dual gate+up stq_dense_swiglu T=4: vs CPU f64 (agg_rel=" + std::to_string(e.agg_rel) + ")");
+        cudaFree(d_x);
+        cudaFree(d_act);
+        cudaFree(d_y);
+    }
+}
+
 void run_bench(const sk::StqDecodeScratch& sc, cudaStream_t st) {
     std::printf("\n=== Dense STQ PAIR1 Decode Microbenchmark (vs NVFP4 wgemm) ===\n");
     struct Case {
@@ -802,6 +1021,12 @@ int main(int argc, char** argv) {
     need_cuda(cudaMalloc(&sc_buf, sc_bytes), "malloc scratch");
     sk::StqDecodeScratch sc;
     sk::stq_decode_scratch_init(sc, sc_buf, 64, 19968, 19968);
+    // dense EXL3 packs: 4 suh slots (K*slots <= max_k = max(4*max(E, qd), F)) and a dense head (vocab_rows <= max_out)
+    const size_t sc4_bytes = sk::stq_decode_scratch_bytes(64, 26624, 202112);
+    void* sc4_buf = nullptr;
+    need_cuda(cudaMalloc(&sc4_buf, sc4_bytes), "malloc scratch4");
+    sk::StqDecodeScratch sc4;
+    sk::stq_decode_scratch_init(sc4, sc4_buf, 64, 26624, 202112);
 
     test_all_rates(sc, st);
     test_geometries_and_t_identity(sc, st);
@@ -810,8 +1035,10 @@ int main(int argc, char** argv) {
     test_wide_dual_rows(sc, st);
     test_w18(sc, st);
     test_attn_merge_stq_fusion(sc, st);
+    test_dense_exl3(sc4, st);
     if (bench) run_bench(sc, st);
 
+    cudaFree(sc4_buf);
     cudaFree(sc_buf);
     cudaStreamDestroy(st);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
