@@ -1,10 +1,10 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
 // A lookup or visit to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
-// through platform::DirectFile: an aligned piece lands straight in its slot, a misaligned one through a staging buffer,
-// so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not compete with
-// the RAM tier for memory; whether they do is the caller's choice (see open). A file
-// system that refuses unbuffered reads is read through the file cache instead.
+// through platform::DirectFile: a piece lands straight in its slot, a misaligned one through a staging buffer if the file
+// needs alignment, so the CPU never faults the file in a page at a time. Read around the OS file cache, the cache does not
+// compete with the RAM tier for memory; whether they do is the caller's choice (see open). A file system that refuses
+// unbuffered reads is read through the file cache instead.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -61,12 +61,12 @@ public:
 
 private:
     struct Piece {
-        uint64_t at = 0;          ///< aligned file offset of the read
-        uint32_t length = 0;      ///< aligned length of the read
+        uint64_t at = 0;          ///< file offset of the read, aligned if the file needs it
+        uint32_t length = 0;      ///< length of the read, aligned if the file needs it
         uint32_t skip = 0;        ///< bytes of the read before the wanted ones
         uint32_t copy = 0;        ///< wanted bytes
         uint8_t* dst = nullptr;
-        bool direct = false;      ///< lands in dst without a staging copy (offset, length and dst are 4096-aligned)
+        bool direct = false;      ///< lands in dst without a staging copy
         size_t blob = 0;
     };
     void run();
@@ -76,7 +76,7 @@ private:
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each; null if the file needs no alignment
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

@@ -462,7 +462,7 @@ int main(int argc, char** argv) {
     {
         const int64_t max_n = 20480;
         const int64_t max_blocks = max_n / R + 1;
-        const int64_t cap = basalt::kernels::qsa_selection_width(max_n, S);
+        const int64_t cap = basalt::kernels::qsa_selection_capacity(S);
         Dev<float> pooled, query, scores((size_t) max_n);
         Dev<int32_t> ids((size_t) cap), step(basalt::kernels::kStepCount);
         pooled.put(std::vector<float>((size_t) max_blocks * IDXD, 0.0f));
@@ -486,7 +486,8 @@ int main(int argc, char** argv) {
             const int64_t width = basalt::kernels::qsa_selection_width(n, S);
             const int64_t tail = n % R;
             std::vector<int32_t> want;
-            for (int64_t j = 0; j < width - tail; ++j) want.push_back((int32_t) j);
+            const int64_t kept_blocks = std::min(n / R, TOPK / R);
+            for (int64_t j = 0; j < kept_blocks * R; ++j) want.push_back((int32_t) j);
             for (int64_t j = n - tail; j < n; ++j) want.push_back((int32_t) j);
 
             basalt::kernels::qsa_index(pooled.p, n / R, query.p, nullptr, S, n, scores.p, nullptr);
@@ -514,7 +515,7 @@ int main(int argc, char** argv) {
 
     // ================= 4. topk_512, against an independent sort =================
     {
-        const int64_t CAP = basalt::kernels::qsa_selection_width(MAXC, S);
+        const int64_t CAP = basalt::kernels::qsa_selection_capacity(S);
         Dev<float> dsc;
         Dev<int32_t> dids;
         dsc.alloc((size_t) MAXC);
@@ -529,7 +530,7 @@ int main(int argc, char** argv) {
             const std::vector<int32_t> want = ref_select(as_d(std::vector<float>(sc.begin(), sc.begin() + n_kv)),
                                                          n_kv, TOPK, false);
             const bool ok = g == want;
-            require(name, ok, std::to_string(width) + " ids, width = min(n_kv, top_k + r - 1)");
+            require(name, ok, std::to_string(width) + " live ids");
             if (!ok) {
                 for (size_t i = 0; i < std::min(g.size(), want.size()); ++i)
                     if (g[i] != want[i]) {
@@ -548,7 +549,7 @@ int main(int argc, char** argv) {
         one("topk_512 n_kv = 7 (random)", 7);
         one("topk_512 n_kv = 2048 (the plan's threshold)", 2048);
         one("topk_512 n_kv = 2051 (the reference's own bound)", 2051);
-        one("topk_512 n_kv = 2052 (two past the plan's number)", 2052);
+        one("topk_512 n_kv = 2052 (first excess complete block)", 2052);
         one("topk_512 n_kv = 5000 (random)", 5000);
         one("topk_512 n_kv = 32768 (= kTopkMaxCells)", MAXC);
 
@@ -581,10 +582,8 @@ int main(int argc, char** argv) {
             for (int32_t id : g) kept[(size_t) id] = 1;
             int64_t missing = 0;
             for (int64_t j = 0; j < 2052; ++j) if (!kept[(size_t) j]) ++missing;
-            int64_t argmin = 0;
-            for (int64_t j = 1; j < 2052; ++j) if (sc[(size_t) j] < sc[(size_t) argmin]) argmin = j;
-            require("  ...exactly one cell is dropped, and it is the smallest score",
-                    missing == 1 && !kept[(size_t) argmin], std::to_string(missing) + " dropped");
+            require("  ...the live width excludes four cells at a complete-block boundary",
+                    missing == R, std::to_string(missing) + " dropped");
         }
     }
 

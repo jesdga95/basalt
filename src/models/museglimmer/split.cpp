@@ -75,7 +75,7 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
     n += all > later ? all - later : 0;
     if (pipe) n += split_pipe_bytes(g, sessions, draft, pack.mx8);
     n += core::kv_pages(pool_fixed_bytes(g, draft, rows), gran);
-    return n + vision_room(pack, vision, draft, stage_cells);
+    return n + vision_room(pack, vision, draft, stage_cells, true);
 }
 
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS, each slot's graphs and
@@ -252,7 +252,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
-        m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells) : kSplitMargin;
+        m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells, true) : kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, rows, kv_host_vmm, stage_slots, !ask.req.vision, true) + pipe
                                    : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, rows, stage_cells, kv_stage, stage_slots);
         m.workspace = std::min(ws, m.weights);

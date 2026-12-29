@@ -241,7 +241,7 @@ public:
     /// by use. Those fetches populate the cache, so skip CPU promotions.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr, const std::vector<int>* warm = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
-    int fetch_rows(int layer, Lookup& lk, const int* start);
+    int fetch_rows(int layer, Lookup& lk, const int* start, const std::vector<int>* warm = nullptr);
     bool await_fetch(cudaStream_t main, std::string& err);
     /// Mark when the next layer can reuse fetch scratch on main. No effect if the fetch used none.
     void release_fetch(cudaStream_t main);

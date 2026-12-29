@@ -141,6 +141,58 @@ int main() {
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
 
+    // Blobs that start and end anywhere in a page, at destinations of any alignment, through the file cache and around it.
+    // The whole arena must match: the fill on both sides of every blob shows that no piece wrote past its ends.
+    {
+        constexpr uint64_t page = 4096, piece = 256u << 10, residue = 3584;
+        constexpr uint64_t expert = 3 * piece + 10 * page + residue;   // an STQ expert ends 3,584 bytes past a page
+        struct Range { uint64_t off, bytes, shift; };                  // shift: of the destination from a page boundary
+        const Range ranges[] = {
+            {0, expert, 0}, {expert, expert, 64}, {2 * expert, expert, residue}, {3 * expert, expert, 1},   // consecutive
+            {page + residue, 2 * piece - residue + 100, 1},   // the last piece is 100 bytes
+            {5 * page + 1, 3 * piece, residue},               // ... and one byte
+            {12 * page + 5, 2 * piece - 5, 5},                // ... and a whole one
+            {11 * page, piece + 17, 0},                       // only the length is unaligned
+            {8 * page - 1, 2, page - 1},                      // two bytes across a page boundary
+            {9 * page + 10, 100, 9},                          // inside one page
+            {kBytes - 2 * piece - 333, 2 * piece + 333, 777},   // up to the end of the file
+        };
+        const auto slot_bytes = [&](const Range& r) { return ((r.shift + r.bytes + page - 1) / page + 2) * page; };
+        size_t total = 0;
+        for (const Range& r : ranges) total += slot_bytes(r);
+        constexpr uint8_t fill = 0x5a;
+        const auto filled = [&](const uint8_t* p, const uint8_t* end) { return std::count(p, end, fill) == end - p; };
+        uint8_t* arena = (uint8_t*) basalt::platform::alloc_aligned(total, page);
+        CHECK(arena != nullptr);
+        for (const FileCache cache : {FileCache::BypassOnLinux, FileCache::Use, FileCache::Bypass}) {
+            FileReads packed;
+            CHECK(packed.open(path, fd, err, cache));
+            std::memset(arena, fill, total);
+            std::vector<uint8_t> want(total, fill);
+            FileReads::ReadState states[std::size(ranges)]{};
+            std::vector<FileReads::Blob> blobs;
+            size_t slot = 0;
+            for (const Range& r : ranges) {
+                const size_t to = slot + page + r.shift;
+                blobs.push_back({r.off, r.bytes, arena + to, &states[blobs.size()]});
+                std::memcpy(want.data() + to, data.data() + r.off, r.bytes);
+                slot += slot_bytes(r);
+            }
+            packed.start(blobs);
+            for (const FileReads::ReadState& state : states) CHECK(packed.wait_one(state, err));
+            CHECK(packed.wait(err));
+            CHECK(std::memcmp(arena, want.data(), total) == 0);
+
+            // one that runs past the end of the file fails, and still writes only inside its destination
+            std::memset(arena, fill, total);
+            uint8_t* dst = arena + page + 1;
+            packed.start({{kBytes - 2 * piece, 2 * piece + 50, dst}});
+            CHECK(!packed.wait(err));
+            CHECK(filled(arena, dst) && filled(dst + 2 * piece + 50, arena + total));
+        }
+        basalt::platform::free_aligned(arena);
+    }
+
     // the direct path: 4096-aligned offsets, lengths and destinations land in place, no staging copy
     const std::string apath = std::string(BASALT_TEST_TMPDIR) + "/file_reads_test_aligned.bin";
     constexpr size_t kABytes = 6u << 20;   // a whole number of pages: every blob can go direct
