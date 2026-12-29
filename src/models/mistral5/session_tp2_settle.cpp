@@ -106,12 +106,12 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
         float* rh_last = rank == 0 ? h_last_ : r1_.h_last;
         Work& rw = rank == 0 ? w_ : r1_.w;
         if (full_win) {
-            cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
+            if (!win_inplace_) cudaMemcpyAsync(rgs, rgs_win, gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);   // a batch one-row segment already updated gs_ in place
         } else {
             gdp_scan_layers(rrec_conv, (int64_t) rw.R * cc, rrec_ab, (int64_t) rw.R * abw, abw, rgs, (int64_t) sf,
                             g_.gdp_layers(), n, gs, st);
         }
-        gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), n, gs, st);
+        if (!win_conv_inplace_) gdp_conv_commit(rrec_in, cc, (int64_t) rw.R * cc, rgconv, g_.gdp_layers(), n, gs, st);   // a batch one-row segment already advanced the histories
         if (m_.mtp(rank)) {
             if (m > 0) {
                 if (starts_hlast) {
@@ -130,7 +130,8 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
 
     // Capture settle graphs when m == 0 or starts_hlast (no dependence on keys, pos, or tokens).
     const bool can_cap = (m == 0 || starts_hlast);
-    const uint64_t skey = ((uint64_t) n << 8) | ((uint64_t) m << 1) | (uint64_t) (full_win ? 1 : 0);
+    const uint64_t skey = ((uint64_t) n << 8) | ((uint64_t) m << 1) | (uint64_t) (full_win ? 1 : 0) |
+                          ((uint64_t) (win_inplace_ ? 1 : 0) << 16) | ((uint64_t) (win_conv_inplace_ ? 1 : 0) << 17);
     enum class SMode { Replay, Direct, Capture };
     SMode smode = !can_cap                                                        ? SMode::Direct
                   : (settle_graphs_.count(skey) && r1_.settle_graphs.count(skey)) ? SMode::Replay
@@ -207,6 +208,8 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     batch_logits_ = nullptr;
     win_pos_ = pos;
     win_rows_ = 0;
+    win_inplace_ = false;
+    win_conv_inplace_ = false;
     return true;
 }
 

@@ -93,8 +93,9 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
             GdpSeg* gs = br.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
             for (size_t i = 0; i < segs_.size(); ++i) {
                 const Session& t = *segs_[i].s;
-                if (rank == 0) gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
-                else gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs, t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
+                // Mirror stage_row_kv: a one-row segment's scan updates the kept state in place.
+                if (rank == 0) gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0, segs_[i].rows};
+                else gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs, segs_[i].rows == 1 ? t.r1_.gs : t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
             }
             cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
             cudaEventRecord(br.stage_ev[slot], st);

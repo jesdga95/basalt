@@ -649,6 +649,8 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
                           bool exact_logits, bool div, const float* embeds) {
     batch_logits_ = nullptr;
+    win_inplace_ = false;
+    win_conv_inplace_ = false;
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
     div = div && head == rows && div_fits(rows);
