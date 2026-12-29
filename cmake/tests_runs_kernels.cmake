@@ -809,6 +809,8 @@ add_executable(qsa_dec_fused_parity tests/models/qwen4exp/kernels/qsa_dec_fused_
 target_include_directories(qsa_dec_fused_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_dec_fused_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME qsa_dec_fused_parity COMMAND qsa_dec_fused_parity 20)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_parity COMMAND qsa_dec_fused_parity 20 0 fp16)
+basalt_gpu_test(NAME qsa_dec_fused_fp16_split_parity COMMAND qsa_dec_fused_parity 20 1 fp16)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_parity COMMAND qsa_dec_fused_parity 20 0 1)
 basalt_gpu_test(NAME qsa_dec_fused_fp4_split_parity COMMAND qsa_dec_fused_parity 20 1 1)
 # the QSA selection front (pair projection + qsa_dec_idx_post) vs the per-projection launches, bitwise
