@@ -558,7 +558,8 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
     const uint64_t reserve = platform::ram_reserve();
-    // cached file pages take RAM and no commit charge; the host buffers beside them take both
+    // cached file pages take RAM and no commit charge; the host buffers beside them take both. Available-based even
+    // under --reserve-from-total: a corrective check against what is free now, not the load's total room.
     const uint64_t ram = platform::ram_usable(hm.physical(), reserve, /*pinned=*/false);
     const uint64_t avail = platform::ram_usable(hm, reserve, /*pinned=*/false);
     if (available_bytes_out != nullptr) *available_bytes_out = ram;

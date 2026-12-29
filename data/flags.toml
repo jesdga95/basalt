@@ -192,6 +192,8 @@ conversation-cache-min-free-mib.doc = {type = "MiB", default = "2560", text = "P
 ram-reserve-mib.flag = {value = "N", type = "count", limit = "mib", default = 2048}
 ram-reserve-mib.help = "RAM left free for the rest of the system (default {default}); the expert tiers leave\nit and the --serve RAM guard holds it (0 = keep nothing, guard off)"
 ram-reserve-mib.doc = {type = "MiB", default = "2048", text = "RAM left free for the rest of the system. The expert tiers take what is above it after the engine's own host buffers, and the serving RAM guard holds it. `0` keeps nothing and turns the guard off. [memory floors](../running.md#memory-floors)"}
+reserve-from-total.help = "hold --ram-reserve-mib and --vram-reserve-mib against total physical memory (host total for RAM, card\ntotal for qwen VRAM) instead of what is free now, so other programs eat their own share. Default off: reserves are held\nagainst what is free."
+reserve-from-total.doc = {type = "switch", binary = "engine", default = "off", text = "Hold `--ram-reserve-mib` and `--vram-reserve-mib` against total physical memory (host total for RAM, card total for qwen VRAM) instead of what is free now, so other programs eat their own share. Off: the reserves are held against what is free, exactly as upstream."}
 conversation-cache-min-tokens.flag = {value = "N", type = "count", limit = "i32", default = 0}
 conversation-cache-min-tokens.help = "--serve: park only conversations of at least N tokens (default {default} = park every one)"
 conversation-cache-min-tokens.doc = {type = "tokens", default = "0", text = "Park only conversations of at least this many tokens."}

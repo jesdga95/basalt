@@ -217,7 +217,10 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     const uint64_t ram_res = basalt::platform::ram_reserve();
     const uint64_t reserve = top_up_reserve(ram_res);
     const uint64_t extra = reserve > ram_res ? reserve - ram_res : 0;
-    const uint64_t usable = basalt::platform::ram_usable(hm, ram_res, pin);
+    const uint64_t usable = basalt::platform::reserve_from_total()
+                                ? basalt::platform::ram_usable_from_total(hm, ram_res, pin,
+                                                                          basalt::platform::total_physical_memory())
+                                : basalt::platform::ram_usable(hm, ram_res, pin);
     if (usable <= extra) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;

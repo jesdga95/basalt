@@ -116,6 +116,9 @@ struct CommonOptions {
     bool stop_eos = false;
     /// --ram-reserve-mib: the RAM left free for the rest of the system (platform::ram_reserve); 0 turns the guard off.
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
+    /// --reserve-from-total: hold --ram-reserve-mib / --vram-reserve-mib against total physical memory instead of
+    /// what is free now, so other programs eat their own share. Off: the available-based path, exactly as upstream.
+    bool reserve_from_total = false;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
     /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.

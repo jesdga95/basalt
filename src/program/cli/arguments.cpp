@@ -228,6 +228,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
+    case Flag::reserve_from_total: o.reserve_from_total = true; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
@@ -379,6 +380,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         return 2;
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    basalt::platform::set_reserve_from_total(o.reserve_from_total);
+    if (o.reserve_from_total)
+        basalt::log::info("basalt", "--reserve-from-total: reserves held against total physical memory");
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot

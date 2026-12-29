@@ -371,16 +371,22 @@ std::optional<uint64_t> known_pinnable_memory() {
 
 namespace {
 std::atomic<uint64_t> g_ram_reserve{kDefaultRamReserveBytes};
+std::atomic<bool> g_reserve_from_total{false};
 }  // namespace
 
 uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
+bool reserve_from_total() { return g_reserve_from_total.load(); }
+
+void set_reserve_from_total(bool on) { g_reserve_from_total = on; }
+
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;
     if (host_available_memory(m)) {
         if (known) *known = true;
+        if (reserve_from_total()) return ram_usable_from_total(m, ram_reserve(), pinned, total_physical_memory());
         return ram_usable(m, ram_reserve(), pinned);
     }
     const uint64_t avail = pinned ? os_pinnable_memory() : os_available_memory();
@@ -388,6 +394,11 @@ uint64_t ram_budget(bool* known, bool pinned) {
     if (known) *known = reading;
     if (!reading) return UINT64_MAX;
     const uint64_t reserve = ram_reserve();
+    if (reserve_from_total()) {
+        const uint64_t total = total_physical_memory();
+        // No probe here, so no CMA gap to subtract for pinned: total - reserve, as the host-probe path minus CMA.
+        if (total > 0) return total > reserve ? total - reserve : 0;
+    }
     return avail > reserve ? avail - reserve : 0;
 }
 

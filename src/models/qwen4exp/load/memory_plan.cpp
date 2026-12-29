@@ -47,6 +47,7 @@
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
 #include "models/qwen4exp/meta.hpp"
@@ -267,7 +268,8 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     in.kv_floor = floor;
     in.room = [&](size_t i) -> uint64_t {
         const uint64_t held = keep + extra[i];
-        return ask.cards[i].free > held ? ask.cards[i].free - held : 0;
+        const uint64_t base = o.reserve_from_total && ask.cards[i].total > 0 ? ask.cards[i].total : ask.cards[i].free;
+        return base > held ? base - held : 0;
     };
     split.set_open(in);
     model::SplitKv kv;
@@ -729,8 +731,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;
-    // the free memory the start sizes its cache from: after the prompt path's handle and the windows' kernel tables
-    const int64_t sizing_free = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + serve::kPromptHandleBytes);
+    // the free memory the start sizes its cache from: after the prompt path's handle and the windows' kernel tables.
+    // --reserve-from-total sizes from the card total instead: other programs eat their own share, the reserve below
+    // still holds against the total.
+    const int64_t sizing_base = o.reserve_from_total && c.total > 0 ? (int64_t) c.total : (int64_t) c.free;
+    const int64_t sizing_free = sizing_base - (int64_t) (c.weights + c.workspace + c.kv + serve::kPromptHandleBytes);
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
@@ -772,7 +777,13 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         pf.kv_tail_bytes = kv_unbacked;
         pf.resident_budget = r.resident_budget;
         pf.ram_known = true;
-        pf.pinnable = ask.host_available;
+        // --reserve-from-total: the start's pin charge is total-based (cache_size.cpp); the plan charges the same so
+        // the dry run and the start size the same cache. Probe failure keeps the upstream available reading.
+        basalt::platform::HostMemory pf_hm;
+        pf.pinnable = o.reserve_from_total && basalt::platform::host_available_memory(pf_hm)
+                          ? basalt::platform::ram_usable_from_total(pf_hm, basalt::platform::ram_reserve(), true,
+                                                                    basalt::platform::total_physical_memory())
+                          : ask.host_available;
         pf.checkpoints = checkpoints;
         la.pinned = generate::pinned_after_cache(pf).total();
     }
@@ -807,7 +818,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = model::plan_kv_floor(o.kv_floor, {fc}, laid);
             model::lay_kv_floor(c, laid[0]);
         }
-        const int64_t room = (int64_t) c.free - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime);
+        const int64_t room = sizing_base - (int64_t) (c.weights + c.workspace + c.kv + c.reserve + c.runtime);
         // Keep the whole-slot budgets used by the start and the minimum-room check. The profile can pack more
         // than one small expert into the bytes granted for a single largest blob.
         const int64_t room_slots = std::max<int64_t>(room, 0) / (int64_t) slot;

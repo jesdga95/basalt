@@ -232,9 +232,10 @@ bool FileExpertSource::plan_cache_complement(
         }
         const uint64_t room_avail = ram_tier_room(budget_hm, ram_res, pin, extra_headroom);
         uint64_t room = room_avail;
-        if (!what_fits && !pin) {
+        if (!what_fits && (!pin || platform::reserve_from_total())) {
             // A forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free
             // now: the page cache the load drops is not free RAM, and the budget is what the copy will hold.
+            // --reserve-from-total makes the same total room the default budget room, pinned or not.
             const basalt::platform::HostMemory total_hm = total_host_memory(budget_hm, physical);
             room = std::max(room_avail, ram_tier_room(total_hm, ram_res, pin, extra_headroom));
         }
@@ -327,8 +328,9 @@ bool FileExpertSource::plan_cache_complement(
             return false;
         }
         budget = std::min(synthesized_budget ? budget_room : ram_tier_room(hm, ram_res, pin, extra_headroom), lend_cap);
-        if (forced_budget) {
-            // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now
+        if (forced_budget || platform::reserve_from_total()) {
+            // a forced --resident-budget-gib may reach into the RAM the machine has in total, not only what is free now;
+            // --reserve-from-total does the same for every budget, as the load-time sizing does
             const basalt::platform::HostMemory total_hm = total_host_memory(hm, physical);
             budget = std::max(budget, std::min(ram_tier_room(total_hm, ram_res, pin, extra_headroom), lend_cap));
             if (bytes > budget) {

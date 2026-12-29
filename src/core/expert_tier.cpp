@@ -233,8 +233,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         const bool ok = platform::host_available_memory(hm);
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
-        const uint64_t usable_now = ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0;
-        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), p.ram_reserve, true) : 0;
+        // Track the total path separately from its result: a total-based room of 0 (reserve consumes the total)
+        // must not fall back to the available-based room.
+        const bool use_total = ok && platform::reserve_from_total();
+        const uint64_t total_now = use_total ? platform::ram_usable_from_total(hm, p.ram_reserve, true,
+                                                                               platform::total_physical_memory())
+                                            : 0;
+        const uint64_t usable_now = use_total ? total_now : (ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0);
+        const uint64_t phys_now = use_total ? total_now
+                                            : (ok ? platform::ram_usable(hm.physical(), p.ram_reserve, true) : 0);
         usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
@@ -669,7 +676,12 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;
     if (homes_.file > 0 && (cover_ > 0 || direct_vram_ssd_)) {
         platform::HostMemory now;
-        const uint64_t free = platform::host_available_memory(now) ? platform::ram_usable(now.physical(), p.ram_reserve, false) : 0;
+        const uint64_t free = platform::host_available_memory(now)
+                                  ? (platform::reserve_from_total()
+                                         ? platform::ram_usable_from_total(now, p.ram_reserve, false,
+                                                                           platform::total_physical_memory())
+                                         : platform::ram_usable(now.physical(), p.ram_reserve, false))
+                                  : 0;
         const uint64_t cache_room = free > reads.planned_ram_bytes ? free - reads.planned_ram_bytes : 0;
         const uint64_t spilled = spill().bytes / (uint64_t) n_layers_ * (uint64_t) std::max(n_layers_, s_.profile_layers);
         const platform::FileCache cache =

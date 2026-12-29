@@ -307,6 +307,10 @@ std::optional<uint64_t> available_commit();
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
 uint64_t ram_reserve();
 void set_ram_reserve(uint64_t bytes);
+/// --reserve-from-total: the RAM budget layer holds the reserve against total physical memory (capacity) instead of
+/// what is free now. Off (the default): every reading is the available-based one, exactly as upstream.
+bool reserve_from_total();
+void set_reserve_from_total(bool on);
 inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
@@ -334,6 +338,14 @@ inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = 
     const uint64_t cg_res = cgroup_ram_reserve(reserve);
     const uint64_t cg_room = m.cgroup_available > cg_res ? m.cgroup_available - cg_res : 0;
     return host_room < cg_room ? host_room : cg_room;
+}
+
+/// The same reserve against total physical memory (`total`, 0: unknown, falls back to `ram_usable`): the ceiling is
+/// `capacity(total)` — total less the CMA pageblocks when pinned, capped by the ancestor and leaf limits — and the
+/// reserve is held below it with the same leaf cushion as `ram_usable`.
+inline uint64_t ram_usable_from_total(const HostMemory& m, uint64_t reserve, bool pinned, uint64_t total) {
+    if (total == 0) return ram_usable(m, reserve, pinned);
+    return ram_usable(m.capacity(total), reserve, pinned);
 }
 
 /// Binding `(available, floor)` pair for the serving RAM guard and conversation admission. `commit`: `available` is the

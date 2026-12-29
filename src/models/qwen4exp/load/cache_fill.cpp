@@ -291,7 +291,10 @@ int cache_fill(Context& context) {
         auto plan_cache = [&]() {
             post_b = post_cache_bytes();
             reserve_b = (int64_t) o.vram_reserve_mib << 20;
-            room = std::max<int64_t>((int64_t) fb - reserve_b - (int64_t) post_b, 0);
+            // --reserve-from-total: size from the card total, as layer_plan's cut does; the zero-read loop below
+            // re-checks the real free after writing and shrinks until the reserve holds.
+            const int64_t base = o.reserve_from_total && tb > 0 ? (int64_t) tb : (int64_t) fb;
+            room = std::max<int64_t>(base - reserve_b - (int64_t) post_b, 0);
             sized = fill_for(room);
         };
         plan_cache();

@@ -61,6 +61,8 @@ bool SessionRuntime::reserve_checkpoints() {
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
     const bool have_hm = basalt::platform::host_available_memory(hm);
+    // Serve-time, post-load: the pool takes what the load actually left, not the total-based room --reserve-from-total
+    // sizes the load from (the fallback ram_budget above still honours the flag).
     const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
                                     : basalt::platform::ram_budget(&known);
     if (have_hm) known = true;

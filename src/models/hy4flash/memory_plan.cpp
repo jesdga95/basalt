@@ -126,10 +126,12 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);
         t.host_physical = hm.physical().shared_room(true);
+        t.host_pinnable = hm.host_pinnable;
         t.cgroup_available = hm.cgroup_available;
         t.cgroup_limit = hm.cgroup_limit;
     } else {
         t.host_available = ask.host_available;
+        t.host_pinnable = ask.host_pinnable;
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);

@@ -194,6 +194,26 @@ int cgroup_reserve_cases() {
         const RamGuardReading ov_nocg = ram_guard_reading(mk(100.0, 100.0, -1.0), UINT64_MAX - 10, 20);
         check("sat_add overflow clamps to UINT64_MAX without cgroup", ov_nocg.floor == UINT64_MAX);
     }
+    // --reserve-from-total: the reserve is held below total, not below what is free now
+    {
+        HostMemory m = mk(115.0, 115.0, 71.5);
+        m.cgroup_limit = gib(72.0);   // leaf ceiling, tighter than the 128 GiB host total
+        check("from-total 128G / 72G cg / 32G res: min(96, 70) == 70",
+              ram_usable_from_total(m, gib(32.0), true, gib(128.0)) == gib(70.0));
+        check("from-total 128G / 72G cg / 1G res: min(127, 71) == 71",
+              ram_usable_from_total(m, gib(1.0), true, gib(128.0)) == gib(71.0));
+        check("from-total total==0 falls back to available-based",
+              ram_usable_from_total(m, gib(32.0), true, 0) == ram_usable(m, gib(32.0), true));
+        const HostMemory cma = mk(100.0, 80.0, -1.0);   // 20 GiB CMA
+        check("from-total pinned subtracts CMA from total: 108 - 32 == 76",
+              ram_usable_from_total(cma, gib(32.0), true, gib(128.0)) == gib(76.0));
+        check("from-total unpinned keeps the full total: 128 - 32 == 96",
+              ram_usable_from_total(cma, gib(32.0), false, gib(128.0)) == gib(96.0));
+        HostMemory anc = mk(115.0, 115.0, -1.0);
+        anc.ancestor_limit = gib(64.0);
+        check("from-total ancestor limit binds: 64 - 32 == 32",
+              ram_usable_from_total(anc, gib(32.0), true, gib(128.0)) == gib(32.0));
+    }
     return fail;
 }
 }  // namespace memory_test

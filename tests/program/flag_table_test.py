@@ -47,6 +47,8 @@ CASES = [
     ("-", ["--conversation-cache-slots", "7"], None, "conversation_cache_slots=7"),   # a count: digits only
     ("-", ["--conversation-cache-slots", "7x"], 2, "--conversation-cache-slots needs a nonnegative integer within range"),
     ("-", ["--ram-reserve-mib", "9999999999999"], 2, "--ram-reserve-mib needs a nonnegative integer within range"),
+    ("-", [], None, "reserve_from_total=false"),                                      # off: the available-based path, as upstream
+    ("-", ["--reserve-from-total"], None, "reserve_from_total=true"),
     ("-", ["--grammar", "on"], None, "grammar=true"),                                 # one of the flag's words
     ("-", ["--grammar", "maybe"], 2, "--grammar: on or off"),
     ("-", [], None, "conversation_cache_page_lock=true"),

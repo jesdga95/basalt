@@ -164,7 +164,9 @@ int cache_size(Context& context) {
         size_t avail_b = 0, total_b = 0;
         if (basalt::core::gpu_mem_info_after_reserve((size_t) reserve_b, &avail_b, &total_b) != cudaSuccess)
             return fatal_start_error("cannot read free VRAM for the expert cache");
-        size_t free_b = avail_b + (size_t) reserve_b;
+        // --reserve-from-total: size the initial cache from the card total; the zero-read loop below re-checks the
+        // real free after writing and trims until the reserve holds, so other programs' VRAM is counted reclaimable.
+        size_t free_b = o.reserve_from_total && total_b > 0 ? total_b : avail_b + (size_t) reserve_b;
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
@@ -313,7 +315,12 @@ int cache_size(Context& context) {
             pf.ram_known = basalt::platform::host_available_memory(hm);
             const uint64_t ram_res = basalt::platform::ram_reserve();
             const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
-            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            pf.pinnable = pf.ram_known
+                              ? (basalt::platform::reserve_from_total()
+                                     ? basalt::platform::ram_usable_from_total(hm, ram_res, true,
+                                                                               basalt::platform::total_physical_memory())
+                                     : basalt::platform::ram_usable(hm, ram_res, true))
+                              : 0;
             pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
@@ -538,12 +545,20 @@ int cache_size(Context& context) {
             return fatal_start_error("cannot read free VRAM for the expert cache");
         const size_t free_b = avail_b + (size_t) reserve_b;
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        // --reserve-from-total: auto sizes from the card total (as the auto branch above); an exact count still
+        // honours or refuses against what is free now.
+        // A total at or under the reserve leaves no total-based room (0), not the free-based room.
+        const size_t total_room = o.reserve_from_total
+                                      ? (total_b > ((size_t) o.vram_reserve_mib << 20)
+                                             ? total_b - ((size_t) o.vram_reserve_mib << 20)
+                                             : 0)
+                                      : free_room;
         // An exact count is never trimmed to the room: it is honoured, or the start stops. (A count above the
         // profile's size is clamped to it.)
         const int64_t asked = std::min<int64_t>(o.expert_cache, (int64_t) profile_blobs.size());
         const uint64_t budget = auto_cache
-            ? (auto_cache_budget_bytes >= 0 ? std::min<uint64_t>((uint64_t) auto_cache_budget_bytes, (uint64_t) free_room)
-                                            : (uint64_t) free_room)
+            ? (auto_cache_budget_bytes >= 0 ? std::min<uint64_t>((uint64_t) auto_cache_budget_bytes, (uint64_t) total_room)
+                                            : (uint64_t) total_room)
             : (uint64_t) free_room;
         const int64_t n_sized = basalt::core::blobs_within(profile_blobs, budget, max_profile_slots);
         if (!auto_cache && n_sized < asked) {

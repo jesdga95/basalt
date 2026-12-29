@@ -89,11 +89,22 @@ TierFit plan_tier(const TierAsk& a) {
     avail_hm.cgroup_limit = a.cgroup_limit;
     avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
     const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
-    const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
-    platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
-    if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
-    phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
-    const uint64_t usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
+    uint64_t usable = 0, usable_phys = 0;
+    if (platform::reserve_from_total() && a.host_total > 0) {
+        // Total-based: the CMA is the gap between the available and pinnable probe readings, not the synthetic
+        // avail_hm fields; a.host_total is the callers' total reading (capacity(phys).shared_room(true)), so both
+        // bounds share it.
+        platform::HostMemory total_probe = avail_hm;
+        total_probe.host_pinnable = a.host_pinnable.value_or(a.host_available);
+        usable = usable_phys =
+            platform::ram_usable_from_total(total_probe, a.ram_reserve, true, a.host_total);
+    } else {
+        usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+        platform::HostMemory phys_hm = avail_hm;   // the same room without the commit bound, for the file cache's keep
+        if (a.host_physical > a.host_available) phys_hm.host_available = phys_hm.host_pinnable = a.host_physical;
+        phys_hm.available = phys_hm.pinnable = std::min(phys_hm.host_available, a.cgroup_available);
+        usable_phys = platform::ram_usable(phys_hm, a.ram_reserve, true);
+    }
     uint64_t tier_extra = 0;
     const bool ram_given = a.resident_budget > 0;
     const auto ram_slots = [&] {

@@ -44,7 +44,9 @@ int layer_plan(Context& context) {
                          cudaGetErrorString(e));
         const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? engine_local::kSplitWindowMib + (pipe_batch_want ? engine_local::kSplitPairLaterMib : 0) : 0) +
                                  extra_mib) << 20;
-        return std::max<int64_t>((int64_t) fb - reserve, 0);
+        // --reserve-from-total: the cut follows the card total, as the dry-run split does, so load-time and plan agree.
+        const int64_t base = o.reserve_from_total && tb > 0 ? (int64_t) tb : (int64_t) fb;
+        return std::max<int64_t>(base - reserve, 0);
     };
     if (multi_gpu || *context.split_same) {
         // the cut by the shares (or --diag-gpu-cut) over what each card holds before its experts: the shared driver over

@@ -117,8 +117,15 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         const bool ok = platform::host_available_memory(hm);
         free_raw = ok ? hm.pinnable : 0;
         avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
-        const uint64_t usable_now = ok ? platform::ram_usable(hm, ram_reserve, true) : 0;
-        const uint64_t phys_now = ok ? platform::ram_usable(hm.physical(), ram_reserve, true) : 0;
+        // Track the total path separately from its result: a total-based room of 0 (reserve consumes the total)
+        // must not fall back to the available-based room.
+        const bool use_total = ok && platform::reserve_from_total();
+        const uint64_t total_now = use_total ? platform::ram_usable_from_total(hm, ram_reserve, true,
+                                                                               platform::total_physical_memory())
+                                            : 0;
+        const uint64_t usable_now = use_total ? total_now : (ok ? platform::ram_usable(hm, ram_reserve, true) : 0);
+        const uint64_t phys_now = use_total ? total_now
+                                            : (ok ? platform::ram_usable(hm.physical(), ram_reserve, true) : 0);
         usable_phys = phys_now > reads.planned_ram_bytes ? phys_now - reads.planned_ram_bytes : 0;
         return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
