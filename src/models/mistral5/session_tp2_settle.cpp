@@ -31,6 +31,7 @@ namespace bk = basalt::kernels;
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
+        rec_valid_ = false;   // new conversation: a stale chain record can never authenticate
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
         m_.tp_worker().run_pair(
             [&] { cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_); cudaMemsetAsync(gconv_, 0, conv_b, stream_); },
