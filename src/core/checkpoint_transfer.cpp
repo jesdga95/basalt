@@ -197,9 +197,11 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
     }
     e = cudaMalloc((void**) &spare_, bytes);
     if (e == cudaSuccess) {
-        const bool pool_locked =
-            !platform::kBoundHostRegistration && CheckpointBytes::allocator_type::locked_bytes() > 0;
-        const size_t want_bounce = bounce_bytes_for(bytes, pool_locked);
+        const size_t pool_reserved = CheckpointBytes::allocator_type::reserved_bytes();
+        const size_t pool_locked_bytes = CheckpointBytes::allocator_type::locked_bytes();
+        const bool pool_has_pageable =
+            platform::kBoundHostRegistration || (pool_reserved > 0 && pool_locked_bytes < pool_reserved);
+        const size_t want_bounce = bounce_bytes_for(bytes, !pool_has_pageable);
         if (cudaHostAlloc((void**) &bounce_, want_bounce, cudaHostAllocPortable) == cudaSuccess) {
             bounce_cap_ = want_bounce;
         } else if (want_bounce > kBounceBytes) {
