@@ -20,6 +20,7 @@ constexpr uint32_t kMaxRepetition = 2000;
 constexpr int kMaxParseDepth = 200;
 constexpr size_t kMaxGrammarRules = 262144;   // kMaxGrammarElements bounds the memory, and is met first by most grammars
 constexpr size_t kMaxGrammarElements = 500000;
+constexpr size_t kMaxBuiltElements = 20000000;   // in groups and repetitions as written, shared or dropped ones too: bounds the time
 constexpr size_t kMaxGrammarBytes = 4u << 20;
 
 bool is_digit(char c) { return c >= '0' && c <= '9'; }
@@ -228,6 +229,7 @@ private:
         }
     };
     std::map<Rule, uint32_t, RuleLess> unnamed_;
+    size_t built_ = 0;
     size_t reused_ = 0;   // rules the text asked for and unnamed() had already
 
     std::string name_of(uint32_t id) const {
@@ -248,9 +250,13 @@ private:
         ids[base + "_" + std::to_string(next)] = next;
         return next;
     }
+    void charge(size_t elements) {
+        if ((built_ += elements) > kMaxBuiltElements) throw std::runtime_error("grammar exceeds size limit");
+    }
     // Sets fresh(base)'s rule `id`: a group, or a link of a bounded repetition's chain. Equal ones are one rule (a tool list
     // repeats the same {0,n} in every parameter): `id` is taken back for the first's, unless a dropped x{0,0} took one after it.
     uint32_t unnamed(const std::string& base, uint32_t id, const Rule& r) {
+        charge(r.size());
         const auto [it, added] = unnamed_.try_emplace(r, id);
         if (added || id + 1 != ids.size()) {
             set_rule(id, r);
@@ -416,6 +422,9 @@ private:
             else if (min_t > 0) total = min_t;
             if (total > 1 && total > kMaxRepetition / (std::max<uint64_t>)(1, n_prev))
                 throw std::runtime_error("repetition is too large");
+            const size_t copies = prev.size() * (size_t) (min_t > 0 ? min_t - 1 : 0);
+            if (rule.size() + copies > kMaxGrammarElements) throw std::runtime_error("grammar exceeds size limit");
+            charge(prev.size() + copies);
             if (min_t == 0) {
                 rule.resize(last_start);
             } else {

@@ -86,6 +86,15 @@ static void test_left_recursion_and_utf8() {
         auto none = Grammar::parse("root ::= (\"d\" | \"e\") (\"d\" | \"e\" x{0,0}) x (\"f\" | \"g\")\nx ::= \"x\"", err);
         CHECK(none && full(none, "dexf") && !full(none, "dedf"));
     }
+    {   // repetitions that add no rule, or are dropped, still count against the size limit
+        std::string many = "root ::= ";
+        for (int i = 0; i < 3000; ++i) many += "[a]{0,2000}";
+        for (const std::string& text : {many, "root ::= \"" + std::string(100000, 'a') + "\"{2000}{0,0}"}) {
+            err.clear();
+            CHECK(!Grammar::parse(text, err));
+            CHECK(err.find("size limit") != std::string::npos);
+        }
+    }
     // Chained bounded repetitions that exceed kMaxRepetition must still be rejected
     for (const char* bad_rep : {
              "root ::= (\"a\"{0,2000}){2}",
