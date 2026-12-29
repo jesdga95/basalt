@@ -77,6 +77,15 @@ static void test_left_recursion_and_utf8() {
         auto gs_rep = Grammar::parse("root ::= (\"a\"{0,2000})*", err);
         CHECK(gs_rep && full(gs_rep, ""));
     }
+    {   // equal unnamed rules are one: the second repetition adds none, and each keeps its own bounds
+        auto one = Grammar::parse("root ::= [ab]{0,50} \"c\"", err);
+        auto two = Grammar::parse("root ::= [ab]{0,50} \"c\" [ab]{0,20} (\"d\" | \"e\") (\"d\" | \"e\")", err);
+        CHECK(one && two && two->rule_count() == one->rule_count() + 1);
+        CHECK(full(two, std::string(50, 'a') + "c" + std::string(20, 'b') + "de"));
+        CHECK(!full(two, std::string(51, 'a') + "cde") && !full(two, "c" + std::string(21, 'b') + "de"));
+        auto none = Grammar::parse("root ::= (\"d\" | \"e\") (\"d\" | \"e\" x{0,0}) x (\"f\" | \"g\")\nx ::= \"x\"", err);
+        CHECK(none && full(none, "dexf") && !full(none, "dedf"));
+    }
     // Chained bounded repetitions that exceed kMaxRepetition must still be rejected
     for (const char* bad_rep : {
              "root ::= (\"a\"{0,2000}){2}",

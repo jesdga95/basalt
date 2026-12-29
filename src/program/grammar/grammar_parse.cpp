@@ -18,7 +18,7 @@ namespace {
 
 constexpr uint32_t kMaxRepetition = 2000;
 constexpr int kMaxParseDepth = 200;
-constexpr size_t kMaxGrammarRules = 65536;
+constexpr size_t kMaxGrammarRules = 262144;   // kMaxGrammarElements bounds the memory, and is met first by most grammars
 constexpr size_t kMaxGrammarElements = 500000;
 constexpr size_t kMaxGrammarBytes = 4u << 20;
 
@@ -220,6 +220,15 @@ private:
     const char* src_ = nullptr;
     int parse_depth_ = 0;
     size_t total_elems_ = 0;
+    struct RuleLess {
+        bool operator()(const Rule& a, const Rule& b) const {
+            return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [](const Element& x, const Element& y) {
+                return x.type != y.type ? x.type < y.type : x.value < y.value;
+            });
+        }
+    };
+    std::map<Rule, uint32_t, RuleLess> unnamed_;
+    size_t reused_ = 0;   // rules the text asked for and unnamed() had already
 
     std::string name_of(uint32_t id) const {
         for (const auto& kv : ids) if (kv.second == id) return kv.first;
@@ -239,8 +248,21 @@ private:
         ids[base + "_" + std::to_string(next)] = next;
         return next;
     }
+    // Sets fresh(base)'s rule `id`: a group, or a link of a bounded repetition's chain. Equal ones are one rule (a tool list
+    // repeats the same {0,n} in every parameter): `id` is taken back for the first's, unless a dropped x{0,0} took one after it.
+    uint32_t unnamed(const std::string& base, uint32_t id, const Rule& r) {
+        const auto [it, added] = unnamed_.try_emplace(r, id);
+        if (added || id + 1 != ids.size()) {
+            set_rule(id, r);
+            return id;
+        }
+        ids.erase(base + "_" + std::to_string(id));
+        ++reused_;
+        return it->second;
+    }
     void set_rule(uint32_t id, const Rule& r) {
-        if (id >= kMaxGrammarRules) throw std::runtime_error("grammar exceeds rule limit");
+        if (id >= kMaxGrammarRules)
+            throw std::runtime_error("grammar needs more than " + std::to_string(kMaxGrammarRules) + " rules");
         if (rules.size() <= id) rules.resize(id + 1);
         total_elems_ = total_elems_ - rules[id].size() + r.size();
         if (total_elems_ > kMaxGrammarElements) throw std::runtime_error("grammar exceeds size limit");
@@ -351,21 +373,22 @@ private:
         uint32_t id = symbol(nm);
         if (!(pos[0] == ':' && pos[1] == ':' && pos[2] == '=')) throw fail("expecting ::=", pos);
         pos = space(pos + 3, true);
-        pos = alternates(pos, nm, id, false);
+        Rule rule;
+        pos = alternates(pos, nm, rule, false);
+        set_rule(id, rule);
         if (*pos == '\r') pos += pos[1] == '\n' ? 2 : 1;
         else if (*pos == '\n') ++pos;
         else if (*pos) throw fail("expecting newline or end", pos);
         return space(pos, true);
     }
 
-    const char* alternates(const char* p, const std::string& rule_name, uint32_t id, bool nested) {
+    const char* alternates(const char* p, const std::string& rule_name, Rule& rule, bool nested) {
         struct DepthGuard {
             int& d;
             explicit DepthGuard(int& depth) : d(depth) { ++d; }
             ~DepthGuard() { --d; }
         } guard{parse_depth_};
         if (parse_depth_ > kMaxParseDepth) throw std::runtime_error("grammar nesting depth exceeds limit");
-        Rule rule;
         const char* pos = sequence(p, rule_name, rule, nested);
         while (*pos == '|') {
             if (total_elems_ + rule.size() > kMaxGrammarElements) throw std::runtime_error("grammar exceeds size limit");
@@ -374,7 +397,6 @@ private:
             pos = sequence(pos, rule_name, rule, nested);
         }
         rule.push_back({ElemType::End, 0});
-        set_rule(id, rule);
         return pos;
     }
 
@@ -408,8 +430,7 @@ private:
                 if (i > 0 || no_max) rec.push_back({ElemType::RuleRef, no_max ? rec_id : last_rec});
                 rec.push_back({ElemType::Alt, 0});
                 rec.push_back({ElemType::End, 0});
-                set_rule(rec_id, rec);
-                last_rec = rec_id;
+                last_rec = unnamed(rule_name, rec_id, rec);
             }
             if (n_opt > 0) rule.push_back({ElemType::RuleRef, last_rec});
             n_prev = (total > 0 && n_prev > kMaxRepetition / total) ? kMaxRepetition : (n_prev * total);
@@ -469,10 +490,12 @@ private:
                 rule.push_back({ElemType::RuleRef, ref});
             } else if (*pos == '(') {
                 pos = space(pos + 1, true);
-                size_t before = ids.size();
+                size_t before = ids.size() + reused_;
                 uint32_t sub = fresh(rule_name);
-                pos = alternates(pos, rule_name, sub, true);
-                n_prev = (std::max<uint64_t>)(1, ids.size() - before);
+                Rule group;
+                pos = alternates(pos, rule_name, group, true);
+                sub = unnamed(rule_name, sub, group);
+                n_prev = (std::max<uint64_t>)(1, ids.size() + reused_ - before);
                 last_start = rule.size();
                 rule.push_back({ElemType::RuleRef, sub});
                 if (*pos != ')') throw fail("expecting ')'", pos);

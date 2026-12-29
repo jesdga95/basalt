@@ -628,6 +628,23 @@ static void test_schema_dos_limits() {
         s += "}}";
         CHECK(json_schema_to_gbnf(s, err).empty() && !err.empty());
     }
+    // Not a limit case: an agent's tool list, twelve tools of fifty bounded lists, shares the rules its repetitions unroll to
+    {
+        std::string s = "[";
+        for (int i = 0; i < 12; ++i) {
+            s += (i ? ",{\"name\":\"t" : "{\"name\":\"t") + std::to_string(i) + "\",\"parameters\":{\"type\":\"object\",\"properties\":{";
+            for (int k = 0; k < 50; ++k)
+                s += (k ? ",\"p" : "\"p") + std::to_string(k) +
+                     "\":{\"type\":\"array\",\"maxItems\":100,\"items\":{\"type\":\"string\",\"maxLength\":200}}";
+            s += "}}}";
+        }
+        const std::string gbnf = tool_call_gbnf(s + "]", {}, err);
+        CHECK(!gbnf.empty());
+        const auto g = Grammar::parse(gbnf, err);
+        CHECK(g != nullptr);
+        const std::string call = "<tool_call>\n<function=t7>\n<parameter=p49>\n[\"a\", \"b\"]\n</parameter>\n</function>\n</tool_call>";
+        CHECK(g && call_ok(g, call));
+    }
     // 3. Very long property name with additionalProperties: true (trie depth limit, no stack overflow)
     {
         std::string name(1000, 'a');
