@@ -5,8 +5,8 @@
 //   - gate_up_tile (W8A16): h against double precision with the activations rounded to bf16 as the kernels read them,
 //     within the bf16 rounding of h.
 //   - down_tile: against double precision on the kernel's own bf16 h.
-//   - a pair's h and y are bitwise the same alone and in windows of 8, 31, 64 and 128 rows (every tile shape: 8, 64, 248
-//     and 1024 pairs), with experts spread over all 256 and crowded on 12.
+//   - a pair's h and y are bitwise the same alone and in windows of 2, 8, 31, 64, 127, 128 and 129 rows (every tile
+//     shape and cutoff: 16, 64, 248, 512, 1016, 1024 and 1032 pairs), with experts spread over all 256 and crowded on 12.
 //   - two calls over disjoint halves of the groups (the host-planned windows' VRAM and PCIe groups) write the same rows
 //     as one call over all of them.
 //   - a microbench line per window size: microseconds per call and the expert weight bytes read per second.
@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     std::vector<unsigned long long> tb(E);
     for (int e = 0; e < E; ++e) tb[(size_t) e] = (unsigned long long) (uintptr_t) (dexp + (size_t) e * blob);
     unsigned long long* dtb = up(tb);
-    const int RW = 128, PW = RW * K;
+    const int RW = 129, PW = RW * K;
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> gx((size_t) RW * H);
     for (float& v : gx) v = 0.05f * nd(rng);
@@ -210,13 +210,13 @@ int main(int argc, char** argv) {
         report("gate_up_tile", "double, bf16 activations", sh, 8e-3, hmax);   // h is stored as bf16: 2^-9 of its value
         report("down_tile", "double, the kernel's bf16 h", sy, 1e-4, ymax);
     }
-    {   // invariance: row 5 alone, then inside windows of 8, 31, 64 and 128 rows
+    {   // invariance: row 5 alone, then inside windows of 2, 8, 31, 64, 127, 128 and 129 rows
         int bad = 0;
         for (const int spread : {E, 12}) {
             const auto all = choices(RW, spread);
             std::vector<float> y1, h1;
             run(5, 1, std::vector<int32_t>(all.begin() + 5 * K, all.begin() + 6 * K), y1, h1);
-            for (const auto& [t0, n] : {std::pair<int, int>{2, 8}, {0, 31}, {0, 64}, {0, 128}}) {
+            for (const auto& [t0, n] : {std::pair<int, int>{4, 2}, {2, 8}, {0, 31}, {0, 64}, {0, 127}, {0, 128}, {0, 129}}) {
                 std::vector<float> yy, hh;
                 run(t0, n, std::vector<int32_t>(all.begin() + (size_t) t0 * K, all.begin() + (size_t) (t0 + n) * K), yy, hh);
                 const int row = 5 - t0;
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
     }
 
     std::printf("microbench, tile (moe_plan included), per call:\n");
-    for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {4, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}}) {
+    for (const auto& [rows, spread] : {std::pair<int, int>{1, E}, {2, E}, {4, E}, {8, E}, {16, E}, {32, E}, {64, E}, {128, E}, {129, E}}) {
         const auto gi = choices(rows, spread);
         int32_t* dgi = up(gi);
         const moe::TilePlan tp{tptr, tst, tng, tdst, ttok, rows * K};
