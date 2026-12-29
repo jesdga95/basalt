@@ -213,20 +213,23 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const uint64_t logits[2] = {
         br > 0 ? 0ull : (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
         br > 0 ? 0ull : (uint64_t) vr * (uint64_t) (V / 2) * 4};
+    const uint64_t tp_graph_b = br > 0 ? (64ull << 20) : 0;
     const uint64_t scratch[2] = {
-        batch_bytes(lg, br, vr, want, true, true, false, br == 0) +
-            tp_batch_aux_bytes(lg, 0, br, vr, slots, dh_rows[0], mtp, vhead),
-        batch_bytes(lg, br, vr, want, false, true, false, br == 0) +
-            tp_batch_aux_bytes(lg, 1, br, vr, slots, dh_rows[1], mtp, vhead)};
+        batch_bytes(lg, br, vr, want, true, true, false, br == 0, false) +
+            tp_batch_aux_bytes(lg, 0, br, vr, slots, dh_rows[0], mtp, vhead) + tp_graph_b,
+        batch_bytes(lg, br, vr, want, false, true, false, br == 0, false) +
+            tp_batch_aux_bytes(lg, 1, br, vr, slots, dh_rows[1], mtp, vhead) + tp_graph_b};
     const uint64_t vhead_scr = (br == 0 && vhead) ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
 
     // the expert store (TpExpertStore::open): full-RAM when it fits, else unbacked VRAM homes (+2 swap spares/shared dynamic layer)
-    const uint64_t ws[2] = {logits[0] + scratch[0] + vhead_scr, logits[1] + scratch[1] + vhead_scr};
-    const uint64_t base_kv = kvs.cells + slot_fixed + kvs.state_slack * (uint64_t) slots;
-    const uint64_t per_slot_fixed = tp_slot_bytes(lg, mtp, vr) + kvs.state_slack;
+    const uint64_t state_slack = kvs.state_slack * (uint64_t) slots;
+    const uint64_t ws[2] = {logits[0] + scratch[0] + vhead_scr + state_slack,
+                            logits[1] + scratch[1] + vhead_scr + state_slack};
+    const uint64_t base_kv = kvs.cells + slot_fixed;
+    const uint64_t per_slot_fixed = tp_slot_bytes(lg, mtp, vr);
     uint64_t kv_floor_b = 0, pool_budget = base_kv;
     if (req.kv_floor != 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at_cards;
@@ -281,7 +284,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
             c.total = ask.cards[(size_t) r].total;
             c.reserve = floor;
             c.weights = d.bytes[r];
-            c.kv = std::max(kvs.cells - lendable + slot_fixed + kvs.state_slack * (uint64_t) slots, kv_floor_b);
+            c.kv = std::max(kvs.cells - lendable + slot_fixed, kv_floor_b);
             c.kv_full = pool_budget;
             c.kv_per_token = kvs.vram_row;
             c.workspace = ws[r];

@@ -416,21 +416,30 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     const uint64_t per_slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
     const uint64_t slot_fixed = per_slot_fixed * (uint64_t) slots_;
     const uint64_t state_slack = kvs.state_slack * (uint64_t) slots_;
-    const uint64_t base_kv = kvs.cells + slot_fixed + state_slack + (4ull << 20);
+    const uint64_t base_kv = kvs.cells + slot_fixed + (4ull << 20);
     const bool vhead_on = vproxy_[0] && vproxy_[1];
     const uint64_t logits_r0 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
     const uint64_t logits_r1 = batch_rows_ > 0 ? 0ull : (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
+    // TP2 shares composition-agnostic batch graphs (plus 64 MiB/slot in tp_slot_bytes); reserve 64 MiB extra for batch
+    // graphs/frozen-tier prompt headroom instead of single-card's 256 MiB.
+    const uint64_t tp_graph_b = batch_rows_ > 0 ? (64ull << 20) : 0;
     const uint64_t scratch_b0 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0) +
-                                tp_batch_aux_bytes(local_geo_, 0, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(0).rows : 0, mtp_, vhead_on);
+                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0,
+                                            /*need_graph_reserve=*/false) +
+                                tp_batch_aux_bytes(local_geo_, 0, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(0).rows : 0, mtp_, vhead_on) +
+                                tp_graph_b;
     const uint64_t scratch_b1 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0) +
-                                tp_batch_aux_bytes(local_geo_, 1, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(1).rows : 0, mtp_, vhead_on);
+                                            /*need_draft_logits=*/false, /*need_logits=*/batch_rows_ == 0,
+                                            /*need_graph_reserve=*/false) +
+                                tp_batch_aux_bytes(local_geo_, 1, batch_rows_, verify_rows_, slots_, mtp_ ? draft_head(1).rows : 0, mtp_, vhead_on) +
+                                tp_graph_b;
     const uint64_t vhead_scr_b = (batch_rows_ == 0 && vhead_on) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t non_kv0 = logits_r0 + scratch_b0 + vhead_scr_b + kTpModuleRoom;
-    const uint64_t non_kv1 = logits_r1 + scratch_b1 + vhead_scr_b + kTpModuleRoom;
+    // state_slack holds per-slot VRAM tail-cache bytes allocated via cudaMalloc outside PooledKv; keep it in non_kv
+    // so --kv-pool reservoirs never double-credit it.
+    const uint64_t non_kv0 = logits_r0 + scratch_b0 + vhead_scr_b + state_slack + kTpModuleRoom;
+    const uint64_t non_kv1 = logits_r1 + scratch_b1 + vhead_scr_b + state_slack + kTpModuleRoom;
     uint64_t need0 = 0, need1 = 0;
-    if (!init_kv_pool_tp2(req.kv_floor, want, kv_host_vmm_, base_kv, per_slot_fixed + kvs.state_slack, non_kv0, non_kv1,
+    if (!init_kv_pool_tp2(req.kv_floor, want, kv_host_vmm_, base_kv, per_slot_fixed, non_kv0, non_kv1,
                           (uint64_t) reserve.mib * kMiB, need0, need1, err))
         return {model::Status::Error, err};
 

@@ -65,7 +65,7 @@ int verify_window_rows(const model::LoadRequest& req, int) {
 }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { return 8ull << 20; }
 uint64_t slot_bytes(const Geometry&, bool, int) { return 0; }
-uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool, bool) {
+uint64_t batch_bytes(const Geometry&, int br, int vr, int64_t, bool, bool, bool, bool, bool) {
     return ((uint64_t) std::max(br, vr) + 1) << 20;
 }
 uint64_t tp_batch_aux_bytes(const Geometry&, int rank, int br, int, int, int64_t, bool, bool) {

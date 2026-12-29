@@ -391,9 +391,11 @@ inline uint64_t host_kv_pool_bytes(int64_t kv_floor, int slots, int64_t context,
 /// The tier's budget for shared scratch for `rows` batch rows (0: none). Count scores and attention separately
 /// for placement; scratch_bytes and batch_init reuse the same storage for the two phases.
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
-/// logits (a tensor-mode card that never reads them).
+/// logits (a tensor-mode card that never reads them), without `need_graph_reserve` no 256 MiB batch-graph reserve
+/// (tensor-mode shares composition-agnostic graphs and already budgets 64 MiB/slot in `tp_slot_bytes`).
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp = true,
-                     bool need_draft_screen = true, bool need_draft_logits = true, bool need_logits = true);
+                     bool need_draft_screen = true, bool need_draft_logits = true, bool need_logits = true,
+                     bool need_graph_reserve = true);
 
 /// --gpu-mode tensor: a card's bytes of a session's fixed region (its DeltaProduct states and records, its window's final
 /// states and picks, its drafter's own rows) for windows of `rows` rows.

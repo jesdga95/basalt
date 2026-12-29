@@ -263,7 +263,7 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
 }
 
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
-                     bool need_draft_logits, bool need_logits) {
+                     bool need_draft_logits, bool need_logits, bool need_graph_reserve) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -282,7 +282,7 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
         lay_batch_drafts(b, g, rows, count);
         lay_row_kv(b, g, count);
     }
-    return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+    return sum + PromptPath::bytes(g, context) + (rows > 0 && need_graph_reserve ? 256ull << 20 : 0);
 }
 
 uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {
