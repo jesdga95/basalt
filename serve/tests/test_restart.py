@@ -90,8 +90,13 @@ class Restart(unittest.TestCase):
         timer = self.timers[0]
         self.assertTrue(timer.started)
         self.assertEqual(timer.delay, 0.5)
-        self.assertIs(timer.fn, _exec_restart)
-        argv = timer.args[0]
+        router = self.httpd.router
+        self.assertFalse(router.restart_requested.is_set())
+        timer.fn(*timer.args)
+        self.assertTrue(router.restart_requested.is_set())
+        with mock.patch.object(router_mod, "_exec_restart") as execute:
+            router.exec_restart()
+        argv = execute.call_args.args[0]
         self.assertEqual(argv[:3], [sys.executable, "-m", "serve.server"])
         self.assertEqual(argv[3:], sys.argv[1:])   # the fallback replays the original flags, like server.py does
 
@@ -120,9 +125,9 @@ class RestartServer(unittest.TestCase):
     def test_shared_restart_argv_wins(self):
         shared = Shared(None)
         shared.restart_argv = ["/venv/python", "-m", "serve.server", "--port", "8021"]
-        with mock.patch.object(router_mod.threading, "Timer") as timer:
-            self.assertEqual(self.router_with(shared).restart_server(), "restarting")
-        timer.assert_called_once_with(0.5, _exec_restart, [[ "/venv/python", "-m", "serve.server", "--port", "8021"]])
+        with mock.patch.object(router_mod, "_exec_restart") as execute:
+            self.router_with(shared).exec_restart()
+        execute.assert_called_once_with(shared.restart_argv)
 
     def test_restart_argv_prefers_the_venv_interpreter(self):
         import tempfile
@@ -162,8 +167,12 @@ class RestartServer(unittest.TestCase):
         self.addCleanup(sock.close)
         shared = Shared(None)
         shared.listen_socket = sock
+        router = self.router_with(shared)
         with mock.patch.object(router_mod.threading, "Timer"):
-            self.router_with(shared).restart_server()
+            router.restart_server()
+        self.assertFalse(sock.get_inheritable())
+        with mock.patch.object(router_mod, "_exec_restart"):
+            router.exec_restart()
         self.assertTrue(sock.get_inheritable())
 
     def test_restart_routes_live_on_the_web_listener(self):

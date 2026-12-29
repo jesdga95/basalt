@@ -113,6 +113,7 @@ class Router(RouterQueue, RouterStatus):
         self.swaps = 0                                  # swaps done since start
         self.errors: dict[int, str] = {}                # id(service) -> its last load's failure, until one succeeds
         self.stopping = False
+        self.restart_requested = threading.Event()
         self.worker = None
         self.live = LiveRequests()                      # the running requests, for answer now
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
@@ -518,16 +519,17 @@ class Router(RouterQueue, RouterStatus):
                 self.cv.notify_all()
 
     def restart_server(self) -> str:
-        """POST /v1/restart: replace this process with a fresh copy of itself, so the config on disk is read again,
-        engines and all. The exec runs a moment after the reply; a failed exec ends the process and the supervisor
-        brings it back. `shared.restart_argv` (set by server.py) picks the interpreter; without one, this one.
-        Engines end on pipe EOF (the PID survives exec, so the lifeline does not fire)."""
+        """Give the HTTP reply time to leave, then ask the main loop to stop the engines before exec."""
+        threading.Timer(0.5, self.restart_requested.set, []).start()
+        return "restarting"
+
+    def exec_restart(self) -> None:
+        """Replace the stopped server. Only now may the listener be inherited by a new process."""
         argv = getattr(self.shared, "restart_argv", None) or [sys.executable, "-m", "serve.server"] + sys.argv[1:]
         sock = getattr(self.shared, "listen_socket", None)   # --listen-fd: carry the passed socket across the exec
         if sock is not None:
             sock.set_inheritable(True)   # listen_socket() marked it non-inheritable for engine children
-        threading.Timer(0.5, _exec_restart, [argv]).start()
-        return "restarting"
+        _exec_restart(argv)
 
     def unload(self, svc, idle_for: float | None = None) -> str:
         """Unload `svc`: evict a parked model without waking it; else stop its engine and drop it from the loaded."""

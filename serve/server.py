@@ -933,9 +933,13 @@ def main() -> int:
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
+    restarting = False
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
+            if router.restart_requested.is_set():
+                restarting = True
+                raise KeyboardInterrupt
             first = registry.slots[0].svc
             if registry.fatal is not None:              # the checks of the whole start failed
                 rc = 2
@@ -965,6 +969,8 @@ def main() -> int:
         if lifeline.reap():
             print("[server] an engine was still running and was ended", file=sys.stderr, flush=True)
         print("[server] stopped", flush=True)
+    if restarting:
+        router.exec_restart()   # exec ends the lifeline's anchor thread, so QUIT and reap must finish first
     return rc
 
 

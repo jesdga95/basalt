@@ -38,7 +38,7 @@ class Shared:
         self.config_text = None                       # the same file as text, for the console's config editor (config_text)
         self.build: dict | None = None                # the engine binary's {"version", "commit"} (--version); None: unknown
         self.restart_argv: list | None = None         # POST /v1/restart re-execs this (set by server.py)
-        self.listen_socket = None                     # --listen-fd's socket, made inheritable by restart_server()
+        self.listen_socket = None                     # --listen-fd's socket, made inheritable by exec_restart()
 
 
 @dataclass
