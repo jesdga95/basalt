@@ -34,6 +34,9 @@ int main(int argc, char** argv) {
         CHECK(!core::can_access_peer(0, -1));
         CHECK(!core::enable_peer_access_pair(0, 0));
         CHECK(!core::enable_peer_access_pair(-1, 1));
+        CHECK(!core::peer_write_verified(0, 0));
+        CHECK(!core::peer_write_verified(-1, 0));
+        CHECK(!core::peer_write_verified(0, -1));
         int tried = -1;
         CHECK(core::enable_peer_access(1, tried) == 0);
         CHECK(tried == 0);
@@ -90,6 +93,14 @@ int main(int argc, char** argv) {
         const bool p01 = core::can_access_peer(0, 1);
         const bool p10 = core::can_access_peer(1, 0);
         CHECK((int) p01 + (int) p10 == pairs1);
+        const bool w01 = core::peer_write_verified(0, 1);
+        const bool w10 = core::peer_write_verified(1, 0);
+        CHECK(!p01 || w01);
+        CHECK(!p10 || w10);
+        CHECK(core::peer_write_verified(0, 1) == w01);
+        CHECK(core::peer_write_verified(1, 0) == w10);
+        std::printf("card_link_gpu: full read/write %d/%d, kernel write-only %d/%d\n", (int) p01, (int) p10,
+                    (int) w01, (int) w10);
         int tried2 = 0;
         CHECK(core::enable_peer_access(2, tried2) == pairs1);
         CHECK(tried2 == tried1);

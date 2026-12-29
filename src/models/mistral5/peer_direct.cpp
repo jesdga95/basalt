@@ -41,7 +41,8 @@ struct PeerDirect::Impl {
         float *lat = nullptr, *out = nullptr;
         uint8_t *exq = nullptr, *scr = nullptr;
         unsigned* arrive = nullptr;
-        volatile int32_t* lost = nullptr;   // the mapped word, as this card sees it
+        volatile int32_t* lost = nullptr;   // local timeout word in write-only mode, mapped word in full-link mode
+        int32_t* lost_dev = nullptr;        // owned allocation for the write-only timeout word
         std::vector<void*> bufs;
         std::vector<int> layers;
         unsigned long long* h_tab = nullptr;   // pinned staging of this card's table
@@ -394,7 +395,21 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             for (int l = 0; l < p.n_moe; ++l) s.layers[(size_t) l] = l;
         }
     }
+    // With one peer every buffer in the exchange has a single owner: the main card writes ids and latent rows into
+    // the peer, and the peer writes result rows and completion flags into the main card. Both polling sides read only
+    // their own flags. In write-only mode the timeout word is also peer-local (below), so no kernel reads the other
+    // card's memory. Shared-layer and multi-peer layouts can make a card poll another card's flags and keep the full
+    // check.
+    const bool write_only = peers.size() == 1 && !tier.peer_split().on();
     for (Impl::Side& s : p.sides) {
+        if (write_only) {
+            if (!core::peer_write_verified(p.main_dev, s.dev) || !core::peer_write_verified(s.dev, p.main_dev)) {
+                why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) +
+                      " cannot exchange verified peer writes";
+                return nullptr;
+            }
+            continue;
+        }
         if (!core::enable_peer_access_pair(p.main_dev, s.dev) ||
             !core::enable_peer_access_pair(s.dev, p.main_dev)) {
             why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
@@ -450,6 +465,15 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     for (Impl::Side& s : p.sides) {
         core::OnDevice on(s.dev);
         const size_t pairs = p.pcap;
+        const bool lost_ok = write_only
+                                 ? (p.take(s.bufs, s.lost_dev, 1, why) && cudaMemset(s.lost_dev, 0, sizeof(int32_t)) == cudaSuccess)
+                                 : cudaHostGetDevicePointer((void**) &s.lost, p.lost_h, 0) == cudaSuccess;
+        if (!lost_ok) {
+            (void) cudaGetLastError();
+            why = "cannot set up the peer card's timeout word";
+            return nullptr;
+        }
+        if (write_only) s.lost = s.lost_dev;
         ok = p.take(s.bufs, s.go, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(s.bufs, s.last, (size_t) p.n_moe, why) &&
              p.take(s.bufs, s.tab, tab_n, why) && p.take(s.bufs, s.ptr, pairs, why) && p.take(s.bufs, s.ids, (size_t) p.n_moe * pairs, why) &&
              p.take(s.bufs, s.start, pairs + 2, why) && p.take(s.bufs, s.ng, 4, why) && p.take(s.bufs, s.dst, pairs, why) &&
@@ -461,7 +485,6 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
             cudaMemset(s.tab, 0, tab_n * 8) != cudaSuccess || cudaMemset(s.ids, 0xff, (size_t) p.n_moe * pairs * 4) != cudaSuccess ||
             cudaMemset(s.lat, 0, (size_t) p.n_moe * p.rcap * p.LT * 4) != cudaSuccess || cudaMemset(s.arrive, 0, 4) != cudaSuccess ||
             cudaMemset(s.ng, 0, 4) != cudaSuccess || cudaMemset(s.exq, 0, q8) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &s.lost, p.lost_h, 0) != cudaSuccess ||
             cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess) {
             (void) cudaGetLastError();
             why = "cannot set up the peer card's words";

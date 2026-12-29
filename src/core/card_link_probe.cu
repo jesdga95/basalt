@@ -18,6 +18,7 @@ __device__ inline void peer_uva_copy_xor_stage(uint32_t* __restrict__ dst, const
 __global__ void __launch_bounds__(kProbeThreads)
 peer_uva_copy_xor_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n_words, uint32_t mask) {
     peer_uva_copy_xor_stage(dst, src, n_words, mask, blockIdx.x);
+    __threadfence_system();
 }
 
 }  // namespace
