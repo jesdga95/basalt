@@ -617,8 +617,11 @@ void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t i
         Store st;
         std::string err;
         CHECK(st.open(d, id, two_budget, err, true));
+        // Neither the shared score nor a disk spill may truncate or wrap a 64-bit RAM hit count at 32 bits.
+        CHECK(conversation_eviction_score(1, 1u << 20, 0xffffffffULL, 0.0) == 4294967296.0);
+        CHECK(conversation_eviction_score(1, 1u << 20, 1ULL << 32, 0.0) == 4294967297.0);
         SavedConversation hot = make_conv(11);
-        hot.hits = 5;
+        hot.hits = 1ULL << 32;
         SavedConversation cold = make_conv(12);
         SavedConversation third = make_conv(13);
         const auto hot_ids = hot.live.ids, cold_ids = cold.live.ids, third_ids = third.live.ids;
@@ -632,6 +635,10 @@ void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t i
         CHECK(st.holds(hot_ids, {}, 0));
         CHECK(!st.holds(cold_ids, {}, 0));
         CHECK(st.holds(third_ids, {}, 0));
+        const auto phot = prompt_at(hot_ids, hot_ids.size());
+        const auto mh = st.best(phot.data(), phot.size(), {}, 0);
+        SavedConversation loaded;
+        CHECK(mh.tokens == (int64_t) hot_ids.size() && st.load(mh, loaded, err) && loaded.hits == (1ULL << 32) + 1);
         remove_dir(d);
     }
 
