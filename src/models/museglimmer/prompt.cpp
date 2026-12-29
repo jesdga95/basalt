@@ -65,8 +65,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
-    // qp_ is dead and holds STQ's hi_in[0..1]; during the MLP all three (qp_ + qg_ + att_) are dead and hold hi_in[0..3]
-    // and hi_down when the four dense EXL3 activation slots fit there, else the layout takes the standalone STQ carve.
+    // qp_ is dead and holds STQ's hi_in (one slot, or hi_in[0..3] for a dense EXL3 attn_qgkv with n_parts 4) when it
+    // fits; during the MLP all three (qp_ + qg_ + att_) are dead and hold hi_in[0..3] and hi_down when they fit there,
+    // else the layout takes the standalone STQ carve.
     const size_t qp_at = (c.at + 255) & ~(size_t) 255;
     qp_ = c.take<float>(C * qd);
     const size_t qp_bytes = c.at - qp_at;
@@ -96,7 +97,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
         const size_t hi_in_all = 4u * hi_in_one;
         const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
         const size_t hi_down_bytes = C * F * sizeof(uint16_t);
-        if (has_stq && hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
+        if (has_stq && 4u * C * (size_t) std::max(E, qd) * sizeof(uint16_t) <= qp_bytes &&
+            hi_down_off + hi_down_bytes <= attn_pool_bytes) {
             stq_.max_rows = (int) C;
             stq_.max_e = max_e;
             stq_.max_f = (int64_t) F;
