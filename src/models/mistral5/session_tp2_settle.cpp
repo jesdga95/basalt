@@ -141,7 +141,12 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
                 if (!gr.begin(st, er)) return false;
                 if (!emit_body(rank, er)) { std::string ig; (void) gr.end(st, ig); return false; }
                 return gr.end(st, er);
-            } catch (const std::exception& e) { er = e.what(); return false; }
+            } catch (const std::exception& e) {
+                er = e.what();
+                std::string ig;
+                (void) gr.end(st, ig);   // the direct run below would be recorded, not run
+                return false;
+            }
         };
         core::CapturedGraph gr0, gr1;
         bool cap0 = false, cap1 = false;
@@ -167,18 +172,21 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
             cudaMemcpyAsync(rw.io, mtp_io, (size_t) 2 * rw.R * sizeof(int32_t), cudaMemcpyHostToDevice, st);
             cudaEventRecord(mtp_io_ev_[rank][mslot], st);
         }
-        const bk::PdlScope pdl(true, true);
-        if (smode == SMode::Replay) {
-            auto& smap = rank == 0 ? settle_graphs_ : r1_.settle_graphs;
-            return smap.at(skey).launch(st, er);
-        }
-        return emit_body(rank, er);
+        try {
+            const bk::PdlScope pdl(true, true);
+            if (smode == SMode::Replay) {
+                auto& smap = rank == 0 ? settle_graphs_ : r1_.settle_graphs;
+                return smap.at(skey).launch(st, er);
+            }
+            return emit_body(rank, er);
+        } catch (const std::exception& e) { er = e.what(); return false; }
     };
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
     m_.tp_worker().run_pair([&] { ok0 = run_settle(0, e0); }, [&] { ok1 = run_settle(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
+        stale_ = true;   // a card's state may have moved on: settling the same rows again would apply them twice
         return false;
     }
     if (m_.mtp(0)) mtp_next_ = to;
