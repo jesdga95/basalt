@@ -326,9 +326,13 @@ private:
     LayerFiles files_;
     uint8_t* file_at_ = nullptr;                           // the first ring place
     std::vector<core::FileReads::ReadState> file_ready_;   // [ring place]
-    cudaEvent_t ring_free_ = nullptr;                      // the last copy out of the ring
+    cudaEvent_t ring_free_ = nullptr;                      // last copy out of the ring or the IQ read-ahead stage
     bool in_file(int tl, int e) const;
     prefillp::FileSpan file_place(int tl, int e) const;
+    int primed_iq_layer_ = -1;   // blob_reads_ has an outstanding prediction batch for this layer
+    bool prime_iq_files(int il, int rows, std::string& err);
+    bool finish_iq_files(int il = -1);
+    bool acquire_file_stage(std::string& err);
     bool start_files(int tl, std::string& err);
     const uint8_t* take_file(int tl, int e, std::string& err);
     size_t file_stride_ = 0;

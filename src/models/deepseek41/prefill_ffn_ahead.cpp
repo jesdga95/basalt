@@ -857,6 +857,54 @@ prefillp::FileSpan PrefillFfnImpl::file_place(int tl, int e) const {
                                platform::DirectFile::alignment());
 }
 
+// The ordinary IQ path leaves the second pinned stage unused. Read there during attention, keeping the entire
+// ring for confirmed misses. The long-chunk reader owns blob_reads_ for its whole chunk.
+bool PrefillFfnImpl::prime_iq_files(int il, int rows, std::string& err) {
+    const int tl = il - tier_lo_;
+    const PromptHost& host = m_.prompt_host();
+    if (has_stq_ || !tier_ || !host.ring || (size_t) tl >= recent_.size() || pf_th_.joinable() ||
+        (int64_t) layer_tokens_.front() * g_.n_used >= prefillp::kAheadPairs || !iq_layer(m_.pack().experts[(size_t) il]))
+        return true;
+    const size_t stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
+    std::vector<core::FileReads::Blob> reads;
+    primed_.assign(g_.n_expert, nullptr);
+    auto issue = [&](int e) {
+        if (!in_file(tl, e)) return false;
+        const auto span = file_place(tl, e);
+        auto* dst = host.stage[1] + reads.size() * stride;
+        reads.push_back({span.offset, span.bytes, dst});
+        primed_[e] = dst + span.skip;
+        return true;
+    };
+    prefillp::prime_iq_experts(rows, kStageExperts * slot_ / stride, recent_[(size_t) tl], g_.n_expert,
+                               [&](int r) { return tier_->ranked(tl, r); }, issue);
+    if (reads.empty()) return true;
+    if (!acquire_file_stage(err)) return false;
+    blob_reads_.start(reads);
+    primed_iq_layer_ = il;
+    return true;
+}
+
+// A failed prediction batch is retried through the ordinary demand reads. A discarded chunk only drains it.
+bool PrefillFfnImpl::finish_iq_files(int il) {
+    if (primed_iq_layer_ < 0) return false;
+    const bool match = primed_iq_layer_ == il;
+    primed_iq_layer_ = -1;
+    std::string ignored;
+    return blob_reads_.wait(ignored) && match;
+}
+
+// Both the file reader and the copy stream must have released the pinned destinations before reuse.
+bool PrefillFfnImpl::acquire_file_stage(std::string& err) {
+    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
+    if (!blob_reads_.wait(err)) return false;
+    if (cudaEventSynchronize(ring_free_) != cudaSuccess) {
+        err = "deepseek41: waiting for the prompt stage's copies failed";
+        return false;
+    }
+    return true;
+}
+
 // Starts the reads of the layer's next file experts, as many as the ring holds.
 bool PrefillFfnImpl::start_files(int tl, std::string& err) {
     // a tier that planned no file experts made no ring: one that failed later reads through a launch's staging
@@ -864,12 +912,7 @@ bool PrefillFfnImpl::start_files(int tl, std::string& err) {
     const size_t stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
     const size_t places = (size_t) (host.ring ? host.ring_pieces : kStageExperts) * slot_ / stride;
     file_at_ = host.ring ? host.ring : host.stage[0];
-    if (!blob_reads_.is_open() && !blob_reads_.open(m_.pack().experts_range.path, m_.experts_fd(), err)) return false;
-    if (!blob_reads_.wait(err)) return false;
-    if (cudaEventSynchronize(ring_free_) != cudaSuccess) {
-        err = "deepseek41: waiting for the prompt ring's copies failed";
-        return false;
-    }
+    if (!acquire_file_stage(err)) return false;
     files_.first = files_.end;
     files_.end = std::min({files_.experts.size(), files_.first + places, files_.first + file_ready_.size()});
     std::vector<core::FileReads::Blob> blobs;
