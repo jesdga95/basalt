@@ -186,8 +186,7 @@ void ExpertTier::begin_token(int n_tokens) {
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
-    peer_rr_gate_ = peer_cap_layer_;
-    peer_cap_layer_ = -1;
+    peer_gate_.next_window();
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -198,8 +197,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
-    peer_rr_gate_ = -1;
-    peer_cap_layer_ = -1;
+    peer_gate_.reset();
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {

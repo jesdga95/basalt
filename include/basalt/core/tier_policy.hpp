@@ -662,4 +662,36 @@ inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t av
     return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
 }
 
+/// Starvation-free round-robin gate for capped peer-move queues across layers.
+/// When `n_layers > cap`, the first layer deferred by `in_flight >= cap` is recorded in `cap_layer`;
+/// on `next_window()`, earlier layers yield until `layer >= gate` is reached and clears the gate.
+struct PeerMoveGate {
+    int gate = -1;
+    int cap_layer = -1;
+
+    void next_window() {
+        gate = cap_layer;
+        cap_layer = -1;
+    }
+
+    void reset() {
+        gate = -1;
+        cap_layer = -1;
+    }
+
+    bool allow(int layer, int n_layers, size_t in_flight, size_t cap, bool layer_busy) {
+        if (n_layers <= (int) cap) return true;
+        if (gate >= 0) {
+            if (layer < gate) return false;
+            gate = -1;
+        }
+        if (layer_busy) return false;
+        if (in_flight >= cap) {
+            if (cap_layer < 0) cap_layer = layer;
+            return false;
+        }
+        return true;
+    }
+};
+
 }  // namespace basalt::core::policy

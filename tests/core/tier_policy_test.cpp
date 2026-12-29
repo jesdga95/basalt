@@ -865,6 +865,42 @@ int main() {
         CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, false).empty());
         CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, true) == std::vector<uint64_t>({200, 300}));
     }
+    // PeerMoveGate: starvation-free round-robin gating when n_layers > cap (7 layers with cap = 6)
+    {
+        PeerMoveGate g;
+        // 6 layers with cap = 6 bypasses the gate completely.
+        CHECK(g.allow(5, 6, 6, 6, true));
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+        // 7 layers with cap = 6: layers 0..5 fill the cap, layer 6 defers and records cap_layer = 6.
+        size_t in_flight = 0;
+        for (int l = 0; l < 6; ++l) {
+            CHECK(g.allow(l, 7, in_flight, 6, false));
+            ++in_flight;
+        }
+        CHECK(!g.allow(6, 7, in_flight, 6, false));
+        CHECK(g.cap_layer == 6 && g.gate == -1);
+        // Next window after backlog drains: early layers 0..5 yield until layer 6 gets its turn.
+        g.next_window();
+        CHECK(g.gate == 6 && g.cap_layer == -1);
+        in_flight = 0;
+        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 7, in_flight, 6, false));
+        CHECK(g.gate == 6);
+        CHECK(g.allow(6, 7, in_flight, 6, false));
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+        // A busy layer is skipped without tripping cap_layer; subsequent uncapped window lets layer 0 run.
+        CHECK(!g.allow(2, 7, 0, 6, true));
+        CHECK(g.cap_layer == -1);
+        g.next_window();
+        CHECK(g.gate == -1);
+        CHECK(g.allow(0, 7, 0, 6, false));
+        // reset() clears both gate and cap_layer.
+        CHECK(!g.allow(6, 7, 6, 6, false));
+        CHECK(g.cap_layer == 6);
+        g.next_window();
+        CHECK(g.gate == 6);
+        g.reset();
+        CHECK(g.gate == -1 && g.cap_layer == -1);
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
