@@ -748,7 +748,7 @@ def _split_tool_steps(messages: list[dict]) -> list[dict]:
             step = {"role": "assistant", "content": m.get("content") if n == 0 and not went_on else None,
                     "tool_calls": cs}
             if n == len(steps) - 1:                     # thinking arrives under either name
-                step.update({k: m[k] for k in ("reasoning_content", "reasoning") if m.get(k)})
+                step.update({k: m[k] for k in ("reasoning_content", "reasoning") if k in m})
             out.append(step)
             out.extend(results[n])
         if went_on and m.get("content"):
