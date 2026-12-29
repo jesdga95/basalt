@@ -2,8 +2,8 @@
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too, what a form's
 fields are filled in with follows their page, and text typed onto a page is in its text. Plain-text documents give their
-text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation renders the same
-prompt and costs no second parse."""
+text, and so do Anthropic `search_result` blocks. Reading the same bytes again is a cache hit, so a document resent on
+every turn of a conversation renders the same prompt and costs no second parse."""
 from __future__ import annotations
 
 import base64
@@ -29,7 +29,7 @@ from serve.api.pdf_png import stored_png
 from serve.engine.image_source import _WS, IMAGE_MAX_BYTES, ImageRefused, ImageSources, load_image
 from serve.engine.vision import IMAGE_MAX_PIXELS
 
-DOCUMENT_PARTS = ("document", "file", "input_file")
+DOCUMENT_PARTS = ("document", "file", "input_file", "search_result")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
 MAX_PAGES = 600                     # pages read from one PDF
 MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is decoration, not the page
@@ -120,6 +120,8 @@ def _document_items(part: dict) -> tuple:
     kind = part["type"]
     if kind == "document":                                   # Anthropic Messages
         return _anthropic(part)
+    if kind == "search_result":                              # Anthropic Messages: a client's own search
+        return _search_result(part)
     spec = part.get("file") if kind == "file" else part      # Chat Completions nests the fields under "file"
     if not isinstance(spec, dict):
         raise ValueError(f"a {kind} part needs a \"file\" object with file_data")
@@ -182,6 +184,21 @@ def _anthropic(part: dict) -> tuple:
         name = _given(part.get("title")) or _url_name(src["url"])
         return _read(_fetch(src["url"], name), "", name, context, part.get("pages"))
     raise ValueError(f"document source type {kind!r} is not supported (base64, text, content and url are)")
+
+
+def _search_result(part: dict) -> tuple:
+    """A search result's text blocks, one per line, under its source and title."""
+    for key in ("source", "title"):
+        if not isinstance(part.get(key), str):
+            raise ValueError(f"a search_result block needs a string {key}")
+    body = part.get("content")
+    if not isinstance(body, list):
+        raise ValueError("a search_result block needs a content list of text blocks")
+    if not all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) for b in body):
+        raise ValueError("a search_result block's content holds text blocks only, each with a string text")
+    text = "\n".join(b["text"] for b in body)
+    return (_text_item(f"<search_result source={_quoted(part['source'])} title={_quoted(part['title'])}>\n"
+                       f"{text}\n</search_result>"),)
 
 
 def _data_url(value, kind: str) -> tuple[str, bytes]:

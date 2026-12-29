@@ -673,7 +673,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
             if not isinstance(block, dict):
                 raise ValueError("message content blocks must be objects")
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
+            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS \
+                    or kind in ("document", "search_result"):
                 parts.append(block)
             elif kind == "thinking":
                 thought = block.get("thinking")
