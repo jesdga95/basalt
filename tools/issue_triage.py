@@ -55,7 +55,7 @@ EFFORT = "low"
 
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-PR_REF_RE = re.compile(r"#(\d+)")
+WWW_RE = re.compile(r"www\.", re.IGNORECASE)
 
 SYSTEM = (
     "You pre-triage open GitHub issues for Basalt (a CUDA inference engine for NVIDIA Blackwell sm_120/sm_121 on "
@@ -101,6 +101,7 @@ query($owner: String!, $name: String!, $cursor: String, $first: Int!) {
         timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
           nodes {
             ... on CrossReferencedEvent {
+              isCrossRepository
               source {
                 __typename
                 ... on PullRequest { number state }
@@ -135,6 +136,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       timelineItems(last: 20, itemTypes: [CROSS_REFERENCED_EVENT]) {
         nodes {
           ... on CrossReferencedEvent {
+            isCrossRepository
             source {
               __typename
               ... on PullRequest { number state }
@@ -168,11 +170,11 @@ def safe_cell(text: str, cap: int) -> str:
         ("|", "/"),
         ("@", "@\u200b"),
         ("://", ":\u200b//"),
-        ("www.", "www\u200b."),
         ("](", "]\u200b("),
         ("![", "!\u200b["),
     ):
         s = s.replace(bad, good)
+    s = WWW_RE.sub(lambda m: m.group(0)[:3] + "\u200b.", s)
     return s
 
 
@@ -205,7 +207,7 @@ def parse_batch_reply(raw: str, expected_numbers: set[int]) -> dict[int, dict[st
         if not isinstance(item, dict):
             continue
         num = item.get("number")
-        if not isinstance(num, int) or num not in expected_numbers or num in out:
+        if isinstance(num, bool) or not isinstance(num, int) or num not in expected_numbers or num in out:
             continue
         raw_prio = item.get("priority")
         raw_disp = item.get("disposition")
@@ -227,7 +229,11 @@ def parse_batch_reply(raw: str, expected_numbers: set[int]) -> dict[int, dict[st
 
 def gh_json(args: list[str]) -> object:
     out = subprocess.check_output(["gh", *args], text=True)
-    return json.loads(out)
+    data = json.loads(out)
+    if isinstance(data, dict) and data.get("errors"):
+        msgs = "; ".join(str(e.get("message") or e) for e in data["errors"][:3] if isinstance(e, dict))
+        raise RuntimeError(f"GitHub GraphQL error: {msgs or 'unknown error'}")
+    return data
 
 
 def normalize_gql_issue(node: dict) -> dict:
@@ -244,7 +250,10 @@ def normalize_gql_issue(node: dict) -> dict:
         })
     open_prs: list[int] = []
     for ev in (node.get("timelineItems") or {}).get("nodes") or []:
-        src = (ev or {}).get("source") or {}
+        # Bare #numbers in the report always refer to the issue's own repository.
+        if not ev or ev.get("isCrossRepository"):
+            continue
+        src = ev.get("source") or {}
         if src.get("__typename") == "PullRequest" and src.get("state") == "OPEN":
             pr_num = int(src["number"])
             if pr_num not in open_prs:
