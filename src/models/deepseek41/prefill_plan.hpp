@@ -229,6 +229,18 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// The KV pool's budget on a card: `free_bytes` less `keep` and one prompt chunk's workspaces. The chunk is the grid's, or
+/// halved down to the least while the pool would hold less than `need` (one conversation of the whole context).
+inline uint64_t pool_budget(const Dims& d, uint64_t free_bytes, uint64_t keep, uint64_t need) {
+    uint64_t budget = 0;
+    for (int c = kGridChunk; c >= kMinChunk; c /= 2) {
+        const uint64_t taken = keep + chunk_bytes(d, c, c) + kMargin;
+        budget = free_bytes > taken ? free_bytes - taken : 0;
+        if (budget >= need) break;
+    }
+    return budget;
+}
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;

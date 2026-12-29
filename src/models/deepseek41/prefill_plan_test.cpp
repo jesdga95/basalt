@@ -211,6 +211,16 @@ int main() {
     CHECK(f.chunk == 0 && f.error.find("not enough free device memory") != std::string::npos);
     f = plan_chunk(d, 0, 0, kLong);
     CHECK(f.chunk == 0 && !f.error.empty());
+    // the KV pool's budget: the grid's chunk where the context fits beside it, else the largest smaller chunk that lets it
+    {
+        const uint64_t ctx = 1 * GiB, at = [&](int c) { return chunk_bytes(d, c, c) + kMargin; }(kGridChunk);
+        CHECK(pool_budget(d, 2 * GiB + at + ctx, 2 * GiB, ctx) == ctx);
+        const uint64_t half = chunk_bytes(d, kGridChunk / 2, kGridChunk / 2) + kMargin;
+        CHECK(half < at && pool_budget(d, 2 * GiB + at + ctx - 1, 2 * GiB, ctx) == at + ctx - 1 - half);
+        const uint64_t least = chunk_bytes(d, kMinChunk, kMinChunk) + kMargin;
+        CHECK(pool_budget(d, least + 5, 0, ctx) == 5);   // nothing holds the context: what the least chunk leaves
+        CHECK(pool_budget(d, least, 0, ctx) == 0);
+    }
     // an explicit range
     f = plan_chunk(d, 24 * GiB, kMargin, kLong, 1024, 512);
     CHECK(f.chunk == 1024);

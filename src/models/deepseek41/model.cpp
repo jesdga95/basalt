@@ -853,7 +853,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         if (!s) r = {model::Status::Error, err};
         else sessions.push_back(std::move(s));
     }
-    // the KV pool: what the weights and the session leave each card above the reserve and one long chunk's prompt
+    // the KV pool: what the weights and the session leave each card above the reserve and one chunk's prompt
     // workspaces, which holds a whole-context conversation (resolve_context); the tier, sized next, gives its copies
     // way to the caches as they grow
     const auto card_free = [&](int c, uint64_t& free_b) {
@@ -867,9 +867,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
-        kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
+        kv_pool_[(size_t) c].pool.set_budget(prefillp::pool_budget(prompt_dims(), free_b, (uint64_t) tiers_.vram_reserve_mib << 20,
+                                                                   kv_floor_shape(c).plan.conv(context())));
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
     // (a floor that does not fit is refused once the slots are made, with the count of tokens every card fits)
