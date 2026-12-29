@@ -119,13 +119,10 @@ Flow Request::read_prompt() {
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
     // a continued reply starts from prefill state, which carries no edit, so it gets the LPTune edit at the reply boundary,
-    // once the prompt rows up to it are read. No checkpoint past the boundary is mounted (restore) or taken: a later prompt
-    // would start from the edited state.
+    // once the prompt rows up to it are read. No checkpoint past the boundary is mounted (restore), and the read makes no
+    // stop there to take one: a later prompt would start from the edited state.
     int64_t lptune_at = runtime_.o.lptune && req_reply > 0 && req_reply < n ? req_reply : -1;
     lptune_stop_at = lptune_at;
-    if (lptune_at >= 0)
-        shared_at.erase(std::remove_if(shared_at.begin(), shared_at.end(), [&](int64_t cut) { return cut > lptune_at; }),
-                        shared_at.end());
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
     for (int64_t& cut : shared_at) {
         for (const auto& image : runtime_.req_imgs) {
@@ -149,9 +146,12 @@ Flow Request::read_prompt() {
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
-    if (lptune_at >= 0) stops.push_back(lptune_at);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());
     stops.insert(stops.end(), shared_at.begin(), shared_at.end());
+    if (lptune_at >= 0) {
+        stops.erase(std::remove_if(stops.begin(), stops.end(), [&](int64_t s) { return s > lptune_at && s < n - 1; }), stops.end());
+        stops.push_back(lptune_at);
+    }
     std::sort(stops.begin(), stops.end());
     stops.erase(std::unique(stops.begin(), stops.end()), stops.end());
     // Going on with a read given up part-way: no stop before the one it was read toward (another prompt's cut may be new).
