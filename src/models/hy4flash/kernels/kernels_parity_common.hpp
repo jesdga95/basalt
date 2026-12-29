@@ -120,6 +120,9 @@ void test_prompt_vs_decode_nvfp4();
 void test_fp4_batch_nvfp4();
 void test_fused_q8_planes();
 void test_stq_prompt_helpers();
+// kernels_parity_exl3.cpp
+void test_exl3_dense();
+void test_exl3_mxfp8_prompt();
 
 }  // namespace hy4flash_kernels_parity_detail
 
