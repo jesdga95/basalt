@@ -59,7 +59,14 @@ int SessionRuntime::init_before_input() {
         } else {
             std::string extra;
             const bool extra_ok = session().disk_identity_extra(extra);
-            if (!extra_ok) {
+            // the --ablate file steers every row a state holds: a conversation saved under another, or none, is not restored
+            std::optional<uint64_t> bank;
+            if (!o.ablate_file.empty() && (bank = basalt::core::conversation_store_hash_file_full(o.ablate_file, 2)))
+                text += " ablate " + std::to_string(*bank);
+            if (!o.ablate_file.empty() && !bank) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off: --ablate %s did not read in full",
+                                  o.ablate_file.c_str());
+            } else if (!extra_ok) {
                 basalt::log::warn("basalt serve", "conversation cache on disk off: an external input file cannot be identified");
             } else {
                 if (!extra.empty()) text += " " + extra;

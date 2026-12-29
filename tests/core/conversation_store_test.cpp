@@ -935,6 +935,29 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, 0).tokens == 0);
         remove_dir(dir7);
     }
+    // the --ablate file's word in the disk cache's identity: every byte counts, and a file that does not read in full has none
+    {
+        const std::string bank = dir + "/bank-read.bin";
+        CHECK(!conversation_store_hash_file_full(dir + "/bank-absent.bin", 2).has_value());   // never there
+        auto write_bank = [&](const std::vector<uint8_t>& v) {
+            std::FILE* fp = basalt::platform::open_file_utf8(bank, "wb");
+            CHECK(fp != nullptr);
+            if (!fp) return;
+            CHECK(std::fwrite(v.data(), 1, v.size(), fp) == v.size());
+            std::fclose(fp);
+        };
+        std::vector<uint8_t> bytes(8192, 7);
+        write_bank(bytes);
+        const std::optional<uint64_t> first = conversation_store_hash_file_full(bank, 2);
+        CHECK(first.has_value());
+        CHECK(conversation_store_hash_file_full(bank, 2) == first);   // a complete read is deterministic
+        bytes[4096] ^= 0x5a;
+        write_bank(bytes);
+        const std::optional<uint64_t> second = conversation_store_hash_file_full(bank, 2);
+        CHECK(second.has_value() && second != first);
+        basalt::platform::remove_file(bank);
+        CHECK(!conversation_store_hash_file_full(bank, 2).has_value());   // gone after a good read
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
