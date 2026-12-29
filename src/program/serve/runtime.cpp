@@ -364,7 +364,8 @@ void Runtime::shed_if_low() {
 void Runtime::store_spilled() {
     if (!conversations) return;
     for (auto& sc : conversations->take_spilled())
-        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
+        if (!sc.no_disk && disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter))
+            disk.put(std::move(sc), disk_queue_cap());
 }
 
 void Runtime::release_park_heap() {

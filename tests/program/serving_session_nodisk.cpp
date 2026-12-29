@@ -97,6 +97,30 @@ void serving_session_nodisk() {
         check(rt.bs[1].no_disk == no_disk, "a branch of the solo session takes that conversation's flag");
         fixture.finish();
     }
+    // A nodisk conversation in RAM that a returning image pushes out leaves without a copy on disk.
+    for (const bool no_disk : {true, false}) {
+        const std::vector<int32_t> prefix(prompt.begin(), prompt.end() - 1);
+        size_t bytes = 0;
+        { Fixture sized(false); bytes = sized.image(prefix).bytes(); }
+        Fixture fixture(false, bytes * 3 / 2, 2);   // room for one image
+        auto& rt = *fixture.runtime;
+        const std::string spill = dir + (no_disk ? "-spill-nodisk" : "-spill");
+        check(rt.disk.open(spill, 17, 16 << 20, fixture.error), "the returning image's disk tier opens");
+        rt.conversations->set_spill(true);
+        check(rt.conversations->put(fixture.image(prefix)), "the borrowed image parks");
+        fixture.sessions[0]->on_restore = [&] {
+            auto meanwhile = fixture.image(std::vector<int32_t>(8192, 23));
+            meanwhile.no_disk = no_disk;
+            check(rt.conversations->put(std::move(meanwhile)), "a second image parks while the first one is out");
+        };
+        check(fixture.admit(0, fixture.hold(prompt)) == 8192, "the receiver restores the borrowed image");
+        fixture.sessions[0]->on_restore = {};
+        rt.disk.flush();
+        check(rt.disk.stats().written == (no_disk ? 0u : 1u), "a returning image pushes a nodisk conversation out without writing it");
+        fixture.finish();
+        std::error_code gone;
+        std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(spill.c_str())), gone);
+    }
     // A stored conversation whose earlier checkpoint starts the prompt: a nodisk request neither reads it nor counts on it at
     // admission, where it sets the room the read gets.
     for (const bool no_disk : {true, false}) {
