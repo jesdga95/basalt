@@ -95,13 +95,26 @@ inline void prompt_sleep() {
     std::this_thread::sleep_for(std::chrono::microseconds(kSleepPhaseUs));
 }
 
+/// The wait clock a predictive sleep reads, sleeps through, and paces its tail with.  The production binding
+/// (the default every caller uses) is the real platform: steady_clock::now, std::this_thread::sleep_for, and
+/// platform::short_sleeps_are_prompt.  It is an empty struct with inline methods, so binding it erases to
+/// those exact calls and the fast path pays nothing for the indirection.  A test binds a controlled clock
+/// instead, so the outcome assertions do not depend on how precisely the host can really sleep and the
+/// non-prompt decline can be exercised on any platform (tests/core/sync_yield_test.cpp).
+struct SystemWaitClock {
+    std::chrono::steady_clock::time_point now() const { return std::chrono::steady_clock::now(); }
+    void sleep(std::chrono::steady_clock::duration d) const { std::this_thread::sleep_for(d); }
+    bool prompt() const { return basalt::platform::short_sleeps_are_prompt(); }
+};
+
 /// The predictive sleep (wait_stats.hpp's kPredictMinSamples): once a kind's drain predictor is ready, sleep until
 /// just before the wake target the drain ring's live q_wake quantile points to, then sliver the tail - the sleep
 /// phase's own prompt checks, one query per kSleepPhaseUs, the core held free between them - until the data
 /// actually lands, so the completion is caught within one sliver of arriving instead of after another wake, at a
 /// fraction of the pause-spin's core burn beside the GPU.  Returns how the wait ended: RegimeSkip (the live
-/// variance check says wake timing is no more precise than drain timing - prediction would not pay; the caller
-/// falls back to prompt slivers without treating it as a mispredict), Caught (the tail saw the drain land, or no
+/// variance check says wake timing is no more precise than drain timing, or short sleeps are not prompt on this
+/// platform so a pending wake would land coarse and late - prediction would not pay; the caller falls back to
+/// prompt slivers without treating it as a mispredict), Caught (the tail saw the drain land, or no
 /// sleep ran and the drain was already there), Overshot (the wake landed on target and the drain had already
 /// beaten it - a genuinely fast drain), LateWake (the sleep woke materially past its intended point, so a drain
 /// found at the first probe may have landed during the late wake rather than beaten an on-time one - the estimate
@@ -110,8 +123,9 @@ inline void prompt_sleep() {
 /// stays bounded and the wait never parks).
 enum class PredictResult { Caught, Overshot, LateWake, RegimeSkip, Mispredicted };
 
-template <class Query>
-PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wait_stats::WaitKind kind, Query query) {
+template <class Query, class Clock = SystemWaitClock>
+PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wait_stats::WaitKind kind, Query query,
+                               Clock clock = Clock{}) {
     using namespace std::chrono;
     // Live regime guard (regime_skip): predict only while wake timing is more precise than drain timing - when the
     // wake-cost ring's spread is as wide as the drain ring's, the sleep's own wake jitter swamps the prediction.
@@ -133,10 +147,16 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
     const int64_t wake_ns = wait_stats::predict_wake_target_ns(kind);
     const auto intended_wake = t_start + nanoseconds(wake_ns);
     const auto target = intended_wake - nanoseconds(wait_stats::wake_margin_ns());
-    const auto now = steady_clock::now();
+    const auto now = clock.now();
     const bool slept = target > now;
-    if (slept) std::this_thread::sleep_for(target - now);
-    const auto spin_start = steady_clock::now();
+    // Decline a PENDING sleep where short sleeps are not prompt (Windows): the kernel would hold it to the timer
+    // tick, the wake would land late, and a late wake can exhaust the whole catch budget before the tail's first
+    // check - so prediction would add latency, not save it.  RegimeSkip is a decline, not a miss: the caller
+    // slivers the wait on its paced fallback, which is prompt enough to be correct on any platform.  A wake that
+    // is already due (slept false) is not declined - the first probe still gets a free catch.
+    if (slept && !clock.prompt()) return PredictResult::RegimeSkip;
+    if (slept) clock.sleep(target - now);
+    const auto spin_start = clock.now();
     if (slept) {
         // Feed the wake-margin monitor this sleep's idle-exit cost (the overrun past the target).  Always on, like
         // the rest of the predictor: the margin is what keeps the next predictive wake on target.
@@ -159,7 +179,7 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
         // tail meeting a drain that landed before it started, a plain catch.  Later probes are the tail catching
         // the drain as it lands.
         if (query() == cudaSuccess) {
-            wait_stats::note_predict_spin(duration_cast<nanoseconds>(steady_clock::now() - spin_start).count());
+            wait_stats::note_predict_spin(duration_cast<nanoseconds>(clock.now() - spin_start).count());
             if (!first || !slept) return PredictResult::Caught;
             return woke_late ? PredictResult::LateWake : PredictResult::Overshot;
         }
@@ -170,13 +190,13 @@ PredictResult predictive_sleep(std::chrono::steady_clock::time_point t_start, wa
         // a sliver of a check either way, and on a power-capped machine the watts a pause-paced tail would burn
         // are watts the GPU keeps.  Where short sleeps are not prompt the fallback interval spends the same
         // kSleepPhaseUs between checks in yields and pauses, exactly as the sleep phase does.
-        if (basalt::platform::short_sleeps_are_prompt()) {
-            prompt_sleep();
+        if (clock.prompt()) {
+            clock.sleep(microseconds(kSleepPhaseUs));
         } else {
             fallback_interval();
         }
-        if (steady_clock::now() >= spin_end) {
-            wait_stats::note_predict_spin(duration_cast<nanoseconds>(steady_clock::now() - spin_start).count());
+        if (clock.now() >= spin_end) {
+            wait_stats::note_predict_spin(duration_cast<nanoseconds>(clock.now() - spin_start).count());
             return PredictResult::Mispredicted;
         }
     }
