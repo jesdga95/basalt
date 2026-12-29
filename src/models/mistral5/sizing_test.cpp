@@ -14,7 +14,7 @@ int g_fail = 0;
 
 Geometry test_geometry() {
     Geometry g;
-    g.blocks.push_back({0, Kind::Sdsa, -1});
+    g.blocks.push_back({0, 0, Kind::Sdsa, -1});
     g.n_embd = 256;
     g.n_ff = 256;
     g.n_vocab = 3072;
