@@ -113,9 +113,9 @@ constexpr int kCompactDiscreteSmMax = 36;
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
 // stages from kMxMid, and 64 rows by 32 from kMxWide, where most experts have more than 16 entries. Compact discrete GPUs
-// switch out of MxNarrow at kMxCompactNarrow (keeping kMxNarrow for gate/up's narrower F=256 shard so small grids still
-// fill the card), move gate/up directly to MxWide at kMxMid to relieve MIO queue throttling, and keep down on MxMid
-// through kMxWide for higher occupancy over the shorter K dimension.
+// switch out of MxNarrow at kMxCompactNarrow for the full F=512 width (keeping kMxNarrow for the narrower F=256 shard),
+// move gate/up directly to MxWide at kMxMid to relieve MIO queue throttling, and keep down on MxMid through kMxWide for
+// higher occupancy over the shorter K dimension.
 constexpr int kMxCompactNarrow = 16, kMxNarrow = 24, kMxMid = 128, kMxWide = 1024;
 template<int K> using MxNarrow = xt::Cfg<xt::kMxfp8, K, 8, 64, 3>;
 template<int K> using MxSmall = xt::Cfg<xt::kMxfp8, K, 8, 128, 3>;
@@ -206,7 +206,8 @@ void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* 
 template<int K>
 void mx_down_dispatch(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
     if (compact_discrete_sm()) {
-        if (p.pairs < kMxCompactNarrow) mx_down_one<K, MxNarrow<K>>(e, p, h, y, s);
+        constexpr int narrow_cut = K == kFf ? kMxCompactNarrow : kMxNarrow;
+        if (p.pairs < narrow_cut) mx_down_one<K, MxNarrow<K>>(e, p, h, y, s);
         else if (p.pairs < kMxMid) mx_down_one<K, MxSmall<K>>(e, p, h, y, s);
         else if (p.pairs <= kMxWide) mx_down_one<K, MxMid<K>>(e, p, h, y, s);
         else mx_down_one<K, MxWide<K>>(e, p, h, y, s);
