@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
+    CONFIG_PATHS,
     CONFIG_VERSION,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
@@ -426,6 +427,9 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "engine": {"spec": ""}}, "expected a string or number"),
                          ({"models": [entry], "engine": {"kv": ["int8", "x"]}}, 'kv takes one value, got \\["int8", "x"\\]'),
                          ({"models": [entry], "engine": {"kv": {"a": 1}}}, "expected a string or number"),
+                         ({"models": [entry], "engine": {"expert-profile-save": True}}, "engine\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "expert-profile-save": True}]}, "models\\[0\\]\\.expert-profile-save: takes a value \\(P\\), not true or false"),
+                         ({"models": [{"model": "m.basalt", "kv": False}]}, "models\\[0\\]\\.kv: takes a value \\(FORMAT\\), not true or false"),
                          ({"models": [entry], "engine": []}, "must be an object")):
             with self.assertRaisesRegex(ValueError, msg, msg=str(obj)):
                 load_config_file(conf(obj), ap)
@@ -589,7 +593,7 @@ class EveryOption(unittest.TestCase):
             return 0.5 if SAMPLING_KEYS[act.dest][0] is float else 7
         # a path the config file resolves against its own directory: absolute in this platform's own form, so the
         # resolution leaves it as it is
-        return str(Path(TMP.name) / "x") if act.dest in ("model", "tokenizer", "image_dir") else "x"
+        return str(Path(TMP.name) / "x") if act.dest.replace("_", "-") in CONFIG_PATHS else "x"
 
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()

@@ -96,24 +96,29 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
 
-def engine_words(key: str, value) -> list[str]:
+def engine_words(key: str, value, where: str = "engine") -> list[str]:
     """Convert a config entry to engine CLI words.
 
-    Booleans toggle switches. Strings and numbers take one word. A list supplies
-    nonnegative integers joined by commas, where the flag takes them.
+    Booleans toggle switches and optional-value flags. Strings and numbers take
+    one word. A list supplies nonnegative integers joined by commas, where allowed.
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
+        entry = ENGINE_FLAGS.get(name)
+        if entry is not None and flag_table.takes_value(entry):
+            facts = flag_table.facts(entry)
+            if facts.get("form") != "optional":
+                raise ValueError(f"{where}.{key}: takes a value ({facts['value']}), not true or false")
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
         if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
-            raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
+            raise ValueError(f"{where}.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
         return [flag, ",".join(str(x) for x in value)]
     if isinstance(value, list):
         raise ValueError(f"{name} takes one value, got {json.dumps(value)}")
     if not isinstance(value, (str, int, float)) or str(value).strip() == "":
-        raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+        raise ValueError(f"{where}.{key}: expected a string or number, or true/false for a switch, not {value!r}")
     return [flag, str(value)]
 
 
@@ -361,8 +366,10 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
                     entry_model[name] = option_words(where, key, value, known[name], here)
                 elif name in known:
                     raise ValueError(f'{where}.{key}: a server option, set it under "server"')
+                elif name == "draft-vocab" and value is False:
+                    entry_engine[name] = []  # suppress the shared vocabulary for this model
                 else:
-                    entry_engine[name] = engine_words(key, value)
+                    entry_engine[name] = engine_words(key, value, where)
             except ValueError as e:
                 refuse(e)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]

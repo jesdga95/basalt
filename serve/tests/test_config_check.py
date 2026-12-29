@@ -55,6 +55,18 @@ class ConfigCheck(unittest.TestCase):
         errors = self.check({"version": 2, "server": {"port": [1, 2]}, "models": [{"model": "m"}, {"model": ""}]})
         self.assertEqual([e["path"] for e in errors], ["server.port", "models[1]"])
 
+    def test_a_boolean_on_a_value_taking_engine_flag_is_refused(self):
+        errors = self.check({"version": 2, "models": [{"model": "m", "expert-profile-save": True}]})
+        self.assertEqual([(e["path"], e["message"]) for e in errors],
+                         [("models[0].expert-profile-save", "takes a value (P), not true or false")])
+        # optional-value flags still accept booleans
+        self.assertEqual(self.check({"version": 2, "engine": {"route-tail-skip": True}, "models": [{"model": "m"}]}), [])
+        for engine, own, where in (({"draft-vocab": False}, {}, "engine"), ({}, {"draft-vocab": True}, "models[0]")):
+            with self.subTest(where=where):
+                errors = self.check({"version": 2, "engine": engine, "models": [{"model": "m", **own}]})
+                self.assertEqual(errors, [{"path": where + ".draft-vocab",
+                                           "message": "takes a value (FILE), not true or false"}])
+
     def test_an_engine_integer_that_is_not_one_is_named_with_its_flag(self):
         # `--max-context 8k` ends a start in "needs an integer within range"; the check says it before a start
         errors = self.check({"version": 2, "engine": {"max-context": "8k", "kv": "int8"},
