@@ -52,6 +52,12 @@ public:
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
+    /// Layer l's running count of each expert's pairs on the card, for its plan to add to; null for a drafter's layer and
+    /// while an expert is off the card (the host's lookups count those windows).
+    uint32_t* tally(int l) const;
+    /// Between windows: the pairs the card counted since the last call go to the tier's expert map.
+    void note_routes();
+
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
     int32_t* choices(int l, int rows) const;
 
