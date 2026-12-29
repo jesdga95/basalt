@@ -160,10 +160,10 @@ void ExpertTier::promote(int layer, const Lookup& lk) {
 
 void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
     const bool pin_ok = cuda_pinned(layer);
-    const bool use_gate =
-        core::policy::spill_uses_promote_gate(reads_.is_open(), s_.admit_uses, s_.victim_half_life, s_.admit_margin);
-    // Plain-LRU spilling tiers wait for kPromoteUses CPU uses; tiers with use-based eviction and admit_margin
-    // (or explicit admit_uses) promote on repeat misses gated by admit_margin below.
+    const bool use_gate = core::policy::spill_uses_promote_gate(
+        reads_.is_open(), s_.admit_uses, s_.victim_half_life, s_.admit_margin, split_stage());
+    // Spilling tiers outside use-gated layer splits wait for kPromoteUses CPU uses; use-gated layer splits
+    // (and non-spilling or explicit admit_uses tiers) promote on repeat misses gated by admit_margin below.
     if (use_gate ? !core::policy::count_use(uses_[(size_t) layer * n_expert_ + lk.experts[i]]) : !lk.again[i]) return;
     if (pin_ok && move_to_peer(layer, lk.experts[i], lk.host[i])) return;
     if (s_.admit_margin > 0 && vram_by_use()) {   // only an expert looked up enough more than its main-card victim
@@ -173,8 +173,7 @@ void ExpertTier::promote_pinned(int layer, const Lookup& lk, int i) {
         if (vs < 0 || best == tick_) return;
         const int32_t vo = owner_[(size_t) vs];
         const int lv = vo >= 0 ? looks_[(size_t) layer * n_expert_ + vo] : 0;
-        // Only protect warm slots (lv > 0): untouched slots after prompt/forget_use() must warm immediately.
-        if (lv > 0 && (int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
+        if ((int) looks_[(size_t) layer * n_expert_ + lk.experts[i]] < lv + s_.admit_margin) return;
     }
     claim(layer, lk.experts[i], lk.host[i], copy_stream_, /*homes_too=*/pin_ok, /*whole=*/false, /*later=*/true);
 }

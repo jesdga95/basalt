@@ -184,13 +184,14 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
-    // A spilling tier with use-based eviction and admit_margin (admit_uses == 0) promotes on repeat misses gated by
-    // admit_margin rather than waiting kPromoteUses CPU uses, warming untouched post-prompt slots (lv == 0) quickly
-    // while still protecting warm resident slots (lv > 0).
+    // A spilling layer-split stage with use-based eviction and admit_margin (admit_uses == 0) promotes on repeat
+    // misses gated by admit_margin rather than waiting kPromoteUses CPU uses, while preserving admit_margin on
+    // post-forget_use() boundary misses (one miss before forget_use + one miss after has looks == 1 < 0 + 2)
+    // and leaving single-card spilling tiers (split_stage == false) on kPromoteUses.
     {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";
-        spec.name = "test-spill-by-use";
+        spec.name = "test-spill-by-use-split";
         spec.n_layers = kLayers;
         spec.n_expert = kExperts;
         spec.top_k = 3;
@@ -202,6 +203,8 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         spec.range = core::FileRange(path, 0, data.size());
         spec.diag_tier_ram = 16;
         spec.diag_tier_vram = kSlots;
+        spec.profile_layers = kLayers * 2;
+        spec.profile_layer_lo = 0;
         spec.victim_half_life = 256;
         spec.admit_margin = 2;
         spec.fetch_scratch = 4;
@@ -247,9 +250,25 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         CHECK(!tier.locate(0, ram_ids[0]).dev);
 
-        // After forget_use() (post-prompt), untouched slots have lv == 0: a fresh expert stays off VRAM on its first
-        // miss and promotes on its repeat miss via both the scratch-fetch path and the CPU promote path.
+        // Boundary case across forget_use(): ram_ids[0] missed immediately before forget_use(), which clears looks_
+        // while keeping last_miss_. The first post-reset miss has lk.again == true but looks == 1 (< 0 + 2), so it
+        // must stay off VRAM; the second post-reset miss reaches looks == 2 and promotes.
         tier.forget_use();
+        for (int use = 0; use < 2; ++use) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, warm_pair, 2, lk, err));
+            CHECK(tier.fetch_rows(0, lk, start) == 1 && lk.fetched[0] && !lk.fetched[1]);
+            CHECK(tier.await_fetch(nullptr, err));
+            tier.release_fetch(nullptr);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+            tier.settle();
+            if (use == 0) CHECK(!tier.locate(0, ram_ids[0]).dev);
+        }
+        CHECK(tier.locate(0, ram_ids[0]).dev);
+
+        // Fresh experts after forget_use() stay off VRAM on their first miss and promote on their second miss
+        // via both the scratch-fetch path and the CPU promote path.
         const int32_t fetch_pair[] = {ram_ids[2], ram_ids[1]};
         for (int use = 0; use < 2; ++use) {
             tier.begin_token(1);
@@ -279,6 +298,30 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
             if (use == 0) CHECK(!tier.locate(0, ram_ids[3]).dev);
         }
         CHECK(tier.locate(0, ram_ids[3]).dev);
+
+        // Single-card spilling tier (profile_layers == 0) keeps kPromoteUses even with victim_half_life + admit_margin.
+        spec.name = "test-spill-by-use-single";
+        spec.profile_layers = 0;
+        auto single_p = std::make_unique<core::ExpertTier>(spec);
+        auto& single = *single_p;
+        core::LoadPlan splan;
+        core::Loader sloader;
+        if (!single.open({}, nullptr, splan, err) || !sloader.run(splan, err) || !single.attach(err)) {
+            std::fprintf(stderr, "spill-by-use single setup: %s\n", err.c_str());
+            return 1;
+        }
+        int32_t se = kSlots;
+        while (se < kExperts && !single.locate(0, se).pinned) ++se;
+        if (se >= kExperts) return 1;
+        for (int use = 0; use < 2; ++use) {
+            single.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(single.lookup(0, &se, 1, lk, err));
+            single.promote(0, lk);
+            single.pump(-1, core::ExpertTier::kAllPieces);
+            single.settle();
+        }
+        CHECK(!single.locate(0, se).dev);
     }
     return 0;
 }
