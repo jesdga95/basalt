@@ -331,6 +331,35 @@ int main() {
         }
     }
 
+    // 2c. Homes without a RAM tier: the slots beside them are filled from the file, at the start and after a shrink.
+    {
+        auto spec = make_spec(0, /*keep_homes=*/true, "grow-from-file");
+        spec.diag_tier_ram = 0;
+        {
+            core::ExpertTier tier(spec);
+            if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
+            CHECK(tier.slots() == kLayers * kBaseTarget);
+        }
+        spec.copies_from_file = true;
+        core::ExpertTier tier(spec);
+        if (!open_with_ext(tier, 0, /*keep_homes=*/true)) return 1;
+        const int64_t full_slots = tier.slots();
+        CHECK(full_slots == kLayers * kTotalTarget);
+        for (int round = 0; round < 2; ++round) {
+            int n_res = 0;
+            CHECK(verify_all_resident(tier, 0, data, blob, n_res));
+            CHECK(n_res == full_slots);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) CHECK(tier.pinned_blob(l, e) == nullptr);
+            if (round) break;
+            tier.shrink();
+            CHECK(tier.slots() == kLayers * kBaseTarget);
+            tier.grow_start();
+            CHECK(tier.grow_finish());
+            CHECK(tier.slots() == full_slots);
+        }
+    }
+
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {
         auto tier_p = std::make_unique<core::ExpertTier>(make_spec(0, /*keep_homes=*/false, "grow-copies")); auto& tier = *tier_p;

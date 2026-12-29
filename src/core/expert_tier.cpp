@@ -664,6 +664,13 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
+    if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !direct_vram_ssd_) {
+        if (!open_direct_staging(p.max_blob)) {
+            err = s_.name + ": cannot pin the staging the card's copies are read through";
+            return false;
+        }
+        if (!fill_reads_.open(s_.path, s_.fd, err)) return false;
+    }
     // Only spans committed synchronously are already deducted from free RAM when the next stage sizes its tier.
     const uint64_t deduct = std::min(est_ram_bytes, committed_ram());
     reads.planned_ram_bytes = reads.planned_ram_bytes > deduct ? reads.planned_ram_bytes - deduct : 0;

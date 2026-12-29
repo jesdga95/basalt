@@ -501,7 +501,7 @@ bool ExpertTier::reclaim_to(int64_t boundary, std::string& err) {
         err = s_.name + ": failed to refill the expert cache";
         return false;
     }
-    if (direct_vram_ssd_ && ext_grew) seed_direct_ext();
+    if (copies_from_file() && ext_grew) seed_direct_ext();
     if (ext_tail_zeroed && cudaStreamSynchronize(copy_stream_) != cudaSuccess) {
         err = s_.name + ": cannot sync reclaimed ext tail zeroing";
         return false;
