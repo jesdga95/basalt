@@ -396,10 +396,14 @@ public:
 private:
     struct WindowRecorder;
     int fork_row_ = 0;
-    bool fork_ready_[9] = {};
-    // The unused token slots after a short window hold the logical row numbers.
+    static constexpr int kForkMaxT = 8;
+    bool fork_ready_[kForkMaxT + 1] = {};
+    // Short solo windows store T token IDs followed by T logical row numbers.
+    static constexpr uint64_t token_words(uint64_t rows) {
+        return rows < 2 * kForkMaxT ? 2 * kForkMaxT : rows;
+    }
     const int32_t* fork_offsets(int T) const {
-        return !batch_rec_ && T >= 3 && T <= 8 && max_t_ >= 2 * T && ar_on() && df_taps_ ? tok_ + T : nullptr;
+        return !batch_rec_ && T >= 3 && T <= kForkMaxT && T <= max_t_ && ar_on() && df_taps_ ? tok_ + T : nullptr;
     }
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;
@@ -694,7 +698,7 @@ private:
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
-    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // token_words(T)
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]

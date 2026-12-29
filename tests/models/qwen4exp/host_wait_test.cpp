@@ -30,6 +30,23 @@ namespace k = basalt::kernels;
 
 namespace basalt::core {
 struct VerifierDiskTestAccess {   // the verifier's test friend
+    static bool fork_staging() {
+        static_assert(Verifier::token_words(8) == 16 && Verifier::token_words(32) == 32);
+        int32_t tokens[Verifier::token_words(8)] = {};
+        uint16_t tap = 0;
+        Verifier v;
+        v.max_t_ = k::verify_window_rows(1, 8);
+        v.tok_ = tokens;
+        v.df_taps_ = &tap;
+        v.all_resident_ = true;
+        for (int t = 3; t <= 8; ++t)
+            if (v.fork_offsets(t) != tokens + t) return false;
+        if (v.fork_offsets(2) || v.fork_offsets(9)) return false;
+        v.max_t_ = 4;
+        if (v.fork_offsets(5)) return false;
+        v.batch_rec_ = true;
+        return !v.fork_offsets(4);
+    }
     static bool release_selector() {
         Dflash2Drafter d;
         d.sel_rows_ = 2;
@@ -233,6 +250,7 @@ int main(int argc, char** argv) {
     const auto failed = released_note(cudaErrorLaunchFailure);
     check(failed.find(cudaGetErrorString(cudaErrorLaunchFailure)) != std::string::npos &&
           failed.find("GPU finished") == std::string::npos, "stream query error is not completion");
+    check(Access::fork_staging(), "short solo windows have room for every logical row");
     check(Access::release_selector(), "verifier can reclaim selector pins once and both tables survive on device");
     for (const bool device_plan : {false, true}) {
         const std::string name = device_plan ? "device-planned" : "host-planned";
