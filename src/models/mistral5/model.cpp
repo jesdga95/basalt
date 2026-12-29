@@ -727,7 +727,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
-    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+    bool all_mxfp4 = g.n_moe <= (int) pack_.experts.size();
+    for (int l = 0; all_mxfp4 && l < g.n_moe; ++l)
+        all_mxfp4 = pack_.experts[(size_t) l].gu_type == kTypeMxfp4 && pack_.experts[(size_t) l].d_type == kTypeMxfp4;
+    if (all_mxfp4 && slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
         g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
         s.mxfp4_sector_layers = g.n_moe;
     if (req.gpus.cards.size() <= 1 && req.expert_cache <= 0 && !req.diag_tier_frozen &&

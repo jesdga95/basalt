@@ -695,14 +695,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
         if (!uniform_scales(el.gu_type, el.d_type) ||
             !kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
             return false;
-        if (f.bytes > el.blob_bytes) {
-            err = s_.name + ": expert format size exceeds declared blob size at layer " + std::to_string(l);
-            return false;
-        }
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;
         f.gelu = el.gelu;
         if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+        if (f.bytes > el.blob_bytes) {
+            err = s_.name + ": expert format size exceeds declared blob size at layer " + std::to_string(l);
+            return false;
+        }
         fmt_.push_back(f);
     }
     if (p.any_per_expert) {
@@ -720,14 +720,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                 kernels::cpu::NativeFmt f;
                 if (!uniform_scales(gu, dt) ||
                     !kernels::cpu::native_fmt(gu, dt, s_.n_embd, s_.n_ff, f, err, el.clamp, up)) return false;
-                if (f.bytes > blob_bytes_at(l, e)) {
-                    err = s_.name + ": per-expert format size exceeds declared blob size at layer " + std::to_string(l);
-                    return false;
-                }
                 f.gate_softcap = el.gate_softcap;
                 f.up_softcap = el.up_softcap;
                 f.gelu = el.gelu;
                 if (el.relu2 > 0) kernels::cpu::native_fmt_gateless(f, el.relu2);
+                if (f.bytes > blob_bytes_at(l, e)) {
+                    err = s_.name + ": per-expert format size exceeds declared blob size at layer " + std::to_string(l);
+                    return false;
+                }
                 fmt_at_[(size_t) l * (size_t) n_expert_ + (size_t) e] = f;
             }
         }
