@@ -140,6 +140,8 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
     const int64_t at = n - 1 + 8;
     const std::vector<uint8_t> state = save(*s, at);
     check(state.size() == s->running_bytes(), "the saved state is running_bytes() long" + tag);
+    std::string words;
+    check(s->disk_identity_extra(words) && words.empty() == !draft, "with a drafter the disk tier's words name the cut" + tag);
     model::ModelSession& copy = *started.sessions[1];
     check(copy.prepare().ok(), "the second session prepares" + tag);
     std::vector<int32_t> other(31, 4321);
