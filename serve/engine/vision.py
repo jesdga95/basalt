@@ -525,18 +525,18 @@ class Vision:
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
             directory = self._ensure_workdir()
             vid, part, out = directory / f"{key}-{tag}.vid", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
-            vid.write_bytes(data)
             try:
+                vid.write_bytes(data)
                 with self._encoding({key}):
                     line = self._encv(vid, part, words)
+                if not line.startswith("OK"):
+                    raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                         "the vision encoder stopped"))
+                rows = video_rows(line)
+                os.replace(part, out)                                  # publish only a complete encode
             finally:
                 _unlink_quietly(vid)
-            if not line.startswith("OK"):
-                _unlink_quietly(part)
-                raise ValueError("the video could not be read: " + (line[4:] if line.startswith("ERR") else
-                                                                     "the vision encoder stopped"))
-            os.replace(part, out)                                      # published whole
-            rows = video_rows(line)
+                _unlink_quietly(part)                                  # a failed resume may have written earlier groups
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
             return self._carried(key, blob)

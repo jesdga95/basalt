@@ -62,6 +62,44 @@ class GivesWay(unittest.TestCase):
         self.assertEqual((got, seen), ("OK 9 1 1 9 0.5", ["ENCV /v /v.o fps=2", "EYIELD"]))
         self.assertEqual(e.sent[2:], ["ENCV /v /v.o fps=2 from=3"])
 
+    def test_failed_video_resume_discards_partial_rows_before_retry(self):
+        v = EngineVision({})
+        self.addCleanup(shutil.rmtree, v.dir, ignore_errors=True)
+
+        def answer(command):
+            if command == "EYIELD":
+                next(Path(v.dir).glob("*.vid")).with_suffix(".part").write_bytes(b"partial")
+                return ["ENC YIELDED 1"]
+            if "from=1" in command:
+                return ["ENC ERR failed to resume"]
+            return None
+
+        e = self.engine(answer)
+        v.attach(e)
+        jobs = [("video", b"clip", {})]
+
+        def attempt():
+            try:
+                v.encode_media(jobs)
+            except ValueError as exc:
+                return str(exc)
+
+        error, _ = self.beside(e, 100, attempt)
+        self.assertIn("failed to resume", error)
+        self.assertEqual((v.under_way, v.pinned, v.cache), (set(), {}, {}))
+        self.assertEqual(list(Path(v.dir).glob("*.part")), [])
+        self.assertEqual(list(Path(v.dir).glob("*.vid")), [])
+
+        def retry(command):
+            next(Path(v.dir).glob("*.vid")).with_suffix(".part").write_bytes(b"complete")
+            return ["ENC OK 2 1 1 9 0.0,0.5"]
+
+        fresh = self.engine(retry)
+        v.attach(fresh)
+        _, rows = v.encode_media(jobs)
+        self.assertNotIn("from=", fresh.sent[0])
+        self.assertEqual(rows[0].groups, 2)
+
     def test_a_short_request_counts_as_much_as_one_that_passes_a_prompt_read(self):
         e = self.engine(lambda command: ["ENC YIELDED 1"] if command == "EYIELD" else None)
         way = _GiveWay(3 * e.PASS_MIN)
