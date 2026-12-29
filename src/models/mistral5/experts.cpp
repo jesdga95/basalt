@@ -49,7 +49,7 @@ struct TierExperts::Impl {
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card (visit_reads: unused)
     bool tables = false;
     uint32_t* d_tally = nullptr;           // [layer * n_expert + e] fully resident windows' pairs, ever growing (wraps)
-    std::vector<uint32_t> tally_now, tally_seen, tally_since;   // read by note_routes: now, at the last map, between them
+    ResidentRoutes routes;
     DecodeCopies copies;
     uint32_t log_copies = 0;   // the published layers seen by the pending window
     int64_t copy_hits = 0;
@@ -452,9 +452,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
-    p.tally_now.assign(tab_n, 0);
-    p.tally_seen.assign(tab_n, 0);
-    p.tally_since.assign(tab_n, 0);
+    p.routes.reset(tab_n);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
@@ -565,13 +563,13 @@ uint32_t* TierExperts::tally(int l) const {
 
 void TierExperts::note_routes() {
     Impl& p = *impl_;
-    if (core::device_copy(p.tally_now.data(), p.d_tally, p.tab_n() * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+    if (!p.routes.sample([&](uint32_t* dst, size_t n) {
+            return core::device_copy(dst, p.d_tally, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess;
+        })) {
         cudaGetLastError();   // the map goes without this second's counts; the next read has them
         return;
     }
-    for (size_t i = 0; i < p.tab_n(); ++i) p.tally_since[i] = p.tally_now[i] - p.tally_seen[i];   // wraps as the counts do
-    p.tally_seen.swap(p.tally_now);
-    p.tier->note_resident_routes(p.tally_since);
+    p.tier->note_resident_routes(p.routes.delta);
 }
 
 int32_t* TierExperts::choices(int l, int rows) const {
