@@ -115,6 +115,7 @@ class ConfigReloader:
         self._pending_hash: str | None = None
         self._pending_since = 0.0
         self._read_failures = 0
+        self._read_error: str | None = None
 
         self._waiting: dict[str, tuple[ModelSnapshot, tuple[dict, dict] | None, str]] = {}
         self._restart_fields: list[str] = []
@@ -156,18 +157,19 @@ class ConfigReloader:
     def pending_config(self) -> dict | None:
         """Status for /metrics and the stats page; None when nothing is pending, waiting or errored."""
         with self._lock:
-            restart, waiting, error = list(self._restart_fields), list(self._waiting), self._error
+            restart, waiting = list(self._restart_fields), list(self._waiting)
+            error = self._read_error or self._error
         if not restart and not waiting and not error:
             return None
         return {"restart_required": bool(restart), "restart_fields": restart, "waiting_models": waiting, "error": error}
 
     def status_key(self) -> tuple:
         with self._lock:
-            return (tuple(self._restart_fields), tuple(self._waiting), self._error)
+            return (tuple(self._restart_fields), tuple(self._waiting), self._read_error or self._error)
 
     def needs_restart(self) -> bool:
         with self._lock:
-            return bool(self._restart_fields or self._waiting or self._error)
+            return bool(self._restart_fields or self._waiting or self._read_error or self._error)
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -181,28 +183,32 @@ class ConfigReloader:
         """One watcher tick: detect stabilized edits, parse & classify, and drain pending Kind-2 models."""
         self._check_file()
         # Hold off queued Kind-2 reloads while a newer disk change is still debouncing, so reverted edits do not unload.
-        if self._pending_hash is None:
+        if not self._read_failures and self._pending_hash is None:
             self._drain_waiting()
+
+    def _read_failed(self) -> None:
+        self._read_failures += 1
+        if self._read_failures == READ_RETRY_LIMIT:
+            with self._lock:
+                self._read_error = f"cannot read {os.path.basename(self.path)}"
+            print(tagged("warning", f"config reload ignored (cannot read {self.path}); keeping running settings"), flush=True)
 
     def _check_file(self) -> None:
         st = self._stat()
         if st is None:
-            self._read_failures += 1
-            if self._read_failures == READ_RETRY_LIMIT:
-                self._record_error(f"cannot read {os.path.basename(self.path)}")
-                print(tagged("warning", f"config reload ignored (cannot read {self.path}); keeping running settings"), flush=True)
+            self._read_failed()
             return
-        if st == self._last_stat and self._pending_hash is None:
+        if not self._read_failures and st == self._last_stat and self._pending_hash is None:
             return
         try:
             raw_bytes = Path(self.path).read_bytes()
         except OSError:
-            self._read_failures += 1
-            if self._read_failures == READ_RETRY_LIMIT:
-                self._record_error(f"cannot read {os.path.basename(self.path)}")
-                print(tagged("warning", f"config reload ignored (cannot read {self.path}); keeping running settings"), flush=True)
+            self._read_failed()
             return
-        self._read_failures = 0
+        if self._read_failures:
+            self._read_failures = 0
+            with self._lock:
+                self._read_error = None   # the same bytes may still have a validation or engine error
         digest = self._hash_bytes(raw_bytes)
         if digest == self._last_hash:
             self._last_stat = st
@@ -396,6 +402,8 @@ class ConfigReloader:
         for name, (cand_m, deferred, digest) in pending:
             if self._stop.is_set():
                 return
+            if digest != self._last_hash:   # a newer edit failed to parse or validate
+                continue
             outcome = self._try_apply_kind2(name, cand_m, deferred, digest)
             if outcome == "applied":
                 with self._lock:

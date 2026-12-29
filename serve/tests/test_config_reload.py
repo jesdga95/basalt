@@ -14,7 +14,7 @@ from serve.adapted import AdaptedService
 from serve.config import build_parser, model_settings
 from serve.config_diff import classify_changes
 from serve.config_edit import ConfigEditor
-from serve.config_reload import ConfigReloader
+from serve.config_reload import READ_RETRY_LIMIT, ConfigReloader
 from serve.config_text import ConfigText
 from serve.engine.errors import EngineStartError
 from serve.engine.mock import MockEngine
@@ -278,6 +278,24 @@ class TestWatcherAndKind1(unittest.TestCase):
         time.sleep(0.18)
         h.reloader.poll_once()
         self.assertEqual(h.services[0].sampling_defaults["temperature"], 0.9)
+
+    def test_restoring_the_same_file_clears_only_the_read_error(self):
+        h = _Harness(self.tmp, {"version": 2, "models": [{"model": "a.basalt", "alias": "alpha"}]})
+        for invalid in (False, True):
+            if invalid:
+                h.write("{ invalid json")
+            h.tick()
+            before = h.reloader.pending_config()
+            key = h.reloader.status_key()
+            moved = h.path.rename(self.tmp / "moved")
+            for _ in range(READ_RETRY_LIMIT):
+                h.reloader.poll_once()
+            self.assertIn("cannot read", h.reloader.pending_config()["error"])
+            moved.rename(h.path)   # same content, mtime and inode
+            h.reloader.poll_once()
+            self.assertEqual(h.reloader.pending_config(), before)
+            self.assertEqual(h.reloader.status_key(), key)
+            self.assertEqual(h.reloader.needs_restart(), invalid)
 
     def test_bad_json_and_invalid_settings_keep_running_config_and_recover(self):
         h = _Harness(self.tmp, {"version": 2, "models": [{"model": "a.basalt", "alias": "alpha", "temperature": 0.6}]})
@@ -783,6 +801,34 @@ class TestKind2IdleAndRollback(unittest.TestCase):
         self.assertNotIn("tfs", svc0.sampling_defaults)
         self.assertNotIn("tfs", svc1.sampling_defaults)
         self.assertIn("simulated OOM", h.reloader.pending_config()["error"])
+
+    def test_missing_file_pauses_a_queued_reload_until_the_edit_is_confirmed(self):
+        pack = self.tmp / "a.basalt"
+        pack.write_bytes(b"a")
+        eng = _FakeProcessEngine(["--model", str(pack), "--max-context", "8192"], loaded=True)
+        original = {"version": 2, "models": [{"model": str(pack), "alias": "alpha", "max-context": 8192}]}
+        h = _Harness(self.tmp, original, cli_extra=["--engine-bin", "fake-basalt"],
+                     engines={"alpha": eng}, use_mock_engine=False)
+        turn = h.router.join(h.services[0], generation=True)
+        h.router.wait(turn, 5.0)
+        p1, p2, p3, p4 = self._patch_non_mock_reload()
+        with p1, p2, p3, p4:
+            h.write({"version": 2, "models": [{"model": str(pack), "alias": "alpha", "max-context": 65536}]})
+            h.tick()
+            self.assertEqual(h.reloader.pending_config()["waiting_models"], ["alpha"])
+            h.path.unlink()
+            h.router.leave(turn)
+            h.reloader.poll_once()
+            self.assertEqual(eng.unloads, 0)
+            h.write("{ invalid json")
+            h.tick()
+            self.assertIn("not valid JSON", h.reloader.pending_config()["error"])
+            self.assertEqual(eng.unloads, 0)
+            h.write(original)
+            h.tick()
+            self.assertIsNone(h.reloader.pending_config())
+            self.assertEqual(eng.unloads, 0)
+            self.assertEqual(eng.restarts, [])
 
     def test_debouncing_revert_pauses_queued_kind2_reload_without_unloading(self):
         pack = self.tmp / "a.basalt"
