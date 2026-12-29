@@ -208,12 +208,19 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // there are fewer) and a CTA may take several out tiles
     const bool full = MID_TUNED && G == R_CTA0 + R_HV;
     const bool split = G == R_CTA0 + R_HV || (MID_SPLIT == -4 && G >= 2 * R_HV);
-    const PSplit ps = full ? p_split(b, G, -3) : p_split(b, G, split ? MID_SPLIT : -1);
+    // At the full A3B grid the int8 projection leaves enough non-recurrence CTAs to cover the
+    // matrix. Free all the recurrence CTAs from the pair so they can start each head sooner.
+    const bool dedicated = I8R && MID_N == 2048 && G == R_CTA0 + R_HV;
+    const int mode = dedicated ? -2 : full ? -3 : split ? MID_SPLIT : -1;
+    const PSplit ps = p_split(b, G, mode);
     const int mine = ps.n;
     const int rec_n = G < R_HV ? G : R_HV, rec0 = G - rec_n;
     const bool rec_role = b >= rec0;
-    // alpha/beta producers (CTAs holding jobs), the count a rec head waits for
-    const int nab_tot = (R_HV * 2 * T + 7) / 8, nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < G ? nab_tot : G);
+    // Use the idle recurrence CTAs for alpha/beta on the dedicated grid. Each head waits
+    // for exactly the producers with work, including when the window has fewer jobs than CTAs.
+    const int ab_ctas = dedicated ? R_HV : G;
+    const int nab_tot = (R_HV * 2 * T + 7) / 8;
+    const int nab = full ? (nab_tot < 40 ? nab_tot : 40) : (nab_tot < ab_ctas ? nab_tot : ab_ctas);
     const int n_heads = rec_role ? (R_HV - (b - rec0) + rec_n - 1) / rec_n : 0;
     constexpr int O_TILES = O_NOUT / 16;
     const int n_out = p.out != 0 && b < O_TILES ? (O_TILES - b + G - 1) / G : 0;
@@ -268,7 +275,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (mine > 0 && (lw >> 2) + 2 * j < nchunk) pair_xfrag_cg(xs[j], (lw >> 2) + 2 * j, hb, g, t, p.xq, nb32, T);
         // the rec heads' alpha/beta (job = head * 2T + 2t + beta), dealt over the CTAs of the second group
         auto ab_jobs = [&]() {
-            const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
+            const int j0 = full ? (b - Q3_0) * 8 : (dedicated ? b - rec0 : b) * 8, js = full ? 320 : ab_ctas * 8;
             for (int j = j0 + lw; j < R_HV * 2 * T; j += js) {
                 const int head = j / (2 * T), r = j % (2 * T);
                 const float v = ab_one_g(P.ra, head, r & 1, r >> 1, lane);
@@ -278,7 +285,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (p.rflag != 0 && ltid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
         };
         const bool no_qkv = gi >= mine || ps.tile(gi) >= P_NTQ;   // no qkv tile in this group
-        if (!full && gi == 1 && no_qkv) ab_jobs();
+        if (!full && gi == 1 && no_qkv && (!dedicated || rec_role)) ab_jobs();
         if (ltid == 0 && no_qkv) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
         for (int k = gi; k < mine; k += 2) {
             const int ns = P.geo.ns, slot = k % ns;
@@ -319,7 +326,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
             barn(2 + gi, 256);
-            if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
+            if (gi == 1 && !dedicated && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill<I8R>(p, P, ps, k + ns, sm); }   // after the release
