@@ -50,7 +50,8 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
     cmd = [engine_bin, "--model", path, *words, "--gpu-plan"] + (["--gpu", text] if text else []) + \
         (["--gpu-mode", mode_text] if mode_text else []) + (["--gpu-share", share_text] if share_text else [])
     try:
-        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
+        run = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                             creationflags=lifeline.console_flags())
     except (OSError, subprocess.SubprocessError):
         raise ValueError(f"{engine_bin} could not check this model's flags") from None
     errors = [ln.split("error: ", 1)[1].strip() for ln in run.stderr.splitlines() if "error: " in ln]
@@ -70,7 +71,8 @@ def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
     # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
         run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
-                             encoding="utf-8", errors="replace", timeout=60)
+                             encoding="utf-8", errors="replace", timeout=60,
+                             creationflags=lifeline.console_flags())
     except (OSError, subprocess.SubprocessError):
         return False
     return f"unknown argument: {group[0]}" in run.stderr

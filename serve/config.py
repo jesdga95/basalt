@@ -16,6 +16,7 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, adapters, flag_table
+from serve.engine import lifeline
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
 from serve.util.config_json import load_config_json, without_comments
@@ -42,7 +43,7 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     it cannot be run. ValueError for a binary that runs but does not list its flags: it predates the option."""
     try:
         run = subprocess.run([engine_bin, "--list-flags"], capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=30)
+                             errors="replace", timeout=30, creationflags=lifeline.console_flags())
     except (OSError, subprocess.SubprocessError):
         return None
     flags = {w for w in run.stdout.split() if w.startswith("--")}
@@ -56,7 +57,7 @@ def engine_build_of(engine_bin: str) -> dict | None:
     (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
     try:
         run = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
-                             errors="replace", timeout=30)
+                             errors="replace", timeout=30, creationflags=lifeline.console_flags())
     except (OSError, subprocess.SubprocessError):
         return None
     said = re.fullmatch(r"v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
