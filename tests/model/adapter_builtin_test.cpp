@@ -3,6 +3,7 @@
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/core/model_format.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/shipped_profile.hpp"
@@ -19,10 +20,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -242,6 +246,38 @@ int main(int argc, char** argv) {
         check(one.size() == 1 && one[0].flag == "--route-tail-skip" &&
                   one[0].effect == "--route-tail-skip 7 drops low-ranked missed experts",
               "qwen4exp --route-tail-skip 7 is lossy, with its warning");
+        // the pack's own routed experts per token: Qwen4-35B-A3B routes 8, so the bare flag is 7 and rank 8 is refused
+        const auto a3b = std::filesystem::temp_directory_path() / ("basalt-top-k-" + std::to_string(std::random_device{}()) + ".basalt");
+        {
+            const std::string meta = R"({"gguf_kv":{"general.architecture":"qwen4exp","qwen4exp.expert_used_count":8}})";
+            core::FileHeader h{};
+            std::memcpy(h.magic, core::kModelMagic, sizeof h.magic);
+            h.version = core::kModelVersionV2;
+            h.n_sections = 1;
+            h.file_bytes = core::kSectionAlign + meta.size();
+            core::SectionEntry s{};
+            std::memcpy(s.name, "meta", 4);
+            s.offset = core::kSectionAlign;
+            s.bytes = meta.size();
+            std::ofstream f(a3b, std::ios::binary);
+            f.write((const char*) &h, sizeof h).write((const char*) &s, sizeof s);
+            f.seekp((std::streamoff) s.offset).write(meta.data(), (std::streamsize) meta.size());
+        }
+        const auto on_a3b = [&](std::vector<std::string> words) {
+            const auto ao = q->make_options();
+            ao->model = a3b.string();
+            words.insert(words.begin(), "basalt");
+            std::vector<char*> argv;
+            for (auto& w : words) argv.push_back(w.data());
+            int i = 1;
+            const bool taken = take_flag(*q, argv, i, *ao);
+            const int code = taken ? q->finish_flags(*ao).value_or(0) : -1;
+            return std::pair<int, int>{code, ao->route.tail_skip};
+        };
+        check(on_a3b({"--route-tail-skip"}) == std::pair<int, int>{0, 7}, "the bare --route-tail-skip is the pack's k - 1");
+        check(on_a3b({"--route-tail-skip", "7"}) == std::pair<int, int>{0, 7}, "the last rank of the pack's k is taken");
+        check(on_a3b({"--route-tail-skip", "8"}).first == 2, "a rank the pack's router does not have is refused");
+        std::filesystem::remove(a3b);
         const auto all = lossy_of(*q, {"--relaxed-drafting", "--route-prior", "1.5", "--route-tail-skip"});
         check(all.size() == 3 && all[0].flag == "--relaxed-drafting" && all[1].effect == "--route-prior 1.5 changes expert routing" &&
                   all[2].effect == "--route-tail-skip 9 drops low-ranked missed experts",
