@@ -248,6 +248,17 @@ void Dflash2Drafter::post_attn(int l, cudaStream_t s) {
                                      last ? 1 : 0, s, &segs);
 }
 
+bool Dflash2Drafter::send_vocab(const int32_t* anchors, int n, cudaStream_t s, std::string& err) {
+    Dflash2CtxRows::Upload u;
+    if (!vocab_map_.send(anchors, n, s, "dflash2", err, &u)) return false;
+    if (ctx_ids_ != nullptr) {
+        for (int k = 0; k < u.spans; ++k)
+            kernels::stage_selector(vocab_map_.map() + listed_rows_, ctx_ids_, col_of_, listed_rows_, (int) u.first[k],
+                                    (int) u.n[k], c_.rank, pred_all_, succ_all_, pred_, succ_, s);
+    }
+    return true;
+}
+
 // rows 1 .. B - 1, normed by the last layer's post_attn: the head's candidates, the selector's projection, one path through them
 void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, const kernels::CandidateDraw* draw_dev) {
     const int D1 = c_.block - 1;
@@ -346,7 +357,7 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         err = "dflash2: waiting on lane-0 event failed";
         return false;
     }
-    if (vocab_map_.on() && !vocab_map_.send(anchor, count, s, "dflash2", err)) return false;   // every pass's anchors in one upload
+    if (vocab_map_.on() && !send_vocab(anchor, count, s, err)) return false;   // every pass's anchors in one upload
     blk_ = batch_block(count);
     const int pass = pass_slots(blk_);
     for (int i0 = 0; i0 < count; i0 += pass)

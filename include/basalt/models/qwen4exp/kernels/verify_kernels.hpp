@@ -238,4 +238,8 @@ void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream);
 void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
                          const uint32_t* seq_src, void* stream);
 
+/// Stage the two selector rows of each new token in the draft vocabulary ring.
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream);
+
 }  // namespace basalt::kernels

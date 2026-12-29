@@ -536,6 +536,29 @@ __global__ void copy_bytes_from_mapped_kernel(unsigned char* dst, const unsigned
     pdl_wait();
     for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
 }
+
+__device__ __forceinline__ void stage_selector_row(int slot, const int32_t* ids, int32_t* old_ids, int32_t* col_of,
+                                                   int base, int rank, const uint16_t* pred_all, const uint16_t* succ_all,
+                                                   uint16_t* pred, uint16_t* succ) {
+    const int token = ids[slot], col = base + slot;
+    if (threadIdx.x == 0) {
+        // A refresh may move an old token to another slot. Only retire its own mapping.
+        const int old = old_ids[slot];
+        if (old >= 0) atomicCAS(col_of + old, col, -1);
+        old_ids[slot] = token;
+        atomicExch(col_of + token, col);
+    }
+    for (int i = threadIdx.x; i < rank; i += blockDim.x) {
+        pred[(size_t) col * rank + i] = pred_all[(size_t) token * rank + i];
+        succ[(size_t) col * rank + i] = succ_all[(size_t) token * rank + i];
+    }
+}
+
+__global__ void stage_selector_kernel(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int rank,
+                                      const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ) {
+    stage_selector_row(first + blockIdx.x, ids, old_ids, col_of, base, rank, pred_all, succ_all, pred, succ);
+}
+
 __global__ void draft_finish_signal_kernel(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n,
                                            uint32_t* done, const uint32_t* seq_src) {
     pdl_wait();
@@ -552,6 +575,13 @@ void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream) 
     launch_pdl(copy_bytes_from_mapped_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, static_cast<unsigned char*>(dst),
                static_cast<const unsigned char*>(src), n);
     check("copy_bytes_from_mapped");
+}
+
+void stage_selector(const int32_t* ids, int32_t* old_ids, int32_t* col_of, int base, int first, int n, int rank,
+                    const uint16_t* pred_all, const uint16_t* succ_all, uint16_t* pred, uint16_t* succ, void* stream) {
+    stage_selector_kernel<<<n, 256, 0, (cudaStream_t) stream>>>(ids, old_ids, col_of, base, first, rank, pred_all, succ_all,
+                                                               pred, succ);
+    check("stage_selector");
 }
 
 void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n, uint32_t* done,
