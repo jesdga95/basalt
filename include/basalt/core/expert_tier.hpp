@@ -195,6 +195,8 @@ public:
     void begin_token(int n_tokens = 1);
     /// At prompt start, reset lookup counts for both tiers while keeping placements and recency stamps.
     void forget_use();
+    /// Age the lookup counts after a long prompt so that the slots yield sooner to new experts.
+    void soften_use();
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
@@ -355,6 +357,7 @@ public:
     void record_resident_routes(int64_t routes) { hits_ += routes; }
     /// The routed experts so far: hits of the main card's slots, those plus the CPU's, a bus copy's or the second card's.
     int64_t hits() const { return hits_; }
+    int64_t promoted() const { return promoted_; }
     int64_t lookups() const { return hits_ + cpu_; }
     int64_t offloaded() const { return fetched_ + peer_hits_; }
     /// Of `offloaded`, the lookups whose expert a second card held; the rest are bus copies.
@@ -466,6 +469,7 @@ private:
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too, bool defer_peer = false);
+    int effective_admit_margin(int layer) const;
     void promote_pinned(int layer, const Lookup& lk, int i);
     void restore_enqueue(bool ranked_too);
     bool restore_deferred(bool ranked_too);
@@ -752,6 +756,7 @@ private:
     uint64_t visits_ = 0;                   ///< the visits so far, visited_'s clock (stamp_ follows a window later)
     std::vector<uint64_t> visited_;         ///< [layer * n_expert + e] its last visit; one on the card gets none, so its RAM copy goes first
     std::vector<uint8_t> from_file_;        ///< [layer * n_expert + e] a visit took it from the file, no lookup has counted it yet
+    std::vector<core::policy::MissDrift> drift_;   ///< [layer], with adaptive admission
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
     int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took

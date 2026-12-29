@@ -96,6 +96,8 @@ struct ExpertTierSpec {
     /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
     /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
     int admit_margin = 0;
+    /// Keep repeat misses eligible when the margin turns them away, and lower the margin while misses rise.
+    bool adaptive_admission = false;
     /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
     /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs

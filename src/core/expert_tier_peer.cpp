@@ -216,7 +216,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
-    if (s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
+    const int margin = effective_admit_margin(layer);
+    if (margin > 0 && vram_by_use() && looks_[base + e] < best_looks + margin)
         return false;
     const int32_t out_e = peer_owner_[(size_t) slot];
     const uint64_t in_bytes = blob_bytes_at(layer, e);

@@ -470,6 +470,35 @@ int main() {
         CHECK(use_half_life(kUseHalfLife - 1, 1));
     }
 
+    // A layer's misses against its usual rate, including empty windows and a downward shift.
+    {
+        MissDrift d;
+        for (int i = 0; i < MissDrift::kSettle - 1; ++i) {
+            d.observe(5, 20);
+            CHECK(!d.drifting());
+        }
+        const MissDrift before = d;
+        d.observe(0, 0);
+        CHECK(d.windows == before.windows && d.now == before.now && d.usual == before.usual);
+        d.observe(5, 20);
+        CHECK(d.windows == MissDrift::kSettle);
+        for (int i = 0; i < 1500; ++i) d.observe(5, 20);
+        for (int i = 0; i < 100; ++i) {
+            d.observe(5, 20);
+            CHECK(!d.drifting());
+        }
+        int up = 0;
+        for (int i = 0; i < 40; ++i) {
+            d.observe(10, 20);
+            up += d.drifting();
+        }
+        CHECK(up >= 35);
+        for (int i = 0; i < 2000; ++i) d.observe(10, 20);
+        CHECK(!d.drifting());
+        d.observe(2, 20);
+        CHECK(!d.drifting());
+    }
+
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
     // way first, the one used longest ago among equals
     {

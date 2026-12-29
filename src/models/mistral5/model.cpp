@@ -38,6 +38,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -47,6 +49,14 @@ namespace {
 // a first window loads): the pool's first pages map after it, above the VRAM reserve.
 constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
+
+bool hot_swap() {
+    static const bool on = [] {
+        const char* value = std::getenv("BASALT_MISTRAL5_HOT_SWAP");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    return on;
+}
 
 bool automatic_placement(const model::LoadRequest& req) {
     return automatic_vram_placement(req.expert_cache, req.diag_tier_frozen, req.diag_tier_vram, req.diag_tier_ram);
@@ -71,6 +81,10 @@ bool vmm_lazy_ok(const model::LoadRequest& req) {
 }
 
 }  // namespace
+
+void Mistral5Model::note_long_read() {
+    if (hot_swap() && tier_) tier_->soften_use();
+}
 
 int verify_window_rows(const model::LoadRequest& req, int drafts) {
     // A single slot drafting kMaxDrafts verifies kSoloRows rows on one card, on a tensor pair and beside a peer alike.
@@ -695,6 +709,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.adaptive_admission = hot_swap();
     s.lead_copies = true;
     s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     if (layers == (int) std::size(kLayerSlotWeights) || layers == (int) std::size(kLayerSlotWeights) - 1)   // the drafter's block last
