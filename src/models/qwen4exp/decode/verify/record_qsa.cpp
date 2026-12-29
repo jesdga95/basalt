@@ -146,6 +146,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             // Complete blocks consume the budget and the unfinished tail is always included. If the last row
             // fits, the whole window takes the identity selection. Keep all keys for later sparse windows.
             QsaDecQPost qp = q_post_args();
+            qp.replay_index = n > 1 && v_.ar_on();
             qp.skip_identity = ID == 128 && n <= kVerifySegMaxT;   // qsa_block_scores' bounded decode grid
             const int32_t* last = qp.skip_identity ? v_.step_ + (n - 1) * kStepCount + kStepNKv : nullptr;
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,

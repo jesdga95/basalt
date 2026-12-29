@@ -9,6 +9,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -99,6 +100,7 @@ void run_shape(int shape, int iters) {
     float *raw[4], *qidx[4];
     for (int i = 0; i < 4; ++i) { raw[i] = dalloc<float>((size_t) MT * ID); qidx[i] = dalloc<float>((size_t) MT * IQ * ID); }
     int32_t* steps = dalloc<int32_t>((size_t) MT * k::kStepCount);
+    int32_t* replay_pos = dalloc<int32_t>(MT);
     int32_t* pos_k = dalloc<int32_t>((size_t) MT * NKV);
     int32_t* pos_i = dalloc<int32_t>((size_t) MT * IQ);
     // blocking streams: they wait for the uploads (pageable cudaMemcpy on the legacy stream) before they read them
@@ -130,6 +132,7 @@ void run_shape(int shape, int iters) {
         float *r = raw[w] + (size_t) row * ID, *q = qidx[w] + (size_t) row * IQ * ID;
         args(st[w], r, q, row, a, b);
         b.skip_identity = w == 3;
+        b.replay_index = b.skip_identity && n > 1;
         const int32_t* count = b.skip_identity ? a.steps + (n - 1) * k::kStepCount + k::kStepNKv : nullptr;
         auto pair = [&](cudaStream_t st_) {
             k::bf16_gemv_fp32_mmvf_pair(mixed + (size_t) row * N, N, wik, r, ID, ID, wiq, q, IQ * ID, IQ * ID, N, n,
@@ -160,13 +163,15 @@ void run_shape(int shape, int iters) {
         for (int n : ns) {
             if (p + n >= max_cells) break;
             std::vector<int32_t> hs((size_t) MT * k::kStepCount), hk((size_t) MT * NKV), hi((size_t) MT * IQ);
+            std::vector<int32_t> hp(n);
             const int32_t off = rep % 2 ? 37 : 0;   // an image prompt's rotary offset on every other pass
             for (int t = 0; t < n; ++t) {
+                hp[t] = (int32_t) (p + t);
                 k::qsa_step_fill(hs.data() + t * k::kStepCount, p + t, s);
                 for (int h = 0; h < NKV; ++h) hk[t * NKV + h] = (int32_t) (p + t) + off;
                 for (int h = 0; h < IQ; ++h) hi[t * IQ + h] = (int32_t) (p + t) + off;
             }
-            up(steps, hs); up(pos_k, hk); up(pos_i, hi);
+            up(steps, hs); up(pos_k, hk); up(pos_i, hi); up(replay_pos, hp);
             std::vector<float> hx((size_t) n * N);
             for (auto& x : hx) x = nd(rng) * (rep % 7 == 0 ? 30.f : 1.f);
             ck(cudaMemcpy(mixed, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "mixed");
@@ -174,6 +179,20 @@ void run_shape(int shape, int iters) {
             old_front(n);
             new_front(1, 0, n, windows % 2);
             new_front(3, 0, n, windows % 2);
+            // A full-prefix window only takes the snapshot. Replay the keys at commit, including the rotary offset.
+            const int32_t* end = hs.data() + (n - 1) * k::kStepCount;
+            if (n > 1 && end[k::kStepNKv] <= end[k::kStepWidth]) {
+                k::QsaCommitLayers a{};
+                State& x = st[3];
+                a.layer[0] = {raw[3], x.snap, iknorm, x.tail, x.dead, x.pooled, x.bpos, max_cells, ID};
+                a.pos = replay_pos;
+                a.rope_pos = pos_k;
+                a.rope_stride = NKV;
+                a.epsilon = 1e-6f;
+                a.n_layers = 1;
+                a.n_tok = n;
+                k::native_qsa_indexer_commit_layers(a, s, sc, cs);
+            }
             for (int t = 0; t < n; ++t) new_front(2, t, 1, 1);
             ck(cudaStreamSynchronize(cs), "sync");
             ck(cudaGetLastError(), "launch");
@@ -186,7 +205,6 @@ void run_shape(int shape, int iters) {
             // The last row governs the entire window, including one spanning the first omitted block.
             report("raw keys (skip)", ndiff_d(raw[0], raw[3], r0.size()));
             report("tail snapshot (skip)", ndiff_d(st[0].snap, st[3].snap, TS));
-            const int32_t* end = hs.data() + (n - 1) * k::kStepCount;
             if (end[k::kStepWidth] < end[k::kStepNKv])
                 report("normed queries (skip)", ndiff_d(qidx[0], qidx[3], q0.size()));
             report("tail snapshot (new)", ndiff_d(st[0].snap, st[1].snap, TS));
