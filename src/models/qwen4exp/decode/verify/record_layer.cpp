@@ -443,6 +443,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
+    packed_xh = false;
     const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
@@ -467,6 +468,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                 pa.tally = v_.tally_ != nullptr ? v_.tally_ + l * g.n_expert : nullptr;
             }
             if (sh_pair && route_planned && v_.route_done_ != nullptr && native_router_pair_plan_supported((int) N, (int) NE, (int) K, n)) {
+                packed_xh = n > 1 && v_.tile_type(l) == 40;
+                if (packed_xh) pa.xh = v_.xh16_;
                 native_router_pair_plan_2048(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_,
                                              (const uint16_t*) w_gi->data, v_.sh_g_, v_.ids_, v_.w_, n, g.norm_topk, pa,
                                              v_.route_done_, cs);
