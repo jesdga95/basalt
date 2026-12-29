@@ -236,6 +236,39 @@ class Http(unittest.TestCase):
         self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
         self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
 
+    def test_responses_endpoint_carries_timings_matching_chat_and_messages(self):
+        chat_code, chat = self.call("/v1/chat/completions",
+                                    {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64})
+        self.assertEqual(chat_code, 200)
+        msg_code, msg = self.call("/v1/messages",
+                                  {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64})
+        self.assertEqual(msg_code, 200)
+        resp_code, resp = self.call("/v1/responses",
+                                    {"model": "basalt", "input": "hi", "max_output_tokens": 64})
+        self.assertEqual(resp_code, 200)
+        self.assertIn("timings", resp)
+        self.assertEqual(resp["timings"]["predicted_per_second"], 50)
+        self.assertEqual(set(resp["timings"].keys()), set(chat["timings"].keys()))
+        self.assertEqual(set(resp["timings"].keys()), set(msg["timings"].keys()))
+        # Streaming /v1/responses carries timings on the final response.completed event (not earlier ones).
+        req = urllib.request.Request(
+            self.base + "/v1/responses",
+            data=json.dumps({"model": "basalt", "input": "hi", "max_output_tokens": 64, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        events = []
+        with urllib.request.urlopen(req, timeout=10) as r:
+            self.assertEqual(r.status, 200)
+            for raw in r:
+                line = raw.decode().strip()
+                if line.startswith("data: "):
+                    events.append(json.loads(line[6:]))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertNotIn("timings", events[0]["response"])
+        self.assertEqual(events[-1]["response"]["timings"]["predicted_per_second"], 50)
+        self.assertEqual(set(events[-1]["response"]["timings"].keys()), set(chat["timings"].keys()))
+
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
             self.assertEqual(r.status, 200)

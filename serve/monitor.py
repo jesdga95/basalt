@@ -326,7 +326,8 @@ class Monitor:
                     calls.append((item.get("output_index", it.get("id")), it.get("call_id") or it.get("id"), it.get("name"),
                                   it.get("arguments") or "", True))
                 elif kind in ("response.completed", "response.incomplete"):
-                    usage = (item.get("response") or {}).get("usage")
+                    resp = item.get("response") or {}
+                    usage, timings = resp.get("usage"), resp.get("timings")
         except (AttributeError, IndexError, TypeError, KeyError):
             return
         if not (content or reasoning or usage or timings or calls):
