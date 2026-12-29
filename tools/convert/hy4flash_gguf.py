@@ -427,6 +427,8 @@ def build(a, Job, source_record, die) -> None:
         else:
             job.chunks(ENGRAM_SECTION, plan.engram_chunks(pool, hist), size=plan.engram_out_bytes())
             engram_cost = H.engram_error(hist[0]) if hist[0] is not None else {}
+            if engram_cost.get("non_finite"):
+                raise S.ConvertError(f"the Engram table holds {engram_cost['non_finite']} non-finite values")
 
         if not dry and copied_sections:
             checksums = {name: sha for name, _, _, sha in w.entries}
