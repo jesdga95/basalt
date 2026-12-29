@@ -41,6 +41,19 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
     return true;
 }
 
+void PrefillFfnImpl::sample_share_span(int buf) {
+    if (buf < 0 || buf > 1 || !share_span_armed_[buf] || !share_start_ev_[buf] || !share_end_ev_[buf]) return;
+    share_span_armed_[buf] = false;
+    float ms = 0.f;
+    if (cudaEventElapsedTime(&ms, share_start_ev_[buf], share_end_ev_[buf]) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (!(ms > 0.0f)) return;
+    const double s = (double) ms * 1e-3;
+    share_gpu_s_ = share_gpu_s_ > 0.0 ? 0.4 * share_gpu_s_ + 0.6 * s : s;
+}
+
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
 bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
@@ -61,6 +74,12 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
     const int buf = il & 1;
+    share_span_armed_[buf] = false;
+    bool share_span_started = false;
+    if (prefillp::kStqCpuShare && share_start_ev_[buf] && share_end_ev_[buf]) {
+        share_span_started = cudaEventRecord(share_start_ev_[buf], st) == cudaSuccess;
+        if (!share_span_started) (void) cudaGetLastError();
+    }
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
     std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
@@ -185,9 +204,10 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
             if (!plan.order.empty()) {
                 const PromptHost& host = m_.prompt_host();
                 const double row_bytes = (double) n * sizeof(float);
-                const int take = prefillp::cpu_prefill_take(rates, plan.work, plan.main_rows, plan.main_bytes, plan.blob,
-                                                            row_bytes, row_bytes, host.share_rows,
-                                                            plan.order.size() == active.size(), kCpuRows);
+                const size_t max_k = plan.order.size() == active.size() ? plan.order.size() - 1 : plan.order.size();
+                const double budget_s = prefillp::stq_cpu_share_budget(share_gpu_s_);
+                const int take = prefillp::stq_cpu_share_take(rates, plan.work, row_bytes, host.share_rows,
+                                                              budget_s, max_k);
                 if (take > 0) {
                     std::vector<int32_t> tok_row((size_t) T, -1);
                     std::vector<uint8_t> taken((size_t) NE, 0);
@@ -201,9 +221,11 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                                 other.end());
                     basalt::log::info("basalt deepseek41",
                                       "stq cpu share layer %d T=%d: take %d/%zu pinned (%zu pairs), main_rows %lld, "
-                                      "main_bytes %.1f MiB, blob %.2f MiB",
+                                      "main_bytes %.1f MiB, blob %.2f MiB, cpu_est %.1f ms, budget %.1f ms",
                                       il, T, take, plan.order.size(), cpu.pair.size(), (long long) plan.main_rows,
-                                      plan.main_bytes / 1048576.0, plan.blob / 1048576.0);
+                                      plan.main_bytes / 1048576.0, plan.blob / 1048576.0,
+                                      prefillp::stq_cpu_share_cost_s(rates, plan.work, take, row_bytes) * 1e3,
+                                      budget_s * 1e3);
                     const PromptHost* hp = &host;
                     cpu_on = true;
                     cpu_thread = std::thread([this, tl, x, n, hp, &cpu, &cpu_err] {
@@ -721,6 +743,8 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         cudaEventRecord(dq_free_[d], st);
     }
+    if (share_span_started && cudaEventRecord(share_end_ev_[buf], st) == cudaSuccess) share_span_armed_[buf] = true;
+    else if (share_span_started) (void) cudaGetLastError();
     if (pj.armed) {
         // the peer's rows must land before the weighted sum reads them
         if (!sp->join(st, err)) return false;

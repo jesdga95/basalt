@@ -48,6 +48,10 @@ PrefillFfnImpl::~PrefillFfnImpl() {
     }
     for (int i = 0; i < 2; ++i)
         if (h_done_[i]) cudaEventDestroy(h_done_[i]);
+    for (int i = 0; i < 2; ++i) {
+        if (share_start_ev_[i]) cudaEventDestroy(share_start_ev_[i]);
+        if (share_end_ev_[i]) cudaEventDestroy(share_end_ev_[i]);
+    }
     if (cpu_hrows_done_ev_) cudaEventDestroy(cpu_hrows_done_ev_);
     if (ring_free_) cudaEventDestroy(ring_free_);
     if (ids_ev_in_) cudaEventDestroy(ids_ev_in_);
@@ -334,6 +338,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     }
     const int buf = il & 1;
     if (!stage_ok(cudaEventSynchronize(h_done_[buf]), err)) return false;
+    if (layer_is_exl3(el)) sample_share_span(buf);
     if (layer_is_exl3(el)) {
         ahead_primed_ = false;
         if (m_.cards() > 1 && (run_layers_ <= 0 || il == tier_lo_ + run_layers_ - 1) && !wait_cpu_rows(err))
