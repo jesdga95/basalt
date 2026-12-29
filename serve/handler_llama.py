@@ -72,7 +72,8 @@ def llama_routes(router, shared):
         def _model_control(self, path, req):
             """llama-server's POST /models/load and /models/unload. A load is queued and answered at once; GET
             /models/sse reports its progress. A model already in the asked state answers success too, and the feed
-            sends its status again: the client's view was out of date."""
+            sends its status again: the client's view was out of date. An unload while the model's load still waits
+            for its turn cancels that load, as llama-server's does; once its swap has begun, the load runs to its end."""
             if req.get("model") is not None:
                 router.await_model(req["model"])        # a model still being registered is waited for, bounded
             target = router.service_for(req.get("model"))
@@ -88,6 +89,10 @@ def llama_routes(router, shared):
                     self._repeat(target)
                 else:
                     router.load_soon(target)
+                self._json(200, {"success": True})
+                return
+            if router.cancel_load(target):              # the feed reports it unloaded again
+                self._repeat(target)
                 self._json(200, {"success": True})
                 return
             try:

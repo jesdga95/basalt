@@ -92,6 +92,22 @@ class Feed(Base):
         row = {m["id"]: m for m in self.get("/v1/models")[1]["data"]}["B"]
         self.assertEqual((row["status"]["value"], row["status"]["failed"]), ("failed", True))   # pi reads the flag
 
+    def test_a_cancelled_load_reports_unloaded(self):
+        # llama.cpp's chat app settles its waiting load on this record, once it has asked for the cancel
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].release.clear()
+        self.addCleanup(self.engines["A"].release.set)
+        running = self.chat_later("A")
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        r = self.open()
+        self.assertEqual(self.post("/models/load", {"model": "B"})[0], 200)
+        self.until(r, "B", "loading")
+        self.assertEqual(self.post("/models/unload", {"model": "B"})[0], 200)
+        data = self.until(r, "B", "unloaded")
+        self.assertNotIn("exit_code", data)
+        self.engines["A"].release.set()
+        running.join(10)
+
     def test_an_engine_that_dies_reports_unloaded(self):
         self.assertEqual(self.chat("A")[0], 200)
         r = self.open()

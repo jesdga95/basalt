@@ -1,14 +1,18 @@
 """The router's answers to llama.cpp's chat app: GET /props in router mode, and POST /models/load and /models/unload,
-also while the server is paused and for adapter entries."""
+also while the server is paused or asleep, under the queue limits, while a load waits or runs, and for adapter
+entries."""
 from __future__ import annotations
 
 import json
+import threading
 import time
 import unittest
+from unittest import mock
 
 from serve import adapters
 from serve.adapted import AdaptedService
 from serve.router import Router
+from serve.router_queue import LEFT
 from serve.startup import RETRY_AFTER_S
 from serve.tests.test_router import Base
 
@@ -17,6 +21,20 @@ class LlamaBase(Base):
     def status(self, name):
         """`name`'s status value in /v1/models."""
         return {m["id"]: m for m in self.get("/v1/models")[1]["data"]}[name]["status"]["value"]
+
+    def hold_a(self):
+        """A loaded, with one request running on it until its engine's `release` is set; the request's thread."""
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].release.clear()
+        self.addCleanup(self.engines["A"].release.set)
+        t = self.chat_later("A")
+        self.wait_until(lambda: self.engines["A"].generating == 1)
+        return t
+
+    def queue_b(self):
+        """POST /models/load of B while A's request runs: B's load waits in the queue."""
+        self.assertEqual(self.post("/models/load", {"model": "B"}), (200, '{"success": true}'))
+        self.wait_until(lambda: self.queued() == ["B"])
 
 
 class Props(LlamaBase):
@@ -162,6 +180,141 @@ class ModelsLoad(LlamaBase):
         self.assertEqual(self.chat("A")[0], 200)                # a request's load in place ends the failure too
         self.assertEqual(self.status("A"), "loaded")
         self.assertEqual(self.router.errors, {})
+
+    def test_models_load_while_asleep_answers_503(self):
+        # the queue refuses the turn at once; the client gets that answer, not a success for a load that never starts
+        a = self.engines["A"]
+        a.can_sleep = lambda: True                              # the swap engine sleeps as test_pool_routing's does
+        a.sleep = lambda **_: setattr(a, "asleep", True)
+        a.wake = lambda **_: setattr(a, "asleep", False)
+        a.discard = a.unload
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.post("/sleep", {}), (200, '{"status": "asleep"}'))
+        status, body = self.post("/models/load", {"model": "B"})
+        self.assertEqual(status, 503, body)
+        self.assertIn("POST /wake", json.loads(body)["error"]["message"])
+        time.sleep(0.1)
+        self.assertNotIn(("start", "B"), self.events)
+        self.assertEqual(self.router.pending, set())
+        self.assertEqual(self.status("B"), "unloaded")
+
+    def test_models_load_with_the_queue_full_answers_429(self):
+        self.router.max_queue = 1
+        running = self.hold_a()
+        waiting = self.chat_later("A")
+        self.wait_until(lambda: self.queued() == ["A"])        # the one place max-queue allows
+        status, body = self.post("/models/load", {"model": "B"})
+        self.assertEqual(status, 429, body)
+        self.assertIn("max-queue", json.loads(body)["error"]["message"])
+        self.assertEqual(self.router.pending, set())
+        self.assertEqual(self.status("B"), "unloaded")
+        self.engines["A"].release.set()
+        running.join(10)
+        waiting.join(10)
+        time.sleep(0.1)
+        self.assertNotIn(("start", "B"), self.events)
+
+    def test_a_waiting_models_load_takes_a_max_queue_place(self):
+        # a background load waits like a request, as /v1/load does: it holds one of max-queue's places
+        self.router.max_queue = 1
+        running = self.hold_a()
+        self.queue_b()
+        self.assertEqual(self.chat("A")[0], 429)
+        self.engines["A"].release.set()
+        running.join(10)
+        self.wait_until(lambda: self.status("B") == "loaded")
+
+    def test_a_waiting_models_load_outlasts_queue_timeout(self):
+        # no client waits on a background load, so queue-timeout does not end it; it loads once its turn comes.
+        # The timeout is set once A is loaded: A's own first load, which a request waits on, takes longer than it.
+        running = self.hold_a()
+        self.router.queue_timeout = 0.1
+        self.queue_b()
+        time.sleep(0.3)
+        self.assertEqual((self.queued(), self.status("B")), (["B"], "loading"))
+        self.engines["A"].release.set()
+        running.join(10)
+        self.wait_until(lambda: self.status("B") == "loaded")
+
+    def test_models_load_of_a_sleeping_model_answers_success_and_leaves_it_asleep(self):
+        # llama.cpp's chat app and pi count a sleeping model as loaded and never ask; the next request wakes it
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].asleep = True                         # idle-sleep, as test_model_feed fakes it
+        self.assertEqual(self.post("/models/load", {"model": "A"}), (200, '{"success": true}'))
+        time.sleep(0.1)
+        self.assertTrue(self.engines["A"].asleep)
+        self.assertEqual(self.order(), [("start", "A")])
+        self.assertEqual(self.router.pending, set())
+
+
+class ModelsUnloadOfALoad(LlamaBase):
+    """POST /models/unload while the model loads: llama.cpp's chat app and pi cancel a load this way."""
+
+    def test_unload_cancels_a_waiting_load(self):
+        running = self.hold_a()
+        self.queue_b()
+        self.assertEqual(self.post("/models/unload", {"model": "B"}), (200, '{"success": true}'))
+        self.assertEqual((self.queued(), self.router.pending), ([], set()))
+        self.assertEqual(self.status("B"), "unloaded")
+        self.engines["A"].release.set()
+        running.join(10)
+        time.sleep(0.1)
+        self.assertEqual(self.order(), [("start", "A")])        # A keeps its engine; B never starts
+        self.assertEqual(self.router.running, 0)
+        self.assertEqual(self.post("/models/load", {"model": "B"})[0], 200)     # a later load is not held back
+        self.wait_until(lambda: self.status("B") == "loaded")
+
+    def test_a_load_right_after_a_cancel_waits_and_loads(self):
+        # the cancelled load's thread ends after the new load has begun: it must not clear the new one's mark
+        running = self.hold_a()
+        self.queue_b()
+        gate, leave = threading.Event(), self.router.leave
+
+        def late_leave(turn):                                   # the cancelled turn's thread ends only once let go
+            if turn.state == LEFT:
+                gate.wait(5)
+            leave(turn)
+        with mock.patch.object(self.router, "leave", late_leave):
+            self.assertEqual(self.post("/models/unload", {"model": "B"})[0], 200)
+            self.queue_b()
+            gate.set()
+            time.sleep(0.1)
+        self.assertEqual((self.status("B"), self.router.pending), ("loading", {id(self.svcs["B"])}))
+        self.engines["A"].release.set()
+        running.join(10)
+        self.wait_until(lambda: self.status("B") == "loaded")
+        self.assertEqual(self.events.count(("start", "B")), 1)
+        self.wait_until(lambda: self.router.pending == set())
+
+    def test_unload_with_a_request_waiting_for_the_model_answers_409(self):
+        # the request still needs the model, so the load goes on
+        running = self.hold_a()
+        self.queue_b()
+        waiting = self.chat_later("B")
+        self.wait_until(lambda: self.queued() == ["B", "B"])
+        status, body = self.post("/models/unload", {"model": "B"})
+        self.assertEqual((status, json.loads(body)["error"]["type"]), (409, "model_busy"))
+        self.engines["A"].release.set()
+        running.join(10)
+        waiting.join(10)
+        self.wait_until(lambda: self.status("B") == "loaded")
+        self.assertEqual(self.events.count(("start", "B")), 1)
+
+    def test_unload_during_the_swap_answers_409(self):
+        # llama-server kills a starting model; here a swap that has begun runs to its end
+        self.engines["B"].hold_start = True
+        self.assertEqual(self.post("/models/load", {"model": "B"})[0], 200)
+        self.wait_until(lambda: ("start", "B") in self.events)
+        self.assertEqual(self.post("/models/unload", {"model": "B"})[0], 409)
+        self.engines["B"].gate.set()
+        self.wait_until(lambda: self.status("B") == "loaded")
+
+    def test_unload_of_a_model_with_a_running_request_answers_409(self):
+        running = self.hold_a()
+        self.assertEqual(self.post("/models/unload", {"model": "A"})[0], 409)
+        self.engines["A"].release.set()
+        running.join(10)
+        self.assertEqual(self.status("A"), "loaded")
 
 
 

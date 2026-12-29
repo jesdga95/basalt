@@ -6,7 +6,7 @@ import threading
 
 from serve.adapted import base_of
 from serve.model_feed import ModelFeed
-from serve.router_queue import GRANTED
+from serve.router_queue import FAILED, GRANTED, LEFT, WAITING
 from serve.startup import READY
 
 # llama-server's fields on every /v1/models row: no model here can be deleted, and each comes from the configuration
@@ -78,18 +78,46 @@ class RouterModels:
         """POST /models/load: load `svc` in the background the way a request would, taking a turn and then loading, so
         a swap waits for the running requests and no other swap ends the model mid-load. A model current but unloaded
         loads in place; a loaded one is left as it is. A second call while the first is pending does nothing. An adapter
-        entry loads its base model."""
+        entry loads its base model. The turn is taken here, since join() does not wait: a turn the queue refuses (the
+        server asleep, the queue full) raises its error for the caller to answer."""
         svc = base_of(svc)
         with self.cv:
             if self.stopping or id(svc) in self.pending:
                 return
             self.pending.add(id(svc))
-        threading.Thread(target=self._load_soon, args=(svc,), daemon=True, name="load").start()
-
-    def _load_soon(self, svc) -> None:
         turn = self.join(svc)
+        with self.cv:
+            if turn.state == FAILED:
+                self.pending.discard(id(svc))
+                raise turn.error
+            self.load_turns[id(svc)] = turn
+        threading.Thread(target=self._load_soon, args=(svc, turn), daemon=True, name="load").start()
+
+    def cancel_load(self, svc) -> bool:
+        """POST /models/unload of a model whose background load still waits for its turn: the load leaves the queue,
+        as a request whose client left does, and the model stays unloaded. False, changing nothing, when there is no
+        such load, when its swap has begun (it runs to its end), or when a request also waits for the model."""
+        svc = base_of(svc)
+        with self.cv:
+            turn = self.load_turns.get(id(svc))
+            if turn is None or turn.state != WAITING:
+                return False
+            if self.swap is not None and self.swap["svc"] is svc:
+                return False
+            if any(t.svc is svc and t is not turn for t in self.queue):
+                return False
+            self.queue.remove(turn)
+            turn.state = LEFT
+            del self.load_turns[id(svc)]
+            self.pending.discard(id(svc))
+            self.cv.notify_all()
+        print(f"[server] {svc.model}: load cancelled (POST /models/unload)", flush=True)
+        return True
+
+    def _load_soon(self, svc, turn) -> None:
         try:
-            self.wait(turn, None)
+            if not self.wait(turn, None):               # cancelled while it waited
+                return
             self.load(svc)
         except Exception as e:  # noqa: BLE001 - the failure is kept for the model's row; the server stays up
             # a failed swap recorded its own error; this is a load in place, the model being current
@@ -100,4 +128,6 @@ class RouterModels:
         finally:
             self.leave(turn)
             with self.cv:
-                self.pending.discard(id(svc))
+                if self.load_turns.get(id(svc)) is turn:    # not a later load's, started after a cancel
+                    del self.load_turns[id(svc)]
+                    self.pending.discard(id(svc))

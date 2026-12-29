@@ -111,6 +111,7 @@ class Router(RouterQueue, RouterStatus, RouterModels):
         self.peaks = Peaks()                            # each model's high-water marks since start, for /metrics
         self.session_dates = SessionDates(POOL_SESSION_LIMIT, session_dates_path)   # one pin per session, shared by all replicas
         self.pending: set[int] = set()                  # id(service) of each background load not yet finished
+        self.load_turns: dict[int, Turn] = {}           # each background load's turn once it has one, by id(service)
         self.feed: ModelFeed | None = None              # GET /models/sse, made with its first subscriber
 
     def replicas_for(self, svc):
