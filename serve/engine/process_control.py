@@ -1,7 +1,6 @@
 """The engine's control channel: VRAM, sleep and wake, traces, image and video encoding, and control lines."""
 from __future__ import annotations
 
-import os
 import queue
 import subprocess
 import threading
@@ -10,6 +9,7 @@ import time
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine import suspend
 from serve.engine.errors import EngineDied, EngineSilent, WakeBlocked
+from serve.engine.media_file import enc_path
 from serve.util import vram
 from serve.engine.process_lines import request_err
 
@@ -18,15 +18,7 @@ _WAKE = object()
 
 
 def _enc_path(path) -> str:
-    """Keep simple paths and quote path fields that the engine would split."""
-    text = os.fspath(path)
-    if not isinstance(text, str):
-        raise TypeError("image encoder paths must be text")
-    if "\r" in text or "\n" in text or "\0" in text:
-        raise ValueError("image encoder paths cannot contain CR, LF or NUL")
-    if not any(ch.isspace() or ch == '"' for ch in text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return enc_path(path, label="image encoder")
 
 
 class WakeEvent(threading.Event):
@@ -386,38 +378,44 @@ class EngineControl:
         (nothing is written on the way), and answers {"conversations", "ram_mib", "disk_conversations", "disk_mib"}.
         The line goes over stdin like STOP, so neither the service FIFO nor the control lines are held: no request in
         flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
-        slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
-        when the engine reaches it. The engine's refusal comes back as its ValueError."""
-        run = self._run
-        if not self.alive():
-            raise EngineDied("the engine is not running")
+        slots decode). A timed-out command remains queued. A retry first waits for its reply within the same
+        timeout, without sending another command if that wait expires. A refusal raises ValueError."""
         with self.cache_lock:
-            q = run.cache_q
-            while True:                                   # an earlier call's late answer is not this one's
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            self._send("CACHE CLEAR", target=(run.proc, run.wlock))
+            run = self._run
+            if run.proc is None or run.ended or run.proc.poll() is not None:
+                raise EngineDied("the engine is not running")
             deadline = time.monotonic() + timeout
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise TimeoutError("the engine did not answer the CACHE CLEAR command")
+
+            def reply(previous=False):
                 try:
-                    line = q.get(timeout=left)
+                    line = run.cache_q.get(timeout=max(0, deadline - time.monotonic()))
                 except queue.Empty:
+                    if previous:
+                        raise TimeoutError("the previous CACHE CLEAR is still pending; no new clear sent") from None
                     raise TimeoutError("the engine did not answer the CACHE CLEAR command") from None
+                run.cache_pending = False
                 if line is None:
                     raise EngineDied("the engine ended")
-                line = line.strip()
-                if line.startswith("CACHE ERR"):
-                    raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
-                out = {}
-                for kv in line.split()[1:]:
-                    k, _, v = kv.partition("=")
-                    out[k] = int(v) if v.isdigit() else v
-                return out
+                return line.strip()
+
+            if run.cache_pending:
+                reply(previous=True)                    # even an error belongs to the previous caller
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("the previous CACHE CLEAR used the timeout; no new clear sent")
+            run.cache_pending = True
+            try:
+                self._send("CACHE CLEAR", target=(run.proc, run.wlock))
+            except EngineDied:
+                run.cache_pending = False
+                raise
+            line = reply()
+            if line.startswith("CACHE ERR"):
+                raise ValueError(line[len("CACHE ERR"):].strip() or "the engine refused to clear the cache")
+            out = {}
+            for kv in line.split()[1:]:
+                k, _, v = kv.partition("=")
+                out[k] = int(v) if v.isdigit() else v
+            return out
 
     ENC_TIMEOUT_S = 300.0
 
@@ -631,7 +629,7 @@ class EngineControl:
         """
         self.batch_progress = time.monotonic()
 
-    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None):
+    def _drain_control(self, until: str | tuple[str, ...], born: int | None = None, *, state=None):
         """Drain through the reply, retiring the child if the control stream goes quiet before its terminator."""
         proc, lines = self.proc, self.lines
         silence = float(self.silence_s or 0)
@@ -652,6 +650,6 @@ class EngineControl:
                 return None
             heard = time.monotonic()
             if line.startswith("DONE"):
-                self._parse_done(line)
+                self._parse_done(line, state=state)
             if line.startswith(until) or line.startswith("ERR"):
                 return line

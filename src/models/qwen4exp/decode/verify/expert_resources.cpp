@@ -1,6 +1,7 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "peer_coverage.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -15,6 +16,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/core/progress.hpp"
@@ -65,6 +67,8 @@ bool Verifier::dm_init(std::string& err) {
     const ModelGeometry& g = *g_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
+    peer_only_tail_ = false;
+    bool needs_coverage = false;
     bool fine = false;   // the planner is off because nothing needs it
     const bool peers = peer_ != nullptr || !xpeers_.empty();
     // an EXL3/STQ pack: the float-row layers (CPU warm-up and the peer's EXL3 product)
@@ -88,6 +92,9 @@ bool Verifier::dm_init(std::string& err) {
     else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
+        // A host-planned miss can run on the GPU over PCIe. The device plan always sends it to the CPU,
+        // whose Q5_K dot rounds differently. Keep these pairs on the host plan unless both cards cover the model.
+        if (f.d_type == 13 && (f.gu_type == 8 || f.gu_type == 13)) needs_coverage = true;
         if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
         // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
         // joins when a peer card is present.
@@ -96,6 +103,21 @@ bool Verifier::dm_init(std::string& err) {
         else if (peers && f.gu_act == basalt::kernels::cpu::kNativeActF32 &&
                  (lay.has_per_expert(l) || !basalt::kernels::exl3_expert_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)))
             why = "mixed-rate EXL3/STQ layers stay on the host-planned tail";
+    }
+    if (why == nullptr && needs_coverage) {
+        if (basalt::models::qwen4exp::shape_index() != basalt::models::qwen4exp::kA3bShape ||
+            split || all_resident_ || peer_ == nullptr || !xpeers_.empty() || route_prior_ > 0.0f || route_tail_skip_ > 0 ||
+            !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g.n_layers * g.n_expert)) {
+            why = "these Q5_K down pairs require full two-card residency with standard routing";
+            fine = true;
+        } else if (kv_loan_expected_) {
+            // Even after a fallback the graph allocations change how many expert slots a KV grow takes.
+            // Keep the host plan from the start when the configured context already needs a loan.
+            why = "the configured KV needs room from the expert cache";
+            fine = true;
+        } else {
+            peer_only_tail_ = true;
+        }
     }
     if (why != nullptr) {
         if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
@@ -129,9 +151,6 @@ bool Verifier::dm_init(std::string& err) {
               mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
               mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
               mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
-              cudaMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == cudaSuccess &&
-              cudaMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == cudaSuccess &&
-              cudaMemset(d->vsync, 0, (kDmCap + 1) * 4) == cudaSuccess &&
               cudaMalloc(&d->xq_pub, d->xq_stride) == cudaSuccess &&
               cudaMalloc((void**) &d->pub, (size_t) d->rings * 16) == cudaSuccess &&
               cudaMemset(d->pub, 0, (size_t) d->rings * 16) == cudaSuccess &&
@@ -142,7 +161,6 @@ bool Verifier::dm_init(std::string& err) {
         cudaGetLastError();
         d->landed_pin = nullptr;
     }
-    d->vram = -1;
     if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
         ok = cudaMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == cudaSuccess &&
              basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -188,11 +206,10 @@ bool Verifier::dm_init(std::string& err) {
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const auto& f = lay.fmt[(size_t) l];
             ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-            d->pq2 |= f.gu_type == 42;
         }
         // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
         // that holds their kernel; the rows are then f16 for all of them
-        bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
+        bool tile_all = dec_moe_peer_tile_ok();
         for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
         for (PeerExperts* xpe : xpeers_) {
             if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
@@ -200,7 +217,7 @@ bool Verifier::dm_init(std::string& err) {
             tile_all = dec_moe_peer_tile_ok();
         }
         d->ptile = tile_all;
-        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl);
+        d->pblocks = dec_moe_peer_blocks(d->ptile, false, d->pexl);
         if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
             err = "verify: device-planned MoE f16 rows";
             return false;
@@ -247,7 +264,7 @@ bool Verifier::dm_init(std::string& err) {
             }
             {
                 const OnDevice onx(x.dev);
-                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile, false, d->pexl) / sharing(x.dev));
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->ptile, false, d->pexl) / sharing(x.dev));
                 ok = ok && cudaStreamCreateWithFlags(&x.ps, cudaStreamNonBlocking) == cudaSuccess &&
                      basalt::kernels::dec_moe_table_load(x.ps) &&
                      cudaMalloc((void**) &x.ptab, (size_t) LE * 8) == cudaSuccess &&
@@ -265,7 +282,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (d->pdev >= 0) {
         hs_init();
-        gs_init();
+        if (!peer_only_tail_) gs_init();   // keep the recurrent state on the main card across planner changes
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
@@ -317,8 +334,8 @@ void Verifier::dm_free() {
         for (void* h : {(void*) x.h_ring, (void*) x.h_w})
             if (h) cudaFreeHost(h);
     }
-    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
-                    (void*) d->vsync, d->xq_pub, (void*) d->wstat,
+    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off,
+                    d->xq_pub, (void*) d->wstat,
                     (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
                     (void*) d->route_counts})
         if (p) cudaFree(p);

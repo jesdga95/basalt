@@ -39,6 +39,8 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
 _UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
+_STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*')    # the inside of a JSON string
+_CUT_ESCAPE = re.compile(r"(?:\\(?:u[0-9a-fA-F]{0,3})?)?")    # nothing, or an escape still arriving
 _WORDS = {"true": True, "false": False, "null": None}
 
 
@@ -109,12 +111,19 @@ class _Value:
         self.open: list = []            # the arrays and objects not closed yet, outermost first
         self.key = ""                   # of the innermost object: the key its next value belongs to
         self.want = "value"             # value | item (or the container's end) | after (a comma or that end)
+        self.seen = 0                   # how far the arriving JSON string has been checked
 
     def _put(self, value) -> None:
         if isinstance(self.open[-1], list):
             self.open[-1].append(value)
         else:
             self.open[-1][self.key] = value
+
+    def _arriving(self, s: str) -> bool:
+        """Whether the JSON string at `s[self.at]` is good so far and not closed, reading only its new text; anything
+        else is left to the decoder."""
+        self.seen = _STRING_BODY.match(s, max(self.seen, self.at + 1)).end()
+        return _CUT_ESCAPE.fullmatch(s, self.seen) is not None
 
     def read(self, s: str):
         """(value, end) once `s`, which only grows between calls, holds it whole, else None; text that cannot be a
@@ -152,6 +161,8 @@ class _Value:
                 self.open.append(new)
                 self.at, self.want = self.at + 1, "item"
                 continue
+            if c == '"' and self._arriving(s):
+                return None
             r = _scalar(s, self.at)
             if r is None or not self.open:
                 return r
@@ -214,15 +225,9 @@ class Gemma4Parser:
                    json.dumps(value, ensure_ascii=False, separators=(",", ":")))
         self.first = False
 
-    def _close(self, out: list) -> None:
-        """The call's arguments closed into valid JSON; no "tool_call" follows."""
-        if self.sub == "string":
-            self.args[self.key] = "".join(self._str_chunks)
-            self._str_chunks.clear()
-        if self.call is not None:
-            self._args(out, "}")
-            self.call = None
-        self.sub = "skip"
+    def _drop(self) -> None:
+        """The call made no sense: its streamed arguments stay open and no "tool_call" follows."""
+        self.call, self.sub = None, "skip"
 
     # ------------------------------------------------------------------ text outside a call
     @staticmethod
@@ -350,7 +355,7 @@ class Gemma4Parser:
             try:
                 r = _key(self.buf, 0)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
@@ -373,7 +378,7 @@ class Gemma4Parser:
             try:
                 r = self.value.read(self.buf)
             except ValueError:
-                self._close(out)
+                self._drop()
                 return True
             if r is None:
                 return False
@@ -409,7 +414,7 @@ class Gemma4Parser:
                 self.buf = self.buf[1:]
                 self._end(out)
             else:
-                self._close(out)
+                self._drop()
             return True
         if sub == "tail":               # the call's own end follows its closing brace
             if self.buf.startswith(CALL_END):
@@ -442,21 +447,11 @@ class Gemma4Parser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: flush what is held. A call cut off mid-way is closed into valid JSON without a "tool_call"
-        (a string value keeps the text it has; a key or a nested value not yet whole is left out); text that was only
-        the start of a marker is text."""
+        """End of generation: flush what is held. A call cut off mid-way gets no "tool_call" and its arguments stay
+        open; text that was only the start of a marker is text."""
         out: list[Event] = []
         if self.state == "call":
-            if self.call is not None:
-                if self.sub == "string":
-                    if self.buf:
-                        self._str_chunks.append(self.buf)
-                    self.args[self.key] = "".join(self._str_chunks)
-                    self._str_chunks.clear()
-                    self._args(out, _encode_json_str(self.buf)[1:-1] + '"')
-                self._args(out, "}")
-                self.call = None
-            elif self.sub == "name" and self.buf.strip():
+            if self.call is None and self.sub == "name" and self.buf.strip():
                 out.append(Event("content", CALL + self.buf))
         elif self.buf:
             out.append(Event("reasoning" if self.state == "reasoning" else "content", self.buf))

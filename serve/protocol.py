@@ -68,7 +68,7 @@ class InputStream:
 
     def __init__(self):
         self._cv = threading.Condition()
-        self._chunks: collections.deque = collections.deque()
+        self._chunks = collections.deque()
         self._closed = False
         self._cancelled = False
         self._error: BaseException | None = None
@@ -88,7 +88,9 @@ class InputStream:
     def push(self, item) -> None:
         """One chunk: text, token ids, or a StreamingInput. StreamClosed once closed, StreamCancelled once
         cancelled (the session has ended; a chunk already sent precedes the stop)."""
-        chunk = _normalize(item)
+        self._push(_normalize(item))
+
+    def _push(self, chunk) -> None:
         with self._cv:
             if self._cancelled:
                 raise StreamCancelled("the input stream was cancelled")
@@ -119,6 +121,11 @@ class InputStream:
             self._cv.notify_all()
 
     # the consumer side
+
+    def failed_with(self, exc: BaseException) -> bool:
+        """Whether exc is the error handed off by the producer."""
+        with self._cv:
+            return self._error is exc
 
     def get(self, timeout: float | None = None):
         """The next chunk, or None once the stream is closed and drained. StreamTimeout when `timeout`

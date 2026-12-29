@@ -2,10 +2,10 @@
 // the vocabulary mask against a token-by-token check. Ends with a timing line for allows() and fill_bitmask_view().
 #include "grammar_test_fixture.hpp"
 #include "tool_form_fixture.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/grammar/grammar.hpp"
 #include "basalt/program/grammar/schema.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>

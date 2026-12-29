@@ -13,6 +13,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "models/deepseek41/session.hpp"
 #include "basalt/ggml/ggml.h"
 
@@ -42,7 +43,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -216,6 +216,9 @@ public:
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
+    bool can_resume(int64_t pos, int64_t stop) const override {
+        return prefillp::may_resume(pos, (int64_t) hist_.size(), stop, whole_from_, kWindow);
+    }
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
@@ -285,6 +288,7 @@ private:
     bool open_prompt_path(int n_tokens);
     void settle_tier();
     void forget_tier_use();
+    void detach_short_prompt();
     void release_short_prompt();
     void close_prompt_path(bool reset_prompt = true);
     void tap_features();
@@ -319,6 +323,10 @@ private:
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
+        if (!exec && graph_pause_ > 0) {
+            --graph_pause_;
+            return body();
+        }
         if (!exec) {
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
@@ -331,11 +339,20 @@ private:
             }
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
+            if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
+                (void) cudaGetLastError();
+                exec = nullptr;
+                graph_pause_ = kGraphPause;
+                basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
+                return body();
+            }
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
+    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
+    int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
@@ -439,7 +456,7 @@ private:
     float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
     float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
-    std::unique_ptr<Prefill> prefill_;
+    std::shared_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
@@ -452,7 +469,7 @@ private:
     int64_t whole_from_ = 0;   ///< the first position to save at or go back to, after a read that left rows short (prefillp::whole_from)
     int64_t kv_valid_ = 0;     ///< upper bound on valid KV cells in VRAM (zeroed by kv_trim(0) so stale checkpoints cannot mount past it)
     std::vector<std::pair<Session*, int64_t>> batch_cells_;
-    static constexpr const char* kSkippedRows = "deepseek41: that position's rows were left short by a prompt read: state is saved or resumed only at a read's stop";
+    static constexpr const char* kSkippedRows = "deepseek41: a prompt read skipped window rows that this position needs";
     float *x_ = nullptr, *x2_ = nullptr, *cur_ = nullptr, *normed_ = nullptr, *attn_out_ = nullptr, *moe_out_ = nullptr,
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;

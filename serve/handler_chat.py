@@ -21,10 +21,15 @@ from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
-from serve.handler_body import _checked_max_tokens, _clean_log_token, request_path
+from serve.handler_body import _checked_max_tokens, _clean_log_token
 
 
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
+
+
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
 
 
 class ChatRoutes:
@@ -50,20 +55,6 @@ class ChatRoutes:
         except ResponsesError as e:
             self._json(e.status, e.body())
         return True
-
-    def _stream_error(self, obj) -> None:
-        """An error after the stream's headers went out (a request that waited for a swap), in the API's own form."""
-        path = request_path(self.path)
-        err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
-        if path == "/v1/messages":
-            data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
-        elif path == "/v1/responses":
-            data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                        ensure_ascii=False).encode() + b"\n\n"
-        else:
-            data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
-        self.wfile.write(data)
-        self.wfile.flush()
 
     def _openai(self, req):
         messages, tools, kw = self.svc.dialect.openai_to_messages(req)
@@ -93,32 +84,41 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        chunks = primed(self.svc.monitor.capture(
-            openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                          session=session, live=self.live, include_usage=include_usage,
-                          pin_session=self._pin_session(), on_taken=commit_date), "openai"), ids)
+        generation = openai_chunks(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                   session=session, live=self.live, include_usage=include_usage,
+                                   pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "openai")
+        with closing(generation), closing(captured):
+            chunks = primed(captured, ids)
+            with closing(chunks):
+                if not req.get("stream"):
+                    result = openai_collect(chunks)
+                else:
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for c in chunks:
+                            if c is None:
+                                self.wfile.write(b": keep-alive\n\n")      # SSE comment
+                                self.wfile.flush()
+                                continue
+                            self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()                                 # client left: stop the engine
+                    except EngineDied as e:                          # mid-stream
+                        self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started: no 400 now
+                        self._json(500, {"error": {"type": "server_error", "message": str(e)}})
         if not req.get("stream"):
-            return self._json(200, openai_collect(chunks))
-        self._sse()
-        more = getattr(self.svc.engine, "has_buffered_token", None)
-        try:
-            for c in chunks:
-                if c is None:
-                    self.wfile.write(b": keep-alive\n\n")      # SSE comment
-                    self.wfile.flush()
-                    continue
-                self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
-                if more is None or not more():
-                    self.wfile.flush()
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-        except OSError:
-            cancel.set()                                 # client left: stop the engine
-            chunks.close()
-        except EngineDied as e:                          # mid-stream
-            self._json(503, {"error": {"type": "server_error", "message": self._died(e)}})
-        except ValueError as e:                          # engine ERR after the stream started: no 400 now
-            self._json(500, {"error": {"type": "server_error", "message": str(e)}})
+            return self._json(200, result)
 
     def _responses(self, req):
         # Only the request that acquired the conversation lease may release it.
@@ -198,8 +198,7 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
@@ -349,31 +348,39 @@ class ChatRoutes:
                                              image_access=self._image_access())
         _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
         cancel = self._client_cancel()
-        events = primed(self.svc.monitor.capture(
-            anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
-                              session=session, live=self.live,
-                              pin_session=self._pin_session(), on_taken=commit_date), "anthropic"), ids)
+        generation = anthropic_events(self.svc, req, ids, thinking, tools, max_new, cancel, force=force,
+                                      session=session, live=self.live,
+                                      pin_session=self._pin_session(), on_taken=commit_date)
+        captured = self.svc.monitor.capture(generation, "anthropic")
+        with closing(generation), closing(captured):
+            events = primed(captured, ids)
+            with closing(events):
+                if not req.get("stream"):
+                    result = anthropic_collect(events)
+                else:
+                    try:
+                        self._sse()
+                    except OSError:
+                        cancel.set()
+                        return
+                    more = getattr(self.svc.engine, "has_buffered_token", None)
+                    try:
+                        for item in events:
+                            if item is None:
+                                self.wfile.write(b": keep-alive\n\n")
+                                self.wfile.flush()
+                                continue
+                            name, e = item
+                            self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
+                            if more is None or not more():
+                                self.wfile.flush()
+                        self.wfile.flush()
+                    except OSError:
+                        cancel.set()
+                    except EngineDied as e:                          # mid-stream: an Anthropic error event
+                        self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
+                    except ValueError as e:                          # engine ERR after the stream started
+                        message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+                        self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
         if not req.get("stream"):
-            return self._json(200, anthropic_collect(events))
-        self._sse()
-        more = getattr(self.svc.engine, "has_buffered_token", None)
-        try:
-            for item in events:
-                if item is None:
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
-                    continue
-                name, e = item
-                self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                 json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
-                if more is None or not more():
-                    self.wfile.flush()
-            self.wfile.flush()
-        except OSError:
-            cancel.set()
-            events.close()
-        except EngineDied as e:                          # mid-stream: an Anthropic error event
-            self._json(503, {"type": "error", "error": {"type": "api_error", "message": self._died(e)}})
-        except ValueError as e:                          # engine ERR after the stream started
-            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
-            self._json(500, {"type": "error", "error": {"type": "api_error", "message": message}})
+            return self._json(200, result)

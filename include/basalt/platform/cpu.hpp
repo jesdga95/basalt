@@ -18,6 +18,7 @@ enum class CpuAffinity {
 };
 
 struct CpuTopology {
+    bool guest_topology = false;  ///< the guest may hide differences between the host cores
     bool is_hybrid = false;
     int p_cores = 0;                ///< Physical performance cores
     int p_threads = 0;              ///< Total logical threads on performance cores

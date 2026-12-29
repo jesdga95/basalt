@@ -1,6 +1,8 @@
 // Flash-Next adapter. Decode, prefill and the drafter stay on the engine's own paths (core/verify, prefill,
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
 #include "basalt/model/memory_plan.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/memory.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
@@ -17,7 +19,7 @@
 #include "basalt/core/elastic_kv.hpp"
 
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-#include "qwen4exp_kernel_stack.hpp"
+#include "models/qwen4exp/kernel_stack.hpp"
 #endif
 
 namespace basalt::models::qwen4exp {
@@ -34,6 +36,38 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
     std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const override {
+        if (o.gpus.mode == program::GpuMode::Tensor && o.batch > 1 && o.gpus.cards.size() == 2 &&
+            !o.gpus.cards[0].tensor_keep) {
+            // Choose the largest viable prefix that leaves both cards room for every expert half.
+            // Do this before engine_run reloads the full expert layout for the weight reader.
+            o.plan_spec = planned_spec(o);
+            model::MemoryAsk ask;
+            ask.o = &o;
+            ask.req.paths = {o.model};
+            ask.req.ple_io = o.ple_io;
+            ask.kv = o.kv;
+            ask.context = o.max_context;
+            ask.host_available = platform::available_memory();
+            ask.host_pinnable = platform::known_pinnable_memory();
+            for (const auto& c : o.gpus.cards) ask.cards.push_back({c.device, c.index, c.free, c.info.vram});
+            const int requested = o.batch;
+            std::string why;
+            for (; o.batch > 1; --o.batch) {
+                model::MemoryPlan plan;
+                plan_memory(ask, plan);
+                if (!plan.reason.empty()) {
+                    log::error("basalt generate", "tensor slot plan: %s", plan.reason.c_str());
+                    return 1;
+                }
+                if (plan.cards.size() == 2 && plan.fits_full()) {
+                    for (size_t i = 0; i < 2; ++i) o.gpus.cards[i].tensor_keep = plan.cards[i].tensor_keep;
+                    break;
+                }
+                why = plan.why;
+            }
+            if (requested != o.batch)
+                log::warn("basalt generate", "tensor: %d of %d slots admitted before load: %s", o.batch, requested, why.c_str());
+        }
         return run_engine(static_cast<Options&>(o), cards);
     }
 
@@ -55,12 +89,17 @@ public:
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic;
     }
-    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
-    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
+    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that names
+    // an MTP drafter never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one)
+    bool reads_beside(const program::CommonOptions& o) const override {
+        const std::string& drafter = static_cast<const Options&>(o).drafter;
+        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp";
+    }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
-    size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
+    size_t kernel_stack_limit_bytes() const override { return measured_kernel_stack_bytes(); }
 #endif
 
     // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);

@@ -3,6 +3,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -15,7 +16,7 @@
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "split_budget.hpp"
-#include <chrono>
+#include "tensor_budget.hpp"
 #include <thread>
 
 namespace basalt::models::qwen4exp::generate {
@@ -167,9 +168,19 @@ int cache_size(Context& context) {
         // The batched prompt path's chunk buffers are allocated later, so they are reserved here - an over-subscribed
         // allocation can page to system memory and crawl.  With borrowing - the default with a profile - the prompt
         // path lends cache slots instead (`pf_borrow`, hoisted above so both cache-size branches read the same one).
-        // Under TP=2, experts are permanently VRAM-resident (no borrowing) and init_prompt picks the exact prefill chunk
-        // that fits in the remaining free VRAM on both ranks, so do not charge the pre-auto ceiling (65536) here.
-        const int64_t prefill_mib = (!tp_on && o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 : 0;
+        // Under TP=2, experts are permanently VRAM-resident (no borrowing) and init_prompt picks the largest chunk that
+        // fits beside the reserve and post-prompt allocations; reserve at least the smallest chunk and TP sync here.
+        const int64_t prefill_b = (o.prefill_chunk > 0 && !pf_borrow)
+            ? (tp_on
+                   ? (int64_t) basalt::core::cuda_malloc_bytes(basalt::prefill::Prefill::bytes_needed(
+                         g, ss, std::min<int64_t>(o.prefill_chunk, kTensorMinPromptChunk), true)) +
+                     (int64_t) tensor_sync_vram_bytes(std::min<int64_t>(o.prefill_chunk, kTensorMinPromptChunk),
+                                                      g.n_embd, g.n_expert_used,
+                                                      basalt::kernels::verify_window_rows(o.batch, o.spec),
+                                                      context.tp->link == basalt::kernels::TpLink::Host,
+                                                      basalt::kernels::TpSync::kSlots)
+                   : ((int64_t) (160 + (o.prefill_chunk * 680) / 1024) << 20))
+            : 0;
         // What loads after the cache is sized (late_bytes.hpp), from the pack's geometry and the flags: the reserve is the
         // VRAM this card keeps free while the engine serves, so everything the card still allocates is counted here,
         // beside the reserve: what the rest of the start allocates, and what the first requests add (`first_b` of it).
@@ -202,6 +213,8 @@ int cache_size(Context& context) {
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
+        la.gdn_fold = basalt::core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == basalt::program::GpuMode::One, slot_windows,
+                                                        *context.mtp_on && !*context.df_on && !*context.dm_on, o.vision, o.spec);
         // the deferred checkpoint copy's spare device buffer: one running state of the first card's layers, its head
         // included (on a layer split too)
         la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? (multi_gpu ? (*context.split_at)[0] : g.n_layers) : 0;
@@ -213,7 +226,7 @@ int cache_size(Context& context) {
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
-        const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
+        const int64_t fixed = reserve_b + prefill_b + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
                                           (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
@@ -251,7 +264,7 @@ int cache_size(Context& context) {
         }
         if (rows < want)
             basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
-        const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
+        const int64_t base_b = reserve_b + prefill_b + (int64_t) lb.held() + gs_b + first_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
         int64_t extra_pin_b = 0;
@@ -334,7 +347,7 @@ int cache_size(Context& context) {
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;
         int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
-        int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
+        int64_t reserve = reserve_b + prefill_b + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         if (context.prepare_dmtp) {
             // Never trade resident experts for the drafter's conservative peak estimate.
@@ -368,15 +381,18 @@ int cache_size(Context& context) {
         // tensor mode holds every expert: the batch windows' graphs took what was left beside them before the first
         // requests' rings and the page-locked mapping were counted, so they give back what the experts are short, down
         // to the room the slots' first use needs anyway
-        if (tp_on && !profile.empty() && slots < (int64_t) profile.size() && o.window_graph_bytes > graph_floor) {
-            const int64_t short_b = (int64_t) bytes_for_slot_count(profile_blobs, (int64_t) profile.size(), cache_slot_bytes) -
-                                    ((int64_t) free_b - reserve);
-            const int64_t give = std::min<int64_t>(short_b, o.window_graph_bytes - graph_floor);
+        if (tp_on && !profile.empty() && o.window_graph_bytes > graph_floor) {
+            const int64_t short_b = (int64_t) tensor_cache_bytes(cache_slot_bytes, profile.size()) - ((int64_t) free_b - reserve);
+            const int64_t give = tensor_graph_refund(o.window_graph_bytes, graph_floor, short_b);
             o.window_graph_bytes -= give;
             late_b -= give;
             reserve -= give;
             slots = slots_within_budget(profile_blobs, (int64_t) free_b - reserve, cache_slot_bytes);
             auto_cache_budget_bytes = std::max<int64_t>((int64_t) free_b - reserve, 0);
+        }
+        if (tp_on && o.serve) {
+            const LateBytes lb_taken = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, true);
+            o.post_prompt_bytes = (int64_t) lb_taken.held() + gs_b + first_b + extra_pin_b;
         }
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
@@ -424,14 +440,14 @@ int cache_size(Context& context) {
         }
         if (o.expert_cache < min_slots && !o.vram_reserve_given && o.vram_reserve_mib > kSmallReserveMib) {
             // the largest reserve (in MiB) that still leaves min_slots
-            const int64_t fit_mib = ((int64_t) free_b - draft_bind - late_b - min_cache_bytes) / (1 << 20) - prefill_mib;
+            const int64_t fit_mib = ((int64_t) free_b - prefill_b - draft_bind - late_b - min_cache_bytes) / (1 << 20);
             if (fit_mib >= kSmallReserveMib) {
                 const int r = (int) std::min<int64_t>(fit_mib, o.vram_reserve_mib);
                 size_t avail_r = 0;
                 if (basalt::core::gpu_mem_info_after_reserve((size_t) r << 20, &avail_r, nullptr) != cudaSuccess)
                     return fatal_start_error("cannot read free VRAM for the smaller reserve");
                 int64_t s2 = slots_within_budget(profile_blobs,
-                                                 (int64_t) avail_r - (((int64_t) prefill_mib << 20) + draft_bind + late_b),
+                                                 (int64_t) avail_r - (prefill_b + draft_bind + late_b),
                                                  cache_slot_bytes);
                 if (!profile.empty()) s2 = std::min<int64_t>(s2, (int64_t) profile.size());
                 if (s2 >= min_slots) {
@@ -441,7 +457,7 @@ int cache_size(Context& context) {
                     o.vram_reserve_mib = r;
                     o.expert_cache = (int) s2;
                     auto_cache_budget_bytes = std::max<int64_t>(
-                        (int64_t) avail_r - (((int64_t) prefill_mib << 20) + draft_bind + late_b), 0);
+                        (int64_t) avail_r - (prefill_b + draft_bind + late_b), 0);
                 }
             }
         }
@@ -449,7 +465,7 @@ int cache_size(Context& context) {
             // what is short, and what makes room: the numbers a small card picks from
             const int64_t at_reserve = o.vram_reserve_given ? o.vram_reserve_mib
                                                             : std::min(o.vram_reserve_mib, kSmallReserveMib);
-            const int64_t need_b = ((at_reserve + prefill_mib) << 20) + draft_bind + late_b + min_cache_bytes;
+            const int64_t need_b = (at_reserve << 20) + prefill_b + draft_bind + late_b + min_cache_bytes;
             const int64_t short_mib = std::max<int64_t>(1, (need_b - (int64_t) free_b + (1 << 20) - 1) >> 20);
             const int64_t session_mib =
                 (int64_t) (basalt::core::session_bytes(g, o.max_context, K, 0, multi_gpu ? (*context.split_at)[0] : g.n_layers) >> 20);

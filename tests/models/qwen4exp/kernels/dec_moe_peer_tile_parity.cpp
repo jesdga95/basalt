@@ -16,13 +16,13 @@
 #include "basalt/kernels/moe_ffn.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -296,7 +296,7 @@ int main() {
     ck(cudaMemcpy(d_lay, lays.data(), lays.size() * sizeof(lays[0]), cudaMemcpyHostToDevice), "lay");
     void* pscr = dmal<uint8_t>(K::dec_moe_peer_scratch_bytes(H, F));
     unsigned int* parr = dmal<unsigned int>(16);
-    const int pblocks = K::dec_moe_peer_blocks(false, true);
+    const int pblocks = K::dec_moe_peer_blocks(true);
     if (pblocks <= 0) {
         std::printf("the tile kernel cannot launch cooperatively on device %d: skipped\n", pd);
         return 77;
@@ -317,7 +317,7 @@ int main() {
     pa.seq_m = h_words + 16; pa.done_m = h_words + 32; pa.rows_m = h_rows;
     pa.ptr = d_ptab; pa.lay = d_lay; pa.n_expert = NE; pa.k = KK; pa.n_embd = H; pa.n_ff = F; pa.steps = RINGS;
     pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag;
-    if (!K::dec_moe_peer_launch(pa, pblocks, sp, false, true)) std::exit(2);
+    if (!K::dec_moe_peer_launch(pa, pblocks, sp, true)) std::exit(2);
     for (int s = 0; s < RINGS; ++s) {
         const Window& w = wins[(size_t) s];
         const int n = w.T * KK;

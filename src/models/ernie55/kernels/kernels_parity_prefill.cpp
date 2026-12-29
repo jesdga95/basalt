@@ -313,4 +313,64 @@ void test_prefill_fast_kernels() {
     }
 }
 
+void test_stq_prompt_helpers() {
+    std::mt19937 rng(2026);
+    std::uniform_real_distribution<float> ud(-8.0f, 8.0f);
+    // 1. gather_f32_to_f16, cast_f32_to_f16, and gather_f16 (bit-exact vs __float2half_rn)
+    {
+        const int T = 17, R = 29, N = 256;
+        std::vector<float> hx((size_t) T * N);
+        for (float& v : hx) v = ud(rng);
+        std::vector<int32_t> htok((size_t) R);
+        for (int i = 0; i < R; ++i) htok[(size_t) i] = (int32_t) (rng() % (unsigned) T);
+        DevBuf<float> dx(hx.size());
+        DevBuf<int32_t> dtok(htok.size());
+        DevBuf<uint16_t> ddst((size_t) R * N), dxf16((size_t) T * N), ddst16((size_t) R * N);
+        dx.upload(hx);
+        dtok.upload(htok);
+        gather_f32_to_f16(dx.ptr, dtok.ptr, ddst.ptr, R, N, nullptr);
+        cast_f32_to_f16(dx.ptr, dxf16.ptr, (int64_t) T * N, nullptr);
+        gather_f16(dxf16.ptr, dtok.ptr, ddst16.ptr, R, N, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hgot((size_t) R * N), hgot16((size_t) R * N);
+        ddst.download(hgot);
+        ddst16.download(hgot16);
+        int bad = 0, bad16 = 0;
+        for (int r = 0; r < R; ++r) {
+            const int src = htok[(size_t) r];
+            for (int c = 0; c < N; ++c) {
+                const uint16_t want = __half_as_ushort(__float2half_rn(hx[(size_t) src * N + c]));
+                if (hgot[(size_t) r * N + c] != want) ++bad;
+                if (hgot16[(size_t) r * N + c] != want) ++bad16;
+            }
+        }
+        check_tol("gather_f32_to_f16 bit-exact vs __float2half_rn", bad == 0 ? 0.0 : 1.0, 0.0);
+        check_tol("cast_f32_to_f16 + gather_f16 bit-exact", bad16 == 0 ? 0.0 : 1.0, 0.0);
+    }
+    // 2. situ_glu_interleaved_f16 (beta=4.0, linear_beta=25.0)
+    {
+        const int R = 19, F = 256;
+        const float beta = 4.0f, lbeta = 25.0f;
+        std::vector<float> hgu((size_t) R * 2 * F);
+        for (float& v : hgu) v = ud(rng) * 3.0f;
+        DevBuf<float> dgu(hgu.size());
+        DevBuf<uint16_t> dh((size_t) R * F);
+        dgu.upload(hgu);
+        situ_glu_interleaved_f16(dgu.ptr, dh.ptr, R, F, beta, lbeta, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<uint16_t> hgot((size_t) R * F);
+        dh.download(hgot);
+        std::vector<float> got_f((size_t) R * F);
+        std::vector<double> ref_d((size_t) R * F);
+        for (size_t i = 0; i < got_f.size(); ++i) {
+            got_f[i] = __half2float(__ushort_as_half(hgot[i]));
+            const double g = hgu[2 * i], u = hgu[2 * i + 1];
+            const double sg = (double) beta * std::tanh(g / (double) beta) / (1.0 + std::exp(-g));
+            const double su = (double) lbeta * std::tanh(u / (double) lbeta);
+            ref_d[i] = sg * su;
+        }
+        check_tol("situ_glu_interleaved_f16 vs fp64", rel_l2_err(got_f, ref_d), 1e-3);
+    }
+}
+
 }  // namespace ernie55_kernels_parity_detail

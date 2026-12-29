@@ -1,6 +1,7 @@
 // src/models/inkling2/model_loans.cpp - Inkling 2's expert loans, promotion, room accounting and refill.
 #include "models/inkling2/model_internal.hpp"
 #include "basalt/models/vram_reserve.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -41,7 +42,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <new>
@@ -585,18 +585,25 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
         return false;
     }
     // the region beside the card's spare and the reserve the card holds now (a reserve it could not meet stays unmet)
-    // (the copies go by the counted room, the layers below by the card's own free memory: those come back byte for byte)
+    // (the copies go by the counted room, then by the card's own free memory, which can be below the count; the layers
+    // below by the card's: those come back byte for byte)
     const uint64_t room0 = room();
     if (lend_keep_ == 0) lend_keep_ = std::max<uint64_t>(room0, 1);
     const uint64_t clamp = image_lend_clamp(spare_ != 0, elastic_keep());
     const uint64_t want = bytes + image_lend_keep(held_free(clamp), room0, clamp);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    if (has_spill_ && room0 < want && promoted() > 0) {
+    if (has_spill_ && (room0 < want || free_b < want) && promoted() > 0) {
         const int64_t before = promoted();
         const int64_t before_total = card_copies();
+        const auto drop = [&](uint64_t need, uint64_t& freed) {
+            const bool gone = demote(need, freed);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            return gone;
+        };
         uint64_t freed = 0;
-        const bool ok = demote(want - room0, freed);
+        const bool ok = (room0 >= want || drop(want - room0, freed)) &&
+                        give_back(want, [&] { return (uint64_t) free_b; }, [&] { return promoted(); }, drop);
         lend_copies_ += before - promoted();
         log_copy_change("image encoder lend", before_total, bytes);
         if (!ok) {
@@ -604,7 +611,6 @@ bool InklingModel::lend_room(uint64_t bytes, std::string& err) {
             err = "the expert copies could not go back to RAM for the image encoder";
             return false;
         }
-        basalt::core::gpu_mem_info(&free_b, &total_b);
     }
     for (size_t i = ranges_.size(); i-- > 0 && free_b < want;) {
         Range& r = ranges_[i];

@@ -3,6 +3,11 @@
 //
 //     build/native_expert_bench <shard1.gguf> <layer[,layer...]> <groups> <tokens per group> <ref mode> <mode> [iters]
 //
+// The expert geometry comes from the layer's gate tensor, or from a fused gate_up tensor (gate rows, then up rows,
+// per expert, as llama.cpp stores the Inkling's). An NVFP4 down beside an i-quant gate/up packs an FP32
+// scale tail after the down rows; the bench writes {1, 1, 1, 0} there (the GGUF keeps that scale in a separate
+// tensor, and its value does not change the time or the bitwise comparison).
+//
 // Modes are EXP_MODE values.  A group is one expert (distinct blobs, ~2 MB each, so G >= 8 does not fit
 // in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
 // reference mode's: the verify window's text depends on it.
@@ -43,7 +48,6 @@ int main(int argc, char** argv) {
     const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
     int failures = 0;
     cudaStream_t s;
     cudaStreamCreate(&s);
@@ -53,35 +57,45 @@ int main(int argc, char** argv) {
     for (int l : layers) {
         const basalt::TensorInfo* t[3] = {};
         const char* roles[3] = {"gate", "up", "down"};
-        for (const auto& ti : gguf.tensors())
+        bool fused = false;
+        for (const auto& ti : gguf.tensors()) {
             for (int r = 0; r < 3; ++r)
                 if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
+            if (ti.name == "blk." + std::to_string(l) + ".ffn_gate_up_exps.weight") {
+                t[0] = t[1] = &ti;
+                fused = true;
+            }
+        }
         if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        if (t[0]->shape.size() < 3) { std::printf("layer %d: gate tensor is not [H, FF, experts]\n", l); ++failures; continue; }
+        const int64_t H = (int64_t) t[0]->shape[0], FF_FULL = (int64_t) t[0]->shape[1] / (fused ? 2 : 1), FF = FF_FULL;
+        const size_t n_exp = (size_t) t[0]->shape[2];
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
         }
-        // Raw GGUF tensors have no packed scale tail. Including it in the stride shifts every later expert.
-        if (f.tail) {
-            std::printf("layer %d: use packed experts for layouts with scale tails\n", l);
-            ++failures;
-            continue;
-        }
         cpu::NativeFmt ff;    // the full expert's geometry, for strides into the GGUF
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF_FULL, ff, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
         }
-        const size_t dsz = f.bytes - f.down_off, dsz_full = ff.bytes - ff.down_off;
+        // the GGUF has no scale tail: strides into it leave it out, the packed blob keeps it after the down rows
+        const size_t dsz = f.bytes - f.tail - f.down_off, dsz_full = ff.bytes - ff.tail - ff.down_off;
         const size_t drow = dsz / H, drow_full = dsz_full / H;
         std::vector<uint8_t> blobs((size_t) G * f.bytes);
         for (int g = 0; g < G; ++g) {
-            const size_t E = (size_t) ((g * 37 + 5) % 256);
+            const size_t E = (size_t) (g * 37 + 5) % n_exp;
             uint8_t* b = blobs.data() + (size_t) g * f.bytes;
-            std::memcpy(b, gguf.tensor_data(*t[0]) + E * ff.up_off, f.up_off);
-            std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
+            const uint8_t* g_src = gguf.tensor_data(*t[0]) + E * ff.up_off * (fused ? 2 : 1);
+            const uint8_t* u_src = fused ? g_src + ff.up_off : gguf.tensor_data(*t[1]) + E * ff.up_off;
+            std::memcpy(b, g_src, f.up_off);
+            std::memcpy(b + f.up_off, u_src, f.up_off);
             for (int64_t r = 0; r < H; ++r)
                 std::memcpy(b + f.down_off + r * drow, gguf.tensor_data(*t[2]) + E * dsz_full + r * drow_full, drow);
+            if (f.tail) {
+                const float tail[4] = {1.f, 1.f, 1.f, 0.f};
+                std::memcpy(b + f.bytes - f.tail, tail, sizeof tail);
+            }
         }
         std::mt19937 rng(17 + l);
         std::normal_distribution<float> nd(0.f, 1.f);

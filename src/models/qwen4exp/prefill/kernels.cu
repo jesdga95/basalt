@@ -9,6 +9,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <type_traits>
 
 #include <cfloat>
 #include <cmath>
@@ -34,6 +35,8 @@ using models::qwen4exp::kA3bShape;
 using models::qwen4exp::kShapeCount;
 using models::qwen4exp::shape_index;
 static_assert(kShapeCount == 3, "each shape has its own copy of this file's code below and a case in each entry point");
+
+#include "kernels_shared.inc"
 
 // the kernels, once for each shape: Flash-Next's copy is the code it always had, the others have their own widths
 #define Q4_NS prefill_flash
@@ -318,6 +321,15 @@ void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uin
         case kMoeShape: prefill_moe::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
         case kA3bShape: prefill_a3b::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream); break;
         default: prefill_flash::moe_combine(Dm, slot, w, shared, sg, bo, T, k, stream);
+    }
+}
+void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg,
+                      uint16_t* bo, int64_t T, int64_t k, const float* peer_acc, int32_t peer_lo, int32_t peer_hi,
+                      void* stream) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::moe_combine_peer(Dm, slot, w, shared, sg, bo, T, k, peer_acc, peer_lo, peer_hi, stream); break;
+        case kA3bShape: prefill_a3b::moe_combine_peer(Dm, slot, w, shared, sg, bo, T, k, peer_acc, peer_lo, peer_hi, stream); break;
+        default: prefill_flash::moe_combine_peer(Dm, slot, w, shared, sg, bo, T, k, peer_acc, peer_lo, peer_hi, stream);
     }
 }
 void moe_combine16(const uint16_t* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo, int64_t T, int64_t k, void* stream) {

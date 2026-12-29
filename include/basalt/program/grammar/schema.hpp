@@ -48,6 +48,7 @@ struct RequestGrammar {
     bool must_call = false;                   ///< tool_choice "required": a block that opens must be a call
     bool calls = true;                        ///< {"kind":"text"} without "calls": false: every block of the reply is text
     bool think = true;                        ///< "think": false, the request's thinking is off
+    bool unique_json_keys = false;            ///< reject duplicate keys within each JSON object
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:

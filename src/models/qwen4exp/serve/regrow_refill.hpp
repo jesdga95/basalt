@@ -26,6 +26,12 @@ inline bool regrow_refill_due(const std::vector<std::pair<int32_t, int32_t>>& ev
     return false;
 }
 
+/// True when a segmented cache still has unmapped bytes (including a kReadPast padding tail) or owed refills.
+inline bool regrow_needed(int64_t mapped_bytes, int64_t full_mapped_bytes,
+                          const std::vector<std::pair<int32_t, int32_t>>& evicted, int64_t live) {
+    return mapped_bytes < full_mapped_bytes || regrow_refill_due(evicted, live);
+}
+
 /// Refill the slots of `evicted` below `live`.  `choose(expert, slot, queued)` names the expert for a slot (the slot's
 /// own or a substitute, never one `queued` already marks), or kRefillDrop / kRefillKeep; `queue(fills, err)` queues
 /// every copy; `sync(err)` waits for them.  Only after the sync are the picks written to `host_res` and `evicted`
