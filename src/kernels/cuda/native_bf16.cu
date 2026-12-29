@@ -399,9 +399,15 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
 template <int BLOCK_SIZE, int NT, int R>
 __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
-                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok,
+                                         const int32_t* count, int skip_through) {
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    const bool conditional = count != nullptr && r0 >= n0;
+    if (conditional) {
+        pdl_wait();
+        if (*count <= skip_through) return;
+    }
     x += (size_t) k0 * ldx;
     n_tok = min(n_tok - k0, NT);
     const int n_out = n0 + n1;
@@ -421,7 +427,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
         for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
     }
-    pdl_wait();
+    if (!conditional) pdl_wait();
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -752,7 +758,7 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 
 void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
                               const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
-                              void* stream) {
+                              void* stream, const int32_t* count, int skip_through) {
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n0 < 1 || n1 < 1 || n0 + n1 > std::numeric_limits<int>::max() ||
         (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
@@ -790,7 +796,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
 #define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
-                                    w1, y1, ldy1, n1i, ni, n_tok)
+                                    w1, y1, ldy1, n1i, ni, n_tok, count, skip_through)
 #define MMVF_PR(N, NT) \
     if (rows == 4) MMVF_P(N, NT, 4); \
     else if (rows == 2) MMVF_P(N, NT, 2); \

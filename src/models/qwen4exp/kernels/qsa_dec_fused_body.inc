@@ -510,6 +510,10 @@ __global__ void __launch_bounds__(THREADS) idx_post_kernel(QsaDecKvPost k, QsaDe
                                                            int idx_heads, int q_blocks, RopeArgs ra) {
     pdl_wait();
     if ((int) blockIdx.x < q_blocks) {
+        if (q.skip_identity) {
+            const int32_t* last = k.steps + (n - 1) * kStepCount;
+            if (last[kStepNKv] <= last[kStepWidth]) return;
+        }
         q_post_dev<TAB>(q, n, n_head, idx_heads, ra, (int) blockIdx.x + n * n_head);
         return;
     }
