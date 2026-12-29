@@ -355,6 +355,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         crow.ram_gbps = hw.ram_gbps;
         crow.os = basalt::platform::host_os_name();
         crow.quant = info.count("quant") ? info["quant"] : basalt::program::kUnknownLabel;
+        basalt::program::community_placement_fields(info, crow);   // what the engine said about where this run's routed experts live
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];
         crow.decode_tps = dec_tok / (dec_ms / 1000.0);

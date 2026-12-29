@@ -287,18 +287,25 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             }
         }
         if (o.community) {
-            // every expert must sit in VRAM, the peer GPU or RAM: reads from the file would make the row incomparable
+            // The engine reports where the routed experts live. A run that reads some of them from the SSD is
+            // no longer refused: under the preset's locked parameters placement is engine output, and the row
+            // records it. An engine that reports nothing stays refused — without words the row cannot say its
+            // placement.
             const char* k = "spill_bytes";
-            const double spill = eng.info.count(k) ? std::atof(eng.info[k].c_str()) / 1073741824.0 : -1.0;
-            if (spill != 0.0) {
+            if (!eng.info.count(k)) {
                 eng.stop();
-                if (spill < 0)
-                    basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
-                else
-                    basalt::log::error("basalt-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
-                                 "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
-                                 "and run again. No row was written.", spill, std::ceil(spill));
+                basalt::log::warn("basalt-bench", "the engine did not report where the experts live; cannot check for SSD spill");
                 return 1;
+            }
+            if (si == 0) {
+                const double spill = std::atof(eng.info[k].c_str()) / 1073741824.0;
+                if (spill > 0.0) {
+                    if (eng.info.count("spill_experts"))
+                        basalt::log::info("basalt-bench", "the row records %lld experts on SSD (%.1f GiB read from the file)",
+                                          std::atoll(eng.info["spill_experts"].c_str()), spill);
+                    else
+                        basalt::log::info("basalt-bench", "the row records %.1f GiB of experts read from the file", spill);
+                }
             }
         }
         if (o.community && eng.info.count("host_weight_bytes")) {

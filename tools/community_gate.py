@@ -112,6 +112,11 @@ def plausible(row, earlier, label, gate):
     a, b = row.get("prefill_16k_tps"), row.get("prefill_64k_tps")
     if cb.is_pos(a) and cb.is_pos(b) and not RATIO_LOW <= b / a <= RATIO_HIGH:
         gate.fail(f"{label}: prefill_64k_tps / prefill_16k_tps is {b / a:.2f}, outside {RATIO_LOW} to {RATIO_HIGH}")
+    if cb.is_ssd(row):
+        note = f"{label}: the row records an SSD spill ({row['ssd_experts']} routed experts on disk"
+        if cb.is_pos(row.get("ssd_experts_gib")):
+            note += f", {row['ssd_experts_gib']} GiB read from the file"
+        gate.notes.append(note + ")")
     gpus = row.get("gpus")
     if not isinstance(gpus, list) or not gpus or not isinstance(gpus[0], dict):
         return
@@ -119,6 +124,8 @@ def plausible(row, earlier, label, gate):
         g = r.get("gpus")
         return (r.get("model"), g[0].get("name"), len(g)) if isinstance(g, list) and g and isinstance(g[0], dict) else None
     mine = key_of(row)
+    # Placement is engine output under the preset's locked parameters, not a band dimension: every earlier row of
+    # the model and card pools together whatever it recorded.
     peers = [r for r in earlier if key_of(r) == mine]
     if not peers:
         gate.reasons.append(f"{label}: no earlier row of {mine[0]} on {'x'.join([str(mine[2]), mine[1]])}; only a person can judge these numbers")

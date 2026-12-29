@@ -23,7 +23,7 @@ The preset selects INT8 KV when the model supports it and does not mark it exper
 uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
 INT8 for [Hy4.1-flash](models/hy41-flash.md). A model without one, such as Hy4-flash, runs its default.
 
-You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
+A run whose experts partly sit on the SSD prints a row, and the row marks its regime: `ssd_experts` (how many routed experts are held only on the file) and `ssd_experts_gib` (their size in GiB). The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 
 Optional fields, recorded by `--community` before the engine starts (`basalt-bench --hardware` prints them alone):
 
