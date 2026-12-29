@@ -46,6 +46,7 @@ struct PleWindowArgs {
     const float* key = nullptr;         ///< [T][10240] projected keys
     const float* value = nullptr;       ///< [T][2560] projected values
     float* history = nullptr;           ///< 9 rows per channel, advanced past the T rows ([T][9 * 10240] if segs)
+    const int32_t* last_depth = nullptr;   ///< device index of the last row's logical position (null for a chain)
     float* hist_snap = nullptr;         ///< [T][9 * 10240]: the history after each row
     /// The rows are segments of different sequences (device table, one entry per row): a segment's first row holds its
     /// history, which its rows advance in order, as a window of that segment alone would.

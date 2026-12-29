@@ -27,6 +27,11 @@ std::string python_interpreter(const std::string& root);
 /// such knob.
 void prefer_oom_victim();
 
+/// Raises the default stack size of threads started after this call so that each keeps 2 MiB of usable stack above the
+/// program's static TLS, which glibc lays out inside the thread's stack mapping. Call once, before the first thread
+/// starts. Nothing to do on other systems.
+void ensure_thread_stack_covers_tls();
+
 /// Asks that this process keep running at full speed while its window is in the background or minimized. Windows
 /// otherwise lowers such a process's quality of service, which on a hybrid CPU keeps its threads on the efficiency
 /// cores, where the CPU expert pool's workers wait on each other. False when the OS refused; true where the OS has no
@@ -53,6 +58,10 @@ void low_priority_thread_io();
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
+
+/// Whether the running kernel has an IOMMU in use, read as a non-empty `groups_dir` on Linux. A guest whose passed-through
+/// cards are translated by its host has none, and neither does a machine with the IOMMU off. False on every other OS.
+bool iommu_in_use(const std::string& groups_dir = "/sys/kernel/iommu_groups");
 
 /// Holds a host wake request while alive, keeping the system and display awake so display sleep (Modern Standby) does
 /// not move an integrated GPU's memory out to system memory and the page file while serving. On platforms without such

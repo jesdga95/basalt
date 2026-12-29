@@ -9,10 +9,14 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-inline float h2f(const uint8_t* p) {
+inline __m256 block_scale(const uint8_t* p) {
+#ifdef BASALT_Q2_NE
+    return _mm256_bcstnesh_ps(p);
+#else
     uint16_t h;
     std::memcpy(&h, p, 2);
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
+    return _mm256_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))));
+#endif
 }
 
 // 8 bytes of 2-bit codes (value i in byte i/4, bits 2*(i%4)) -> 32 unsigned byte codes in value order.
@@ -92,7 +96,7 @@ void rows(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* const* a,
         const uint8_t* blk = w + (size_t) r * row_bytes;
         int b = 0;
         do {
-            const __m256 vd = _mm256_set1_ps(h2f(blk));
+            const __m256 vd = block_scale(blk);
             vcorr = _mm256_add_ps(vcorr, _mm256_mul_ps(vd, _mm256_load_ps(hxs + (size_t) b * 8)));
             auto mac = [&](__m256& acc, const int8_t* qp, const float* sp, __m256i wv) {
                 const __m256i dot = q2_dot4(wv, _mm256_loadu_si256((const __m256i*) qp));

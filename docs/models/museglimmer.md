@@ -32,7 +32,7 @@ including `--spec 16`, `--max-running` continuous batching, and `--vision dynami
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
 
 Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
-vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, falling back to pageable RAM if pinning fails, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
 at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
 
 ```sh
@@ -166,7 +166,7 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM and
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM (or 4 KiB-aligned pageable RAM if CUDA refuses pinning) and
 stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
 gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
@@ -233,9 +233,12 @@ the date of its first render for that session and writes the pinned date on ever
 and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
 explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
 requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
-date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
-re-read, and separate server processes may pin different dates around midnight. A request that never gets an
-answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+date in `YYYY-MM-DD` form. The server persists pins in its session-date store when available (at most
+1024 sessions): a restart reloads them, while an eviction costs one re-read. The store is intended for
+one writer; concurrent server processes sharing it are not coordinated and may overwrite pins. Without
+a configured store, or if writing the store fails, new changes remain in memory only. A request that never
+gets an answer pins nothing: a refusal, or an engine that
+died before it answered. `/apply-template` and
 `/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
 conversation crosses midnight, include the new date in a later message when the answer depends on it.
 

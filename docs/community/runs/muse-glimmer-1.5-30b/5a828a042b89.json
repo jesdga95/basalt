@@ -1,0 +1,39 @@
+{
+  "submitter": "scotty",
+  "date": "2026-12-30",
+  "commit": "d9dec2364a",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.7,
+      "sm_mhz": 2745,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen 5 9600X, 6 cores",
+  "ram_gbps": 63.5,
+  "os": "Linux",
+  "quant": "STQ_PAIR1",
+  "kv": "int8",
+  "prefill_16k_tps": 3724.1,
+  "prefill_64k_tps": 3169.8,
+  "decode_tps": 412.8,
+  "decode_conv_tps": 193.5,
+  "decode_struct_tps": 866.7,
+  "decode_prose_tps": 135.3,
+  "accept_conv_pct": 21.7,
+  "accept_struct_pct": 95.9,
+  "accept_prose_pct": 13.0,
+  "draft_len_conv": 15.1,
+  "draft_len_struct": 25.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt"
+}
