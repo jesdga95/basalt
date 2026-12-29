@@ -452,11 +452,12 @@ bool Session::ensure_tail_tp2(bool& lent, std::string& err) {
     };
     attach(tail_buf_, caches_, mtp_cache_);
     attach(r1_.tail_buf, r1_.caches, r1_.mtp_cache);
-    // Solo graphs bake tail_data/tail_tags directly; batch graphs read staged pointer tables and stay valid.
+    // Solo graphs (forward, draft, settle) bake tail_data/tail_tags; batch graphs read staged tables and stay valid.
     graphs_.clear();
     graph_lru_.clear();
     ds_.graphs.clear();
-    m_.tp_worker().run([&] { r1_.graphs.clear(); r1_.ds.graphs.clear(); });
+    settle_graphs_.clear();
+    m_.tp_worker().run([&] { r1_.graphs.clear(); r1_.ds.graphs.clear(); r1_.settle_graphs.clear(); });
     return true;
 }
 
@@ -468,13 +469,18 @@ void Session::free_tail_tp2() {
         mtp_cache.tail_tags = nullptr;
     };
     if (m_.tp_worker().active() && r1_.tail_buf) {
-        m_.tp_worker().run([this] {
-            if (r1_.stream) cudaStreamSynchronize(r1_.stream);
-            cudaFree(r1_.tail_buf);
-            r1_.tail_buf = nullptr;
-            r1_.graphs.clear();
-            r1_.ds.graphs.clear();
-        });
+        m_.tp_worker().run_pair(
+            [this] { if (stream_) cudaStreamSynchronize(stream_); },
+            [this] {
+                if (r1_.stream) cudaStreamSynchronize(r1_.stream);
+                cudaFree(r1_.tail_buf);
+                r1_.tail_buf = nullptr;
+                r1_.graphs.clear();
+                r1_.ds.graphs.clear();
+                r1_.settle_graphs.clear();
+            });
+    } else if (stream_) {
+        cudaStreamSynchronize(stream_);
     }
     if (tail_buf_) {
         cudaFree(tail_buf_);
@@ -485,6 +491,7 @@ void Session::free_tail_tp2() {
     graphs_.clear();
     graph_lru_.clear();
     ds_.graphs.clear();
+    settle_graphs_.clear();
 }
 
 void Session::gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq) {

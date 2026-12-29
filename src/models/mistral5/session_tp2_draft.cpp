@@ -474,7 +474,7 @@ void Session::kv_trim_tp2(int64_t positions) {
                             [&] { cudaStreamSynchronize(r1_.stream); });
     m_.tp_worker().run_pair([&] { pk_.trim(positions, m_.kv_pool(0)); },
                             [&] { r1_.pk.trim(positions, m_.kv_pool(1)); });
-    if (!clear_tail_tags())
+    if (positions > 0 && !clear_tail_tags())
         basalt::log::warn("basalt mistral5", "failed to clear host-VMM KV VRAM cache tags on tensor-mode trim");
     backed_ = positions;
     div_win_ = div_ready_ = false, mtp_exact_ = -1;
