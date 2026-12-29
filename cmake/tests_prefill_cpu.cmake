@@ -160,6 +160,11 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_fp4_test PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_fp4_test COMMAND prefill_fp4_test --no-bench)
   set_tests_properties(prefill_fp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the flat batch on the FP8 tensor cores (sm_89) against a double-precision product
+  add_executable(moe_fp8_ada_parity tests/prefill/moe_fp8_ada_parity.cpp)
+  target_link_libraries(moe_fp8_ada_parity PRIVATE prefill_fp4 mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp8_ada_parity COMMAND moe_fp8_ada_parity 2048 1)
+  set_tests_properties(moe_fp8_ada_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 endif()
 if(BUILD_TESTING)
@@ -258,7 +263,13 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_a3b_mxfp8 COMMAND dec_moe_parity --a3b-mxfp8)   # MXFP8 experts at Qwen4-35B-A3B's widths, peer kernel included
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
-  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant pairs of the Unsloth Qwen4-35B-A3B files, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_kq COMMAND dec_moe_parity --a3b-kq)   # the K-quant and IQ4_XS pairs of Qwen4-35B-A3B GGUFs, CUDA0's tail
+  basalt_gpu_test(NAME dec_moe_parity_a3b_gsq COMMAND dec_moe_parity --a3b-gsq)   # the i-quant pairs of the GSQ-RCO GGUFs
+  # the prompt path's product against a projection kept as BF16
+  add_executable(prefill_bf16_proj_test tests/models/qwen4exp/prefill/prefill_bf16_proj_test.cpp)
+  target_link_libraries(prefill_bf16_proj_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_bf16_proj_test COMMAND prefill_bf16_proj_test --no-bench)
+  set_tests_properties(prefill_bf16_proj_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   basalt_gpu_test(NAME dec_moe_parity_a3b_exl3 COMMAND dec_moe_parity --a3b-exl3)   # the peer's EXL3/STQ product vs the grouped kernels and a CPU reference
   # the peer window kernel's tensor-core experts (the f16 rows CUDA0 publishes) bitwise vs the main card's tile call
   add_executable(dec_moe_peer_tile_parity tests/models/qwen4exp/kernels/dec_moe_peer_tile_parity.cpp)

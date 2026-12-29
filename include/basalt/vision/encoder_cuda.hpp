@@ -41,6 +41,9 @@ public:
     /// layout instead when its supplied region is at least `resident_arena_bytes`. If page locking is unavailable,
     /// staging keeps the full resident layout.
     bool stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers = false);
+    /// Drop the detached encoder's host copy after warm-up. The next attach needs stage again.
+    void release_staging();
+    bool staged() const;
     bool create(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).

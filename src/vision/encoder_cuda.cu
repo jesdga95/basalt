@@ -709,6 +709,8 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err, bool stream_layers) {
     return impl_->stage(mp, pinned, err, stream_layers);
 }
+void CudaEncoder::release_staging() { if (!impl_->arena) impl_->release_image(); }
+bool CudaEncoder::staged() const { return impl_->image != nullptr; }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
