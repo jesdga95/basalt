@@ -340,5 +340,25 @@ class Qwen4PreTokenizer(unittest.TestCase):
         self.assertIn("QWEN35", cfg["pre_pattern_source"])
 
 
+class DeepSeek3PreTokenizer(unittest.TestCase):
+    """`deepseek3` and `deepseek-v3` map to JOYAI_PATTERNS; unknown `pre` warns on stderr."""
+
+    def test_deepseek3_aliases_and_unknown_warning(self):
+        import io
+        from contextlib import redirect_stderr
+        tokens, merges, types = synthetic(CORPUS)
+        for alias in ("deepseek3", "deepseek-v3"):
+            self.assertEqual(T.PRE_PATTERNS[alias], T.JOYAI_PATTERNS)
+            self.assertEqual(T.PRE_SOURCES[alias], "JOYAI_LLM")
+            tk = T.Tokenizer(tokens, merges, types, pre=alias)
+            jy = T.Tokenizer(tokens, merges, types, pre="joyai-llm")
+            for s in ("Hello, world!", "1234567890", "你好，世界"):
+                self.assertEqual(tk._split(s), jy._split(s))
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            T.Tokenizer(tokens, merges, types, pre="nonexistent-pre-name")
+        self.assertIn("unknown pre-tokenizer 'nonexistent-pre-name'", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
