@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/sidecar.py (BASALTPL and BASALTXS sidecar creation, staggering, and verification)."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_file as M  # noqa: E402
+import sidecar as S  # noqa: E402
+
+
+def _make_pack(path: Path, *, experts_bytes: int = 12 * 4096, engram_rows: int = 16, row_bytes: int = 4096) -> None:
+    experts = bytes((i * 131 + 17) & 0xFF for i in range(experts_bytes))
+    engram = bytes((i * 73 + 29) & 0xFF for i in range(engram_rows * row_bytes))
+    meta = json.dumps({"arch": "test", "engram": {"n_rows": engram_rows, "row_bytes": row_bytes}}).encode("utf-8")
+    w = M.ModelWriter(str(path))
+    w.add_bytes("meta", meta)
+    w.add_bytes("experts", experts)
+    w.add_bytes("engram", engram)
+    w.close()
+
+
+class SidecarTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_ple_roundtrip_and_corruption_detection(self) -> None:
+        pack = self.tmp / "m.basalt"
+        _make_pack(pack)
+        out = self.tmp / "m.ple.basaltpl"
+        nbytes, _ = S.write_ple(str(pack), str(out))
+        self.assertEqual(nbytes, out.stat().st_size)
+        S.verify_ple(str(pack), str(out))
+
+        # Flip one payload byte and verify detection
+        data = bytearray(out.read_bytes())
+        data[S.ALIGN + 7] ^= 0xFF
+        out.write_bytes(data)
+        with self.assertRaises(ValueError):
+            S.verify_ple(str(pack), str(out))
+
+    def test_spill_roundtrip_and_corruption_detection(self) -> None:
+        pack = self.tmp / "m.basalt"
+        _make_pack(pack, experts_bytes=24 * 4096)
+        out = self.tmp / "m.spill.basaltxs"
+        nbytes, exts = S.write_spill(str(pack), str(out), ratio=0.5, extent_bytes=4096)
+        self.assertEqual(nbytes, out.stat().st_size)
+        self.assertGreater(len(exts), 0)
+        n_ext, cov = S.verify_spill(str(pack), str(out))
+        self.assertEqual(n_ext, len(exts))
+        self.assertEqual(cov, 12 * 4096)
+
+        # Flip one payload byte and verify detection
+        data = bytearray(out.read_bytes())
+        data[-1] ^= 0x01
+        out.write_bytes(data)
+        with self.assertRaises(ValueError):
+            S.verify_spill(str(pack), str(out))
+
+    def test_staggered_multi_drive_phases_cover_full_section(self) -> None:
+        sec_bytes = 12 * (4 << 20)
+        e0 = S.plan_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 << 20, phase_index=0, num_phases=3)
+        e1 = S.plan_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 << 20, phase_index=1, num_phases=3)
+        e2 = S.plan_extents(sec_bytes, 1.0 / 3.0, extent_bytes=4 << 20, phase_index=2, num_phases=3)
+        s0, s1, s2 = {o for o, _ in e0}, {o for o, _ in e1}, {o for o, _ in e2}
+        self.assertEqual(len(s0 & s1), 0)
+        self.assertEqual(len(s1 & s2), 0)
+        self.assertEqual(len(s0 & s2), 0)
+        self.assertEqual(len(s0 | s1 | s2), 12)
+
+    def test_cli_inspect_ple_spill_verify(self) -> None:
+        pack = self.tmp / "cli.basalt"
+        _make_pack(pack, experts_bytes=16 * 4096)
+        ple_out = self.tmp / "cli.basaltpl"
+        sp0 = self.tmp / "cli.0.basaltxs"
+        sp1 = self.tmp / "cli.1.basaltxs"
+        self.assertEqual(S.main(["inspect", str(pack)]), 0)
+        self.assertEqual(S.main(["ple", str(pack), "--out", str(ple_out)]), 0)
+        self.assertEqual(S.main(["spill", str(pack), "--out", str(sp0), "--ratio", "0.5", "--extent-mib", "1", "--phase", "0/2"]), 0)
+        self.assertEqual(S.main(["spill", str(pack), "--out", str(sp1), "--ratio", "0.5", "--extent-mib", "1", "--phase", "1/2"]), 0)
+        self.assertEqual(S.main(["verify", str(pack), "--ple", str(ple_out), "--spill", str(sp0), "--spill", str(sp1)]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
