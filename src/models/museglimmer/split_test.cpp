@@ -460,8 +460,8 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
-    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
-    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
+    check(prompt_grid(0, kChunk) == 4096 && prompt_grid(8192, kChunk) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048, kChunk) == 2048 && prompt_grid(6144, kChunk) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -893,8 +893,8 @@ int main() {
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
 
-        // auto reads in the larger chunk down to the last byte that keeps the whole KV beside it, then in the smaller one,
-        // whose buffers and rings still leave the KV on the card there.
+        // auto reads in the larger chunk down to the last byte that keeps the whole KV beside it, then in the smaller one down
+        // to its own last byte, and below that, where both spill, in the larger one again.
         {
             Pack whole = mp;
             whole.geo.n_ff = 9216, whole.geo.draft = {};
@@ -902,16 +902,24 @@ int main() {
             lone_req.draft = false;
             lone_req.vram_reserve_given = true;
             const auto chunk_at = [&](uint64_t f) { return auto_chunk(whole, lone_req, ctx, kv, gran, rows, 0, f); };
-            uint64_t below = 0, edge = 256 * kGiB;
-            while (edge - below > 1) (chunk_at(below + (edge - below) / 2) == kChunk ? edge : below) = below + (edge - below) / 2;
-            check(chunk_at(edge) == kChunk && chunk_at(edge - 1) == kSmallChunk && chunk_at(0) == kSmallChunk,
-                  "auto drops to the smaller prompt chunk one byte below the larger one's room");
             Pack small = whole;
             small.geo.chunk = kSmallChunk;
-            check(device_kv_fits(kv_floor_shape(small, kv, ctx, 1, false, rows, gran), 0,
-                                 shared_bytes(small.geo, ctx, kv, 1, false, small.has_stq, small.mx8, rows, false, 0), 0,
-                                 kSessionOwn + conv_bytes(small.geo, ctx, kv, false, rows), edge - 1),
-                  "the smaller prompt chunk keeps every global layer in VRAM there");
+            // The least free VRAM that holds the whole KV beside a chunk's buffers and rings.
+            const auto least = [&](const Pack& p) {
+                uint64_t below = 0, edge = 256 * kGiB;
+                while (edge - below > 1) {
+                    const uint64_t mid = below + (edge - below) / 2;
+                    (device_kv_fits(kv_floor_shape(p, kv, ctx, 1, false, rows, gran), 0,
+                                    shared_bytes(p.geo, ctx, kv, 1, false, p.has_stq, p.mx8, rows, false, 0), 0,
+                                    kSessionOwn + conv_bytes(p.geo, ctx, kv, false, rows), mid) ? edge : below) = mid;
+                }
+                return edge;
+            };
+            const uint64_t large_room = least(whole), small_room = least(small);
+            check(small_room < large_room && chunk_at(large_room) == kChunk && chunk_at(large_room - 1) == kSmallChunk,
+                  "auto drops to the smaller prompt chunk one byte below the larger one's room");
+            check(chunk_at(small_room) == kSmallChunk && chunk_at(small_room - 1) == kChunk && chunk_at(0) == kChunk,
+                  "auto keeps the larger prompt chunk where the smaller one would spill too");
             check(ring_cells(small.geo) == (512 + kSmallChunk + 95) / 96 * 96 && ring_cells(whole.geo) - ring_cells(small.geo) >= kSmallChunk - 95 &&
                       prompt_grid(0, kSmallChunk) == kSmallChunk,
                   "a start's chunk sizes its rings and its grid");

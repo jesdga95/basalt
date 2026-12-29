@@ -263,14 +263,15 @@ SingleCardPlacement plan_auto_placement(const Pack& pack, const model::LoadReque
 int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
                uint64_t free_b) {
     Pack p = pack;
-    p.geo.chunk = kChunk;
     const bool drafter = req.draft && p.geo.draft.layers > 0;
     const int n = std::max(req.sessions, 1);
-    const bool fits = device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
-                                     shared_bytes(p.geo, want, kv, n, drafter, p.has_stq, p.mx8, rows, false, 0),
-                                     spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows),
-                                     free_b);
-    return fits ? kChunk : kSmallChunk;
+    const auto fits = [&](int chunk) {
+        p.geo.chunk = chunk;
+        return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
+                              shared_bytes(p.geo, want, kv, n, drafter, p.has_stq, p.mx8, rows, false, 0),
+                              spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
+    };
+    return !fits(kChunk) && fits(kSmallChunk) ? kSmallChunk : kChunk;
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
