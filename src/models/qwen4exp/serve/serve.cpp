@@ -222,11 +222,11 @@ void Engine::warm_prompt_path(Session& s) {
     const auto pass = [&](int64_t& n) {
         while (n > 1024 && slot_room_wanted(0, n) > 0) n -= 256;
         if (slot_room_wanted(0, n) > 0) return false;
-        // The pass's kernels still launch on the card: below the reserve plus a launch headroom the launch OOMs.
-        // Real requests run smaller chunks and do not need the warm pass (as for a KV-short pass).
+        // The pass's kernels still launch on the card: below the floor for what may stay free, the launch OOMs. The
+        // pass releases what it borrows, so it need not fit above the whole reserve (requests borrow the same way).
         size_t fb = 0, tb = 0;
         if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess &&
-            (int64_t) fb < ((int64_t) o.vram_reserve_mib << 20) + (32ll << 20)) return false;
+            (int64_t) fb < ((int64_t) vram_floor_mib() << 20)) return false;
         std::vector<int32_t> ids((size_t) n);
         uint32_t x = 12345u;
         for (int32_t& t : ids) {   // a small band of ordinary ids: the PLE rows stay in a few pages
