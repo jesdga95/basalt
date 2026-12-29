@@ -234,6 +234,7 @@ Flow Runtime::dispatch() {
                 if (spill_to_disk(false, 1) == 0) break;
             }
             if (got) break;
+            shed_if_low();   // RAM fell below the guard while idle: trim now, not when the next request waits on it
             if (parking || park_wait_ms > 0) {
                 park_wait_ms = 0;
                 finish_park_prefault(true);
