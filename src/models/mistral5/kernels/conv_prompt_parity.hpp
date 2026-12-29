@@ -210,6 +210,12 @@ inline bool test_conv_prompt() {
     }
     // H=24, N=3, strided ld=18432 FP32-conv direct-ab tensor-core WY scan with 62.3 MiB (128-chunk) strip scratch.
     {
+        int tc_dev = 0, tc_major = 0;
+        cudaGetDevice(&tc_dev);
+        cudaDeviceGetAttribute(&tc_major, cudaDevAttrComputeCapabilityMajor, tc_dev);
+        if (tc_major < 9) {
+            std::printf("gdp_scan_tc_prompt: skipped (requires sm_90+)\n");
+        } else {
         GdpShape s;
         s.heads = 24, s.n = 3, s.conv = 4;
         const int64_t ld = 18432, lab = s.heads * (1 + s.n + s.rec_n());
@@ -500,6 +506,7 @@ inline bool test_conv_prompt() {
             for (float* d : {d_proj, d_ab, d_abp, d_sr, d_st, d_yr, d_yt}) cudaFree(d);
         }
         cudaFree(scr);
+        }
     }
     return ok;
 }

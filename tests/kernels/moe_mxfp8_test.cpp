@@ -33,6 +33,15 @@ double e4m3_d(uint8_t b) {
     double v = e == 0 ? std::ldexp((double) m, -9) : std::ldexp(1.0 + (double) m * 0.125, e - 7);
     return (b & 0x80) ? -v : v;
 }
+// The MXFP4 product's error is taken against the sum it should have. Below sm_100 each 32 inputs sum in FP16, whose error
+// follows the size of the terms, so there it is taken against the sum of their magnitudes.
+#if BASALT_CUDA_CC >= 100
+constexpr double kW4Tol = 2e-5;
+double w4_rel(double err, double sum, double) { return err / std::max(1.0, std::abs(sum)); }
+#else
+constexpr double kW4Tol = 5e-4;   // two rounded FP16 sums can reach about 1e-3 at worst; 2.3e-4 seen here
+double w4_rel(double err, double, double mag) { return err / std::max(1e-30, mag); }
+#endif
 double ue8m0_d(uint8_t u) {
     if (u == 255) return 0.0;
     return std::ldexp(1.0, (int) u - 127);
@@ -130,18 +139,22 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, part_mag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        const double p = e4m3_d(ha[(size_t) hids[i] * C + b * 32 + k]) * e2m1_d(c);
+                        part += p;
+                        part_mag += std::abs(p);
                     }
-                    sum += part * ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double s = ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * s;
+                    mag += part_mag * s;
                 }
                 const double got = hout[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst = INFINITY;
-                worst = std::max(worst, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst = std::max(worst, w4_rel(std::abs(got - sum), sum, mag));
             }
     // one pair alone: the last expert's first row through a one-row plan
     const int last = n - 1;
@@ -238,22 +251,26 @@ int mxfp4_section(int C) {
         for (int i = hb[j]; i < hb[j + 1]; ++i)
             for (int r = 0; r < R; ++r) {
                 const auto* wb = reinterpret_cast<const block_mxfp4*>(hw.data() + j * stride) + (size_t) r * (C / 32);
-                double sum = 0.0;
+                double sum = 0.0, mag = 0.0;
                 for (int b = 0; b < C / 32; ++b) {
-                    double part = 0.0;
+                    double part = 0.0, part_mag = 0.0;
                     for (int k = 0; k < 32; ++k) {
                         const unsigned c = k < 16 ? wb[b].qs[k] & 15 : wb[b].qs[k - 16] >> 4;
-                        part += e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        const double p = e4m3_d(han[(size_t) i * C + b * 32 + k]) * e2m1_d(c);
+                        part += p;
+                        part_mag += std::abs(p);
                     }
-                    sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    const double s = ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
+                    sum += part * s;
+                    mag += part_mag * s;
                 }
                 const double got = houtn[(size_t) hdst[i] * R + r];
                 if (!std::isfinite(got)) worst_n = INFINITY;
-                worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
+                worst_n = std::max(worst_n, w4_rel(std::abs(got - sum), sum, mag));
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);
     for (void* q : {(void*) dw, (void*) dx, (void*) dout, da, (void*) db, (void*) dids, (void*) ddst, (void*) dblk, dh, da_n}) cudaFree(q);
-    return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
+    return worst < kW4Tol && worst_n < kW4Tol && same && relu2_ok ? 0 : 1;
 }
 
 // The resident down product must give the same bits as the ordinary W4 product
@@ -328,24 +345,28 @@ bool resident_down() {
     for (const int i : {0, 16, 17, rows - 2, rows - 1}) {
         const auto* plane = reinterpret_cast<const block_mxfp4*>(w.data() + (i >= bounds[1] ? sectors::kPlane : 0));
         for (int r = 0; r < R; ++r) {
-            double sum = 0.0;
+            double sum = 0.0, mag = 0.0;
             for (int b = 0; b < C / 32; ++b) {
                 const auto& block = plane[r * (C / 32) + b];
-                double part = 0.0;
+                double part = 0.0, part_mag = 0.0;
                 for (int k = 0; k < 32; ++k) {
                     const unsigned code = k < 16 ? block.qs[k] & 15 : block.qs[k - 16] >> 4;
-                    part += e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    const double p = e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                    part += p;
+                    part_mag += std::abs(p);
                 }
-                sum += part * ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                const double s = ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+                sum += part * s;
+                mag += part_mag * s;
             }
             const double err = std::abs(got[i * R + r] - sum);
             abs_err = std::max(abs_err, err);
-            rel_err = std::max(rel_err, err / std::max(1.0, std::abs(sum)));
+            rel_err = std::max(rel_err, w4_rel(err, sum, mag));
         }
     }
     std::printf("moe_mxfp8 MXFP4 resident down: %s, CPU max_abs=%.3e max_rel=%.3e\n",
                 same ? "bitwise equal" : "FAILED", abs_err, rel_err);
-    return same && rel_err < 2e-5;
+    return same && rel_err < kW4Tol;
 }
 
 // Row-major MXFP4 rows [rows][cols / 32 blocks] into the column-major layout (Product::colmajor_w4): group cg at
@@ -665,21 +686,28 @@ int main(int argc, char** argv) {
 
     const size_t ax_soff = ((size_t) tokens * E + 15) & ~(size_t) 15;
     const size_t ah_soff = ((size_t) pairs * F + 15) & ~(size_t) 15;
-    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols) {
-        double sum = 0.0;
+    auto dot_row = [](const uint8_t* ac, const uint8_t* as, const block_mxfp8* wb, int cols, double* abs_sum = nullptr) {
+        double sum = 0.0, mag = 0.0;
         for (int b = 0; b < cols / 128; ++b) {
             for (int sb = 0; sb < 4; ++sb) {
                 double d_a = ue8m0_d(as[b * 4 + sb]);
                 double d_w = ue8m0_d(wb[b].d[sb]);
-                double part = 0.0;
-                for (int k = 0; k < 32; ++k) part += e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                double part = 0.0, part_mag = 0.0;
+                for (int k = 0; k < 32; ++k) {
+                    const double p = e4m3_d(ac[b * 128 + sb * 32 + k]) * e4m3_d(wb[b].qs[sb * 32 + k]);
+                    part += p;
+                    part_mag += std::abs(p);
+                }
                 sum += part * d_a * d_w;
+                mag += part_mag * d_a * d_w;
             }
         }
+        if (abs_sum) *abs_sum = mag;
         return sum;
     };
 
     double max_h_err = 0.0, max_d_err = 0.0;
+    double max_h_mag = 0.0, max_d_mag = 0.0;
     int non_finite = 0;
     for (int j = 0; j < n; ++j) {
         const uint8_t* w_gu = hw.data() + j * stride;
@@ -688,33 +716,56 @@ int main(int argc, char** argv) {
         for (int i = hb[j]; i < hb[j + 1]; ++i) {
             const int tk = hids[i];
             for (int r = 0; r < F; ++r) {
+                double mag_g = 0.0, mag_u = 0.0;
                 const double g = dot_row(hax.data() + tk * E, hax.data() + ax_soff + tk * (E / 32),
-                                         reinterpret_cast<const block_mxfp8*>(w_gu) + r * row_blks_gu, E);
+                                         reinterpret_cast<const block_mxfp8*>(w_gu) + r * row_blks_gu, E, &mag_g);
                 const double u = dot_row(hax.data() + tk * E, hax.data() + ax_soff + tk * (E / 32),
-                                         reinterpret_cast<const block_mxfp8*>(w_gu) + (F + r) * row_blks_gu, E);
-                const double ref_h = (15.0 * std::tanh(g / 15.0)) * (1.0 / (1.0 + std::exp(-g))) * (15.0 * std::tanh(u / 15.0));
+                                         reinterpret_cast<const block_mxfp8*>(w_gu) + (F + r) * row_blks_gu, E, &mag_u);
+                const double sig_g = 1.0 / (1.0 + std::exp(-g));
+                const double g_cap = 15.0 * std::tanh(g / 15.0), u_cap = 15.0 * std::tanh(u / 15.0);
+                const double ref_h = g_cap * sig_g * u_cap;
                 const double got_h = h2d(hh16[(size_t) i * F + r]);
                 const double err = std::abs(got_h - ref_h) / std::max(1.0, std::abs(ref_h));
-                if (!std::isfinite(got_h) || !std::isfinite(err)) ++non_finite;
-                else max_h_err = std::max(max_h_err, err);
+                const double dg = std::abs(mag_g * (sig_g * (1.0 / std::pow(std::cosh(g / 15.0), 2.0)) + g_cap * sig_g * (1.0 - sig_g)) * u_cap);
+                const double du = std::abs(mag_u * (g_cap * sig_g) * (1.0 / std::pow(std::cosh(u / 15.0), 2.0)));
+                const double err_mag = std::abs(got_h - ref_h) / std::max(1.0, std::max(std::abs(ref_h), dg + du));
+                if (!std::isfinite(got_h) || !std::isfinite(err) || !std::isfinite(err_mag)) ++non_finite;
+                else {
+                    max_h_err = std::max(max_h_err, err);
+                    max_h_mag = std::max(max_h_mag, err_mag);
+                }
             }
             const int out_r = hdst[i];
             for (int r = 0; r < E; ++r) {
+                double mag_d = 0.0;
                 const double ref_d = dot_row(hah.data() + i * F, hah.data() + ah_soff + i * (F / 32),
-                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F);
+                                             reinterpret_cast<const block_mxfp8*>(w_dn) + r * row_blks_dn, F, &mag_d);
                 const double got_d = (double) hout[(size_t) out_r * E + r];
                 const double err = std::abs(got_d - ref_d) / std::max(1.0, std::abs(ref_d));
-                if (!std::isfinite(got_d) || !std::isfinite(err)) ++non_finite;
-                else max_d_err = std::max(max_d_err, err);
+                const double err_mag = std::abs(got_d - ref_d) / std::max(mag_d, 1e-30);
+                if (!std::isfinite(got_d) || !std::isfinite(err) || !std::isfinite(err_mag)) ++non_finite;
+                else {
+                    max_d_err = std::max(max_d_err, err);
+                    max_d_mag = std::max(max_d_mag, err_mag);
+                }
             }
         }
     }
     ck(cudaGetLastError(), "final");
+#if BASALT_CUDA_CC >= 100
     std::printf("moe_mxfp8 parity: max_h_rel=%.3e (fp16), max_down_rel=%.3e (fp32), non_finite=%d\n", max_h_err, max_d_err, non_finite);
     if (non_finite > 0 || !std::isfinite(max_h_err) || !std::isfinite(max_d_err) || max_h_err > 2e-3 || max_d_err > 2e-5) {
         std::printf("FAIL parity!\n");
         return 1;
     }
+#else
+    std::printf("moe_mxfp8 parity (sm_89 FP22): max_h_mag=%.3e, max_down_mag=%.3e, non_finite=%d\n",
+                max_h_mag, max_d_mag, non_finite);
+    if (non_finite > 0 || !std::isfinite(max_h_mag) || !std::isfinite(max_d_mag) || max_h_mag > 2e-3 || max_d_mag > 2e-3) {
+        std::printf("FAIL parity!\n");
+        return 1;
+    }
+#endif
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
     if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !resident_down()) {
         std::printf("FAIL MXFP4 weights!\n");

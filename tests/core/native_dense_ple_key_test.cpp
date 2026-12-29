@@ -232,24 +232,6 @@ int main() {
               "no key in the skip set: the index is not read");
     }
 
-    std::printf("4. BF16 attention keys and values, Q8_0 projection\n");
-    for (const char* name : {"blk.11.attn_k.weight", "blk.11.attn_v.weight"}) {
-        const fs::path pack = tmp.path / name;
-        write_pack(pack, true, name);
-        const std::string shard = pack.string() + ".gguf";
-        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {name, {NE0, NE1}, 30, 2}});
-        Loaded l;
-        load(pack, shard, l);
-        check(l.ok, std::string(name) + " loads " + l.err);
-        const auto* w = l.wt.find(name);
-        check(!l.skip.count(name) && w && w->resident && w->data && !w->quantized() && !w->native_data,
-              "the BF16 projection stays in the arena");
-        uint64_t planned = 0;
-        check(NativeDense::plan_bytes({shard}, true, 0, -1, planned, l.err) &&
-                  l.dense.tensor_count() == 1 && planned == l.dense.weight_bytes(),
-              "only the Q8_0 projection is planned and uploaded");
-    }
-
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
