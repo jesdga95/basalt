@@ -3,6 +3,7 @@
 // Shared by the plain commit (src/kernels/cuda/gdn_commit.cu) and the commit variants a model schedules itself.
 #pragma once
 
+#include "basalt/core/cuda_cc.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
@@ -32,8 +33,13 @@ __device__ __forceinline__ void gdn_conv_commit_n(float* __restrict__ hist, cons
 }
 
 
-// Block-shared double-buffered inputs for commit_pre_load / commit_pre_run; keeps per-thread state down to s[RPG].
+// Whether an item's inputs wait in registers: below sm_90, where a store into shared memory ahead of the item's turn gains
+// nothing, and for the narrow bucket alone (a wider one's inputs spill).
 template <int MAXT>
+inline constexpr bool kCommitInRegs = BASALT_CUDA_CC < 90 && MAXT <= 8;
+
+// Block-shared double-buffered inputs for commit_pre_load / commit_pre_run; keeps per-thread state down to s[RPG].
+template <int MAXT, bool REGS = kCommitInRegs<MAXT>>
 struct CommitSmem {
     float sk[2][MAXT][S];
     float sv[2][MAXT][32];
@@ -43,13 +49,14 @@ struct CommitSmem {
 };
 
 // One state item's per-thread state, held in registers while the next item's loads are in flight.
+template <int MAXT, bool REGS = kCommitInRegs<MAXT>>
 struct CommitPre {
     float s[RPG];
 };
 
 template <int MAXT>
-__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p,
-                                                CommitSmem<MAXT>& smem, int buf) {
+__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT, false>& p,
+                                                CommitSmem<MAXT, false>& smem, int buf) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const float* hbuf = a.h + (size_t) l * a.h_stride;
@@ -84,8 +91,8 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
 
 // The step-commit math (gdn_step_commit_block) reading token inputs from smem[buf] (caller synchronizes after load).
 template <int MAXT>
-__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p,
-                                               CommitSmem<MAXT>& smem, int buf) {
+__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT, false>& p,
+                                               CommitSmem<MAXT, false>& smem, int buf) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const int col_local = threadIdx.x, rg = threadIdx.y;
@@ -116,13 +123,90 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     }
 }
 
+// The form with an item's inputs in registers: the next item's loads are in flight while this one computes.
+template <int MAXT>
+struct CommitSmem<MAXT, true> {
+    float sk[MAXT][S];
+    float red[2][RG][32];
+};
+
+template <int MAXT>
+struct CommitPre<MAXT, true> {
+    float s[RPG];
+    float k[MAXT], v[MAXT], g[MAXT], b[MAXT];
+};
+
+template <int MAXT>
+__device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT, true>& p,
+                                                CommitSmem<MAXT, true>&, int) {
+    const int l = i / per_layer, j = i - l * per_layer;
+    const int head = j >> 2, cblk = j & 3;
+    const float* hbuf = a.h + (size_t) l * a.h_stride;
+    const float* gate = a.gate + (size_t) l * a.gb_stride;
+    const float* beta = a.beta + (size_t) l * a.gb_stride;
+    const int col = cblk * 32 + threadIdx.x;
+    const int tid = threadIdx.y * 32 + threadIdx.x;
+    const int qk = S * a.h_k;
+    const int qh = head % a.h_k;
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        const float* ht = hbuf + (size_t) t * a.C;
+        p.k[t] = ht[qk + qh * S + tid];
+        p.v[t] = ht[2 * qk + head * S + col];
+        p.g[t] = gate[(size_t) t * a.h_v + head];
+        p.b[t] = beta[(size_t) t * a.h_v + head];
+    }
+    const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+}
+
+// The step-commit math (gdn_step_commit_block) on registers loaded earlier (caller synchronizes between items: sk and red
+// are one item's at a time).
+template <int MAXT>
+__device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT, true>& p,
+                                               CommitSmem<MAXT, true>& smem, int) {
+    const int l = i / per_layer, j = i - l * per_layer;
+    const int head = j >> 2, cblk = j & 3;
+    const int col_local = threadIdx.x, rg = threadIdx.y;
+    const int col = cblk * 32 + col_local;
+    const int tid = rg * 32 + col_local;
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        smem.sk[t][tid] = p.k[t];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        const float gt = __expf(p.g[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(p.s[r], smem.sk[t][rg * RPG + r], kv);
+        smem.red[t & 1][rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = smem.red[t & 1][0][col_local] + smem.red[t & 1][1][col_local] +
+                             smem.red[t & 1][2][col_local] + smem.red[t & 1][3][col_local];
+        const float delta = (p.v[t] - gt * kv_col) * p.b[t];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], smem.sk[t][rg * RPG + r] * delta);
+    }
+    float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+}
+
 // The grid-stride items with the next state item's loads issued before the current item runs (n <= MAXT rows).
 template <int MAXT>
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
     __shared__ CommitSmem<MAXT> smem;
-    CommitPre cur, nxt;
+    CommitPre<MAXT> cur, nxt;
     int buf = 0;
     const bool states = a.conv_only == 0;
     bool cur_state = states && (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;

@@ -300,7 +300,7 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
     __shared__ CommitSmem<MAXT> smem;
-    CommitPre cur, nxt;
+    CommitPre<MAXT> cur, nxt;
     int buf = 0;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
     if (cur_state) commit_pre_load(a, per_layer, n, i, cur, smem, buf);
@@ -436,7 +436,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (in_place_item(a, i, per_layer)) continue;   // its window wrote it
         const int l = i / per_layer, j = i - l * per_layer;
         if (j < per_state) {
-            CommitPre p;
+            CommitPre<MAXT> p;
             commit_pre_load(a, per_layer, n, i, p, smem, 0);
             __syncthreads();
             commit_pre_run(a, per_layer, n, i, p, smem, 0);
@@ -527,11 +527,12 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
 // layer by layer) of every segment's first row are dealt out in one sequence, so the blocks stay few however many segments
 // the window has and leave the rest of the device to the work that runs beside the commit.  A block takes every
 // gridDim.x-th item of that sequence and loads its next item while the current one runs.
+template <int MAXT>
 struct SegCommitItem {
     int r = 0, i = 0, n = 0;
     bool state = false;
     GdnCommitLayers a;
-    CommitPre p;
+    CommitPre<MAXT> p;
 };
 
 __device__ __forceinline__ GdnCommitLayers seg_commit_args(const GdnCommitSeg& s, const SegRow& r) {
@@ -559,7 +560,7 @@ __device__ __forceinline__ void seg_commit_settle(const GdnCommitSeg& s, int per
 }
 
 template <int MAXT>
-__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem& it,
+__device__ __forceinline__ void seg_commit_load(const GdnCommitSeg& s, int per_layer, int per_state, SegCommitItem<MAXT>& it,
                                                 CommitSmem<MAXT>& smem, int buf) {
     const SegRow row = s.rows[it.r];
     it.a = seg_commit_args(s, row);
@@ -572,7 +573,7 @@ template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const int per_state = s.h_v * (S / 32), per_layer = per_state + conv_blocks, per_row = per_layer * s.n_layers;
     __shared__ CommitSmem<MAXT> smem;
-    SegCommitItem cur, nxt;
+    SegCommitItem<MAXT> cur, nxt;
     int buf = 0;
     cur.r = 0;
     cur.i = (int) blockIdx.x;
