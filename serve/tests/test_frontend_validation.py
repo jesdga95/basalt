@@ -303,36 +303,40 @@ class MalformedInputValidation(unittest.TestCase):
 
     def test_a_very_deep_tool_call_arguments_string_is_history(self):
         # a call whose arguments nest absurdly deep is history like any other unparsable call: the string goes to
-        # the template as written, and the request is answered, not dropped
-        deep = deep_array(10000)
-        msgs, _, _ = openai_to_messages({"messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
-        ]})
-        self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": deep})
+        # the template as written, and the request is answered, not dropped. Both a string the JSON decoder itself
+        # overflows on (~10000 deep) and one that decodes but nests past the bound (~3000 deep: the template's
+        # tojson would recurse to death on the parsed value) stay the string.
+        deeps = (deep_array(10000), deep_array(3000), deep_object(3000))
+        for deep in deeps:
+            msgs, _, _ = openai_to_messages({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
+            ]})
+            self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": deep})
 
         tok = ByteTokenizer()
-        # the deep string is ~20k tokens: a context that leaves room to answer it
+        # the deep strings are thousands of tokens: a context that leaves room to answer them
         svc = Service(MockEngine(tok, "ok", max_context=65536), tok, TEMPLATE)
         httpd = serve(svc, port=0)
         try:
-            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
-            try:
-                history = [
-                    {"role": "user", "content": "write it"},
-                    {"role": "assistant", "content": "", "tool_calls": [
-                        {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
-                    {"role": "tool", "tool_call_id": "c1", "content": "arguments are not valid JSON"},
-                ]
-                c.request("POST", "/v1/chat/completions",
-                          body=json.dumps({"model": "basalt", "messages": history}).encode(),
-                          headers={"Content-Type": "application/json"})
-                r = c.getresponse()
-                raw = r.read().decode()
-                self.assertEqual(r.status, 200, raw)
-            finally:
-                c.close()
+            for deep in deeps:
+                c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                try:
+                    history = [
+                        {"role": "user", "content": "write it"},
+                        {"role": "assistant", "content": "", "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "arguments are not valid JSON"},
+                    ]
+                    c.request("POST", "/v1/chat/completions",
+                              body=json.dumps({"model": "basalt", "messages": history}).encode(),
+                              headers={"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    raw = r.read().decode()
+                    self.assertEqual(r.status, 200, raw)
+                finally:
+                    c.close()
         finally:
             httpd.shutdown()
             httpd.server_close()
