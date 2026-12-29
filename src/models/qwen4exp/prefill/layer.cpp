@@ -27,25 +27,31 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
 }
 
 static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
-    static std::atomic<int> l2_bytes[64];
+    constexpr int64_t kMinSlice = 256, kMaxSlice = 3072;
+    static std::atomic<int> l2_bytes[64];   // 0 = not asked yet, -1 = a discrete GPU or no answer
     int dev = 0;
     cudaGetDevice(&dev);
-    int l2 = 0;
+    int l2 = -1;
     if (dev >= 0 && dev < 64) {
         l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!l2) {
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            if (l2 <= 0) l2 = -1;
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
+    // A discrete GPU takes the largest slice: small ones cost it more time than the DRAM traffic they save.
+    if (l2 <= 0) return kMaxSlice;
     // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
     // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
     const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
-    int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
+    int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
-    if (target < 256) target = 256;
-    if (target > 3072) target = 3072;
+    if (target < kMinSlice) target = kMinSlice;
+    if (target > kMaxSlice) target = kMaxSlice;
     return target;
 }
 
