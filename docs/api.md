@@ -82,6 +82,10 @@ check that both pages still render.
   before running a tool. The arguments may already be valid JSON when the stream ends before the call's closing marker.
   A truncated reply ends with `length` (`max_tokens` on `/v1/messages`, `incomplete` on `/v1/responses`).
   A non-streaming reply omits the unfinished call.
+- On `/v1/chat/completions`, check `finish_reason` even when there are no `tool_calls`. A reply ending in
+  `"length"` can describe the next step and run out of tokens before the call starts. Treat that step as incomplete.
+  If `fit-max-tokens` shortened the output cap, compact the conversation before retrying. If the requested
+  `max_tokens` was too small, raise it within the available context. Keep the results of tools already run.
 - Authentication follows the server's `--api-key`: `Authorization: Bearer KEY` or `x-api-key`. The document and
   the two pages need no key; they carry none of the server's state.
 - On `/v1/chat/completions`, `/v1/responses`, `/v1/messages` and `/v1/messages/count_tokens`, an image part may
