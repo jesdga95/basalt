@@ -261,7 +261,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             raise ModelError(f"--chat-template-file: {dialect.name} writes its chat with its own encoder, not with Jinja")
         from jinja2 import TemplateError      # the template's own failures, named by the file that holds it
         try:
-            template = Path(a.chat_template_file).read_text(encoding="utf-8")
+            template = Path(a.chat_template_file).read_text(encoding="utf-8-sig")
             # built here, so a template that cannot be read or compiled stops the start, not the first request
             given = dialect.template(template)
         except (OSError, ValueError, TemplateError) as e:

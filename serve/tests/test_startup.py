@@ -392,13 +392,15 @@ class BackgroundChecks(unittest.TestCase):
         cfg = {"tokenizer": {"chat_template.jinja": b"the pack's template"}, "arch": "qwen35moe", "model_name": "My model"}
         with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
             path = Path(d) / "custom.jinja"
-            path.write_text(custom, encoding="utf-8")
             a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
                        gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
                        chat_template_file=str(path))
-            svc = server.build_model(a, cfg, None, False, set())
-            self.assertEqual(svc.template.source, custom)
-            self.assertEqual(svc.template.render(MSGS), "<|user|>hi<|assistant|>")
+            for encoding in ("utf-8", "utf-8-sig"):
+                with self.subTest(encoding=encoding):
+                    path.write_text(custom, encoding=encoding)
+                    svc = server.build_model(a, cfg, None, False, set())
+                    self.assertEqual(svc.template.source, custom)
+                    self.assertEqual(svc.template.render(MSGS), "<|user|>hi<|assistant|>")
             # a model that renders its chat with its own encoder has no Jinja to replace
             with self.assertRaisesRegex(server.ModelError, "mistral5 writes its chat with its own encoder"):
                 server.build_model(a, {**cfg, "arch": "mistral5"}, None, False, set())
