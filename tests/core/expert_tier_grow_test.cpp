@@ -306,7 +306,7 @@ int main() {
             if (!mem1_ok || free1 <= keep1) break;
             core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "test-refused-peer-piece");
             sp.top_k = 6;
-            sp.diag_tier_vram = kBaseTarget;
+            sp.diag_tier_vram = 8;   // at least top_k: each routed expert needs a card copy of its own
             sp.admit_uses = 2;
             sp.share_stride = blob;
             sp.share_max_tokens = 16;
