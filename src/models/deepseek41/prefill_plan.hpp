@@ -30,6 +30,7 @@ constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the c
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
+constexpr int kStqStages = 8;                      // expert blobs staged for the STQ/EXL3 path, in flight at once
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
@@ -63,12 +64,18 @@ inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window)
 /// Rows from here on hold what a full read would at every layer's window, for any token from here on: the state is saved or
 /// resumed only at a read's stop, and one window back from it at most.
 inline int64_t whole_from(int64_t stop, int window) { return stop > window ? stop - window : 0; }
+inline int64_t whole_from(int64_t stop, int window, int64_t floor, int64_t rewind) {
+    return std::max(whole_from(stop, window), floor > 0 ? floor + window - 1 + rewind : 0);
+}
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 inline bool may_decode(int64_t pos, int64_t whole) { return pos == 0 || pos >= whole; }
 /// `held`: the positions read. A read given up before its stop goes on from there only as far as that stop or past it:
 /// before `whole`, a forward read keeps the first read's window margin.
 inline bool may_resume(int64_t pos, int64_t held, int64_t stop, int64_t whole, int window) {
     return may_decode(pos, whole) || (pos >= held && whole_from(stop, window) >= whole);
+}
+inline bool may_resume_floor(int64_t pos, int64_t held, int64_t whole, int64_t floor = 0, int64_t deepest = 0) {
+    return pos == 0 || pos >= held || pos >= (floor > 0 ? std::max(floor, deepest) : whole);
 }
 
 // A direct read can land in a pinned slot if both ends round out inside the expert

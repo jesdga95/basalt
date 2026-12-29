@@ -335,9 +335,9 @@ public:
                 return false;
             const int min_sb = std::min(bufs, 2);
             const prefill::PeerShare::Dims d0 = make_dims(lexp, lrows, bufs, 0), d1 = make_dims(lexp, lrows, bufs, 1);
-            const uint64_t per_sb = prefill::PeerShare::peer_bytes(d1) - prefill::PeerShare::peer_bytes(d0);
+            const uint64_t per_sb = prefill::PeerShare::peer_bytes(d1, dev_[p]) - prefill::PeerShare::peer_bytes(d0, dev_[p]);
             const uint64_t acc_keep = (uint64_t) max_t_c[c] * (uint64_t) g_.n_embd * 4 + (32ull << 20);
-            const uint64_t fixed_p = prefill::PeerShare::peer_bytes(d0) + base_peer_keep;
+            const uint64_t fixed_p = prefill::PeerShare::peer_bytes(d0, dev_[p]) + base_peer_keep;
             int sb = min_sb;
             if (per_sb > 0 && free_p > fixed_p + acc_keep + (uint64_t) min_sb * per_sb) {
                 const DevTensor* qb = m_.tensor(m_.tier_lo(c), "attn_q_b.weight");
@@ -350,7 +350,7 @@ public:
                 sb = std::clamp(std::min(lead_g, room_g), min_sb, max_sb);
             }
             const prefill::PeerShare::Dims d = make_dims(lexp, lrows, bufs, sb);
-            if (free_p < prefill::PeerShare::peer_bytes(d) + base_peer_keep) return false;
+            if (free_p < prefill::PeerShare::peer_bytes(d, dev_[p]) + base_peer_keep) return false;
             auto sh = std::make_unique<prefill::PeerShare>();
             std::string ignore;
             if (!sh->open(dev_[c], dev_[p], d, ignore)) return false;

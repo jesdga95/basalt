@@ -53,6 +53,9 @@ namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
 using prefillp::kSharedRows;
+constexpr int kReadThreads = 8;     // concurrent blob reads
+constexpr int kSharedRowsMax = 8192;   // ... and of an MXFP8 shared expert: fuller waves of blocks
+constexpr int kMxfp8 = 46;          // ggml's MXFP8
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)

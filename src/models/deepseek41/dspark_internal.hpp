@@ -23,6 +23,9 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/ops.hpp"
 
@@ -131,6 +134,27 @@ struct DsparkDrafter::Impl {
     const int32_t* h_meta_dev = nullptr;
     int32_t* h_out = nullptr;    // tok[5]
     float* h_conf = nullptr;
+    bool adapt = false;
+    float *router_full[kStages] = {}, *router_bias_full[kStages] = {};
+    int32_t* h_want = nullptr;
+    int want_stride = 0;
+    std::vector<int> slot_expert[kStages], expert_slot[kStages];
+    std::vector<float> want[kStages];
+    uint64_t exp_off[kStages][3] = {};
+    size_t exp_one = 0;
+    int pack_fd = -1;
+    uint8_t* move_buf[2] = {};
+    std::thread mover;
+    std::mutex move_mu;
+    std::condition_variable move_cv;
+    bool move_quit = false, move_failed = false;
+    int read_l = -1, read_e = -1, read_b = 0;
+    int ready_l = -1, ready_e = -1, ready_b = 0;
+    uint64_t swaps = 0, want_total = 0, want_held = 0;
+    void route_full(int l, int rows);
+    void follow(const int* n_out, int slots);
+    void move_reads();
+    void stop_following(const char* why);
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
@@ -169,9 +193,9 @@ struct DsparkDrafter::Impl {
         return alloc((void**) &p, count * sizeof(T));
     }
     bool upload(const void* src, size_t bytes, void** dst, size_t pad = 0);
-    bool load(const core::FileRange& section, const std::string& ranking, int keep, std::string& err);
+    bool load(const core::FileRange& section, const std::string& ranking, int keep, bool follow_text, std::string& err);
     std::vector<std::vector<int>> kept_experts(const std::string& ranking, int asked);
-    bool read(const core::FileRange& section, const std::string& ranking, int keep_asked, std::string& err);
+    bool read(const core::FileRange& section, const std::string& ranking, int keep_asked, bool follow_text, std::string& err);
     uint16_t* ring_of(int w, int l);
     void bind(int w);
     void project(const float* f, const int32_t* pos, int n, uint16_t* const* rows, int slots, cudaStream_t s);

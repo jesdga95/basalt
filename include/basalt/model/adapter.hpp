@@ -138,6 +138,8 @@ struct LoadRequest {
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
     bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
+    bool short_text_guard = false;    ///< a short text's rows keep off the experts of its first token (changes output)
+    bool draft_follow = true;         ///< those experts follow the text (not with --reproducible: they arrive by disk time)
     std::string lptune_file;          ///< --lptune-file: the adapter file (empty: beside the pack)
     float lptune_strength = 0.f;      ///< --lptune-strength: the edit scale (0: the edit does not run)
 };
