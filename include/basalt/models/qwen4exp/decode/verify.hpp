@@ -684,6 +684,7 @@ private:
     struct SoloGraphs {
         cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
         bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        bool fork_ready[kForkMaxT + 1] = {};
         std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
