@@ -443,11 +443,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
-        ram_mib = flag_int(engine_args(cfg), "--conversation-cache-mib") or 0
-        slots = sum(cfg["max_running_cards"]) if isinstance(cfg.get("max_running_cards"), list) else (a.max_running or 1)
-        if slots > 1 and not ram_mib:      # more conversations than slots re-read whole prompts without a cache
-            print(tagged("warning", "conversation cache is off and more than one conversation runs at a time: "
-                         "turns re-read whole prompts; --conversation-cache-mib parks them"), flush=True)
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
         margs = engine_args(cfg)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
@@ -506,6 +501,16 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     if multi:
         svc.start_tries = SWAP_START_TRIES
     return svc
+
+
+def warn_without_conversation_cache(replicas: list[Service]) -> None:
+    """Warn once for a model whose engines run more than one conversation at a time with the RAM cache off."""
+    args_list = [sp[1] for r in replicas if (sp := getattr(r.engine, "spawn", None)) is not None]
+    slots = sum(flag_int(args, "--max-running") or 1 for args in args_list)
+    if slots > 1 and all((flag_int(args, "--conversation-cache-mib") or 0) == 0 for args in args_list):
+        print(tagged("warning", "conversation cache is off and more than one conversation runs at a time: "
+                     "displaced conversations may have to be read again; --conversation-cache-mib parks them"),
+              flush=True)
 
 
 def check_models(services: list[Service], pools: dict[Service, list[Service]] | None = None) -> None:
@@ -777,6 +782,7 @@ def main() -> int:
             try:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                warn_without_conversation_cache(replicas)
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
