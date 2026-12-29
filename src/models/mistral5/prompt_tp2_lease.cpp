@@ -99,7 +99,13 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
     int want_p = init_want_p(rows_);
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
-    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+    // Reserve host-VMM KV staging inside the prompt loan (mirroring #5047) so stage_tp_kv_begin never falls back to
+    // uncached PCIe host-VMM reads in sdsa_attend_rows when expert staging borrows VRAM down to floor + kMargin.
+    const uint64_t kv_stage_rows =
+        (uint64_t) std::max<int64_t>(rows, std::min<int64_t>(m_.context(), 131072));
+    const uint64_t kv_stage_reserve =
+        m_.kv_host_vmm() ? ((kv_stage_rows * (uint64_t) kv_row_bytes(m_.kv_fmt()) + 255ull) & ~255ull) : 0ull;
+    uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kv_stage_reserve + kMargin;
     int most0 = 0, most1 = 0;
     scan_res();
     most_cold_after(c0_l, c1_l, NE, 0, 0, ms0, ms1, most0, most1);
@@ -134,7 +140,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         if (!lent && want_p > tp_min_want_p(most0 > 0 || most1 > 0, rows_, kMinChunk)) {
             --want_p;
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kv_stage_reserve + kMargin;
             round = -1;
             continue;
         }
@@ -143,7 +149,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             basalt::log::info("basalt mistral5", "tensor-mode prompt path: chunks of %d rows", rows_);
             want_p = init_want_p(rows_);
             extra_need = target_extra_bytes(rows_, want_p);
-            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
+            own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kv_stage_reserve + kMargin;
             round = -1;
             continue;
         }
@@ -157,7 +163,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     if ((most0 > 0 || most1 > 0) && rows_ < rows) {
         size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
         worker.run_pair([&] { cudaMemGetInfo(&free0, &tot0); }, [&] { cudaMemGetInfo(&free1, &tot1); });
-        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kMargin;
+        const uint64_t base_own = rank_work_bytes(m_, rows_, need_xln, sp) + kv_stage_reserve + kMargin;
         const uint64_t need0 = floor + base_own + 2 * (uint64_t) most0 * slot;
         const uint64_t need1 = floor + base_own + 2 * (uint64_t) most1 * slot;
         const uint64_t sp0 = free0 > need0 ? free0 - need0 : 0;
@@ -198,6 +204,21 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         free_both();
         err = std::string("cannot prepare tensor-mode prompt buffers: ") + cudaGetErrorString(ce);
         return false;
+    }
+    if (kv_stage_reserve > 0) {
+        cudaError_t ks0 = cudaSuccess, ks1 = cudaSuccess;
+        worker.run_pair([&] { ks0 = cudaMalloc(&tp_->rk[0].kv_stage, (size_t) kv_stage_reserve); },
+                        [&] { ks1 = cudaMalloc(&tp_->rk[1].kv_stage, (size_t) kv_stage_reserve); });
+        if (ks0 == cudaSuccess && ks1 == cudaSuccess) {
+            tp_->rk[0].kv_stage_cap = tp_->rk[1].kv_stage_cap = (size_t) kv_stage_reserve;
+        } else {
+            (void) cudaGetLastError();
+            worker.run([&] { (void) cudaGetLastError(); });
+            if (tp_->rk[0].kv_stage) { cudaFree(tp_->rk[0].kv_stage); tp_->rk[0].kv_stage = nullptr; }
+            if (tp_->rk[1].kv_stage) worker.run([&] { cudaFree(tp_->rk[1].kv_stage); tp_->rk[1].kv_stage = nullptr; });
+            basalt::log::warn("basalt mistral5", "tp2 kv_stage pre-alloc(%llu MiB) failed",
+                              (unsigned long long) (kv_stage_reserve >> 20));
+        }
     }
     if (sp) sp_init_peer_ab(m_, tp_->rk[0], tp_->rk[1], rows_);
     if (!tp_->warmed) warm_tp_exchange(m_, tp_->rk[0], tp_->rk[1]);   // before any start_rank_pf H2D
