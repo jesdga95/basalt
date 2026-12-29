@@ -236,38 +236,38 @@ class Http(unittest.TestCase):
         self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
         self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
 
-    def test_responses_endpoint_carries_timings_matching_chat_and_messages(self):
-        chat_code, chat = self.call("/v1/chat/completions",
-                                    {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64})
-        self.assertEqual(chat_code, 200)
-        msg_code, msg = self.call("/v1/messages",
-                                  {"model": "basalt", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64})
-        self.assertEqual(msg_code, 200)
-        resp_code, resp = self.call("/v1/responses",
-                                    {"model": "basalt", "input": "hi", "max_output_tokens": 64})
-        self.assertEqual(resp_code, 200)
-        self.assertIn("timings", resp)
-        self.assertEqual(resp["timings"]["predicted_per_second"], 50)
-        self.assertEqual(set(resp["timings"].keys()), set(chat["timings"].keys()))
-        self.assertEqual(set(resp["timings"].keys()), set(msg["timings"].keys()))
-        # Streaming /v1/responses carries timings on the final response.completed event (not earlier ones).
-        req = urllib.request.Request(
-            self.base + "/v1/responses",
-            data=json.dumps({"model": "basalt", "input": "hi", "max_output_tokens": 64, "stream": True}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        events = []
-        with urllib.request.urlopen(req, timeout=10) as r:
-            self.assertEqual(r.status, 200)
-            for raw in r:
-                line = raw.decode().strip()
-                if line.startswith("data: "):
-                    events.append(json.loads(line[6:]))
-        self.assertEqual(events[-1]["type"], "response.completed")
-        self.assertNotIn("timings", events[0]["response"])
-        self.assertEqual(events[-1]["response"]["timings"]["predicted_per_second"], 50)
-        self.assertEqual(set(events[-1]["response"]["timings"].keys()), set(chat["timings"].keys()))
+    def test_monitor_reads_responses_terminal_event_timings(self):
+        # Streaming /v1/responses terminal events carry top-level timings (PR #4820); Monitor must record them on both
+        # response.completed and response.incomplete, overriding any earlier note_timings fallback and copying the dict.
+        for kind, terminal_rate in (("response.completed", 75.0), ("response.incomplete", 60.0)):
+            rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+            self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+            payload = {"predicted_per_second": terminal_rate, "predicted_n": 4}
+            events = [
+                {"type": "response.created", "response": {"id": "resp_1"}, "timings": {"predicted_per_second": 999.0}},
+                {"type": "response.output_text.delta", "delta": "hi"},
+                {"type": kind, "response": {"id": "resp_1", "usage": {"input_tokens": 3, "output_tokens": 4}},
+                 "timings": payload},
+            ]
+            self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+            payload["predicted_per_second"] = 1.0   # caller mutation must not alter the recorded copy
+            self.svc.monitor.finish()
+            detail = self.call("/api/monitor?id=" + rec["id"])[1]
+            self.assertEqual(detail["timings"]["predicted_per_second"], terminal_rate)
+            self.assertEqual(detail["timings"]["predicted_n"], 4)
+            self.assertEqual(detail["usage"], {"input_tokens": 3, "output_tokens": 4})
+
+        # A subsequent request whose terminal event has no timings keeps its own note_timings fallback.
+        rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+        self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+        events = [
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"id": "resp_2", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+        ]
+        self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+        self.svc.monitor.finish()
+        detail = self.call("/api/monitor?id=" + rec["id"])[1]
+        self.assertEqual(detail["timings"], {"predicted_per_second": 25.0, "predicted_n": 2})
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:
