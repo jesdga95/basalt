@@ -11,6 +11,7 @@ struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
+    bool bf16_dense = false;     ///< a dense projection is a BF16 matrix (the prompt path's BF16 products need their buffer)
     /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
     /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
     /// before the decision.
@@ -136,6 +137,13 @@ struct Options : CommonOptions {
     int64_t short_read = model::flag_default::short_read;
     /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
     std::string kv_disk;
+    bool release_vram_commit = false;
+    /// Opt-in looped core adapter directory or safetensors file (`Looped-Qwen4-35B-A3B`). Empty = disabled.
+    std::string loop_path;
+    int64_t loop_depth = 0;                    ///< --loop-depth N (0 = adapter default num_passes)
+    float loopcd_omega = 0.0f;                 ///< --loopcd-omega F (0.0 = off)
+    std::string loopcd_ref = "first";          ///< --loopcd-ref first|penult
+    float loopcd_outlier_thresh = 8.0f;        ///< --loopcd-outlier-thresh F (0 = off)
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

@@ -561,4 +561,42 @@ void draft_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t*
     check("draft_finish_signal");
 }
 
+namespace {
+__global__ void hc_mean_f32_strided_kernel(const float* __restrict__ R, float* __restrict__ dst,
+                                           int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const float* base = R + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += base[(int64_t) h * n_embd];
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+__global__ void hc_mean_bf16_to_f32_strided_kernel(const uint16_t* __restrict__ Rb, float* __restrict__ dst,
+                                                   int64_t dst_ld, int64_t n_embd, int hc) {
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n_embd) return;
+    const int64_t t = (int64_t) blockIdx.y;
+    const uint16_t* base = Rb + t * (int64_t) hc * n_embd + c;
+    float s = 0.0f;
+    for (int h = 0; h < hc; ++h) s += __uint_as_float(((uint32_t) base[(int64_t) h * n_embd]) << 16);
+    dst[t * dst_ld + c] = s * (1.0f / (float) hc);
+}
+}  // namespace
+
+void hc_mean_f32_strided(const float* R, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok, void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                 (cudaStream_t) stream>>>(R, dst, dst_ld, n_embd, hc);
+    check("hc_mean_f32_strided");
+}
+
+void hc_mean_bf16_to_f32_strided(const uint16_t* Rb, float* dst, int64_t dst_ld, int64_t n_embd, int hc, int n_tok,
+                                 void* stream) {
+    if (n_tok <= 0 || n_embd <= 0 || hc <= 0) return;
+    hc_mean_bf16_to_f32_strided_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), (unsigned) n_tok), 256, 0,
+                                         (cudaStream_t) stream>>>(Rb, dst, dst_ld, n_embd, hc);
+    check("hc_mean_bf16_to_f32_strided");
+}
+
 }  // namespace basalt::kernels

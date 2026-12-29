@@ -9,6 +9,8 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -82,6 +84,24 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::release_vram_commit: o.release_vram_commit = true; break;
+    case Flag::lptune: o.lptune = true; break;
+    case Flag::lptune_file: o.lptune_file = text; break;
+    case Flag::lptune_strength:
+        if (!std::isfinite(value.real) || value.real < 0 || value.real > std::numeric_limits<float>::max()) {
+            basalt::log::error("basalt", "--lptune-strength must be finite and nonnegative");
+            code = 2;
+            return true;
+        }
+        o.lptune_strength_given = true;
+        o.lptune_strength = (float) value.real;
+        break;
+    case Flag::ablate: o.ablate_file = text; break;
+    case Flag::loop: o.loop_path = text; break;
+    case Flag::loop_depth: o.loop_depth = value.number; break;
+    case Flag::loopcd_ref: o.loopcd_ref = text; break;
+    case Flag::loopcd_omega: o.loopcd_omega = (float) value.real; break;
+    case Flag::loopcd_outlier_thresh: o.loopcd_outlier_thresh = (float) value.real; break;
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;

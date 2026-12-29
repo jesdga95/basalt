@@ -58,6 +58,7 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
     if (sl.map.ctl == nullptr) return;
     const Runs r = sl.k_pool != nullptr ? runs_fp16(sl.pools(), sl.host, s)
                    : sl.k_q80 != nullptr ? runs_k8v5(sl.pools(), sl.host, s)
+                   : sl.k_q != nullptr && sl.v_q4 != nullptr ? runs_hybrid(sl.pools(), sl.host, s)
                    : sl.k_q4 != nullptr ? runs_q4(sl.pools(), sl.host, s)
                                         : runs_int8(sl.pools(), sl.host, s);
     copy_misses(sl.map, r, blockIdx.x, gridDim.x);

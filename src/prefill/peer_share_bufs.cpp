@@ -335,8 +335,8 @@ PeerShare::Impl::~Impl() {
     for (void* p : host) cudaFreeHost(p);
 }
 
-uint64_t PeerShare::peer_bytes(const Dims& d) {
-    uint64_t sum = 0;
+uint64_t PeerShare::peer_bytes(const Dims& d, int peer_device) {
+    uint64_t sum = core::cuda_malloc_bytes(mmq::Context::fixup_bytes(peer_device));
     layout(d, [&](size_t b) { sum += core::cuda_malloc_bytes(b); }, [](size_t) {});
     return sum;
 }

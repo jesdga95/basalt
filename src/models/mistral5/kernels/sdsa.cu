@@ -2,8 +2,8 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/kernels/mma_e4m3.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "../../../kernels/cuda/mx_mma.cuh"
 #include "basalt/throw.hpp"
 #include "sdsa_attend.cuh"
 #include "sdsa_attend_tc.cuh"

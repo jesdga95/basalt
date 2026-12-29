@@ -102,7 +102,7 @@ Prefill::PeerMemory Prefill::peer_memory(const core::ModelGeometry& g, int64_t c
     const auto dims = share_dims(g, Tp, peer_launch_rows(Tp), mmq_plan());
     const uint64_t host = PeerShare::host_bytes(dims);
     const uint64_t mappings = core::pin_mapping_bytes(host);
-    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims, peer_dev) + mappings, host};
+    return {PeerShare::main_bytes(dims) + mappings, PeerShare::peer_bytes(dims, -1) + mappings, host};
 }
 
 bool Prefill::set_peer(core::PeerExperts* peer, std::string& err, PeerOptions opts) {

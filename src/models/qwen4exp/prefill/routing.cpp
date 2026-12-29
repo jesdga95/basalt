@@ -22,7 +22,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
-                        err, i8::Epilogue::StoreBF16))
+                        err, i8::Epilogue::StoreBF16, m.mixed_bf))
             return false;
         using basalt::models::qwen4exp::Proj;
         adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h);
@@ -30,7 +30,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         if (g.native_dense || adapted(l, Proj::Down))   // the FP16 rows of the product: native GGUF blocks', an adapter's
             swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);
         if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.sgate : nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err,
-                        i8::Epilogue::StoreBF16))
+                        i8::Epilogue::StoreBF16, nullptr))
             return false;
         adapt(l, {{Proj::Down, m.bo, N}}, m.sgate);
         return true;

@@ -144,9 +144,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
+                        m.mixed_bf) ||
             !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err, i8::Epilogue::Store, nullptr)
                      : indexer_bf16()))
             return false;
         adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
@@ -156,12 +157,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (idx_i8 && !g.native_dense) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
                             {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                            i8::Epilogue::Store, m.mixed_bf))
                 return false;
         } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
+                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err,
+                               i8::Epilogue::Store, m.mixed_bf) ||
                    !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                                                        i8::Epilogue::Store, nullptr)
                             : indexer_bf16())) {
             return false;
         }
@@ -545,7 +549,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const bool from_plane = rows_i8 || tp_rows;
     if (!(from_plane && defer_output(wo)) &&
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
-                    err, out_epi()))
+                    err, out_epi(), nullptr))
         return false;
     adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode

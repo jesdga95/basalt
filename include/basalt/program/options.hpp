@@ -60,6 +60,8 @@ struct CommonOptions {
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
+    /// --ablate FILE: an external direction bank applied at inference time by the models that take it.
+    std::string ablate_file;
     bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
     bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)

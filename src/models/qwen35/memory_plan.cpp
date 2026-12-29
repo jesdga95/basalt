@@ -151,7 +151,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.host.pinned += (uint64_t) o.sessions * host_b;
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
+    const uint64_t lptune_bytes = ask.o->lptune && req.lptune_strength > 0.f
+                                      ? core::cuda_malloc_bytes((uint64_t) 48 * 48 * 128 * 129 * sizeof(float)) : 0;
     c.weights += copies;
+    c.weights += lptune_bytes;   // the adapter allocation Session::init makes, counted once so used() reports it
     const uint64_t need_b = dense::shared_bytes(g, o) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
@@ -161,7 +164,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     } else if (o.kv_pool) {
         // the pool's room once the workspaces are placed (dense::size_kv_pool): one conversation of the whole context beside
         // its graphs, then the floor the slots asked hold, the floor's pages alone, beside each one's graphs
-        const uint64_t taken = copies + c.workspace + c.reserve;
+        const uint64_t taken = copies + c.workspace + c.reserve + lptune_bytes;
         const uint64_t room = after_weights > taken ? after_weights - taken : 0;
         const core::KvFloorShape shape = dense::kv_floor_shape(g, o, bd, core::vmm::supported() ? core::vmm::granularity() : 0);
         const core::KvFloorPlan one{1, o.max_context, [&](int64_t q) { return shape.plan.conv(q) + dense::kSessionGraphs; }};

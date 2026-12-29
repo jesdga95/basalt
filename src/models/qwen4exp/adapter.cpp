@@ -6,7 +6,6 @@
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
-#include "models/qwen4exp/load/lora_internal.hpp"
 #include "models/qwen4exp/meta.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
@@ -31,7 +30,6 @@ constexpr const char* kPrefix = "qwen4exp.";
 class Adapter final : public model::ModelAdapter {
 public:
     const char* arch() const override { return "qwen4exp"; }
-    uint64_t default_full_attention_interval() const override { return 4; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -133,21 +131,6 @@ public:
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
-    }
-    // --lora merges an adapter into the pack's weights at start: a conversation saved under one adapter must never be
-    // restored under another, so what the merge consumed joins the disk store's identity - the hash of exactly the
-    // bytes read during load plus the effective rank and alpha. Without that snapshot (identity queried before any
-    // merge ran) the disk tier stays off rather than name weights nothing merged.
-    bool adapter_identity(const program::CommonOptions& o, std::string& words, std::string& err) const override {
-        const auto& qo = static_cast<const Options&>(o);
-        if (qo.lora_path.empty()) return true;
-        const std::optional<lora_internal::AppliedAdapter> snap = lora_internal::applied_adapter();
-        if (!snap) {
-            err = "the LoRA adapter " + qo.lora_path + " left no merge snapshot to identify";
-            return false;
-        }
-        words = lora_internal::applied_adapter_words(*snap);
-        return true;
     }
     // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {
