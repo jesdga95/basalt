@@ -91,6 +91,28 @@ vision tensor of the release is in the pack. A pack with the drafter takes `--dr
 everything agrees. `tools/convert/test_checkpoint_museglimmer.py` converts and verifies a small synthetic release and shows
 that a flipped byte is refused.
 
+## From a GGUF
+
+A tune published only as an NVFP4 GGUF (llama.cpp's `muse-glimmer`) becomes a pack with a few files of Meta's release beside
+it: `config.json` and `processor_config.json` for the settings the GGUF leaves out, the shard with the vision tower, and the
+shard with the token embedding, which such GGUFs hold as Q8_0 where the engine reads NVFP4.
+
+```sh
+hf download meta-models/Muse-Glimmer-1.5-30B-NVFP4 config.json processor_config.json \
+    model-00001-of-00005.safetensors model-00005-of-00005.safetensors --local-dir glimmer-release
+python3 tools/convert/convert.py --gguf TUNE-NVFP4.gguf --checkpoint glimmer-release --drafter DRAFTER-NVFP4.gguf \
+    --out TUNE-NVFP4.basalt
+```
+
+- **From the GGUF:** every text weight and scale, the tokenizer, the chat template and the sampling defaults. Block layout, the
+  rotary order of the q and k rows and the `1 + w` norms are undone; nothing is rounded.
+- **Embedding:** the release's is used only when every value of the GGUF's Q8_0 one is within its rounding of it. A tune that
+  changed its embedding is refused.
+- **Vision:** the release's tower. A tune's own mmproj is not read.
+- **Drafter:** optional; an NVFP4 GGUF of the DFlash 2 drafter, or the `assistant` checkpoint's directory.
+- **Refused:** a GGUF in another quantization, and settings that differ from `config.json`'s.
+- **Verify:** `convert.py --verify PACK` with the same `--gguf`, `--checkpoint` and `--drafter`.
+
 ## STQ packs
 
 A dense STQ-Trellis (`PAIR1`) pack replaces any or all of the 52 layers' five dense projections (`attn_qgkv`,

@@ -39,7 +39,8 @@ import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
 
 
-def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: str | None = None) -> bool:
+def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: str | None = None,
+           gguf: str | None = None) -> bool:
     import tokenizer
     t0 = time.time()
     problems: list[str] = []
@@ -52,7 +53,7 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != M.ARCH:
         raise S.ConvertError(f"{pack}: arch {meta.get('arch')!r}, not {M.ARCH}")
-    ck = M.Checkpoint(checkpoint)
+    ck, dck = M.open_sources(checkpoint, drafter, gguf)
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; release {len(ck.shards)} shards, {len(ck.t)} tensors")
     for n in m.names():
         off, size = m.section(n)
@@ -70,16 +71,14 @@ def verify(pack: str, checkpoint: str, drafter: str | None = None, vision_from: 
             bad(f"{p.name}: differs from the source the pack records")
     for name in have:
         bad(f"{name}: a source of the pack the release lacks")
-    if meta["checkpoint"]["config_sha256"] != hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest():
+    if meta["checkpoint"]["config_sha256"] != hashlib.sha256(ck.config_bytes()).hexdigest():
         bad("config.json: differs from the one the pack was built from")
 
-    dck = None
     if ("drafter" in meta) != bool(drafter):
         bad("the pack carries a drafter: give --drafter DIR" if drafter is None else "the pack carries no drafter")
     elif drafter:
-        dck = M.Checkpoint(drafter, single=True)
         rec = meta["drafter"]
-        if rec["config_sha256"] != hashlib.sha256((dck.dir / "config.json").read_bytes()).hexdigest():
+        if rec["config_sha256"] != hashlib.sha256(dck.config_bytes()).hexdigest():
             bad("drafter config.json: differs from the one the pack was built from")
         dh = {s["path"]: s for s in rec.get("sources", [])}
         for p in dck.shards:
@@ -246,10 +245,11 @@ def main():
     ap.add_argument("pack")
     ap.add_argument("--checkpoint", required=True, help="the release directory the pack was built from")
     ap.add_argument("--drafter", help="the drafter release directory the pack's dflash.* tensors were built from")
+    ap.add_argument("--gguf", help="the model GGUF the pack's text weights came from (--checkpoint: the release beside it)")
     ap.add_argument("--vision-from", help="an 8-bit pack's: the NVFP4 release directory its v.* tensors were built from")
     a = ap.parse_args()
     try:
-        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.vision_from) else 1)
+        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.vision_from, a.gguf) else 1)
     except S.ConvertError as e:
         print("error:", e, file=sys.stderr)
         sys.exit(1)
