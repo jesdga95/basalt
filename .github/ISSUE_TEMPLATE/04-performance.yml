@@ -15,7 +15,7 @@ body:
       label: Report type
       description: >-
         For a standard leaderboard entry, [submit a community
-        run](https://github.com/jesdga95/basalt/blob/main/docs/community.md).
+        run](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run).
       options:
         - Performance regression
         - Unexpected performance

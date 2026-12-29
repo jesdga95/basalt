@@ -15,7 +15,7 @@ body:
       label: Failing step
       description: >-
         For the Desktop installer, use [Basalt Desktop
-        issues](https://github.com/jesdga95/basalt-desktop/issues).
+        issues](https://github.com/jesdga95/basalt-desktop/issues/new/choose).
       options:
         - Installation or dependencies
         - Configuration or compilation

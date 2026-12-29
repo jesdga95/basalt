@@ -4,10 +4,10 @@ contact_links:
     url: https://discord.gg/HMakYWw9G6
     about: Ask about setup, model choices or tuning.
   - name: Basalt Desktop issues
-    url: https://github.com/jesdga95/basalt-desktop/issues
+    url: https://github.com/jesdga95/basalt-desktop/issues/new/choose
     about: Report problems with the Desktop installer, launcher or application.
   - name: Submit a community benchmark
-    url: https://github.com/jesdga95/basalt/blob/main/docs/community.md
+    url: https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run
     about: Follow the standard preset to add a run to the community results table.
   - name: Report a security vulnerability privately
     url: https://github.com/jesdga95/basalt/security/advisories/new
