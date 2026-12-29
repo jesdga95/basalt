@@ -626,13 +626,16 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
                 if (sampled_chance && need) {
                     // need already consumed the raw confidence. Reuse its buffers for the winner's probability.
                     if (!bk::sample_greedy_top_prob(p.delta, 1, d.vocab, nullptr, p.pick, p.craw, st)) {
-                        why = "dfly: corrected top probability unavailable";
-                        return false;
+                        bk::SamplerParams greedy;
+                        greedy.greedy = true;
+                        bk::sample_tokens(p.delta, 1, d.vocab, nullptr, 0, greedy, p.pick, st);
+                        bk::row_top_prob(p.delta, 1, d.vocab, p.pick, p.craw, st);
                     }
                     cudaMemcpyAsync(p.h_conf, p.craw, sizeof(float), cudaMemcpyDeviceToHost, st);
                 } else if (!bk::sample_greedy_cluster(p.delta, 1, d.vocab, p.pick, st)) {
-                    why = "dfly: corrected greedy selection unavailable";
-                    return false;
+                    bk::SamplerParams greedy;
+                    greedy.greedy = true;
+                    bk::sample_tokens(p.delta, 1, d.vocab, nullptr, 0, greedy, p.pick, st);
                 }
             } else {
                 bk::native_quantize_q8_1(p.hcout, p.act_q8, E, 1, st);
