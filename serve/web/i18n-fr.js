@@ -145,6 +145,8 @@ window.BASALT_LOCALES.fr = {
   "ui.loadFailed": "Échec du chargement",
   "ui.unloading": "Déchargement…",
   "ui.unloadFailed": "Échec du déchargement",
+  "ui.restarting": "Redémarrage…",
+  "ui.restartFailed": "Échec du redémarrage",
   "models.requestRunningOrQueued": "Une requête est en cours ou en attente",
   "ui.wakingUp": "Réveil",
   "ui.server": "serveur",

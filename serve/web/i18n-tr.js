@@ -145,6 +145,8 @@ window.BASALT_LOCALES.tr = {
   "ui.loadFailed": "Yükleme başarısız",
   "ui.unloading": "Kaldırılıyor…",
   "ui.unloadFailed": "Kaldırma başarısız",
+  "ui.restarting": "Yeniden başlatılıyor…",
+  "ui.restartFailed": "Yeniden başlatma başarısız",
   "models.requestRunningOrQueued": "Bir istek çalışıyor ya da kuyrukta",
   "ui.wakingUp": "Uyanıyor",
   "ui.server": "sunucu",

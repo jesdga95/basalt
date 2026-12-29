@@ -145,6 +145,8 @@ window.BASALT_LOCALES.es = {
   "ui.loadFailed": "Falló la carga",
   "ui.unloading": "Descargando…",
   "ui.unloadFailed": "Falló la descarga",
+  "ui.restarting": "Reiniciando…",
+  "ui.restartFailed": "Error al reiniciar",
   "models.requestRunningOrQueued": "Hay una petición en curso o en cola",
   "ui.wakingUp": "Despertando",
   "ui.server": "servidor",

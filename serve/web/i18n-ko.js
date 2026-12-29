@@ -145,6 +145,8 @@ window.BASALT_LOCALES.ko = {
   "ui.loadFailed": "로드 실패",
   "ui.unloading": "언로드 중…",
   "ui.unloadFailed": "언로드 실패",
+  "ui.restarting": "다시 시작하는 중…",
+  "ui.restartFailed": "다시 시작 실패",
   "models.requestRunningOrQueued": "요청이 실행 중이거나 대기 중입니다",
   "ui.wakingUp": "깨어나는 중",
   "ui.server": "서버",

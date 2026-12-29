@@ -145,6 +145,8 @@ window.BASALT_LOCALES.ru = {
   "ui.loadFailed": "Не удалось загрузить",
   "ui.unloading": "Выгрузка…",
   "ui.unloadFailed": "Не удалось выгрузить",
+  "ui.restarting": "Перезапуск…",
+  "ui.restartFailed": "Перезапуск не удался",
   "models.requestRunningOrQueued": "Запрос выполняется или ждёт в очереди",
   "ui.wakingUp": "Просыпается",
   "ui.server": "сервер",

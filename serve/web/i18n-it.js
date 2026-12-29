@@ -145,6 +145,8 @@ window.BASALT_LOCALES.it = {
   "ui.loadFailed": "Caricamento fallito",
   "ui.unloading": "Scaricamento…",
   "ui.unloadFailed": "Scaricamento fallito",
+  "ui.restarting": "Riavvio in corso…",
+  "ui.restartFailed": "Riavvio fallito",
   "models.requestRunningOrQueued": "Una richiesta è in corso o in coda",
   "ui.wakingUp": "Riattivazione",
   "ui.server": "server",
