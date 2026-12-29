@@ -320,10 +320,19 @@ bool Engine::read_pause(std::string& e) {
     sp.set_ple_warm(nullptr, 0, 0, 0);
     // Keep a single-card prompt loan bound across between-round decode turns so the next chunk reuses
     // the same layout without refilling and re-evicting the borrowed tail experts.
+    bool lent_in_ram = pf_parts.size() == 1 && !pf_parts[0].lent.empty() && (srcp != &src || src.complement_ready());
+    if (lent_in_ram && srcp == &src) {
+        for (const auto& [expert, slot] : pf_parts[0].lent) {
+            if (!src.has_resident(expert / g.n_expert, expert % g.n_expert)) {
+                lent_in_ram = false;
+                break;
+            }
+        }
+    }
     const bool keep = keep_between_loan(o.reproducible, o.diag_fixed_experts, o.adapt_swaps, turns, !stages.empty(),
                                         peer.valid(), !xpeers.empty(), tp.active, o.no_pool, ver.loan_cpu_misses(),
                                         pf_parts.size(), pf_parts.size() == 1 && !pf_parts[0].lent.empty(),
-                                        pf_parts.size() == 1 && pf_parts[0].own != nullptr);
+                                        pf_parts.size() == 1 && pf_parts[0].own != nullptr, lent_in_ram);
     if (keep) {
         sp.set_session(ss);
         if (mtp_on) mtp.set_ple_session(&ss);
