@@ -11,7 +11,7 @@
 // gather never lands in the plane the current exchange's products read.
 #pragma once
 
-#include "models/mistral5/prompt_tp2_helpers.hpp"
+#include "models/mistral5/prompt_tp2_kv.hpp"
 
 #include <cmath>
 #include <functional>
@@ -472,16 +472,9 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             sp_flush_pending(c);
             if (has_moe) split_peer_ids(w.ids, p.pf_mask + (size_t) b.moe.layer * NE, p.ids_skip, p.ids_mine, nr * k, st);
         }
-        kv_store(qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr, sc, st, !p.kv_stage_en || c.rank == 0);
-        if (p.kv_stage_en) tp_barrier(sync, st);
         SdsaCache att_sc = sc;
-        if (p.kv_stage_en && c.pos_end > 0) {
-            if (uint8_t* stg = stage_tp_kv_begin(p, b.state, sc.kv, c.pos_end, c.pass_pos_end,
-                                                 kv_row_bytes(sc.fmt), st)) {
-                att_sc.kv = stg;
-                att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
-            }
-        }
+        stage_tp_kv_store_and_sync(p, b.state, c.rank, qkv_buf + qd, qkv_buf + qd + g.head_dim, ld, pos, nr,
+                                   c.pos_end, c.pass_pos_end, sc, sync, att_sc, st);
         idx_prepare_unpack(p.sp_idx_pack, pos, nr, H, sc, w.qf, w.qw, st);
         uint32_t* k_panels = nullptr;
         float* q_panels = nullptr;

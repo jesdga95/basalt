@@ -450,17 +450,9 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, nr, E, g.idx_eps, w.xln, st);
                     mx8_pf(p, sw.idx_q, w.xln, nr, w.iq, st);
                     const float head_scale = 1.0f / (std::sqrt((float) g.idx_dim) * std::sqrt((float) H));
-                    kv_store(w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr, sc, st,
-                             !p.kv_stage_en || rank == 0);
-                    if (p.kv_stage_en) tp_barrier(sync, st);
                     SdsaCache att_sc = sc;
-                    if (p.kv_stage_en && pos_end > 0) {
-                        if (uint8_t* stg = stage_tp_kv_begin(p, b.state, sc.kv, pos_end, pass_pos_end,
-                                                             kv_row_bytes(sc.fmt), st)) {
-                            att_sc.kv = stg;
-                            att_sc.cs = (int64_t) kv_row_bytes(sc.fmt);
-                        }
-                    }
+                    stage_tp_kv_store_and_sync(p, b.state, rank, w.proj + qd, w.proj + qd + g.head_dim, ld, pos, nr,
+                                               pos_end, pass_pos_end, sc, sync, att_sc, st);
                     idx_prepare(w.iq, w.kw, kwr, sw.k_norm, sw.k_norm_b, g.idx_eps, pos, nr, H, head_scale, sc, w.qf, w.qw, st);
                     uint32_t* k_panels = nullptr;
                     float* q_panels = nullptr;
@@ -570,6 +562,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 cudaMemcpyAsync(rh_last, w.hn + (size_t) (nr - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, st);
                 local_mtp_next = p0 + nr - 1;
             }
+            stage_tp_kv_drain(p, st);
             p.w.streams = static_cast<float*>(p.pass_streams[0]);
             p.w.io = p.pass_io[0];
         } catch (const std::exception& e) {
