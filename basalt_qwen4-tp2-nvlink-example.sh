@@ -14,7 +14,7 @@
 #
 #   QUANT=iq4nl|iq3s   (default: iq4nl; iq4nl keeps ~1 GiB of experts in RAM at 1M ctx)
 #   VISION=1|0         images on|off (default: 1; the basalt-vision-tp2 sidecar)
-#   VISION_GPU=0       encoder card: 0 = CPU (default), otherwise a GPU number
+#   VISION_GPU=-1      encoder card: -1 = CPU (default), 0 or a GPU number = that GPU
 #   GRAMMAR=0|1        grammar enforcement (default: 0, off; set 1 for JSON Schema/tools)
 #   DRAFT=dflash2|mtp|none  (drafter kind, default dflash2)
 #   DRAFT_MODEL        (required when DRAFT=dflash2: path to DF2P .pack)
@@ -109,18 +109,22 @@ L39_ZERO_HEADS="${FNX_L39_ZERO_HEADS:-1}"
 
 # Image input uses Basalt's own encoder sidecar and the model's mmproj.
 VISION="${VISION:-1}"
-VISION_GPU="${VISION_GPU:-0}"
+VISION_GPU="${VISION_GPU:--1}"
 VISION_BIN="${VISION_BIN:-$BASALT/bin/basalt-vision-tp2}"
 VISION_MMPROJ="${VISION_MMPROJ:-$BASE/mmproj-F16.gguf}"
 if [ "$VISION" = 0 ] || [ "$VISION" = off ]; then
     VISION_MODE=""
 elif [ "$VISION" = 1 ]; then
     case "$VISION_GPU" in
-        0|"") VISION_MODE="cpu" ;;
+        -1|"") VISION_MODE="cpu" ;;
         *) VISION_MODE="$VISION_GPU" ;;
     esac
 else
     VISION_MODE="$VISION"
+fi
+VISION_LABEL="${VISION_MODE:-off}"
+if [ -n "$VISION_MODE" ] && [ "$VISION_MODE" != "cpu" ]; then
+    VISION_LABEL="gpu$VISION_MODE"
 fi
 
 CACHE="${CACHE:-$HOME/.cache/basalt}"
@@ -257,7 +261,7 @@ wait_ready_status() {
 }
 
 wait_ready() {
-    echo "basalt_qwen4-tp2-nvlink: starting ($QUANT, images=${VISION_MODE:-off}, grammar=$GRAMMAR) on GPUs $GPUS, ctx $MAX_CONTEXT..."
+    echo "basalt_qwen4-tp2-nvlink: starting ($QUANT, images=${VISION_LABEL}, grammar=$GRAMMAR) on GPUs $GPUS, ctx $MAX_CONTEXT..."
     echo "basalt_qwen4-tp2-nvlink: server log $SERVER_LOG"
     echo "basalt_qwen4-tp2-nvlink: engine log $ENGINE_LOG"
     if ! wait_ready_status; then
@@ -316,7 +320,7 @@ up)
     ( wait_ready_status ) &
     READY_PID=$!
     trap 'kill "$READY_PID" 2>/dev/null || true; echo; echo "basalt_qwen4-tp2-nvlink: stopping ..."; "$SELF" stop >/dev/null 2>&1; exit 0' INT TERM
-    echo "basalt_qwen4-tp2-nvlink: starting ($QUANT, images=${VISION_MODE:-off}, grammar=$GRAMMAR) on GPUs $GPUS (Ctrl-C stops)"
+    echo "basalt_qwen4-tp2-nvlink: starting ($QUANT, images=${VISION_LABEL}, grammar=$GRAMMAR) on GPUs $GPUS (Ctrl-C stops)"
     echo "basalt_qwen4-tp2-nvlink: server log $SERVER_LOG, engine log $ENGINE_LOG"
     tail -n 50 -f "$SERVER_LOG" "$ENGINE_LOG"
     ;;

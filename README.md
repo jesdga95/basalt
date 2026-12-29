@@ -389,11 +389,11 @@ BASE="/path/to/Qwen4-35B-A3B" ./basalt_qwen4-tp2-nvlink-example.sh start
 # Foreground mode: prints the ready URL and tails the server and engine logs (Ctrl-C stops).
 BASE="/path/to/Qwen4-35B-A3B" ./basalt_qwen4-tp2-nvlink-example.sh up
 
-# Enable strict JSON/tools grammar and use a GPU vision sidecar (GPU 2; 0 is CPU).
+# Enable strict JSON/tools grammar and use a GPU vision sidecar (GPU 2; -1 is CPU, 0 is GPU 0).
 BASE="/path/to/Qwen4-35B-A3B" GRAMMAR=1 VISION_GPU=2 ./basalt_qwen4-tp2-nvlink-example.sh restart
 ```
 
-The defaults are `DRAFT=dflash2` (`SPEC=7`), `GRAMMAR=0` (structured/tool grammar off), `VISION_GPU=0` (CPU image encoder), `BATCH=1`,
+The defaults are `DRAFT=dflash2` (`SPEC=7`), `GRAMMAR=0` (structured/tool grammar off), `VISION_GPU=-1` (CPU image encoder; `0` selects GPU 0), `BATCH=1`,
 `QUANT=iq4nl` (`FNX_EXPERT_RAM_GIB=1.0` at 1M ctx), `PORT=8095`, `THINKING_LOOP_COVERAGE=0.7` (`--thinking-loop-coverage 0.7`,
 set `0` to disable repeated-passage wrap-up), and `FNX_L39_ZERO_HEADS=1` (set `0` to keep `blk.39.attn_output` heads 9 & 12
 unmodified). `start` and `restart` wait for the server to report `loaded=true` and run the warm-up; `up` runs in the
