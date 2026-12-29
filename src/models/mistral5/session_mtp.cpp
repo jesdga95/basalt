@@ -190,6 +190,22 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         BatchScratch& b0 = m_.batch(0);
         BatchScratch& b1 = m_.batch(1);
         const int S = m_.batch_rows();
+        // Pre-settle all valid peers in one batched dispatch so their MTP history rows read mt.eh/sdsa.qkv once.
+        {
+            std::string serr;
+            if (!prompt_end(serr)) return {model::Status::Error, "mistral5: " + serr};
+            std::vector<Session*> sp;
+            std::vector<int64_t> spos;
+            for (int i = 0; i < count; ++i) {
+                Session* s = static_cast<Session*>(peers[i]);
+                const int k = std::min({n[i], m_.drafts(), kMaxDrafts});
+                if (k >= 1 && pos[i] >= 1 && pos[i] + k <= m_.context() && !s->stale_ && s->win_rows_ > 0 &&
+                    pos[i] > s->win_pos_ && pos[i] - s->win_pos_ <= s->win_rows_ && s->ensured(pos[i] + k).ok())
+                    sp.push_back(s), spos.push_back(pos[i]);
+            }
+            if (sp.size() > 1 && !settle_batch_tp2(sp.data(), spos.data(), (int) sp.size(), serr))
+                return {model::Status::Error, "mistral5: " + serr};
+        }
         std::vector<Session*> on;
         std::vector<int> at, ks;
         int most = 0;
@@ -267,7 +283,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                       : b0.tp_draft_nocapture.count(dkey) != 0 ? DMode::Direct
                                                                : DMode::Capture;
         if (dmode == DMode::Capture) {
-            if (b0.tp_draft_graphs.size() >= 8) {
+            if (b0.tp_draft_graphs.size() >= 32) {
                 bool pruned = false;
                 for (auto it = b0.tp_draft_graphs.begin(); it != b0.tp_draft_graphs.end();)
                     if ((it->first >> 12) != (uint64_t) most_keys) { it = b0.tp_draft_graphs.erase(it); pruned = true; }
@@ -278,7 +294,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
                             if ((it->first >> 12) != (uint64_t) most_keys) it = b1.tp_draft_graphs.erase(it); else ++it;
                     });
             }
-            if (b0.tp_draft_graphs.size() >= 16) {
+            if (b0.tp_draft_graphs.size() >= 32) {
                 b0.tp_draft_graphs.clear();
                 m_.tp_worker().run([&] { b1.tp_draft_graphs.clear(); });
             }
