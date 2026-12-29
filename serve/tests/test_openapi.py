@@ -95,6 +95,14 @@ class Spec(unittest.TestCase):
                 self.assertEqual(tag.get("crossorigin"), "anonymous")
                 self.assertRegex(tag.get("integrity", ""), r"^sha384-[A-Za-z0-9+/]{64}$")
 
+    def test_chat_and_responses_explain_model_specific_effort(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        chat = schemas["ChatRequest"]["properties"]["reasoning_effort"]
+        responses = schemas["ResponsesRequest"]["properties"]["reasoning"]["properties"]["effort"]
+        self.assertEqual(chat["description"], responses["description"])
+        self.assertIn("reasoning.supported_efforts", chat["description"])
+        self.assertIn("may still produce reasoning tokens", chat["description"])
+
     def test_chat_reasoning_budget_has_no_request_default(self):
         chat = openapi.spec()["components"]["schemas"]["ChatRequest"]
         budget = chat["properties"]["reasoning_budget_tokens"]
