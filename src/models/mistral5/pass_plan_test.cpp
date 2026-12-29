@@ -220,8 +220,6 @@ int main() {
     expect(pass_width_meets_target(49152, 2048, 64, 0, 0), 1, "48K at 2048 width fits 1 pass of 24 <= 64");
     expect(pass_width_meets_target(49152, 512, 64, 0, 0), 0, "48K at 512 width needs 96 > 64 chunks");
     {
-        // Full sizing-ladder simulation: halves down to kMinPassChunk (2048) to keep one pass, then trims extra
-        // streams at 2048 before halving to 1024/512, so a tight 32K/48K read keeps 2048-row chunks rather than 1024/512.
         const auto work_mib = [](int r) -> uint64_t { return 256 + (uint64_t) r * 2340 / 16384; };
         const auto sim = [&](int total_rows, uint64_t budget_mib) -> std::pair<int, int> {
             int r = 16384;

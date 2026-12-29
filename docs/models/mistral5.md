@@ -70,7 +70,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
   streams and positions. When a pass cannot fit at the current width, the engine drops the optional scan-fork reserve,
   halves the chunk width down to 2,048 rows to keep the pass intact, and trims extra pass streams before halving further.
-  A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
+  A final tail no longer than the chunk threshold above stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
   beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
