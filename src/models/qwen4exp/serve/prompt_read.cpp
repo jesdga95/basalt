@@ -617,9 +617,13 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             // only this participant's loan goes back: `refill` would return the other participants'
             // loans too, and their buffers are still laid out in their caches - marking those slots
             // resident again would hand the next window a prompt buffer in place of an expert
+            const bool had_back = !p.lent.empty();
             const bool refilled = refill_one(p, e);
             for (const auto& t : again) p.lent.emplace_back(t);
             if (!refilled) return false;
+            // refill_one restores the returned slots in host_res; upload d_res even if the shrunk
+            // tail lends no new slots (all remaining slots in `again` were already kNotResident).
+            if (had_back) any = true;
         }
         const basalt::core::OnDevice on(p.dev);
         const bool ram_tail_ok =
