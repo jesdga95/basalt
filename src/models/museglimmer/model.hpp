@@ -4,6 +4,7 @@
 // blocks (Pack::mx8), the MLP's gate and up stacked.
 #pragma once
 
+#include "basalt/kernels/zha.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
@@ -101,7 +102,14 @@ struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int type = 45;
+    float gguf_scale = 1.0f;  // GGUF NVFP4 per-matrix multiplier, in addition to block scales
+    bool native() const { return type != 45; }
 };
+
+void native_product(const Mat& m, const void* act, float* y, int rows, const kernels::wgemm::Workspace& ws, cudaStream_t st);
+void native_swiglu(const Mat& gate, const Mat& up, const void* act, void* bf16, float* y, int rows,
+                   const kernels::wgemm::Workspace& ws, cudaStream_t st);
 
 struct LayerWeights {
     LayerShape sh;
@@ -115,6 +123,10 @@ struct LayerWeights {
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
+    /// optional runtime directional ablation (--ablate): unit FP32 vectors [n_embd] and strengths applied to sublayer
+    /// outputs before post_attn / post_ffw
+    const float *ablate_attn = nullptr, *ablate_mlp = nullptr;
+    float ablate_attn_s = 0.0f, ablate_mlp_s = 0.0f;
 };
 
 // The dense STQ-Trellis kernels are a shared library (basalt::kernels); these declarations keep the model's
@@ -241,6 +253,7 @@ public:
     std::string gpu_report(int card) const override { return card < 0 ? std::string() : split_report((size_t) card); }
 
     const Pack& pack() const { return pack_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     /// The adapters served beside the weights; null: none.
     const adapter::Bank* adapters() const { return pack_.geo.adapter_rank > 0 ? &bank_ : nullptr; }
     const float* ones() const { return ones_; }               ///< [n_embd], with an adapter on the embedding: its norm has no weight
@@ -311,6 +324,7 @@ private:
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
+    mutable zha::Cache hierarchy_;
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);

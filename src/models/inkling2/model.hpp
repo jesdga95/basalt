@@ -4,6 +4,7 @@
 // holds the later layers' weights, experts and caches instead (cards(), card_of()).
 #pragma once
 
+#include "basalt/kernels/zha.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/device.hpp"
@@ -230,6 +231,7 @@ public:
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
     bool peer_runs(int l) const { return peer_n(l) > 0 && !all_copied(l); }
     const SpillPlan& spill() const { return spill_; }
+    zha::Cache& hierarchy() const { return hierarchy_; }
     /// gpu-mode peer (docs/architecture/multi-gpu.md): the experts that spilled from the main card and the second card holds in
     /// its VRAM, the hottest first as far as its room goes. The main card runs every layer; a decode window's pairs on
     /// these experts go to the card from the CPU experts' doorbell thread (cpu_experts.hpp), a prompt chunk's rows go to
@@ -341,6 +343,7 @@ private:
     std::vector<uint8_t*> spill_arena_;   ///< [layer] the layer's host arena (spill_host_ + its offset, null without a spill)
     // the elastic spill: the RAM experts the most routed first, each one's card copy (null: none)
     bool has_spill_ = false;
+    mutable zha::Cache hierarchy_;
     uint64_t reserve_ = 0;
     uint64_t spare_ = 0;   ///< --vram-reserve-mib: the free VRAM the copies leave (0: each step's own default)
     uint64_t elastic_keep_ = 0;   ///< elastic_keep(), set by plan

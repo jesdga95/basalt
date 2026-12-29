@@ -92,6 +92,9 @@ public:
     /// these and no tap taken here follows it, ends at its keys and values, and x_rows() is then not the residual.
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced, int adapter = -1, bool taps = true, bool kv_only = false);
+    /// Layer l's attention input is xn_rows(), the normed fp32 rows (an STQ layer's, an 8-bit pack's, and every NVFP4 layer's where
+    /// its products run in int8), not a4_rows() and gs_rows().
+    bool normed_input(int l) const;
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))

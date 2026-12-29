@@ -22,11 +22,13 @@ struct DraftGeometry {
 };
 
 struct Geometry {
+    bool native = false;   // native GGUF blocks with folded norms and separate attention projections
     int n_layers = 0, n_embd = 0, n_vocab = 0, n_ff = 0;
     int n_head = 0, n_kv = 0, hd = 0, window = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, q_scale = 1.f, rope_base = 5e5f, out_mult = 1.f, softcap = 0.f;
     int image_token = -1;
     int64_t context_length = 0;
+    bool hierarchical = false;   // opt-in --kv zha on global layers
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
     int adapter_rank = 0;                         ///< the highest rank of a start's adapters (at least 1); 0: it has none
@@ -43,7 +45,7 @@ struct Geometry {
         return s;
     }
     /// The vocabulary's rows as the embedding and head hold them (whole 128-row tiles: an 8-bit pack pads alike).
-    int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
+    int64_t vocab_rows() const { return native ? n_vocab : ((int64_t) n_vocab + 127) / 128 * 128; }
 };
 
 struct TensorRef {
