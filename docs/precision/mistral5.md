@@ -246,6 +246,34 @@ and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` mo
 `prompt_products.cpp` (removing the duplicate copy from `prompt_gdp_tc.cpp`); the routed-read path from `769c099dd`
 stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
 
+### Narrower TP wire payloads: FP8 stream and BF16 latent trials, rejected
+
+Exchange transit between the two cards scales with window width (stream-step median 2.05 µs at 1 row,
+13.8 µs at 32 rows), and padding every exchange at fixed protocol showed wide windows are bytes-bound
+(struct −39% at ×8 payload) while chat widths are latency-bound (<=1% at ×8). Two narrower wire formats
+were built and measured on a diagnostic branch (not submitted); both arms below are tensor mode on dual
+RTX 5090 at 450 W (`--kv int8`, pinned placement `512` experts/layer frozen, `--max-context 34000`),
+scored teacher-forced at `ppl_t=16` over all 417 conversations (491,059 assistant rows) against
+`ref_mistral5_nano_assistant.safetensors` (SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`),
+2,000 paired conversation bootstrap resamples. The current wire scores KLD `0.005462 ± 0.000147`, top-1
+`97.436 ± 0.058%`, PPL ratio `1.004600 ± 0.000187` in this setup.
+
+- **FP8 stream wire** (rows >= 8 only: E4M3 words with a per-32-values E8M0 scale carried in
+  epoch-tagged side words): pinned ABBA struct `2418.8 -> 2546.5` tok/s (+5.3%), prose neutral.
+  Paired quality fails decisively: KLD `0.008537 ± 0.000220` (paired `A - B = -0.003074 ± 0.000085`),
+  top-1 `96.751 ± 0.073%` (paired `A - B = +0.006853 ± 0.000287`), PPL ratio `1.008672 ± 0.000282`.
+  The E4M3 mantissa (3 bits) is the cost, and rows>=8 dispatch also breaks the rule that a row's output
+  must not depend on the window width it arrived in. Any retry must also fix: 24-bit epoch tags wrap
+  (a stale scale can latch, and an untouched slot matches tag `0xffffff` at infinite scale), scale
+  words must not overlap the BF16 footprint at small strides, and nonfinite partials must not be
+  silently zeroed. Rejected.
+- **BF16 latent wire** (the 768-wide latent exchange, FP32 to BF16 at every width, same signal
+  protocol): pinned ABBA struct `2424.3 -> 2480.4` tok/s (+2.3%), conv −1.6%, prose +0.3% — below the
+  >=3% adoption bar. Paired quality is essentially neutral: KLD `0.005517 ± 0.000150` (paired
+  `A - B = -0.000055 ± 0.000022`), top-1 `97.452 ± 0.056%` (paired `A - B = -0.000159 ± 0.000181`, within
+  the bar), PPL ratio `1.004689 ± 0.000196`. Rejected on speed; quality is not the blocker if a future
+  change stacks this saving with an independent >=3% source under one paired gate.
+
 ## Reproduce
 
 ```sh
