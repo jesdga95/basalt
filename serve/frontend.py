@@ -110,7 +110,8 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 VIDEO_PARTS = ("video_url", "input_video", "video")
-VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as vLLM takes them
+VIDEO_SAMPLING = ("fps", "max_frames")
+VIDEO_OPTIONS = (*VIDEO_SAMPLING, "timestamp_offset")
 
 # client spellings of a thinking level -> minimal, low, medium, high, max or none; a dialect says what its template takes
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
@@ -211,7 +212,7 @@ def _video_source(part: dict) -> str:
 
 
 def _video_item(part: dict) -> dict:
-    """The template's video item: its source and the sampling the part asks for (on the part or in video_url)."""
+    """The template's video item: its source, sampling and time offset (on the part or in the URL object)."""
     item = {"type": "video", "source": _video_source(part)}
     holders = [part] + [part[k] for k in ("video_url", "input_video") if isinstance(part.get(k), dict)]
     for key in VIDEO_OPTIONS:
@@ -708,10 +709,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
         out = {"role": role, "content": _parts_of(m.get("content"))}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
-        rc = m.get("reasoning_content")
+        # an earlier turn's thinking: clients and gateways send it under either name
+        name = "reasoning" if m.get("reasoning_content") is None else "reasoning_content"
+        rc = m.get(name)
         if rc is not None:
             if not isinstance(rc, str):
-                raise ValueError("reasoning_content must be a string")
+                raise ValueError(f"{name} must be a string")
             if rc:
                 out["reasoning_content"] = rc
         if m.get("tool_calls"):
@@ -734,8 +737,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
-    functions = [t.get("function", t) if t.get("type") == "function" else t
-                 for t in _tool_list(req.get("tools"), "function")]
+    functions = []
+    for t in _tool_list(req.get("tools"), "function"):
+        fn = t.get("function", t) if t.get("type") == "function" else t
+        if fn is not t and t.get("strict") is True and "strict" not in fn:
+            fn = {**fn, "strict": True}
+        functions.append(fn)
     tools = stable_tool_order(functions, lambda t: t["name"]) or None
     # Thinking, strongest first: off from any field (enable_thinking false, an effort of none, reasoning_budget 0,
     # a "reasoning": {"enabled": false}), then chat_template_kwargs.reasoning_effort, "reasoning_effort" or
@@ -844,8 +851,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
     eager, deferred = [], []
     for t in _tool_list(req.get("tools"), None):
         target = deferred if t.get("defer_loading") is True else eager
-        target.append({"name": t["name"], "description": t.get("description") or "",
-                       "parameters": t.get("input_schema") or {}})
+        tool = {"name": t["name"], "description": t.get("description") or "",
+                "parameters": t.get("input_schema") or {}}
+        if t.get("strict") is True:
+            tool["strict"] = True
+        target.append(tool)
     # A search can add many tools at once. Only the names in the prompt prefix decide its stable order.
     eager = stable_tool_order(eager, lambda t: t["name"])
     tools = ToolsWithDeferred(eager, deferred) if deferred else eager or None
@@ -885,8 +895,20 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True,
                 calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": tool_result(block.get("content")),
-                                 "_call_id": block.get("tool_use_id")})
+                failed = block.get("is_error", False)
+                if not isinstance(failed, bool):
+                    raise ValueError("tool_result is_error must be a boolean")
+                result = tool_result(block.get("content"))
+                if failed:
+                    # The templates see the result content, not the Messages API flag.
+                    marker = "[tool error]\n" if result else "[tool error]"
+                    if isinstance(result, list):
+                        result.insert(0, {"type": "text", "text": marker})
+                    elif isinstance(result, TextParts):
+                        result = TextParts([marker, *result.parts])
+                    else:
+                        result = marker + result
+                messages.append({"role": "tool", "content": result, "_call_id": block.get("tool_use_id")})
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
             if reasoning:

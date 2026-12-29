@@ -2,7 +2,7 @@
 # the card, and their tests. Included by museglimmer.cmake.
 add_library(museglimmer_vision_prep STATIC src/models/museglimmer/vision/preprocess.cpp)
 target_include_directories(museglimmer_vision_prep PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(museglimmer_vision_prep PUBLIC core warnings)
+target_link_libraries(museglimmer_vision_prep PUBLIC core vision_core warnings)
 add_library(museglimmer_vision STATIC src/models/museglimmer/vision/encoder.cpp src/models/museglimmer/vision/kernels.cu)
 target_include_directories(museglimmer_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(museglimmer_vision PUBLIC museglimmer_vision_prep vision_core prefill_mxfp8 cublas_library platform
@@ -23,6 +23,7 @@ if(BUILD_TESTING)
   target_include_directories(museglimmer_vision_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(museglimmer_vision_pack_test PRIVATE model_museglimmer museglimmer_vision ${_gpu_runtime_target} warnings)
   basalt_gpu_test(NAME museglimmer_vision_pack COMMAND museglimmer_vision_pack_test)
+  basalt_cpu_test(NAME museglimmer_vision_weights COMMAND museglimmer_vision_pack_test --weights-cpu)
   add_executable(museglimmer_vision_parity src/models/museglimmer/vision/vision_parity.cpp)
   target_link_libraries(museglimmer_vision_parity PRIVATE model_museglimmer museglimmer_vision)
 endif()

@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
@@ -18,7 +19,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>

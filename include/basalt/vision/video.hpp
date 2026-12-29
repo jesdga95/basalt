@@ -37,9 +37,11 @@ struct VideoOptions {
     void* cuda_context = nullptr;      ///< the caller's CUDA context on `gpu` (a CUcontext) for FFmpeg to share
     int64_t gpu_spare = -1;            ///< device bytes NVDEC may take (-1: no limit); a larger stream decodes on the CPU
     /// A model with its own processor: its source indices for `total` frames at `src_fps` (in place of sample_indices),
-    /// and the frames kept at their decoded size (it resizes them itself; max_held_pixels still holds).
+    /// its canvas for upright frames of w x h (in place of fit_video), and its resize of an upright frame to that canvas
+    /// (in place of video_frame_to_canvas; several threads call it at once).
     std::function<std::vector<int64_t>(int64_t total, double src_fps)> sample;
-    bool source_size = false;
+    std::function<Size(int w, int h)> canvas;
+    std::function<Image(Image frame, Size canvas)> resize;
 };
 
 /// The source indices to sample from a video of `total` frames at `src_fps` (no fps: 24).

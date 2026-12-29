@@ -5,7 +5,9 @@
 #include "basalt/platform/memory.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <utility>
@@ -13,6 +15,10 @@
 #if defined(_WIN32)
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/platform/win.hpp"
+#endif
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+#include <link.h>
+#include <pthread.h>
 #endif
 
 namespace {
@@ -150,6 +156,33 @@ int main() {
 
     check(keep_full_speed(), "keep_full_speed is accepted");
     check(keep_full_speed(), "and accepted again");
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+    {
+        using namespace basalt::platform;
+        const auto default_stack = [] {
+            pthread_attr_t a;
+            size_t size = 0;
+            if (pthread_getattr_default_np(&a) == 0) { (void) pthread_attr_getstacksize(&a, &size); pthread_attr_destroy(&a); }
+            return size;
+        };
+        const auto usable = [](size_t stack) {
+            size_t tls = 0;
+            dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+                for (int i = 0; i < info->dlpi_phnum; ++i)
+                    if (info->dlpi_phdr[i].p_type == PT_TLS) { *static_cast<size_t*>(data) = info->dlpi_phdr[i].p_memsz; return 1; }
+                return 0;
+            }, &tls);
+            return stack - std::min(stack, tls);
+        };
+        const size_t before = default_stack();
+        ensure_thread_stack_covers_tls();
+        const size_t after = default_stack();
+        check(usable(after) >= (2u << 20), "ensure_thread_stack_covers_tls leaves a default thread 2 MiB above the static TLS");
+        check(after >= before && before > 0, "and never lowers the default stack size");
+        ensure_thread_stack_covers_tls();
+        check(default_stack() == after, "and a second call changes nothing");
+    }
+#endif
 #if defined(_WIN32)
     // older Windows builds accept the state but cannot report it back
     PROCESS_POWER_THROTTLING_STATE pt{};
@@ -163,6 +196,17 @@ int main() {
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        namespace fs = std::filesystem;
+        const fs::path groups = fs::temp_directory_path() / ("basalt_iommu_groups_" + std::to_string(process_id()));
+        check(!iommu_in_use(groups.string()), "iommu_in_use: no groups directory means no IOMMU");
+        fs::create_directories(groups);
+        check(!iommu_in_use(groups.string()), "an empty one, as in a guest, means none either");
+        fs::create_directories(groups / "0");
+        check(iommu_in_use(groups.string()) == (os != "Windows"), "and one group means an IOMMU, on Linux only");
+        fs::remove_all(groups);
+    }
 
     {
         StayAwake empty;

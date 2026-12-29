@@ -9,6 +9,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "models/inkling2/model.hpp"
@@ -16,7 +17,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <functional>
@@ -189,6 +189,13 @@ struct CpuExperts::Impl {
     // raised bell is taken, its visit computed (its rows quantized first if their publication is not the one taken), then
     // `done` set for the card's merge. It spins while visits come, naps once none has come for kSpin, and wake() ends a nap.
     void serve() {
+        // Stay off the main device: switching away from it can block behind a launch waiting for our merge.
+        if (peer) {
+            if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
+                peer_failed(std::string("selecting it: ") + cudaGetErrorString(ce));
+                return;
+            }
+        }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done), raised(bell->rows),
             shape(bell->rows_shape), acked(bell->rows_ack), ring_rows(bell->ring_rows);
         auto busy = std::chrono::steady_clock::now();
@@ -288,7 +295,9 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     p.jobs.resize((size_t) kBatchRows * g.n_used);
     p.job_of.assign((size_t) g.n_expert, -1);
     const size_t pairs = (size_t) kBatchRows * g.n_used;
-    if (cudaStreamCreateWithFlags(&p.stream, cudaStreamNonBlocking) != cudaSuccess ||
+    int lo = 0, hi = 0;
+    cudaDeviceGetStreamPriorityRange(&lo, &hi);
+    if (cudaStreamCreateWithPriority(&p.stream, cudaStreamNonBlocking, hi) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.ready, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.done, cudaEventDisableTiming) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(CpuBell), cudaHostAllocMapped) != cudaSuccess ||
@@ -307,9 +316,8 @@ std::unique_ptr<CpuExperts> CpuExperts::make(const InklingModel& m, std::string&
     }
     const model::LoadRequest& fl = m.flags();
     const cpu::PoolAffinity affinity = fl.pool_affinity_given ? fl.pool_affinity : cpu::PoolAffinity::All;
-    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity);
-    // This pool never runs the count measurement (run_split_multi_native without `decode`), so it starts at the
-    // smaller count rather than holding the larger one unmeasured.
+    // This pool never measures decode batches. Keep its existing hybrid and SMT choices.
+    cpu::PoolCount count = cpu::start_pool_workers(fl.pool_workers, fl.pool_affinity_given, affinity, /*tune_guest=*/false);
     if (count.low > 0) count = {count.low};
     p.pool = std::make_unique<cpu::ExpertPool>(count, affinity);
     *p.bell = CpuBell{};

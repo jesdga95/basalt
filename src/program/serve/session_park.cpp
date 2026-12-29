@@ -1,5 +1,6 @@
 // src/program/serve/session_park.cpp - the session server's idle conversations: which leave VRAM, and their way to the
 // disk tier.
+#include "park_checkpoints.hpp"
 #include "park_due.hpp"
 #include "session_runtime.hpp"
 
@@ -20,16 +21,17 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
-        // RAM does not admit the image: written from the session, with no image of it in RAM; the writer's queue
-        // holds none of it, so its cap does not apply (write_streamed asks the disk tier whether it takes it)
-        if (session().streams_cells() && !capture_admit(snapshot, floor)) {
+        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
+                                  ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
+                                  park_checkpoint_bytes(cks, false).image;
+        const uint64_t cap = disk_queue_cap();
+        const auto write_from_session = [&](bool* refused_out) {
             const auto t0 = Clock::now();
             std::string se;
             bool refused_before = false;
             const bool stored = write_streamed(ids, imgs, cks, adapter, guard_park_floor(),
                                                "disk write", se, true, nullptr, &refused_before);
-            if (!stored && !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
+            if (refused_out != nullptr) *refused_out = refused_before;
             if (stored) {
                 // between requests the caller goes on while one was written: only what it will not find to write again
                 if (at_exit || disk_has(ids, imgs, cks, adapter)) ++written;
@@ -37,12 +39,23 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
                     basalt::log::info("basalt serve", "conversation cache: %zu tokens to disk between requests "
                                       "(written from the session in %.0f ms)", ids.size(),
                                       std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-                return;
             }
+            return stored;
+        };
+        // Over the writer's queue cap, short on RAM, or --conversation-cache-park-mode stream: written from the
+        // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
+        // (write_streamed asks the disk tier whether it takes it)
+        const bool stream_tried = chosen_park_route(session().streams_cells(), snapshot > cap,
+                                                    capture_admit(snapshot, floor)) ==
+                                  basalt::program::serve::ParkRoute::Stream;
+        if (stream_tried) {
+            bool refused_before = false;
+            const bool stored = write_from_session(&refused_before);
+            if (stored || !basalt::program::serve::park_asks_other_route(stored, refused_before)) return;
             // refused before it began: the image route below is the one the routes of auto would have offered
         }
-        if (!disk.fits(snapshot, disk_queue_cap())) return;   // no copy the writer drops
-        if (!disk.takes(snapshot, disk_queue_cap())) return;   // nor one its queue refuses now (the next idle spell asks again)
+        if (!disk.fits(snapshot, cap)) return;   // no copy the writer drops
+        if (!disk.takes(snapshot, cap)) return;   // nor one its queue refuses now (the next idle spell asks again)
         if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
         basalt::core::SavedConversation image;
         std::string se;
@@ -50,7 +63,13 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
             basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
             return;
         }
-        if (disk.put(std::move(image), disk_queue_cap())) ++written;
+        if (basalt::program::serve::spill_streams_after_capture(
+                park_mode_route(), session().streams_cells(), stream_tried, image.bytes(), cap)) {
+            image = {};
+            write_from_session(nullptr);
+            return;
+        }
+        if (disk.put(std::move(image), cap)) ++written;
     };
     const int active = active_;
     const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
@@ -128,10 +147,7 @@ bool SessionRuntime::park_idle_slot(int b) {
         untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
     const bool disk_can_stream = disk.enabled() && positions >= disk_min_floor() && session().streams_cells();
-    // --conversation-cache-park-mode stream: the disk tier takes the park when it can stream this conversation, so no
-    // RAM is asked for its image first. An idle slot's park is outside the RAM tier's byte budget, so only the mode
-    // keeps it out of RAM here.
-    const bool stream_park = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), disk_can_stream);
+    const bool stream_park = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), disk_can_stream, integrated_gpu);
     const bool merge_solo = b == 0 && slot0_solo() && solo_adapter() == adapter;
     basalt::core::Admission ram_why;
     size_t bytes = 0;
@@ -140,11 +156,18 @@ bool SessionRuntime::park_idle_slot(int b) {
         if (!keep || !conversations->enabled()) return RamPark::Refused;
         const size_t wc = park_warm_credit(positions, active_slot());
         bool fits = slot_park_fits(cell_est, cks, merge_solo, wc) &&
-                    capture_admit(cell_est - std::min(cell_est, wc) + park_prefault_inflight_bytes(), floor, &ram_why);
+                    capture_admit(cell_est - std::min(cell_est, wc) + park_prefault_inflight_bytes(), floor);
         if (!fits) {
             shed_park_pool();
-            fits = slot_park_fits(cell_est, cks, merge_solo) &&
-                   capture_admit_shedding(cell_est + park_prefault_inflight_bytes(), floor, &ram_why);
+            if (!slot_park_fits(cell_est, cks, merge_solo)) return RamPark::Refused;
+            const size_t need = cell_est + park_prefault_inflight_bytes();
+            // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
+            basalt::core::Admission drop_why;
+            if (!capture_admit(need, floor, &drop_why) &&
+                drop_why.may_admit_after_reclaim(conversations->evictable_bytes()) &&
+                conversations->drop_superseded(ids, imgs, cks, adapter))
+                release_park_heap();
+            fits = capture_admit_shedding(need, floor, &ram_why);
         }
         if (!fits) return RamPark::Refused;
         try {
@@ -192,13 +215,12 @@ bool SessionRuntime::park_idle_slot(int b) {
         if (r == RamPark::Abort) return false;
         to_ram = r == RamPark::Stored;
     }
-    double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
+    const double noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
     const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
     bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_floor() &&
                    disk_has(ids, imgs, cks, adapter);
     // RAM does not admit its image: the disk tier takes it from the session
     bool written = false;
-    size_t written_bytes = 0;
     // Why the disk tier was never asked for it. Said with the RAM figure: without it a conversation that stayed
     // because its model copies its cells, or one under the tier's token floor, reads as a shortage of RAM.
     std::string why_disk;
@@ -210,7 +232,6 @@ bool SessionRuntime::park_idle_slot(int b) {
     }
     if (keep && !to_ram && !on_disk && disk_can_stream) {
         std::string se;
-        written_bytes = least_written(positions);
         bool refused_before = false;
         written = write_streamed(ids, imgs, cks, adapter, guard_park_floor(), "disk write", se,
                                  noted != since, nullptr, &refused_before);
@@ -225,7 +246,9 @@ bool SessionRuntime::park_idle_slot(int b) {
         }
     }
     if (!to_ram && !on_disk && keep) {
-        if (noted != since) {
+        const ParkRefusal kind =
+            park_refusal_retryable(true, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+        if (note_park_refusal(b, since, kind)) {
             const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
             if (why_disk.empty())
                 basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: %zu MiB do not fit in RAM above "
@@ -235,9 +258,10 @@ bool SessionRuntime::park_idle_slot(int b) {
                                   "the %llu MiB floor, and the disk tier does not keep it: %s", who.c_str(),
                                   cell_est >> 20, (unsigned long long) (shown_floor >> 20), why_disk.c_str());
         }
-        noted = since;
         return false;
     }
+
+    clear_park_refusal(b);
 
     if (b >= 0) bs[(size_t) b].cached = false;
     else if (solo_out != nullptr) solo_out->live_ok = false;
@@ -252,8 +276,8 @@ bool SessionRuntime::park_idle_slot(int b) {
     if (!has_conv) std::snprintf(where, sizeof where, "uncached");
     else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB, %llu MiB of the tier page-locked)",
                                    (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
-    else if (written) std::snprintf(where, sizeof where, "to disk from the session (%.0f MiB)", (double) written_bytes / 1048576.0);
-    else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
+    else if (written) std::snprintf(where, sizeof where, "to disk from the session");
+    else if (on_disk) std::snprintf(where, sizeof where, "without a new disk save");
     else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
     basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
                       who.c_str(), (long long) positions, where,

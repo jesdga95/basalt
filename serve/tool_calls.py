@@ -74,11 +74,13 @@ def _closes_again(rest: str, final: bool, close: str = CALL_END, opener: str = C
 
 
 def _param_end_info(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
-                    opener: str = CALL_START) -> tuple[int, bool]:
+                    opener: str = CALL_START, scan: list | None = None) -> tuple[int, bool]:
     """Like param_end, also returning whether a -2 result can only resolve on a future tag (<tool_call>,
-    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True."""
-    at = text.find(PARAM_END)
-    fallback = -1
+    </tool_call>, or </parameter>; `opener` and `close` as the text spells the call's tags) or final=True.
+    `scan`: [start, fallback], kept by a caller whose `text` only grows: no later text changes what the tags before
+    `start` mean, so they are not read again. Not for a `final` call."""
+    start, fallback = scan or (0, -1)
+    at = text.find(PARAM_END, start)
     while at >= 0:
         after = text[at + len(PARAM_END):].lstrip(_PARAM_GAP)
         candidate = -1
@@ -100,8 +102,14 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                     candidate = -1 if again else at
             else:
                 tail = after[len(FUNC_END):].lstrip()
-                # the </tool_call> may still be arriving: what follows it decides
-                candidate = -2 if not final and (not tail or close.startswith(tail)) else at
+                if close != CALL_END and tail.startswith(CALL_END):
+                    # the tag spelled as text, not the token: a quoted call. It ends the value only when the output
+                    # is over and nothing follows it
+                    if fallback < 0 and not (final and tail[len(CALL_END):].replace(close, "", 1).strip()):
+                        fallback = at
+                else:
+                    # the </tool_call> may still be arriving: what follows it decides
+                    candidate = -2 if not final and (not tail or close.startswith(tail) or CALL_END.startswith(tail)) else at
         elif not after or PARAM_START.startswith(after) or FUNC_END.startswith(after):
             candidate = at if final else -2
         if candidate != -1:
@@ -109,6 +117,10 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
                 return candidate, wait_tags
             if fallback < 0:
                 fallback = at
+        if candidate == -2:
+            scan = None                 # this one is still open: it is read again, and so are those behind it
+        elif scan is not None:
+            scan[:] = at + 1, fallback
         at = text.find(PARAM_END, at + 1)
     # An unclosed quoted function must not hide the enclosing call at end of output.
     if final:
@@ -116,11 +128,12 @@ def _param_end_info(text: str, final: bool = False, name: str | None = None, clo
     return (-2, True) if fallback >= 0 else (-1, False)
 
 
-def param_end(text: str, final: bool = False, name: str | None = None) -> int:
+def param_end(text: str, final: bool = False, name: str | None = None, close: str = CALL_END,
+              opener: str = CALL_START) -> int:
     """Find a structural parameter close, keeping quoted calls, a reopened parameter and a quoted whole call close
     inside its value. -1: none yet; -2: candidate awaiting more output. `final` falls back to the plain structural
     close."""
-    return _param_end_info(text, final=final, name=name)[0]
+    return _param_end_info(text, final=final, name=name, close=close, opener=opener)[0]
 
 
 def call_end(text: str, final: bool = False) -> int:
@@ -193,7 +206,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
     kind, name = tool_choice_of(tool_choice)
     if kind == "none":
         return None, None
-    if kind in ("auto", "none"):
+    if kind == "auto":
         return tools, None
     names = [t.get("name") for t in tools or []]
     if kind == "required":
@@ -438,9 +451,10 @@ def _tool_properties(tool: dict | None) -> dict:
     return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
-def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
+def parse_tool_call(body: str, schema: dict | None = None, close: str = CALL_END, opener: str = CALL_START) -> ToolCall:
     """`<function=NAME>...</function>` -> ToolCall. Values are JSON-decoded when the schema says non-string
-    (without a schema: when they parse as JSON objects, arrays, numbers or booleans)."""
+    (without a schema: when they parse as JSON objects, arrays, numbers or booleans). `opener` and `close`: the call's
+    tags as the text spells them."""
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
@@ -457,7 +471,8 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
         # the body stops before its </tool_call>: put it back, so a quoted whole close inside a value is told from
         # the real one the same way as in the output; non-string schema types cannot contain a reopened tag, so a
         # repeated <parameter=X> ends the first one instead of merging them into a string (#523)
-        end = param_end(rest + "\n" + CALL_END, final=True, name=pname.strip() if keep_reopen else None)
+        end = param_end(rest + "\n" + close, final=True, name=pname.strip() if keep_reopen else None, close=close,
+                        opener=opener)
         end = end if end < len(rest) else -1
         value = rest[:end] if end >= 0 else rest
         rest = rest[end + len(PARAM_END):] if end >= 0 else ""

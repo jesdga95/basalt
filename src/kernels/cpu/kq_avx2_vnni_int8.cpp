@@ -1,4 +1,4 @@
-// src/kernels/cpu/kq_avx2_vnni_int8.cpp - kq_avx2_rows.inc Q5_0 and Q8_0 rows built with AVX-VNNI-INT8 (`vpdpbssd`).
+// src/kernels/cpu/kq_avx2_vnni_int8.cpp - Q5_0, Q6_K and Q8_0 rows built with AVX-VNNI-INT8 (`vpdpbssd`).
 // Only called behind cpu_avxvnni_int8_ok().
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 

@@ -10,6 +10,8 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cuda_runtime.h>
 #include <string>
 
 namespace basalt::prefill {
@@ -22,6 +24,29 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
         return true;
     err = "prefill: " + name + " (with its norm) is not a resident, aligned BF16 tensor of the hc inject shape";
     return false;
+}
+
+static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
+    static std::atomic<int> l2_bytes[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int l2 = 0;
+    if (dev >= 0 && dev < 64) {
+        l2 = l2_bytes[dev].load(std::memory_order_relaxed);
+        if (!l2) {
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            l2_bytes[dev].store(l2, std::memory_order_relaxed);
+        }
+    }
+    // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
+    // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
+    const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
+    const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
+    int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
+    target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
+    if (target < 256) target = 256;
+    if (target > 3072) target = 3072;
+    return target;
 }
 
 // a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
@@ -38,7 +63,7 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
     if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
-        !basalt::kernels::tp_sliced_fits(*m.tp_sync, (int) T, (int) N) ||
+        !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;
     return true;
@@ -50,7 +75,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     if (!stage_history(l)) return false;
     const core::LayerView v(*m.wt, l);
-    if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
+    if (l == std::max<int64_t>(c_lb, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
             const cudaError_t status = cudaStreamWaitEvent(m.cs, ple_wait);
@@ -61,7 +86,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             ple_wait = nullptr;
         }
     }
-    if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
+    if (l == 1 && LB == 0 && ple_on && !copy_ahead(1)) return false;
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
@@ -83,69 +108,130 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                   " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
             return false;
         }
-        // the hc read (hc_read): the row scales, this half's injection logits, and the normed rows' int8 (FP8) image for
-        // the hc down product (BF16 matrices: their BF16 image)
-        if (!normed) {
-            if (f8)
-                hc_read_f8(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs,
-                           (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
-            else if (bf)
-                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs);
-            else
-                hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
-                        (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
-        }
-        normed = false;
-        const bool ready = mixed_ready;   // the sliced all-reduce before this half ran its down product and up-mix
-        mixed_ready = false;
-        if (ready) {
-        } else if (f8) {
-            basalt::kernels::Fp8A8Gemm fg;
-            fg.x = (const uint8_t*) m.gemm.i8_plane();
-            fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
-            fg.w = (const uint8_t*) wd->data;
-            fg.w_scales = (const uint16_t*) wd->fp8_scales;
-            fg.rows = (int) LR;
-            fg.k = (int) D;
-            fg.tokens = (int) T;
-            basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
-        } else if (bf) {
-            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-            gr_silu(m.lo, m.lo16, T, m.cs);
-            if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
-                err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
-                return false;
-            }
-        } else {
-            const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
-            m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
-        }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's block-input
-        // taps of layer l - 1 are this layer's, so at their layer the fp32 rows too
+        // the attention half reads only the BF16 and FP16 images of the mixed rows, and the block drafter's block-input
+        // taps of layer l - 1 are this layer's BF16 image; where nothing else writes that image, the fp32 rows are rounded
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && block_input; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
-        // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
-        float* mixed32 = tap < 0 ? nullptr : m.mixed;
-        m.mixed32_ok = mixed32 != nullptr;
         uint16_t* const mixed_bf = half == 0 && core::is_qsa_layer(g, l) && qsa_reads_fp16_only(v) ? nullptr : m.mixed_bf;
-        if (ready) {
-        } else if (bf)
-            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
-                   (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        else if (f8)
-            gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
-                         (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs, (const float*) wn->data,
-                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
-        else
-            gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
-                        (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
-                        mixed32, mixed_bf, m.mixed_h, T, m.cs);
+        // the FP32 rows: such a tap, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
+        float* mixed32 = tap < 0 || mixed_bf != nullptr ? nullptr : m.mixed;
+        m.mixed32_ok = mixed32 != nullptr;
+        auto run_hc_sliced = [&](const core::WeightRef* r_wn, const core::WeightRef* r_wd, const core::WeightRef* r_wu,
+                                 const core::WeightRef* r_wi, const std::string& r_sd, const std::string& r_su,
+                                 bool r_write, const uint16_t* r_bo, const HcCombine& r_cb, float* r_m32,
+                                 uint16_t* r_mbf, uint16_t* r_mh) -> bool {
+            const bool rf8 = r_wd->fp8_scales != nullptr;
+            const bool rbf = !rf8 && r_wd->i8 == nullptr;
+            if (rf8 != (r_wu->fp8_scales != nullptr) || (!rf8 && rbf != (r_wu->i8 == nullptr))) {
+                err = "prefill: " + r_sd + " and " + r_su +
+                      " are not both FP8 rows (hc_fp8), both int8 copies (dense_i8) or both BF16";
+                return false;
+            }
+            if (rbf && (r_wu->kind != core::WeightKind::Bf16InF32 || !r_wu->data || r_wu->ne1 != D || r_wu->ne0 != LR)) {
+                err = "prefill: " + r_su + " is not a resident BF16 tensor of the hc shape";
+                return false;
+            }
+            const int64_t step = hc_read_step(T, hc_slice_tokens(D, LR, rbf), rbf, r_write && r_cb.Dm != nullptr, LR, g.n_expert);
+            uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
+            for (int64_t r = 0; r < T; r += step) {
+                int64_t nr = std::min<int64_t>(step, T - r);
+                // Keep the BF16 path's final slice at or above kUpMixMinT when T itself is.
+                if (rbf && r + nr < T && T - (r + nr) < kUpMixMinT) nr = T - r;
+                HcCombine cb_sl;
+                const HcCombine* cb_p = nullptr;
+                if (r_write && r_cb.Dm != nullptr) {
+                    cb_sl = {r_cb.Dm, r_cb.slot + r * r_cb.k, r_cb.w + r * r_cb.k, r_cb.shared + r * N, r_cb.sg + r, r_cb.k};
+                    cb_p = &cb_sl;
+                }
+                const uint16_t* bo_p = r_write && !cb_p && r_bo != nullptr ? r_bo + r * N : nullptr;
+                if (rf8)
+                    hc_read_f8(m.Rb + r * D, bo_p, m.inj + r * HC, (const float*) r_wn->data, (const uint16_t*) r_wi->data,
+                               EPS, m.grs, plane, i8::plane_scales(plane, nr, D), nr, m.cs, cb_p);
+                else if (rbf)
+                    hc_read(m.Rb + r * D, bo_p, m.inj + r * HC, (const float*) r_wn->data, (const uint16_t*) r_wi->data,
+                            EPS, m.grs, m.xn16, nullptr, nullptr, nr, m.cs, cb_p);
+                else
+                    hc_read(m.Rb + r * D, bo_p, m.inj + r * HC, (const float*) r_wn->data, (const uint16_t*) r_wi->data,
+                            EPS, m.grs, nullptr, (int8_t*) plane, i8::plane_scales(plane, nr, D), nr, m.cs, cb_p);
+                if (rf8) {
+                    basalt::kernels::Fp8A8Gemm fg;
+                    fg.x = plane;
+                    fg.x_scales = i8::plane_scales(plane, nr, D);
+                    fg.w = (const uint8_t*) r_wd->data;
+                    fg.w_scales = (const uint16_t*) r_wd->fp8_scales;
+                    fg.rows = (int) LR;
+                    fg.k = (int) D;
+                    fg.tokens = (int) nr;
+                    basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+                    gr_up_mix_f8(m.lo, plane, i8::plane_scales(plane, nr, LR), (const uint8_t*) r_wu->data,
+                                 (const uint16_t*) r_wu->fp8_scales, m.Rb + r * D, m.grs, (const float*) r_wn->data,
+                                 r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
+                                 r_mh ? r_mh + r * N : nullptr, nr, m.cs);
+                } else if (rbf) {
+                    if (!bf16_proj(m.gemm, r_wd, m.xn16, m.lo, nr, r_sd, err)) return false;
+                    gr_silu(m.lo, m.lo16, nr, m.cs);
+                    up_mix(m.gemm, (const uint16_t*) r_wu->data, m.lo16, m.gated, (const uint16_t*) (m.Rb + r * D), m.grs,
+                           (const float*) r_wn->data, r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
+                           r_mh ? r_mh + r * N : nullptr, nr, m.cs);
+                } else {
+                    const Gemm::I8Out o{r_wd->i8, r_wd->i8_scales, LR, m.lo, 0};
+                    m.gemm.i8_multi(nullptr, 2, nr, D, &o, 1);
+                    gr_up_mix_q(m.lo, (int8_t*) plane, i8::plane_scales(plane, nr, LR), (const int8_t*) r_wu->i8,
+                                (const float*) r_wu->i8_scales, m.Rb + r * D, m.grs, (const float*) r_wn->data,
+                                r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
+                                r_mh ? r_mh + r * N : nullptr, nr, m.cs);
+                }
+                if (r + nr >= T) break;
+            }
+            return true;
+        };
+        const bool was_normed = normed;
+        normed = false;
+        const bool ready = mixed_ready;   // the sliced write-read before this half already ran its down product and up-mix
+        mixed_ready = false;
+        if (!ready) {
+            if (!was_normed) {
+                if (!run_hc_sliced(wn, wd, wu, wi, v.name(sd.c_str()), v.name(su.c_str()), false, nullptr, HcCombine{},
+                                   mixed32, mixed_bf, m.mixed_h))
+                    return false;
+            } else if (f8) {
+                basalt::kernels::Fp8A8Gemm fg;
+                fg.x = (const uint8_t*) m.gemm.i8_plane();
+                fg.x_scales = i8::plane_scales(m.gemm.i8_plane(), T, D);
+                fg.w = (const uint8_t*) wd->data;
+                fg.w_scales = (const uint16_t*) wd->fp8_scales;
+                fg.rows = (int) LR;
+                fg.k = (int) D;
+                fg.tokens = (int) T;
+                basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
+                gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                             (const uint8_t*) wu->data, (const uint16_t*) wu->fp8_scales, m.Rb, m.grs,
+                             (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+            } else if (bf) {
+                if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                gr_silu(m.lo, m.lo16, T, m.cs);
+                if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
+                    err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
+                    return false;
+                }
+                up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, (const uint16_t*) m.Rb, m.grs,
+                       (const float*) wn->data, mixed32, mixed_bf, m.mixed_h, T, m.cs);
+            } else {
+                const Gemm::I8Out o{wd->i8, wd->i8_scales, LR, m.lo, 0};
+                m.gemm.i8_multi(nullptr, 2, T, D, &o, 1);
+                gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, LR),
+                            (const int8_t*) wu->i8, (const float*) wu->i8_scales, m.Rb, m.grs, (const float*) wn->data,
+                            mixed32, mixed_bf, m.mixed_h, T, m.cs);
+            }
+        }
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
-                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            uint16_t* const out = owner.df_taps_ + (size_t) tap * N;
+            if (mixed_bf != nullptr)
+                basalt::kernels::copy_2d_bf16(out, owner.df_ld_, mixed_bf + (size_t) (T - nt) * N, N, nt, m.cs);
+            else
+                basalt::kernels::copy_2d_f32_to_bf16(out, owner.df_ld_, m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -158,7 +244,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
         const int64_t nl = half == 0 ? l : l + 1;
-        const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
+        const bool fuse = nl < c_le && !(half == 1 && nl == 1 && ple_on) &&
                           !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
@@ -186,14 +272,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                 // nothing runs between this half and the next one's down product: the next half of this layer, or
                 // the next layer past its PLE stops (the layer head reads the PLE rows at layer max(LB, 1))
                 tail = wdn->fp8_scales != nullptr && wun->fp8_scales != nullptr &&
-                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1)));
+                       (half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1)));
                 if (tail) {
                     const int next_half = half == 0 ? 1 : 0;
                     bool tapped = false;
                     for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
-                    mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                    mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
                 }
             }
             uint8_t* const plane = (uint8_t*) m.gemm.i8_plane();
@@ -214,14 +300,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.sg + r,
                                      m.tp_bo32 + r * N, nr, tcb.k, m.cs);
                 };
-                const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
+                const basalt::kernels::TpSliced p = basalt::kernels::tp_packed_begin(
                     m.tp_bo32 + a * N, m.bo + a * N, rows, (int) N, ts, m.cs,
                     (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);
                     const int64_t r = a + r0;
-                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
+                    const uint16_t* sum = basalt::kernels::tp_packed_slice(p, s, ts, m.cs);
                     if (!fuse) {
                         gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
                         continue;
@@ -252,7 +338,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                  mixed32_n ? mixed32_n + r * N : nullptr, mixed_bf_n ? mixed_bf_n + r * N : nullptr,
                                  m.mixed_h + r * N, nr, m.cs);
                 }
-                basalt::kernels::tp_sliced_end(p, ts, m.cs);
+                basalt::kernels::tp_packed_end(p, ts, m.cs);
             }
             sliced_out = nullptr;
             normed = fuse;
@@ -264,22 +350,38 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             const core::LayerView vn(*m.wt, nl);
             const char* pn = half == 0 ? "hc_ffn_" : "hc_attn_";
             const std::string nn = std::string(pn) + "norm.weight", nd = std::string(pn) + "down.weight",
-                              ni = std::string(pn) + "inject.weight";
+                              ni = std::string(pn) + "inject.weight", nu = std::string(pn) + "up.weight";
             const core::WeightRef *wnn = need(vn, nn.c_str(), err), *wdn = need(vn, nd.c_str(), err),
-                                  *win = need(vn, ni.c_str(), err);
-            if (!wnn || !wdn || !win || !hc_read_ok(wnn, win, ni, err)) return false;
-            if (wdn->fp8_scales != nullptr)
-                hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
-                           (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
-                           m.comb.Dm != nullptr ? &m.comb : nullptr);
-            else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
-                hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
-            else
-                hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
-                        (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
-                        m.comb.Dm != nullptr ? &m.comb : nullptr);
-            normed = true;
+                                  *win = need(vn, ni.c_str(), err), *wun = need(vn, nu.c_str(), err);
+            if (!wnn || !wdn || !win || !wun || !hc_read_ok(wnn, win, ni, err)) return false;
+            const bool tail = half == 0 || (nl > 1 && nl != std::max<int64_t>(c_lb, 1));
+            if (tail) {
+                const int next_half = half == 0 ? 1 : 0;
+                bool tapped = false;
+                for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && block_input; ++k)
+                    if (owner.df_layers_[k] + 1 == nl) tapped = true;
+                uint16_t* const mixed_bf_n =
+                    next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;
+                float* const mixed32_n = tapped && mixed_bf_n == nullptr ? m.mixed : nullptr;
+                if (!run_hc_sliced(wnn, wdn, wun, win, vn.name(nd.c_str()), vn.name(nu.c_str()), true, m.bo, m.comb,
+                                   mixed32_n, mixed_bf_n, m.mixed_h))
+                    return false;
+                normed = true;
+                mixed_ready = true;
+            } else {
+                if (wdn->fp8_scales != nullptr)
+                    hc_read_f8(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs,
+                               (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                               m.comb.Dm != nullptr ? &m.comb : nullptr);
+                else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
+                    hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
+                            nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
+                else
+                    hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
+                            (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,
+                            m.comb.Dm != nullptr ? &m.comb : nullptr);
+                normed = true;
+            }
         } else {
             if (m.comb.Dm != nullptr)
                 moe_combine16(m.comb.Dm, m.comb.slot, m.comb.w, m.comb.shared, m.comb.sg, m.bo, T, m.comb.k, m.cs);
@@ -343,19 +445,19 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         m.gemm.i8_multi(nullptr, 2, nt, D, &o, 1);
                     }
                     if (down_ok) {
-                        float* mx = m.mixed + (T - nt) * N;
+                        uint16_t* const mx = m.mixed_bf + (T - nt) * N;
                         if (bf)
                             up_mix(m.gemm, (const uint16_t*) hu->data, m.lo16, m.gated, (const uint16_t*) rb, m.grs,
-                                   (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                   (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else if (f8)
                             gr_up_mix_f8(m.lo, (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                          (const uint8_t*) hu->data, (const uint16_t*) hu->fp8_scales, rb, m.grs,
-                                         (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
+                                         (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
                         else
                             gr_up_mix_q(m.lo, (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), nt, LR),
                                         (const int8_t*) hu->i8, (const float*) hu->i8_scales, rb, m.grs,
-                                        (const float*) hn->data, mx, m.mixed_bf + (T - nt) * N, m.mixed_h + (T - nt) * N, nt, m.cs);
-                        basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
+                                        (const float*) hn->data, nullptr, mx, m.mixed_h + (T - nt) * N, nt, m.cs);
+                        basalt::kernels::copy_2d_bf16(owner.df_taps_ + (size_t) k * N, owner.df_ld_, mx, N, nt, m.cs);
                     }
                 }
                 break;

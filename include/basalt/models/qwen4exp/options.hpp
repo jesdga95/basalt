@@ -21,6 +21,9 @@ struct Options : CommonOptions {
     /// The VRAM the start's plan left free beside the reserve for what the first requests allocate (cache_size); 0 when
     /// the expert cache's size was given.
     int64_t first_request_bytes = 0;
+    /// The VRAM CUDA0 allocates after init_prompt (verify windows, draft head, graphs, checkpoints, first requests),
+    /// sized alongside the expert cache so tensor prompt sizing leaves it and the reserve free; 0 when not computed.
+    int64_t post_prompt_bytes = 0;
     int64_t ple_row_cache = model::flag_default::ple_row_cache;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = model::flag_default::ple_inflight;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = model::flag_default::ple_delay_us;   ///< fault injection: every row read completes no earlier than this
@@ -56,11 +59,6 @@ struct Options : CommonOptions {
     bool peer_exclusive = false;
     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
     bool no_prompt_split = false;
-    /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
-    /// then the routing counted since the start; the format of data/profiles); on QUIT and every
-    /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
-    std::string expert_profile_save;
-    double expert_profile_save_min = model::flag_default::expert_profile_save_every;
     /// Capture each layer as THREE graphs and time them from outside the capture, which is the only
     /// valid way to get a per-stage table on the real graph.  Prints and exits; it is a measurement, not a run.
     bool gpu_stages = false;
@@ -144,5 +142,8 @@ struct Options : CommonOptions {
 inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
 }
+
+/// The MTP drafter drafts alone (no block drafter beside it or in its place), once the drafter is decided.
+inline bool mtp_drafts_alone(const Options& o) { return !o.mtp.empty() && o.spec >= 2 && o.dflash2.empty() && o.dmtp.empty(); }
 
 }  // namespace basalt::models::qwen4exp

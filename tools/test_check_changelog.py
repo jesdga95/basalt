@@ -1,11 +1,13 @@
 """Tests for check_changelog: the Summary line's place and length, the required sections, the index row, the cutoff,
 the release body, and the history checks (Contributors against pull request authors, Upgrading against removed
 flags)."""
+import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS))
@@ -118,6 +120,14 @@ class Checker(unittest.TestCase):
                 with self.assertRaisesRegex(cc.ChangelogError, why):
                     cc.summary(self.dir, tag)
 
+    def test_release_body_keeps_links_inside_examples_literal(self):
+        example = "~~~markdown\n[building](../building.md)\n~~~"
+        self.release(text=entry("0.10.1", rest=INTRO + "\n" + HIGHLIGHTS + "\n" + example + "\n\n" + TAIL))
+        self.index(row("0.10.1"))
+        body = cc.body(self.dir, "v0.10.1", "o/n")
+        self.assertIn(example, body)
+        self.assertIn("[building](https://github.com/o/n/blob/v0.10.1/docs/building.md)", body)
+
     def test_the_body_opens_with_the_summary_and_links_point_at_the_tag(self):
         self.release()
         self.index(row("0.10.1"))
@@ -170,9 +180,23 @@ class Structure(unittest.TestCase):
                     "\n@a\n" if name == "Upgrading" else "\n")
                 self.assertEqual(self.found(rest), [f"0.10.1.md: `## {name}` is empty"])
 
+    def test_example_list_items_do_not_count_as_highlights(self):
+        highlights = "## Highlights\n\n- One.\n- Two.\n\n```yaml\n- example\n```\n"
+        self.assertEqual(self.found(INTRO + "\n" + highlights + "\n" + TAIL),
+                         ["0.10.1.md: `## Highlights` has 2 bullets (it takes 3 to 6)"])
+
     def test_a_heading_inside_a_code_block_is_not_a_section(self):
         rest = INTRO + "\n" + HIGHLIGHTS + "\n```\n## Upgrading\n```\n\n" + TAIL
         self.assertEqual(self.found(rest), [])
+
+    def test_example_fences_do_not_expose_headings_or_hide_the_real_sections(self):
+        for block in (
+            "````markdown\n```\n## Upgrading\n```\n````",
+            "  ~~~md\n```\n## Contributors\n   ~~~~  ",
+            "```markdown\n```text\n## Highlights\n```",
+        ):
+            with self.subTest(block=block):
+                self.assertEqual(self.found(INTRO + "\n" + HIGHLIGHTS + "\n" + block + "\n\n" + TAIL), [])
 
 
 OLD_FLAGS = """
@@ -205,6 +229,56 @@ class History(unittest.TestCase):
     def test_pull_requests_are_the_subjects_ending_in_a_number(self):
         subjects = ["serve: x (#3707)", "kernels: y", "web: z (#12) ", "test: fixes #9 later", "a (#3707)"]
         self.assertEqual(cc.pr_numbers(subjects), [12, 3707])
+
+    def test_history_counts_rebased_prs_and_keeps_explicit_credits(self):
+        # Two rebased commits, a squash, an adaptation credited by number, and an issue reference.
+        a, b, c, d, e = (ch * 40 for ch in "abcde")
+        log = f"{a} first\n{b} second\n{c} squash (#3)\n{d} port (#4)\n{e} fix (#5)\n"
+        rebased = dict(number=2, merged=True, mergeCommit=dict(oid=b), author=dict(login="dave", __typename="User"))
+        squash = dict(number=3, merged=True, mergeCommit=dict(oid=c), author=dict(login="alice", __typename="User"))
+        rows = [[rebased], [rebased], [squash], [], []]
+        repo = {f"c{i}": dict(associatedPullRequests=dict(nodes=row, pageInfo=dict(hasNextPage=False)))
+                for i, row in enumerate(rows)}
+        reply = subprocess.CompletedProcess([], 0, json.dumps(dict(data=dict(repository=repo))))
+        by_number = {3: ("alice", "User"), 4: ("erin", "User"), 5: None}
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(cc, "run", side_effect=["v0.10.0", log, NEW_FLAGS, NEW_FLAGS]), \
+                patch.object(cc, "pr_author", side_effect=lambda _, n: by_number[n]) as lookup, \
+                patch.object(subprocess, "run", return_value=reply) as api:
+            (Path(tmp) / "0.10.1.md").write_text(entry("0.10.1"), encoding="utf-8")
+            self.assertEqual(cc.release_history_problems(Path(tmp), "v0.10.1", "owner/repo"), [
+                "0.10.1.md: `## Contributors` does not name these authors of pull requests merged since v0.10.0: @dave, @erin",
+            ])
+            self.assertEqual([call.args[1] for call in lookup.call_args_list], [4, 5])
+            api.assert_called_once()
+            for oid in (a, b, c, d, e):
+                self.assertIn(oid, " ".join(api.call_args.args[0]))
+
+    def test_merged_authors_batches_and_uses_only_a_merged_tip(self):
+        ids = [f"{i:040x}" for i in range(36)]
+        author = dict(login="dave", __typename="User")
+        other = dict(number=6, merged=True, mergeCommit=dict(oid="f" * 40), author=author)
+        pending = dict(number=7, merged=False, mergeCommit=dict(oid=ids[0]), author=author)
+        landed = dict(number=8, merged=True, mergeCommit=dict(oid=ids[-1]), author=author)
+
+        def reply(rows):
+            repo = {f"c{i}": dict(associatedPullRequests=dict(nodes=row, pageInfo=dict(hasNextPage=False)))
+                    for i, row in enumerate(rows)}
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(data=dict(repository=repo))))
+
+        with patch.object(subprocess, "run", side_effect=[reply([[other, pending]] + [[]] * 34), reply([[landed]])]) as api:
+            self.assertEqual(cc.merged_authors("owner/repo", ids), {8: ("dave", "User")})
+            self.assertEqual(api.call_count, 2)
+            self.assertIn(ids[-1], " ".join(api.call_args.args[0]))
+
+    def test_incomplete_commit_results_cannot_pass_the_history_check(self):
+        more = dict(associatedPullRequests=dict(nodes=[], pageInfo=dict(hasNextPage=True)))
+        for rc, text in [(1, ""), (0, "invalid"), (0, '{"errors":[{}],"data":{"repository":null}}'),
+                         (0, '{"data":{"repository":null}}'), (0, '{"data":{"repository":{"c0":null}}}'),
+                         (0, json.dumps(dict(data=dict(repository=dict(c0=more)))))]:
+            with self.subTest(text=text), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], rc, text, "lookup failed")), self.assertRaisesRegex(cc.ChangelogError, "owner/repo"):
+                cc.merged_authors("owner/repo", ["a" * 40])
 
     def test_every_author_but_bots_is_named(self):
         authors = [("alice", "User"), ("bob-2", "User"), ("dave", "User"), ("dependabot[bot]", "Bot"),

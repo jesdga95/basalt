@@ -4,15 +4,24 @@
 
 ## Add your run
 
-1. Stop any running Basalt server to free the GPUs, then run `basalt-bench --community --model PACK --submitter NAME`. The bench starts the engine once per measurement, shows load progress on stderr, writes its row under `docs/community/runs/` and prints it. GPU 0 runs alone by default. For more cards, list the main card first and give a mode, for example `--gpu 0,1 --gpu-mode peer` or `--gpu 0,1 --gpu-mode split --gpu-share 3,1`. The row records power and sampled clocks for each card the engine identifies, including peers. See [GPUs](configuration/gpus.md) for the modes and shares each model supports.
+1. Stop any running Basalt server to free the GPUs, then run `basalt-bench --community --model PACK --submitter NAME`. On an [integrated GPU](arm64.md), add `--power-label W` with the system power limit in watts. Omit it for discrete cards.
+
+   The bench starts the engine once per measurement, shows load progress on stderr, writes its row under `docs/community/runs/` and prints it. GPU 0 runs alone by default. For more cards, list the main card first and give a mode, for example `--gpu 0,1 --gpu-mode peer` or `--gpu 0,1 --gpu-mode split --gpu-share 3,1`. The row records power and sampled clocks for each card the engine identifies, including peers. See [GPUs](configuration/gpus.md) for the modes and shares each model supports.
 2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `--notes TEXT` (up to 200 characters, no links, `@` or markup) is optional; you can also add or edit `notes` in the JSON file by hand.
-3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file, keeps its `notes` and says so; check the notes still apply. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
+3. Review the new file under `docs/community/runs/`, commit it and open a pull request. The file name is the run's id (see below): if you already have a run of the same setup, the bench overwrites that file. It keeps the existing `notes` unless you provide new ones with `--notes`. `--community-dir DIR` writes under another community folder (the one holding `runs/`). If the bench could not write the file, it prints the row and says where to save it.
 
 ### From a release archive
 
 Release archives omit `docs/community/` and `tools/check_benchmarks.py`. Clone the repository at your release tag and pass `--community-dir CLONE/docs/community` to `basalt-bench --community`. Run the checker and commit the row from that clone, then open a pull request from your fork. The archive alone cannot submit a run.
 
-The row records `engine_version` (the Basalt executable version, such as `0.7.0`, alongside the commit hash), `model` (`Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `DeepSeek-V4.1-Flash`, `Hy4-flash`, `Inkling-2-Mini`, `ERNIE-5.5-Flash`, `Gemma-4-26B-A4B`, `Gemma-4-31B` or `Gemma-4-12B`, the name the model's adapter reports for the pack's architecture, not its file name), `quant`, the pack's weight format as the engine reads it - the UD packs, which mix their expert block types, are recorded under the UD tag in their name, e.g. `IQ2_XS` - and `kv`, the KV cache format the run used: the preset passes `--kv int8` to Flash-Next, the 27B, Qwen4-35B-A3B and Inkling 2 Mini and `--kv fp8` to DeepSeek and ERNIE-5.5-Flash, and a model that takes neither runs its own format (Hy4-flash and Gemma 4 run their default, `fp16`). Rows of different models are not comparable.
+The row records the executable version (`engine_version`) and commit, the registered model name
+(`model`), the weight format (`quant`) and the KV cache format (`kv`). UD packs that mix expert
+block types use the UD tag in their name, for example `IQ2_XS`. A pack whose expert types were chosen by
+layer names them all, for example `Q6_K-Q5_K`. Compare rows for the same model.
+
+The preset selects INT8 KV when the model supports it and does not mark it experimental. Otherwise it
+uses the model's registered community format: FP8 for DeepSeek and ERNIE-5.5-Flash, experimental
+INT8 for [Hy4.1-flash](models/hy41-flash.md). A model without one, such as Hy4-flash, runs its default.
 
 You need enough free RAM that no expert is read from the SSD; the bench checks this and refuses to print a row otherwise. The 27B has no experts: the bench instead refuses a row if any of its weights sit in host RAM; its token embedding, which the engine keeps in page-locked RAM by design, and the `--vision dynamic` encoder, which waits in RAM and loads per request, do not count.
 
@@ -41,6 +50,6 @@ The same cards can have separate runs for different modes or proportions. The pl
 
 The folder is the model's name in ASCII lower case. The id is the first 12 hex digits of the SHA-256 of the compact JSON array `[submitter, model, quant, cpu, ram_gib, os, [[gpu name, vram_gib, power_w], ...]]`, with the submitter in ASCII lower case, whole numbers and `""` for a missing CPU. If either GPU flag is present, append two strings to the outer array in order, mode then shares, using `""` for an omitted flag. See `row_id` in `tools/check_benchmarks.py`.
 
-Keep existing files at their original paths, including files whose id omits the GPU mode and shares. The bench updates a matching setup in place and keeps its notes. It records the latest arguments, except that a file named with unreduced weights keeps their original spelling in `--gpu-share` so its id still matches. A run with no recorded mode stays separate from a run with an explicit mode.
+Keep existing files at their original paths, including files whose id omits the GPU mode and shares. The bench updates a matching setup in place and keeps its notes unless you pass new ones with `--notes`. It records the latest arguments, except that a file named with unreduced weights keeps their original spelling in `--gpu-share` so its id still matches. A run with no recorded mode stays separate from a run with an explicit mode.
 
 If several filenames match the same setup, the bench reports the conflicting paths and leaves the files untouched. Keep one file for that setup before rerunning the bench.

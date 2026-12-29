@@ -1,6 +1,7 @@
-"""The Hy4-flash release pack from the BF16 GGUF (`convert.py --gguf Hy4-flash-BF16.gguf --nvfp4 ...`), for tools/convert/convert.py.
+"""Hy4.1-flash and Hy4-flash packs from BF16 for tools/convert/convert.py.
 
-  experts / experts.layout  the routed experts rounded once to NVFP4 (ggml type 40), the 27B pack's rounding: per matrix
+experts / experts.layout  Hy4.1 uses Q6_K (type 14) for gate, up and down, or Q5_K (type 13) in the layers
+                            --experts-q5k names (default HY41_Q5K_LAYERS). Optional NVFP4 (type 40) uses
                             the tensor scale amax / (6 x 448), per 16 values the UE4M3 scale of least squared error
                             near amax / 6; blobs [gate | up | down] plus the FP32 tail {s_gate, s_up, s_down, 0}
   gguf / dense / dense.index  every other tensor: BF16 projections as Q8_0 (Q6_K with --dense-q6k where rows are whole
@@ -32,15 +33,18 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
-from arch.hy4flash import ENGRAM_SECTION, ENGRAM_TENSOR, F8_E4M3_RAW, Hy4Flash  # noqa: E402
+from arch.hy4flash import ENGRAM_LAYERS, ENGRAM_SECTION, ENGRAM_TENSOR, F8_E4M3_RAW, Hy4Flash, P  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
+from gguf_reader import TensorInfo  # noqa: E402
 
-TYPE_ID = {"F32": 0, "Q8_0": 8, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "Q5_K": 13, "Q6_K": 14, "BF16": 30, "NVFP4": 40}
 ROLES = ("gate", "up", "down")
+KQUANTS = {"Q5_K": (S.q5_k, S.Q5K_BYTES), "Q6_K": (S.q6_k, S.Q6K_BYTES)}   # the experts' 256-value-block formats
+HY41_LAYERS = range(1, 42)
+HY41_Q5K_LAYERS = (*range(1, 17), *range(34, 42))   # Hy4.1-flash's default: Q6_K stays on 17-33 (docs/precision/hy41-flash.md)
 ENGRAM_VALUES_PER_JOB = 1 << 22
 ROWS_VALUES_PER_JOB = 1 << 22
-EXPERTS_PER_JOB = 4
-DEFAULT_NAME = "Hy4-flash NVFP4"
+NVFP4_EXPERTS_PER_JOB = 4
 
 # BF16 tensors the --dense-q6k variant rounds to Q6_K (when their rows are whole 256-value blocks); every other BF16
 # tensor, the token embedding included, is Q8_0
@@ -93,23 +97,69 @@ def bf16_values(buf) -> np.ndarray:
     return S._bf16_to_f32(np.frombuffer(buf, dtype="<u2"))
 
 
+def checkpoint_experts(ck, layer):
+    """Views of BF16 [expert, gate then up, input] and [expert, input, intermediate], without a GGUF copy."""
+    count = ck.text["n_routed_experts"]
+    rows, cols = ck.text["moe_intermediate_size"], ck.text["routed_expert_hidden_size"]
+    if min(count, rows, cols) <= 0:
+        raise S.ConvertError("invalid Hy4-flash expert geometry")
+
+    def matrix(role, shape):
+        name = f"model.layers.{layer}.mlp.experts.{role}_proj"
+        if name not in ck.t:
+            raise S.ConvertError(f"missing {name} in --hf-dir")
+        path, off, dtype, actual, size = ck.t[name]
+        if dtype != "BF16" or actual != shape or size != 2 * count * shape[1] * shape[2]:
+            raise S.ConvertError(f"{name} must be BF16 {shape}, got {dtype} {actual} ({size} bytes)")
+        return path, off
+
+    fused, at = matrix("gate_up", [count, 2 * rows, cols])
+    down, start = matrix("down", [count, cols, rows])
+    return [(fused, at, rows, cols, 2), (fused, at + rows * cols * 2, rows, cols, 2), (down, start, cols, rows, 1)]
+
+
+def checkpoint_engram(ck, kv):
+    """The four BF16 tables in GGUF row order. Each layer must cover exactly its own hash buckets."""
+    layers = kv.get(P + "ple.layers")
+    width = kv.get(P + "embedding_length_per_layer_input", 0)
+    sizes = kv.get(P + "ple.head_vocab_sizes")
+    if layers != ENGRAM_LAYERS or width <= 0 or not sizes or len(sizes) % len(layers):
+        raise S.ConvertError("invalid Engram layer or head counts")
+    heads = len(sizes) // len(layers)
+    ranges = []
+    for i, layer in enumerate(layers):
+        key = f"model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"
+        if key not in ck.t:
+            raise S.ConvertError(f"missing {key} in --hf-dir")
+        path, off, dtype, shape, size = ck.t[key]
+        rows = sum(sizes[i * heads:(i + 1) * heads])
+        if dtype != "BF16" or shape != [rows, width] or size != 2 * rows * width:
+            raise S.ConvertError(f"{key} must be BF16 [{rows}, {width}], got {dtype} {shape} ({size} bytes)")
+        ranges.append((path, off, size))
+    return TensorInfo(ENGRAM_TENSOR, [width, sum(sizes)], TYPE_ID["BF16"], "BF16", 0), ranges
+
+
 def _expert_job(args):
-    """Blobs of experts [e0, e1) of one layer: each [gate | up | down] NVFP4 blocks and the FP32 scale tail."""
-    mats, e0, e1 = args             # mats: three (path, offset, rows, cols) of the whole [expert, rows, cols] tensors
+    """Gate, up and down in order. Only NVFP4 has an FP32 scale tail."""
+    mats, e0, e1, variant = args    # stride is in matrices, two for interleaved gate/up
     out = []
     for e in range(e0, e1):
         tail = []
-        for path, off, rows, cols in mats:
+        for path, off, rows, cols, stride in mats:
             nb = rows * cols * 2
-            u = np.frombuffer(pread(path, off + e * nb, nb), dtype="<u2")
+            u = np.frombuffer(pread(path, off + e * stride * nb, nb), dtype="<u2")
             x = S._bf16_to_f32(u).reshape(rows, cols)
             if not np.isfinite(x).all():
                 return f"expert {e}: a non-finite value"
+            if variant in KQUANTS:
+                out.append(KQUANTS[variant][0](x))
+                continue
             gs = Q.fp4q_global(float(np.abs(x).max()))
             codes, sc = Q.fp4q_bf16(u, x, gs)
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
-        out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
+        if tail:
+            out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
     return b"".join(out)
 
 
@@ -173,6 +223,19 @@ def engram_error(hist: np.ndarray) -> dict:
 
 
 # ------------------------------------------------------------------ the plan
+def q5k_layers(option, layers):
+    """--experts-q5k: the layers it names, none of them for "none"; not given, the default for a model with Hy4.1-flash's layers."""
+    if option is None:
+        return HY41_Q5K_LAYERS if list(layers) == list(HY41_LAYERS) else ()
+    if option == "none":
+        return ()
+    from checkpoint_gemma4 import parse_layers
+    chosen = parse_layers(option)
+    if not chosen:
+        raise S.ConvertError("--experts-q5k names no layer (none: all Q6_K)")
+    return chosen
+
+
 def die_on(x):
     if isinstance(x, str):
         raise S.ConvertError(x)
@@ -182,18 +245,45 @@ def die_on(x):
 class Plan:
     """What the pack holds, from the BF16 GGUF's tensor table alone."""
 
-    def __init__(self, model: S.SourceModel, q6k: bool):
+    def __init__(self, model: S.SourceModel, q6k: bool, hf_dir=None, expert_variant="NVFP4", q5k=()):
         self.model, self.q6k = model, q6k
         T = {n: w[1] for n, w in model.where.items()}
-        self.paths = {n: w[2] for n, w in model.where.items()}
-        exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_exps\.weight", n)))
+        exps = sorted(int(m.group(1)) for n in T if (m := re.fullmatch(r"blk\.(\d+)\.ffn_gate_inp\.weight", n)))
         if not exps:
-            raise S.ConvertError("the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)")
+            raise S.ConvertError("the model has no expert routers")
+        own_experts = any(S.is_expert(n) for n in T)
+        missing = [part for part, there in (("routed experts", own_experts), ("Engram table", ENGRAM_TENSOR in T)) if not there]
+        ck = None
+        if missing:
+            if not hf_dir:
+                raise S.ConvertError(f"the GGUF has no {' and no '.join(missing)}, supply the BF16 checkpoint with --hf-dir")
+            print(f"{' and '.join(missing)} from {hf_dir} (the GGUF has none)", flush=True)
+            ck = C.Checkpoint(hf_dir)
+            if ck.config.get("model_type") != "hy_v4_flash" or exps != list(range(1, ck.text["num_hidden_layers"])):
+                raise S.ConvertError("the GGUF routers do not match the Hy4-flash checkpoint")
+        self.mats = {}
+        self.checkpoint_paths = set()
+        if ENGRAM_TENSOR in T:
+            self.engram = T[ENGRAM_TENSOR]
+            self.engram_ranges = [model.abs_range(ENGRAM_TENSOR)]
+        else:
+            self.engram, self.engram_ranges = checkpoint_engram(ck, model.files[0].metadata)
+            self.checkpoint_paths.update(p for p, _, _ in self.engram_ranges)
         self.layers = exps
         self.n_expert = int(T[f"blk.{exps[0]}.ffn_gate_inp.weight"].shape[1])
+        if ck and self.n_expert != ck.text["n_routed_experts"]:
+            raise S.ConvertError("router expert count differs from --hf-dir")
         self.dims = None
         for l in exps:
+            if int(T[f"blk.{l}.ffn_gate_inp.weight"].shape[1]) != self.n_expert:
+                raise S.ConvertError(f"layer {l}: inconsistent router width")
+            if not own_experts:
+                self.mats[l] = checkpoint_experts(ck, l)
+                self.checkpoint_paths.update(m[0] for m in self.mats[l])
+                self.dims = [(m[2], m[3]) for m in self.mats[l]]
+                continue
             dims = []
+            self.mats[l] = []
             for r in ROLES:
                 t = T.get(f"blk.{l}.ffn_{r}_exps.weight")
                 if t is None:
@@ -201,13 +291,24 @@ class Plan:
                 if t.type_name != "BF16" or len(t.shape) != 3 or int(t.shape[2]) != self.n_expert:
                     raise S.ConvertError(f"{t.name} is {t.type_name} {list(t.shape)}; expected BF16 [cols, rows, {self.n_expert}]")
                 dims.append((int(t.shape[1]), int(t.shape[0])))
+                path, off, _ = model.abs_range(t.name)
+                self.mats[l].append((path, off, *dims[-1], 1))
             if self.dims not in (None, dims):
                 raise S.ConvertError(f"layer {l}: the expert matrices differ in shape from layer {exps[0]}'s")
             self.dims = dims
-        self.blob = sum(rows * S.nvfp4_row_bytes(cols) for rows, cols in self.dims) + S.NVFP4_TAIL
-        self.expert_bytes = len(exps) * self.n_expert * self.blob
-        self.layout = [(l, TYPE_ID["NVFP4"], TYPE_ID["NVFP4"], i * self.n_expert * self.blob, self.blob)
-                       for i, l in enumerate(exps)]
+        q5k = set(q5k(exps) if callable(q5k) else q5k)
+        if q5k - set(exps):
+            raise S.ConvertError(f"--experts-q5k: layers {sorted(q5k - set(exps))} have no routed experts "
+                                 f"(the model's are {exps[0]}-{exps[-1]})")
+        if q5k == set(exps):
+            expert_variant, q5k = "Q5_K", set()
+        self.expert_variant, self.q5k_layers = expert_variant, sorted(q5k)
+        self.variants = {l: "Q5_K" if l in q5k else expert_variant for l in exps}
+        self.layout, self.expert_bytes = [], 0
+        for l, v in self.variants.items():
+            blob = self.blob_bytes(v)
+            self.layout.append((l, TYPE_ID[v], TYPE_ID[v], self.expert_bytes, blob))
+            self.expert_bytes += self.n_expert * blob
         # every other tensor: name -> (how, stored type)
         self.how: dict[str, tuple[str, str]] = {}
         for n, t in T.items():
@@ -237,11 +338,21 @@ class Plan:
         return {"Q8_0": n // 32 * 34, "Q6_K": n // S.Q6K_BLOCK * S.Q6K_BYTES, "BF16": n * 2, "F32": n * 4}[ty]
 
     # -- experts
+    def blob_bytes(self, variant: str) -> int:
+        """One expert's bytes."""
+        if variant in KQUANTS:
+            if any(cols % S.Q6K_BLOCK for _, cols in self.dims):
+                raise S.ConvertError(f"{variant} experts require rows of whole 256-value blocks")
+            return sum(rows * (cols // S.Q6K_BLOCK) * KQUANTS[variant][1] for rows, cols in self.dims)
+        if variant == "NVFP4":
+            return sum(rows * S.nvfp4_row_bytes(cols) for rows, cols in self.dims) + S.NVFP4_TAIL
+        raise S.ConvertError(f"unsupported Hy4 expert variant: {variant}")
+
     def expert_jobs(self, l):
-        names = [f"blk.{l}.ffn_{r}_exps.weight" for r in ROLES]
-        mats = [(self.model.abs_range(n)[0], self.model.abs_range(n)[1], rows, cols)
-                for n, (rows, cols) in zip(names, self.dims)]
-        return [(mats, e, min(e + EXPERTS_PER_JOB, self.n_expert)) for e in range(0, self.n_expert, EXPERTS_PER_JOB)]
+        mats, variant = self.mats[l], self.variants[l]
+        # Bound queued K-quant output to one expert per job. The worker still reads one matrix at a time.
+        step = 1 if variant in KQUANTS else NVFP4_EXPERTS_PER_JOB
+        return [(mats, e, min(e + step, self.n_expert), variant) for e in range(0, self.n_expert, step)]
 
     def expert_chunks(self, pool):
         for l in self.layers:
@@ -278,9 +389,9 @@ class Plan:
 
     # -- the Engram table
     def engram_chunks(self, pool, hist: list):
-        path, off, size = self.model.abs_range(ENGRAM_TENSOR)
-        n_val = size // 2
-        jobs = [(path, off + v * 2, min(ENGRAM_VALUES_PER_JOB, n_val - v)) for v in range(0, n_val, ENGRAM_VALUES_PER_JOB)]
+        n_val = sum(size // 2 for _, _, size in self.engram_ranges)
+        jobs = [(path, off + v * 2, min(ENGRAM_VALUES_PER_JOB, size // 2 - v))
+                for path, off, size in self.engram_ranges for v in range(0, size // 2, ENGRAM_VALUES_PER_JOB)]
         done = 0
         for b in S.bounded_imap(pool, _engram_job, jobs, 16):
             if isinstance(b, str):
@@ -346,11 +457,14 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         kv, _ = source_tensors(model, ARCH.own_sections)
         if kv.get("general.architecture") != ARCH.gguf_architecture:
             raise S.ConvertError(f"{paths[0].name} is architecture {kv.get('general.architecture')!r}, not {ARCH.gguf_architecture}")
-        own = {ENGRAM_TENSOR: model.where[ENGRAM_TENSOR][1]} if ENGRAM_TENSOR in model.where else {}
+        family = ARCH.family_name(paths[0], kv)
+        plan = Plan(model, q6k, hf_dir, "NVFP4" if a.nvfp4 else "Q6_K",
+                    () if a.nvfp4 else lambda layers: q5k_layers(getattr(a, "experts_q5k", None), layers))
+        variant = plan.expert_variant + ("-Q5_K" if plan.q5k_layers else "")
+        own = {ENGRAM_TENSOR: plan.engram}
         ARCH.check(kv, own)
         hf_meta = ARCH.hf_meta(hf_dir)
         check_tokenizer(kv, hf_dir)
-        plan = Plan(model, q6k)
         dense = plan.dense()
     except (S.ConvertError, KeyError) as e:
         raise SystemExit(f"convert: {e}")
@@ -363,7 +477,9 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
         if head[:4] != b"GGUF" or ARCH.projector_type.encode() not in head:
             raise SystemExit(f"convert: {mmproj} is not a {ARCH.projector_type} projector GGUF")
     dfly_meta = dfly_record(dfly, hf_meta["hf_config"]) if dfly is not None else None
-    name = a.name or DEFAULT_NAME + (" Q6K" if q6k else "")
+    name = a.name or f"{family} {variant}" + (" Q6K" if q6k else "")
+    print(f"routed experts: {plan.expert_variant}" +
+          (f", Q5_K in layers {', '.join(map(str, plan.q5k_layers))}" if plan.q5k_layers else ""), flush=True)
     partial, w = (None, DryWriter()) if dry else S.stage_pack(out)
     job = Job(w)
     hist = [None]
@@ -412,6 +528,7 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
             kv["general.architecture"] = ARCH.name
             kv.pop("general.file_type", None)
             sources = [source_record(p) for p in model.paths + [x for x in (mmproj, dfly) if x is not None]]
+            sources.extend(source_record(p) for p in sorted(plan.checkpoint_paths))
             sources += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
                          "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
                         for n in ("config.json", "LICENSE", "tokenizer.json", "chat_template.jinja")]
@@ -426,7 +543,11 @@ def build(a, Job, DryWriter, fingerprint, source_record, source_tensors, export_
                 **ARCH.meta_extra(kv, {n: t for n, t in tensors.items() if n != ENGRAM_TENSOR}, own),
                 "vision": vision,
                 "quantized_from": {
-                    "source": "BF16 GGUF", "experts": "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
+                    "source": "BF16 GGUF + BF16 safetensors" if plan.checkpoint_paths else "BF16 GGUF",
+                    "expert_variant": plan.expert_variant,
+                    **({"expert_q5k_layers": plan.q5k_layers} if plan.q5k_layers else {}),
+                    "experts": f"{variant}: BF16 gate, up and down in 256-value blocks" if plan.expert_variant in KQUANTS else
+                    "NVFP4: per matrix tensor scale amax / (6 x 448), per 16 values the "
                     "UE4M3 scale of least squared error among half to four times amax / 6 (as the 27B pack); blobs "
                     "[gate | up | down] and the FP32 tail {s_gate, s_up, s_down, 0}",
                     "dense": "Q6_K (least-squares 16-value group scales) where Q6K_TARGETS names the tensor and rows are whole "
@@ -475,7 +596,7 @@ def compare(section: np.ndarray, at: int, chunks, what: str, bad) -> int:
     return at
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, hf_dir=None) -> bool:
     """Every section's SHA-256, then each section's bytes against the roundings of the source, repeated."""
     t0 = time.time()
     problems: list[str] = []
@@ -493,7 +614,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     model = S.SourceModel(paths, frozenset())
-    plan = Plan(model, q["dense_variant"] == "Q6_K")
+    # A pack that records no expert variant has NVFP4 experts.
+    plan = Plan(model, q["dense_variant"] == "Q6_K", hf_dir, q.get("expert_variant", "NVFP4"),
+                q.get("expert_q5k_layers", ()))
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(paths)} GGUFs, {len(model.where)} tensors")
     for n in m.names():
         off, size = m.section(n)

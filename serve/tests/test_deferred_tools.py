@@ -39,9 +39,10 @@ class DeferredTools(unittest.TestCase):
                 tok = ByteTokenizer()
                 svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
 
-                def render(messages, tools):
+                def render(messages, tools, choice=None):
                     m, t, kw = anthropic_to_messages({"messages": messages, "tools": tools})
-                    return svc.render_text(m, t, dict(kw, current_date="2026-01-02"))[0]
+                    prompt_tools, _, _ = svc.chat_tools(choice, t)
+                    return svc.render_text(m, prompt_tools, dict(kw, current_date="2026-01-02"))[0]
 
                 before = render(USER, EAGER)
                 self.assertEqual(render(USER, first), before)
@@ -54,6 +55,13 @@ class DeferredTools(unittest.TestCase):
                 self.assertLess(after.index("Update a task"), after.index("Create a task"))
                 self.assertEqual(after.count("Create a task"), 1)
                 self.assertIn('"title"', after)
+
+                none = {"type": "none"}
+                self.assertEqual(render(USER, DEFERRED, none), render(USER, []))
+                final = render(history, first[::-1] + DEFERRED, none)
+                self.assertTrue(final.startswith(before))
+                self.assertEqual(final.count("Create a task"), 1)
+                self.assertLess(final.index("Create a task"), final.index("Do not call tools"))
 
     def test_references_only_expand_deferred_names_and_keep_surrounding_parts(self):
         parts = [{"type": "text", "text": "before"}, ref("Read"), ref("missing"), ref([]), ref("TaskCreate"),
@@ -82,6 +90,22 @@ class DeferredTools(unittest.TestCase):
         spec = grammar_spec(True, tools, choice, DEFERRED, None)
         self.assertEqual(spec["tools"][0]["function"]["parameters"]["properties"],
                          DEFERRED[0]["input_schema"]["properties"])
+
+    def test_deferred_strict_tool_keeps_prefix_and_suppresses_additional_properties(self):
+        strict_deferred = [{**DEFERRED[0], "strict": True}]
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok"), tok, Qwen4().template(""), dialect=Qwen4())
+        m_eager, t_eager, kw_eager = anthropic_to_messages({"messages": USER, "tools": EAGER})
+        m_both, t_both, kw_both = anthropic_to_messages({"messages": USER, "tools": EAGER + strict_deferred})
+        self.assertEqual(svc.render_text(m_both, svc.chat_tools(None, t_both)[0], kw_both)[0],
+                         svc.render_text(m_eager, svc.chat_tools(None, t_eager)[0], kw_eager)[0])
+        msgs, tools, _ = anthropic_to_messages({"messages": result(ref("TaskCreate")), "tools": EAGER + strict_deferred})
+        self.assertEqual(json.loads(msgs[-1]["content"]), [tools[2]])
+        self.assertTrue(tools[2]["strict"])
+        spec = grammar_spec(False, tools, {"type": "tool", "name": "TaskCreate"}, EAGER + strict_deferred, None)
+        by_name = {t["function"]["name"]: t["function"] for t in spec["tools"]}
+        self.assertEqual(by_name["TaskCreate"], tools[2])
+        self.assertNotIn("additionalProperties", by_name["TaskCreate"]["parameters"])
 
     def test_repeated_references_share_one_expansion_limit_across_results(self):
         history = result([ref("TaskCreate")])

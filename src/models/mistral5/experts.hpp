@@ -20,7 +20,8 @@ class Mistral5Model;
 /// out); when any pair's expert is off the card the layer rings a doorbell in mapped memory (moe_ring) and a host thread
 /// spinning on it has the CPU pool compute those pairs from the RAM tier into mapped rows, which the card's merge
 /// (moe_merge) takes once the ticket is done. A layer without such a pair neither rings nor waits; with every expert on the
-/// card (off_card() false) the windows hold no hand-off at all.
+/// card (off_card() false) the windows hold no hand-off at all. With ExpertTier::visit_reads(), that thread also has the
+/// experts only the file holds read into the RAM tier (visit), and the pool computes each as it lands.
 ///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
@@ -38,8 +39,11 @@ public:
     void report_copies(int64_t& slots, uint64_t& bytes) const;
     int64_t copy_hits() const;
     void new_request();
+    void rearm_copies();
+    /// Release temporary decode copies, synchronize, and rebuild device tables without consuming pending window choices.
+    bool release_copies(cudaStream_t stream, std::string& err);
 
-    /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
+    /// The current tables have at least one expert off the main card.
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
@@ -75,8 +79,10 @@ public:
     void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
-    /// layer's queued copies go out behind its group's event.
+    /// layer's queued copies go out behind its group's event or a later merge.
     void issue_copies();
+    /// Retire any peer post without publishing choices from an incomplete window.
+    void abort_window(const std::string& err, cudaStream_t stream);
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
@@ -84,7 +90,7 @@ public:
     void settle_rows(int row0, int kept);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
-    bool prompt_begin(cudaStream_t stream, std::string& err);
+    bool prompt_begin(cudaStream_t stream, std::string& err, bool drain_restore = true);
     /// Park the doorbell thread while asleep (no periodic wakeups) and unpark it on wake.
     void set_parked(bool parked);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.

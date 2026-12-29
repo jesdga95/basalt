@@ -1,7 +1,7 @@
 // The flags Flash-Next takes on top of the common ones.
 #include "models/qwen4exp/adapter.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
@@ -86,8 +86,6 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
-    case Flag::expert_profile_save: o.expert_profile_save = text; break;
-    case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
@@ -110,8 +108,8 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
             at = end + 1;
             const size_t eq = kv.find('=');
             if (eq == std::string::npos || eq == 0) { basalt::log::error("basalt generate", "--exp needs NAME=VALUE"); { code = 2; return true; } }
-            if (kv.substr(0, eq) == "dmtp_case") diag.exp_case = kv.substr(eq + 1);   // a path, not a number
-            else diag.exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            if (kv.substr(0, eq) == "dmtp_case") basalt::core::diagnostic_names().exp_case = kv.substr(eq + 1);   // a path, not a number
+            else basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
         break;
     }

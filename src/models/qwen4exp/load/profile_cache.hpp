@@ -1,5 +1,5 @@
 #pragma once
-// The automatic cache on the main card, estimated from the same ranked pairs as the loader.
+// The cache on the main card, estimated from the same ranked pairs as the loader.
 
 #include <algorithm>
 #include <cstdint>
@@ -26,8 +26,9 @@ struct ProfileCache {
         uint64_t bytes;
     };
 
-    Fit fit(uint64_t budget, uint64_t full_budget) const {
-        const auto last = std::upper_bound(ends.begin(), ends.end(), budget);
+    Fit fit(uint64_t budget, uint64_t full_budget, int64_t count = -1) const {
+        const auto limit = count > 0 && count < (int64_t) ends.size() ? ends.begin() + count : ends.end();
+        const auto last = std::upper_bound(ends.begin(), limit, budget);
         const auto full = std::upper_bound(ends.begin(), last, full_budget);
         return {last - ends.begin(), full - ends.begin(), last == ends.begin() ? 0 : *(last - 1)};
     }

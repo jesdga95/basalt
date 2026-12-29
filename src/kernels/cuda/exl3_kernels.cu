@@ -11,8 +11,8 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cstdlib>
+#include <algorithm>
 
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
@@ -23,7 +23,7 @@
 #include "exl3_common.cuh"
 #include "exl3_in_out.cuh"
 #include "exl3_rows.cuh"
-#include "exl3_band_pair.cuh"
+#include "exl3_mul1_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_launch.cuh"
 
@@ -63,6 +63,7 @@ size_t exl3_expert_scratch_bytes(int64_t cap, int64_t n_embd, int64_t n_ff) {
 
 void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
+    load_modules();
     if ((((uintptr_t) x | (uintptr_t) y) & 15u) == 0 && (n & 3) == 0) {
         const long long n4 = (long long) (n >> 2);
         exl3_copy_f4_kernel<<<(unsigned) ((n4 + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
@@ -76,7 +77,7 @@ void exl3_copy_rows(const float* x, float* y, int64_t n, void* stream) {
 void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                          const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                          int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                         int64_t grid_groups, float swiglu_limit) {
+                         int64_t grid_groups, float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
     if (!exl3_expert_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff)) {
         basalt::log::error("basalt", "exl3_expert_grouped: types %d / %d at %lld x %lld", L.gu_type, L.d_type,
@@ -88,6 +89,7 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
                            (long long) cap_groups);
         std::exit(1);
     }
+    load_modules();
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
@@ -116,15 +118,14 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
     RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, 0, L.up_off, (long long) cap_entries, 2, ne, nf};
     if (cpu::stq_pair_supported(L.gu_type))
-        launch_pair_rows(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type),
-                         dim3((unsigned) (2 * nf / 16), gy), s, a);
+        launch_pair_rate(cpu::stq_pair_n(L.gu_type), cpu::stq_pair_window(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     else launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (2 * nf / 16), gy), s, a);
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, vec_off, (const uint32_t*) nullptr, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
     if (cpu::stq_pair_supported(L.d_type))
-        launch_pair_rows(cpu::stq_pair_n(L.d_type), cpu::stq_pair_window(L.d_type),
-                         dim3((unsigned) (ne / 16), gy), s, d);
+        launch_pair_rate(cpu::stq_pair_n(L.d_type), cpu::stq_pair_window(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     else launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
     launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
                (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
@@ -137,13 +138,14 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                             const int32_t* gu_grp_idx, const Exl3RateBucket* gu_buckets, int n_gu_buckets,
                             const int32_t* d_grp_idx, const Exl3RateBucket* d_buckets, int n_d_buckets,
                             int64_t cap_entries, const float* x, void* scratch, float* out, void* stream,
-                            float swiglu_limit) {
+                            float swiglu_limit, float gate_softcap, float up_softcap) {
     if (cap_entries <= 0 || n_gu_buckets <= 0 || n_d_buckets <= 0) return;
     if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8: bad geometry %lld x %lld, entries %lld",
                            (long long) n_embd, (long long) n_ff, (long long) cap_entries);
         std::exit(1);
     }
+    load_modules();
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) n_embd, nf = (int) n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
@@ -177,12 +179,13 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                        gu_grp_idx + b.off, nullptr, b.count};
             const dim3 grid((unsigned) (2 * nf / 16), (unsigned) b.count);
             if (cpu::stq_pair_supported(b.type))
-                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, a);
+                launch_pair_rate(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, a);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, a);
         }
     }
     launch_pdl(exl3_mid_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
-               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit);
+               (const float*) gu, ha, (size_t) 0, grp_vec_off, ne, nf, (long long) cap_entries, swiglu_limit,
+               gate_softcap, up_softcap);
     if (!try_launch_pair_v8(grp_ptr, grp_start, d_grp_idx, grp_down_off, d_buckets, n_d_buckets, ha, dn,
                             (long long) cap_entries, 1, nf, ne, s)) {
         for (int bi = 0; bi < n_d_buckets; ++bi) {
@@ -192,7 +195,7 @@ void exl3_expert_grouped_v8(int64_t n_embd, int64_t n_ff, const unsigned long lo
                        d_grp_idx + b.off, grp_down_off, b.count};
             const dim3 grid((unsigned) (ne / 16), (unsigned) b.count);
             if (cpu::stq_pair_supported(b.type))
-                launch_pair_rows(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, d);
+                launch_pair_rate(cpu::stq_pair_n(b.type), cpu::stq_pair_window(b.type), grid, s, d);
             else launch_rows(cpu::exl3_k2(b.type), grid, s, d);
         }
     }
@@ -232,18 +235,23 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
     return d;
 }
 
+bool exl3_expert_v8_dev_supported(int64_t n_embd, int64_t n_ff) noexcept {
+    const auto ok = [](int64_t n) { return n > 0 && n % kHad == 0 && pair_v8_warps((int) n) != 8; };
+    return ok(n_embd) && ok(n_ff);
+}
+
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
                                 const int32_t* ent_expert_ids, const unsigned long long* grp_ptr,
                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
                                 const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const float* x,
                                 void* scratch, float* out, void* stream, int64_t grid_groups, float swiglu_limit) {
     if (cap_groups <= 0 || cap_entries <= 0) return;
-    if (n_embd <= 0 || n_ff <= 0 || n_embd % kHad != 0 || n_ff % kHad != 0 || cap_entries > 65535 ||
-        !expert_descs || !ent_expert_ids) {
+    if (!exl3_expert_v8_dev_supported(n_embd, n_ff) || cap_entries > 65535 || !expert_descs || !ent_expert_ids) {
         basalt::log::error("basalt", "exl3_expert_grouped_v8_dev: bad geometry %lld x %lld, entries %lld",
                            (long long) n_embd, (long long) n_ff, (long long) cap_entries);
         std::exit(1);
     }
+    load_modules();
     cudaStream_t s = (cudaStream_t) stream;
     const int ne = (int) n_embd, nf = (int) n_ff;
     const size_t c = (size_t) cap_entries, f = sizeof(float);
@@ -266,27 +274,19 @@ void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDe
     exl3_in_v8_dev_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(
         grp_ptr, grp_start, n_groups, ent_tok, ent_dst, ent_expert_ids, expert_descs, x, xa, ne, nf,
         (long long) cap_entries);
-    {
-        PairV8DevArgs a{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
-                        (long long) cap_entries, 2, ne, nf, 0};
-        const dim3 grid((unsigned) (2 * nf / 16), gg);
-        const int nb = ne / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, a);
-    }
+    auto launch_pair_dev = [&](const PairV8DevArgs& a) {
+        const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gg >= 512);
+        const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), gg);
+        if (pair_v8_warps(a.n_in) == 4) launch_pair<4>(a, grid, use_band_pair, s);
+        else launch_pair<5>(a, grid, use_band_pair, s);
+    };
+    launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, xa, gu,
+                                  (long long) cap_entries, 2, ne, nf, 0});
     launch_pdl(exl3_mid_v8_dev_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) gu, ha, ne, nf, (long long) cap_entries,
                swiglu_limit);
-    {
-        PairV8DevArgs d{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
-                        (long long) cap_entries, 1, nf, ne, 1};
-        const dim3 grid((unsigned) (ne / 16), gg);
-        const int nb = nf / kHad;
-        if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<4>, grid, dim3(32 * 4), 0, s, d);
-        else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_dev_kernel<5>, grid, dim3(32 * 5), 0, s, d);
-        else launch_pdl(exl3_pair_rows_v8_dev_kernel<8>, grid, dim3(32 * 8), 0, s, d);
-    }
+    launch_pair_dev(PairV8DevArgs{grp_ptr, grp_start, n_groups, ent_dst, ent_expert_ids, expert_descs, ha, dn,
+                                  (long long) cap_entries, 1, nf, ne, 1});
     launch_pdl(exl3_out_v8_dev_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
                ent_dst, ent_expert_ids, expert_descs, (const float*) dn, out, ne, nf);
     check("exl3_expert_grouped_v8_dev");
@@ -337,6 +337,36 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn,
+                             void* stream) {
+    if (L.gu_type != L.d_type) {
+        exl3_dequant_gu_f16(L, blob, dst_gu, stream);
+        exl3_dequant_down_f16(L, blob, dst_dn, stream);
+        return;
+    }
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const uint8_t* b = (const uint8_t*) blob;
+    const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+    DqArgs a{};
+    for (int mat = 0; mat < 2; ++mat) {
+        DqMat& M = a.m[mat];
+        M.w = (const uint32_t*) (b + (mat ? L.up_off : 0));
+        M.suh = vec + (mat ? ne + nf : 0);
+        M.svh = vec + ne + (mat ? ne + nf : 0);
+        M.dst = dst_gu;
+        M.n_in = ne; M.n_out = nf; M.row_mul = 2; M.row_add = mat;
+    }
+    {
+        const __half* dvec = vec + 2 * (ne + nf);
+        DqMat& M = a.m[2];
+        M.w = (const uint32_t*) (b + L.down_off);
+        M.suh = dvec; M.svh = dvec + nf;
+        M.dst = dst_dn;
+        M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
+    }
+    dequant_matrices(L.gu_type, a, 3, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels

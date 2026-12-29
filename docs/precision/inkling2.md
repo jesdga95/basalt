@@ -13,7 +13,7 @@ Method: the [quality suite](quality-suite.md) (preferred). The KLD, PPL and top-
   MXFP8. The base is the official release with its experts dequantized to BF16, so its KLD is not comparable with the other
   models' true-BF16 KLDs.
 - **The experts are the release's bits.** Layers 0 to 19 keep the release's NVFP4 codes and scales as they are; layers 20 to 23 keep the release's MXFP8 codes and UE8M0 scales bit for bit in the MX8 pack, and as Q8_0 of those values in the DQ8 pack.
-- **Drafting does not change output.** Greedy drafted decoding gives plain decoding's tokens.
+- **[Drafting](#drafting).** The target verifies every draft. Greedy tokens can differ across starts if the drafter changes which experts fit on the card.
 
 ## Weights
 
@@ -133,9 +133,17 @@ PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and
 | MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
 | MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
 | GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
+| Unsloth UD-IQ2_XXS pack (converted by `tools/convert/inkling2_gguf.py`, 7 layers with an NVFP4 down beside IQ2 gate/up), 100 chunks, T 1, RTX 5060 Ti 16 GB at 180 W, the whole model on the card | 0.08522 | 87.84% | 7.5237 (base 7.0633) |
+| The same GGUF through llama.cpp `llama-perplexity`, the same base and chunks | 0.08596 | 87.89% | 7.5386 (base 7.0633) |
 
 The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
 quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
+
+The UD-IQ2_XXS pack is the same kind of opt-in: Unsloth's IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S gate/up and Q2_0/NVFP4 down experts
+as stored, each expert's `.scale` folded into its gate/up block scales and, beside an NVFP4 down, the down's scale in the
+blob's FP32 tail (no second quantization). Its 9.84 GiB with the DSpark drafter fits a 16 GB card whole. Against llama.cpp
+on the same file it scores the same KLD (0.0852 against 0.0860); rewriting those 7 NVFP4 downs as IQ4_NL instead scored
+0.0859, so running them as stored costs nothing.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and
@@ -224,6 +232,16 @@ RTX 5070 at 250 W, MX8 pack. Kernel decode attention (`inkling2_kv_nvfp4_parity 
 Pinned-placement ABBA (`basalt-bench -t conv -p 16384 -r 1 --seed 20261122 --spec 5 --max-context 32768 --expert-cache 900`, RTX 5070 at 250 W): `--kv nvfp4` averaged 46.38 tok/s (41.31 ms/window, 24.21 passes/s, 75.5% accept, 1.22 draft len, 5,254 tok/s 16K prefill) against `--kv fp8`'s 46.24 tok/s (39.66 ms/window, 25.22 passes/s, 73.7% accept, 1.13 draft len, 5,184 tok/s 16K prefill). At `--max-context 131072` without `--expert-cache`, `--kv nvfp4` placed 4.5 GiB of weights on the card against `--kv fp8`'s 3.7 GiB (+0.8 GiB), passed needle retrieval at 50% depth for 50K, 75K and 112K prompts, and read prompts at 4,361, 4,032 and 3,468 tok/s against FP8's 3,729, 3,387 and 3,158 tok/s.
 
 ## Drafting
+
+Compare the startup expert counts before comparing `--spec 1` with drafting enabled. The drafter takes room on the main
+card for its weights, buffers and K/V. An expert displaced to the CPU can round differently. As the context grows,
+check the `elastic spill` lines too. The card can give up expert copies to make room for K/V.
+
+On the MX8 pack with FP8 K/V, plain decoding and DSpark (`--spec 5`) matched for all 128 greedy tokens after each
+of four prompts (8,192, 32,768, 131,072 and 250,000 tokens) with every expert on the card. In a peer run with
+experts also on the CPU, the CPU count at startup rose from 1,095 to 1,354 with drafting enabled. The first
+differences were at tokens 8, 16, 10 and 16 respectively, counting from one. The two runs changed both drafting
+and placement, so these differences alone cannot identify a verification error.
 
 The DSpark drafter only proposes; the target checks every draft, and a decode row rounds the same in any window. In the checks
 run with the drafter's K/V in fp16 (prose, struct and conversation, after short and 16K-token prompts, and a 2,405-token

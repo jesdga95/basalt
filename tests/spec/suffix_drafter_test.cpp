@@ -1,6 +1,8 @@
 // tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -612,6 +614,13 @@ void unit_tests() {
         check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
         check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
         check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        check(S::lookup_rows(4, 32, 100, false, false, 8) == 8, "a sampled copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, true, true, 32) == 32, "a constrained copy goes as wide as its cap");
+        check(S::lookup_rows(4, 32, 100, false, true, 64) == 32, "a cap past the verifier's rows is cut to them");
+        check(S::lookup_rows(4, 32, 11, false, true, 16) == 11, "a capped copy respects the remaining output budget");
+        check(S::lookup_rows(4, 32, 4, false, false, 16) == 4, "a capped copy keeps the normal width at a KV boundary");
+        check(S::lookup_rows(4, 32, 100, false, false, 3) == 4, "a cap under the normal width does not narrow it");
+        check(S::lookup_rows(4, 32, 100, true, false, 8) == 32, "a greedy, unconstrained copy does not ask the cap");
         SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
         check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
@@ -637,6 +646,39 @@ void unit_tests() {
         int32_t out[4] = {};
         check(d.propose(4, out) == 4 && out[0] == 13 && out[1] == 14 && d.last_match() == 3,
               "ctor clamps max_match_ to clamped min_match_");
+    }
+    {   // Equality-conditioned lookup adoption biases sampled row 0; lookup_adopt_allowed removes it.
+        const auto exact_p0 = [](bool adopt0, bool adopt1) {
+            const double p[2] = {0.5, 0.5};
+            const double q[2] = {0.9, 0.1};
+            const bool adopt[2] = {adopt0, adopt1};
+            const double r0 = std::max(0.0, p[0] - q[0]);
+            const double r1 = std::max(0.0, p[1] - q[1]);
+            const double res0 = r0 / (r0 + r1);
+            double out = 0.0;
+            for (int d = 0; d < 2; ++d) {
+                if (adopt[d]) {
+                    out += q[d] * p[0];  // from_sfx=true draws row 0 directly from p
+                } else {
+                    const double a = std::min(1.0, p[d] / q[d]);
+                    out += q[d] * (a * (d == 0 ? 1.0 : 0.0) + (1.0 - a) * res0);
+                }
+            }
+            return out;
+        };
+        const bool old0 = true, old1 = false;
+        const bool fix0 = SuffixDrafter::lookup_adopt_allowed(1, 0, 0, false, true);
+        const bool fix1 = SuffixDrafter::lookup_adopt_allowed(1, 0, 1, false, true);
+        check(std::fabs(exact_p0(old0, old1) - 0.45) < 1e-12, "equality-conditioned lookup skews P(0)=0.45");
+        check(!fix0 && !fix1 && std::fabs(exact_p0(fix0, fix1) - 0.50) < 1e-12,
+              "sampled lookup_adopt_allowed gives exact P(0)=0.50");
+        check(SuffixDrafter::lookup_adopt_allowed(1, 0, 0, false, false) &&
+                  !SuffixDrafter::lookup_adopt_allowed(1, 0, 1, false, false),
+              "greedy lookup_adopt_allowed keeps equality check");
+        check(SuffixDrafter::lookup_adopt_allowed(1, 0, 1, true, true),
+              "allow_override ignores draft0");
+        check(SuffixDrafter::lookup_adopt_allowed(0, 0, -1, false, true),
+              "no neural drafts allows lookup");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }

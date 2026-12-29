@@ -6,12 +6,12 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -78,11 +78,12 @@ bool proc_bytes_ok(const RamTable& t, const TestFile& f, uint64_t off, uint64_t 
 }
 // child-side common path: open (owner or attacher), run any queued read, verify, record the outcome
 int proc_child_table(const TestFile& f, uint64_t off, uint64_t bytes, const std::string& group,
-                     const std::string& result_path, int hold_seconds = 0) {
+                     const std::string& result_path, int hold_seconds = 0, const std::string& opened_sig = {}) {
     RamTable t;
     LoadPlan plan;
     std::string err;
     if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err, /*defer_attach=*/true)) return 3;
+    if (!opened_sig.empty() && !proc_touch(opened_sig)) return 6;   // the owner may die from here on
     if (!t.await_ready(err)) return 6;   // deferred attach: bytes are readable only from here on
     const uint64_t counted = plan.counted();
     const int attached = t.attached() ? 1 : 0;
@@ -142,9 +143,10 @@ void ram_table_shared_processes_race(const TestFile& f) {
 void ram_table_shared_owner_death(const TestFile& f) {
     const uint64_t off = 4096 * 2, bytes = ((uint64_t) 4 << 20) + 777;
     const std::string group = "loader-test-proc-death-" + std::to_string((unsigned long long) ::getpid());
-    const std::string sig = f.path + ".sig-opened", result = f.path + ".death-b";
+    const std::string sig = f.path + ".sig-opened", result = f.path + ".death-b", sig_att = f.path + ".sig-death-attacher";
     std::error_code ec;
     std::filesystem::remove(sig, ec);
+    std::filesystem::remove(sig_att, ec);
     std::filesystem::remove(result, ec);
     pid_t owner = ::fork();
     if (owner == 0) {
@@ -154,12 +156,15 @@ void ram_table_shared_owner_death(const TestFile& f) {
         if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err)) ::_exit(3);
         if (t.attached() || plan.counted() != bytes) ::_exit(4);
         if (!proc_touch(sig)) ::_exit(6);
-        std::this_thread::sleep_for(std::chrono::seconds(2));
-        ::_exit(9);  // dies after handoff, before Ready: no loader run, no cleanup
+        // dies once the attacher has opened the group (a fixed sleep would let a slow start arrive after the death
+        // and become a second owner by design), after handoff and before Ready: no loader run, no cleanup
+        if (!proc_wait_file(sig_att, 120)) ::_exit(6);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        ::_exit(9);
     }
     check(owner > 0 && proc_wait_file(sig, 120), "proc death: owner opened and signalled");
     pid_t attacher = ::fork();
-    if (attacher == 0) ::_exit(proc_child_table(f, off, bytes, group, result));
+    if (attacher == 0) ::_exit(proc_child_table(f, off, bytes, group, result, 0, sig_att));
     // reap the owner first: an unreaped zombie still answers kill(pid, 0), so the attacher's
     // liveness check would wait forever if the parent sat in waitpid(attacher) instead
     check(owner > 0 && proc_exit_code(owner) == 9, "proc death: owner died with its code");
@@ -169,6 +174,7 @@ void ram_table_shared_owner_death(const TestFile& f) {
           "proc death: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc death: fallback bytes are exact");
     std::filesystem::remove(sig, ec);
+    std::filesystem::remove(sig_att, ec);
     std::filesystem::remove(result, ec);
 }
 
@@ -235,9 +241,11 @@ void ram_table_shared_survivor(const TestFile& f) {
 void ram_table_shared_owner_zombie(const TestFile& f) {
     const uint64_t off = 4096 * 2, bytes = ((uint64_t) 4 << 20) + 777;
     const std::string group = "loader-test-proc-zombie-" + std::to_string((unsigned long long) ::getpid());
-    const std::string sig = f.path + ".sig-zombie-opened", result = f.path + ".zombie-b";
+    const std::string sig = f.path + ".sig-zombie-opened", result = f.path + ".zombie-b",
+                      sig_att = f.path + ".sig-zombie-attacher";
     std::error_code ec;
     std::filesystem::remove(sig, ec);
+    std::filesystem::remove(sig_att, ec);
     std::filesystem::remove(result, ec);
     pid_t owner = ::fork();
     if (owner == 0) {
@@ -247,14 +255,15 @@ void ram_table_shared_owner_zombie(const TestFile& f) {
         if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err)) ::_exit(3);
         if (t.attached() || plan.counted() != bytes) ::_exit(4);
         if (!proc_touch(sig)) ::_exit(6);
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        if (!proc_wait_file(sig_att, 120)) ::_exit(6);   // the attacher has opened the group
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
         ::_exit(9);  // dies before Ready; the parent leaves it as a zombie on purpose
     }
     check(owner > 0 && proc_wait_file(sig, 120), "proc zombie: owner opened and signalled");
     pid_t attacher = ::fork();
     if (attacher == 0) {
         ::alarm(180);
-        ::_exit(proc_child_table(f, off, bytes, group, result));
+        ::_exit(proc_child_table(f, off, bytes, group, result, 0, sig_att));
     }
     // reap the attacher FIRST: the owner stays an unreaped zombie for the whole wait
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc zombie: attacher succeeds without a reap");
@@ -264,6 +273,7 @@ void ram_table_shared_owner_zombie(const TestFile& f) {
           "proc zombie: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc zombie: fallback bytes are exact");
     std::filesystem::remove(sig, ec);
+    std::filesystem::remove(sig_att, ec);
     std::filesystem::remove(result, ec);
 }
 #endif  // !defined(_WIN32)

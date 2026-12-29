@@ -357,7 +357,7 @@ class ResumeProtocolTests(unittest.TestCase):
                 eng.slot_q[0].put("BDONE 0 7 length 1.0 0 0 1")
 
         eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+        eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
         held = {"handle": 1, "gen": 1}
         out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -399,7 +399,7 @@ class ResumeProtocolTests(unittest.TestCase):
                             eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
                 held = {"handle": 1, "gen": 1}
                 out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -437,7 +437,7 @@ class ResumeProtocolTests(unittest.TestCase):
                     eng.slot_q[0].put("BDONE 0 50 length 2.0 0 0 1")
 
         eng._send = fake_send
-        eng._hold_prompt = lambda ids, emb: (1, canon_n)
+        eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
 
         held = {"handle": 1, "gen": 1}
         out = [x for x in eng._generate_batched([65] * canon_n, held, canon_n, 50, {CLIP_KEY: True},
@@ -473,7 +473,7 @@ class ResumeProtocolTests(unittest.TestCase):
                         eng.slot_q[0].put("BDONE 0 177 length 2.0 0 0 29")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, 7964)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, 7964, eng.gen)
                 prior = eng.last
                 out = [x for x in eng._generate_batched([65] * 7964, {"handle": 1, "gen": 1}, 7964, 180,
                                                         {CLIP_KEY: True}, threading.Event(), None, None, None)
@@ -513,7 +513,7 @@ class ResumeProtocolTests(unittest.TestCase):
                         eng.slot_q[0].put("BDONE 0 151 cancel 1.0 0 0 1")
 
                 eng._send = fake_send
-                eng._hold_prompt = lambda ids, emb: (1, canon_n)
+                eng._hold_prompt = lambda ids, emb, expected_gen=None: (1, canon_n, eng.gen)
                 prior = eng.last
                 gen = eng._generate_batched([65] * canon_n, {"handle": 1, "gen": 1}, canon_n, 482,
                                             {CLIP_KEY: True}, threading.Event(), None, None, None)
@@ -754,6 +754,28 @@ class RespellContinuationAndShutdownTests(unittest.TestCase):
         self.engine.force_finish = "cancel"
         data = self.chat(enable_thinking=False, expect_status=200)
         self.assertEqual(data["choices"][0]["finish_reason"], "length")
+
+
+class RequestBudgetCapTests(unittest.TestCase):
+    def test_thinking_that_ends_before_the_requests_own_budget_keeps_the_whole_cap(self):
+        """The request's budget (1536) caps the clipped first pass, the answer room then lowers it: the thinking ends by
+        itself long before either, and the answer still gets the rest of max_new."""
+        tok = ByteTokenizer()
+        eng = RespellEngine(tok)
+        eng.delta = 0
+        words = "".join(f"{i} " for i in range(5000))
+        full = words[:300] + CLOSE + words[:3000] + END
+
+        def script(prompt, _cap):
+            said = prompt.rsplit("<think>\n", 1)[-1]
+            return full[len(said):]
+        eng.script = script
+        svc = Service(eng, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.fit_max_tokens = True
+        ids, thinking, max_new = svc.prepare([{"role": "user", "content": "hi"}], None, {"enable_thinking": True}, 2048)
+        done = [v for k, v in svc.run(ids, thinking, None, max_new, {"reasoning_budget_tokens": 1536}, threading.Event())
+                if k == "done"][0]
+        self.assertEqual(done["completion_tokens"], 2048)
 
 
 if __name__ == "__main__":

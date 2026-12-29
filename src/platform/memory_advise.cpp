@@ -2,6 +2,10 @@
 // This file: advice to the kernel (read-ahead, huge pages and their budget, dropping a mapped view), aligned
 // allocations, the page size.
 #include "memory_internal.hpp"
+
+#include <exception>
+#include <fstream>
+#include <sstream>
 #if defined(_WIN32)
 #include <psapi.h>   // K32QueryWorkingSetEx
 #endif
@@ -145,6 +149,14 @@ void bring_in(const std::vector<ViewRange>& ranges) {
         while (threads.size() + 1 < std::min(kThreads, pieces.size())) threads.emplace_back(work);
     } catch (const std::exception&) {}   // fewer threads: the caller's own pass still brings every piece in
     work();
+}
+
+void map_fresh(void* p, uint64_t bytes) {
+    if (p == nullptr || bytes == 0) return;
+    const uint64_t page = system_page_size();
+    volatile uint8_t* b = (volatile uint8_t*) p;
+    for (uint64_t at = 0; at < bytes; at += page) b[at] = 0;
+    b[bytes - 1] = 0;
 }
 
 void* alloc_aligned(size_t bytes, size_t alignment) {

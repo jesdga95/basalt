@@ -93,6 +93,8 @@ class ServiceRaw:
                                    "prompt_tokens": len(ids)}
                     return
             with turn:
+                if hasattr(self.engine, "request_lines"):
+                    turn.enter_context(self.engine.request_lines())
                 try:
                     with self.status_lock:
                         self.status["queued"] -= 1
@@ -138,6 +140,7 @@ class ServiceRaw:
                                             and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:
                                             st.update(prompt_tokens=ids.n, max_tokens=ids.max_new or max_new)
+                                    self._note_read_reused(st)
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue

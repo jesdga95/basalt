@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage, wait and test kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
+// src/models/qwen4exp/kernels/dec_moe_kernels.cuh - the decode MoE tail's route, stage and wait kernels (one TU: dec_moe.cu), on dec_moe.cuh's device code.
 #pragma once
 
 namespace basalt::kernels {
@@ -156,7 +156,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
     if (tid == 0) {
         const unsigned int arrived = atomicAdd(a.ctr, 1u) + 1u;
         if (arrived == gridDim.x) {
-            cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_device);
+            fence_acquire_device();
             *a.ctr = 0u;
             __threadfence_system();
             if (a.stats != nullptr) a.stats[0] = dm_clock();
@@ -171,41 +171,20 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
 }
 
 __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
-                               uint32_t ring, unsigned long long* stats, int layer, int trigger) {
+                               uint32_t ring, unsigned long long* stats, int layer, int trigger, unsigned long long* abort) {
     if ((trigger & 1) != 0) pdl_trigger();
     if (stats != nullptr) {
         stats[1] = dm_clock();
-        dm_poll_tiers(plan, peer_done, host_flag, ring, stats);
+        dm_poll_tiers(plan, peer_done, host_flag, ring, stats, abort);
         pdl_wait();
         dm_stat_record(stats, plan, layer);
         return;
     }
     if (plan->counts[2] > 0 && (trigger & 2) == 0) while (doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) < ring) spin_pause();
-    if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
+    if (plan->counts[3] > 0) host_wait([&] { return *host_flag >= ring; }, abort, 6u);
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns
 }
-
-// the tests: the work items over given groups, without rings (one launch)
-__global__ void __launch_bounds__(kDmThreads) dm_test_kernel(NativeExpertLayout L, const unsigned long long* grp_ptr,
-                                                              const int32_t* start, int n_groups, const int32_t* tok,
-                                                              const int32_t* dst, const block_q8_1* xq, float* gate,
-                                                              float* up, float* out, unsigned int* sync, bool gu2) {
-    __shared__ DmShared sm;
-    if (threadIdx.x == 0) sm.ng = n_groups;
-    for (int i = threadIdx.x; i <= n_groups; i += kDmThreads) {
-        sm.start[i] = start[i];
-        if (i < n_groups) sm.gptr[i] = grp_ptr[i];
-    }
-    for (int i = threadIdx.x; i < kDmCap; i += kDmThreads) {
-        sm.tok[i] = tok[i];
-        sm.dst[i] = dst[i];
-    }
-    __syncthreads();
-    dm_experts_any(sm, xq, L, gate, up, out, sync + 1, blockIdx.x, gridDim.x, gu2);
-    if (dm_arrive(sync, gridDim.x, sync + 1, n_groups)) sync[0] = 0u;
-}
-
 
 }  // namespace
 }  // namespace basalt::kernels

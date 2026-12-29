@@ -4,6 +4,7 @@
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/split_hooks.hpp"
+#include "basalt/core/ram_load.hpp"
 
 #include <cstdio>
 #include <string>
@@ -477,6 +478,19 @@ int main() {
         none.rooms = {0, 40};
         CHECK(!none.peer_open(two(GpuMode::Peer), err) && !none.placed &&
               err == "gpu-mode peer: GPU 1 (RTX 5060 Ti) would hold nothing: no room for an expert; use gpu 0");
+        // Pin-map headroom leaves room for the pinned RAM tier's page tables before peers are dealt.
+        FakePeer headroom = f;
+        headroom.placed = false;
+        headroom.opened.clear();
+        headroom.rooms = {0, 50 + 5 * 1000};
+        CHECK(headroom.peer_open(two(GpuMode::Peer), err, basalt::core::pin_mapping_bytes(256 * 1024)) && headroom.got.homes == 4);
+    }
+    {
+        // Pin-map reservation is capped by the resident budget and by the compact expert set.
+        const uint64_t room = 100 * GiB;
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 40 * GiB) == basalt::core::pin_mapping_bytes(40 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 8 * GiB, 40 * GiB) == basalt::core::pin_mapping_bytes(8 * GiB));
+        CHECK(basalt::core::pin_map_reserve_bytes(room, 0, 200 * GiB) == basalt::core::pin_mapping_bytes(room));
     }
 
     // ---- the split hooks' driver: the cut by the shares, --diag-gpu-same, a refusal, the parts

@@ -1,8 +1,9 @@
 // src/program/serve/prompt_window.hpp - scheduling batch windows between synchronized prompt chunks.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -32,7 +33,8 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
         bool first = false;
         for (size_t b = 0; b < slots.size(); ++b) {
             const auto& s = slots[b];
-            first = first || (newly_admitted[b] && s.active && s.produced < std::min<int64_t>(s.max_new, 16));
+            // a slot preempted for KV room cannot take its turn: it does not hold the read back
+            first = first || (newly_admitted[b] && s.active && !s.swapped && s.produced < std::min<int64_t>(s.max_new, 16));
         }
         if (!first || !ready()) return true;
         if (!next()) return false;
@@ -48,16 +50,29 @@ inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaini
     return remaining >= floor;
 }
 
+/// True when a read that gave way resumes and the slots admitted meanwhile should take a bounded first turn before it. A model that
+/// yields inside a chunk always gives it. Any other model parks only at a chunk's end (BYIELD); its resumed read is then like a
+/// fresh one: the turn pays off on the same terms (prompt_first_windows_before_read), not beside a read or before a short rest.
+inline bool prompt_first_windows_before_resume(bool at_start, bool resumed_partial, bool yieldable, bool batch_running,
+                                               int64_t remaining, int window_rows, int64_t between_min_rows, int beside_rows) {
+    if (!at_start || !resumed_partial) return false;
+    return yieldable || prompt_first_windows_before_read(batch_running, remaining, window_rows, between_min_rows, beside_rows);
+}
+
+/// True when a first turn takes control lines as they come (prompt_window_ready): only before a read that yields inside a chunk,
+/// which takes them between its chunks anyway. Any other turn lets them wait for it (read_window_ready), as a fresh read does.
+inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return resumed && yieldable; }
+
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
-/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), a held prompt's PFREE, and
-/// a stop for a slot that is not running (one that ended meanwhile, or the slot being admitted). The server sends PFREE
-/// and BSTOP as a request ends, so holding the windows behind them left the running slots without one for the rest of
-/// a long read. Any other command keeps its place before the next window.
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), "BYIELD <slot>" (the read
+/// it names takes it at its chunk's end, dispatch drops it), and a stop for a slot that is not running (one that ended
+/// meanwhile, or the slot being admitted). These lines do not hold running slots behind a long read. Any other command
+/// keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE" || cmd.rfind("PFREE ", 0) == 0) { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
@@ -91,6 +106,11 @@ inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_
     return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
+/// A full read has no room for the reply's input. Never fold across a checkpoint or into an empty reply.
+inline bool join_read_tail(int64_t at, int64_t to, int64_t n, int width, int64_t max_new) {
+    return max_new > 0 && to == n - 1 && at >= 0 && at < to && to - at < width;
+}
+
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
 template <class Clock, class Ready, class Next>
 bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
@@ -102,6 +122,10 @@ bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready rea
     } while (Clock::now() - start < budget);
     return true;
 }
+
+/// A prompt path's products and attention may share work between the rows of a tile, counted from the chunk's first row.
+/// Cut at whole tiles, a read keeps the tiles it has in one part.
+constexpr int64_t kPromptTileRows = 256;
 
 /// Chunk grid boundary and optional next-chunk lookahead span for a gridded text read in [at, text_end).
 struct PromptGridSlice {
@@ -120,17 +144,34 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
 }
 
+/// Whether the engine can park and resume a prompt that carries media (`prefill_yield_media=1` in INFO): either
+/// cooperative mid-chunk yield (`prefill_yieldable`), or batched chunk-boundary admission yield (`BYIELD <slot>`).
+inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, int window_rows, int alone_rows) {
+    return yieldable || (batch > 1 && prompt_cache > 0 && (window_rows > 0 || alone_rows > 0));
+}
+
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
+/// `running_min_rows`: the same beside running slots (prefill_running_min_rows, under half the grid): the cuts lie whole tiles
+/// (kPromptTileRows) from `at`, none leaves a shorter chunk, and no chunk grows past `window_rows`.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
-                                        int alone_min_rows = 0) {
+                                        int alone_min_rows = 0, int running_min_rows = 0) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
     if (s.grid > 0 && !batch_running) {
         if (s.end - at < alone_min_rows) s.end = std::min(text_end, s.end + s.grid);
         if (text_end - s.end < alone_min_rows) s.end = text_end;
+    }
+    if (s.grid > 0 && batch_running && running_min_rows > 0 && s.end < text_end) {
+        const auto tiled = [at](int64_t end) { return at + (end - at) / kPromptTileRows * kPromptTileRows; };
+        s.end = tiled(s.end);
+        if (s.end - at < running_min_rows) s.end = std::min(text_end, at + s.grid);
+        if (s.end < text_end && text_end - s.end < running_min_rows) {
+            s.end = tiled(text_end - running_min_rows);
+            if (s.end - at < running_min_rows) s.end = text_end;
+        }
     }
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;

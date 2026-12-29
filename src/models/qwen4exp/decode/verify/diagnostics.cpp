@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -13,7 +14,6 @@
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <string>
 #include <thread>
@@ -39,22 +39,31 @@ void release_live_verifiers(std::FILE* f) {
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
-            const bool done = v->release_gpu_waits(5000);
-            if (f != nullptr)
-                std::fprintf(f, "basalt: released the verify window's GPU waits: the GPU %s\n",
-                             done ? ("finished in " + std::to_string((long long) ms_since(t0)) + " ms").c_str()
-                                  : "did not finish within 5 s");
+            const cudaError_t status = v->release_gpu_waits(5000);
+            if (f == nullptr) continue;
+            if (status == cudaSuccess)
+                std::fprintf(f, "basalt: released the verify window's GPU waits: the GPU finished in %lld ms\n",
+                             (long long) ms_since(t0));
+            else if (status == cudaErrorNotReady)
+                std::fprintf(f, "basalt: released the verify window's GPU waits: the GPU did not finish within 5 s\n");
+            else
+                std::fprintf(f, "basalt: released the verify window's GPU waits: stream query failed: %s\n",
+                             cudaGetErrorString(status));
         }
     if (f != nullptr) std::fflush(f);
 }
-std::string released_note(bool drained) {
-    return drained ? "; its GPU waits were released and the GPU finished"
-                   : "; its GPU waits were released but the GPU did not finish within 5 s";
+std::string released_note(cudaError_t status) {
+    if (status == cudaSuccess) return "; its GPU waits were released and the GPU finished";
+    if (status == cudaErrorNotReady) return "; its GPU waits were released but the GPU did not finish within 5 s";
+    return std::string("; its GPU waits were released but the stream query failed: ") + cudaGetErrorString(status);
 }
 }
 
-bool Verifier::release_gpu_waits(int timeout_ms) {
+cudaError_t Verifier::release_gpu_waits(int timeout_ms) {
     released_.store(true);
+    // the bounded device waits (mid chain, commit finisher, the host's answers) fall through; set before the flags, which let the plan's copy go on
+    basalt::kernels::wait_abort_release();
+    basalt::platform::store_fence();
     // the words the spin kernels read (wait_flag_ge, wait_flag_ge_or) are mapped host memory, so a store here reaches
     // them with no API call; UINT32_MAX is past every ring.  (The skip words are device memory, but wait_flag_ge_or
     // also returns on its flag.)  A host function raising flag B later only raises.
@@ -64,7 +73,6 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
         *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
         *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;   // the hand-off a later stage's graph waits for
     }
-    basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
         auto release = [](uint32_t* word) {
@@ -81,17 +89,16 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     basalt::platform::store_fence();
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
-    for (cudaStream_t s : {cs_}) {
-        if (s == nullptr) continue;
-        while (cudaStreamQuery(s) == cudaErrorNotReady) {
-            if (ms_since(t0) > timeout_ms) {
-                gpu_left_running().store(true);
-                return false;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (cs_ == nullptr) return cudaSuccess;
+    for (;;) {
+        const cudaError_t status = cudaStreamQuery(cs_);
+        if (status != cudaErrorNotReady) return status;
+        if (ms_since(t0) > timeout_ms) {
+            gpu_left_running().store(true);
+            return cudaErrorNotReady;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return true;
 }
 
 std::string Verifier::dm_note() const {

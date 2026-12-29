@@ -4,7 +4,7 @@
 // process the way the engine's start would (an error line on stderr and exit code 2).
 #include "arguments.hpp"
 
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/options.hpp"
@@ -82,6 +82,7 @@ void dump_common(const CommonOptions& o) {
     put("image_pad_given", o.image_pad_given); put("image_pad_id", o.image_pad_id); put("video_pad_id", o.video_pad_id);
     put("serve", o.serve); put("generates", o.generates); put("vision", o.vision);
     put("vision_in_engine", o.vision_in_engine); put("prompt_cache", o.prompt_cache); put("prompt_cache_every", o.prompt_cache_every);
+    put("late_edit_checkpoint", o.late_edit_checkpoint);
     put("checkpoint_pool_mib", o.checkpoint_pool_mib);
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib);
     put("conversation_cache_page_lock", o.conversation_cache_page_lock); put("conversation_cache_slots", o.conversation_cache_slots);
@@ -127,11 +128,12 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
 
 void dump_globals() {
     const basalt::core::Diag& d = basalt::core::diagnostics();
+    const basalt::core::DiagNames& n = basalt::core::diagnostic_names();
     put("diag.profile", d.profile); put("diag.wait_stats", d.wait_stats); put("diag.decode_timing", d.decode_timing);
     put("diag.gap_warnings", d.gap_warnings); put("diag.gap_warnings_bar_ms", d.gap_warnings_bar_ms); put("diag.gap_warnings_all", d.gap_warnings_all);
-    put("diag.trace_ring_s", d.trace_ring_s); put("diag.trace_dir", d.trace_dir); put("diag.trace_gap_ms", d.trace_gap_ms);
-    put("diag.draft_log", d.draft_log); put("diag.zero_doorbell", d.zero_doorbell); put("diag.main_card_bits", d.main_card_bits);
-    put("diag.exp", d.exp); put("diag.exp_case", d.exp_case);
+    put("diag.trace_ring_s", d.trace_ring_s); put("diag.trace_dir", n.trace_dir); put("diag.trace_gap_ms", d.trace_gap_ms);
+    put("diag.draft_log", n.draft_log); put("diag.zero_doorbell", d.zero_doorbell); put("diag.main_card_bits", d.main_card_bits);
+    put("diag.exp", n.exp); put("diag.exp_case", n.exp_case);
 #if BASALT_MODEL_INKLING2
     put("inkling2.draft_vocab", basalt::models::inkling2::dflash2_vocab_file());
 #endif
