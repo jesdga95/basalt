@@ -248,7 +248,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
                                                 g.dense() ? (uint64_t) g.n_ff : 0);   // a dense feed-forward's down projection reads its width
     Bump b;
     b.base = base;
-    tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
+    tok_ = b.take<int32_t>(token_words(T)); step_ = b.take<int32_t>(T * basalt::kernels::kStepCount);
     pos_ = b.take<int32_t>(T * (NH + NKV + IQ)); commit_ = b.take<int32_t>(2 + T + nG);
     ple_ = b.take<float>(T * N); emb_ = b.take<float>(T * N); R_ = b.take<float>(T * HC * N);
     mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -420,7 +420,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         if (why) why->clear();
         return verify_detail::mapped(n, h, d, name, why);
     };
-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
+    bool ok = mapped(token_words(T) * sizeof(int32_t), (void**) &h_tok_, (void**) &m_tok_, "tok", &err) &&
               mapped(T * basalt::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_, "step", &err) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_, "pos", &err) &&
               mapped((3 + T + nG) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_, "commit", &err) &&
