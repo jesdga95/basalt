@@ -68,13 +68,13 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
     if meta.get("params") != ck.params:
         bad("meta.params differs from params.json")
 
-    # the tensor table against the plan: a pack made before the tower was quantized holds BF16 matrices
+    # the tensor table against the plan: an Ada pack up to v0.11 holds the tower's matrices Q8_0
     g = M.Geometry(ck.params)
     vision = any(n.startswith("v.") for n in meta["tensors"])
-    vtype = meta["tensors"].get("v.merger", {}).get("type", "Q8_0") if vision else "Q8_0"
+    vtype = meta["tensors"].get("v.merger", {}).get("type", "BF16") if vision else "BF16"
     if vtype not in ("Q8_0", "BF16"):
         bad(f"v.merger: type {vtype!r}, neither Q8_0 nor BF16")
-        vtype = "Q8_0"
+        vtype = "BF16"
     plan = M.Plan(ck, g, vision, vtype)
     experts = M.Experts(ck, g)
     if [i[0] for i in plan.items] != list(meta["tensors"]):

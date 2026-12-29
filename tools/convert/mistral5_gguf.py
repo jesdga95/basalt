@@ -132,7 +132,7 @@ class Plan(M.Plan):
     def __init__(self, ck, g, vision, source, mtp=None, projector=None):
         self.source = source
         self.mtp, self.projector = mtp, projector
-        super().__init__(ck, g, vision, "BF16" if projector else "Q8_0")
+        super().__init__(ck, g, vision)
 
     def split(self, name):
         if name.startswith("mtp."):

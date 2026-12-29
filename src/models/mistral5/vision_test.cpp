@@ -6,6 +6,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -131,5 +132,28 @@ int main() {
                     (unsigned long long) most);
         ++fail;
     }
+    // Q8_0 blocks at the end of the buffer become BF16 over it
+    std::vector<uint8_t> buf(3 * 64);
+    const uint16_t scale[3] = {0x3c00, 0x2000, 0xc000};   // 1, 2^-7, -2
+    const float d[3] = {1.f, 0.0078125f, -2.f};
+    auto code = [](int b, int i) { return (int8_t) (i == 0 ? -127 : i == 1 ? 127 : i * 4 - 60 + b); };
+    for (int b = 0; b < 3; ++b) {
+        uint8_t* q = buf.data() + 3 * 64 - 3 * 34 + b * 34;
+        std::memcpy(q, &scale[b], 2);
+        for (int i = 0; i < 32; ++i) q[2 + i] = (uint8_t) code(b, i);
+    }
+    q8_0_tail_to_bf16(buf.data(), 96);
+    int wrong = 0;
+    for (int b = 0; b < 3; ++b)
+        for (int i = 0; i < 32; ++i) {
+            uint16_t got;
+            std::memcpy(&got, buf.data() + (b * 32 + i) * 2, 2);
+            const float want = d[b] * (float) code(b, i);   // seven bits and a sign: exact in BF16
+            uint32_t u;
+            std::memcpy(&u, &want, 4);
+            wrong += got != (uint16_t) (u >> 16) || (u & 0xffffu);
+        }
+    std::printf("%s Q8_0 matrix to BF16 in place: %d wrong\n", wrong ? "FAIL" : "ok", wrong);
+    fail += wrong != 0;
     return fail ? 1 : 0;
 }

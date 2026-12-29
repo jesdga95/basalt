@@ -162,8 +162,8 @@ import checkpoint_mistral5 as M
 import convert_job as J
 
 class LegacyPlan(M.Plan):
-    def __init__(self, ck, g, vision, vision_type="BF16"):
-        super().__init__(ck, g, vision, "BF16")
+    def __init__(self, ck, g, vision, vision_type="Q8_0"):
+        super().__init__(ck, g, vision, "Q8_0")
 
 M.Plan = LegacyPlan
 a = types.SimpleNamespace(checkpoint=sys.argv[1], out=sys.argv[2], force=True, no_vision=False, name=None, workers=2)
@@ -230,9 +230,9 @@ class TestMistral5Pack(unittest.TestCase):
         self.assertEqual(t["output"]["type"], "MXFP8")
         self.assertEqual(t["token_embd"]["type"], "BF16")
         self.assertEqual(t["blk.0.attn_norm"]["type"], "F32")
-        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "Q8_0")
-        self.assertEqual(t["v.merger"]["type"], "Q8_0")
-        self.assertEqual(t["v.adapter_out"]["type"], "Q8_0")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
+        self.assertEqual(t["v.merger"]["type"], "BF16")
+        self.assertEqual(t["v.adapter_out"]["type"], "BF16")
         self.assertEqual(t["v.patch_embd"]["type"], "BF16")
         self.assertEqual(t["v.ln_pre"]["type"], "F32")
         for name, e in t.items():
@@ -277,19 +277,19 @@ class TestMistral5Pack(unittest.TestCase):
         with self.assertRaises(S.ConvertError):
             M.Plan(ck, g, True, "MXFP8")
 
-    def test_verify_accepts_a_legacy_bf16_tower(self):
-        out = pathlib.Path(self.td.name) / "legacy-bf16.basalt"
+    def test_verify_accepts_a_legacy_q8_0_tower(self):
+        out = pathlib.Path(self.td.name) / "legacy-q8.basalt"
         r = subprocess.run([sys.executable, "-c", LEGACY_SCRIPT % (str(HERE),), str(self.root), str(out)],
                            capture_output=True, text=True, check=False, timeout=120)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         t = json.loads(ModelFile(str(out)).read("meta"))["tensors"]
-        self.assertEqual(t["v.merger"]["type"], "BF16")
-        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "BF16")
-        self.assertEqual(t["v.merger"]["bytes"], 128 * 512 * 2)
+        self.assertEqual(t["v.merger"]["type"], "Q8_0")
+        self.assertEqual(t["v.blk.0.attn_qkv"]["type"], "Q8_0")
+        self.assertEqual(t["v.merger"]["bytes"], 128 * 16 * 34)
         v = verify(out, self.root)
         self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
         self.assertIn("OK", v.stdout)
-        # the Q8_0 pack keeps verifying against the Q8_0 plan
+        # the BF16 pack keeps verifying against the BF16 plan
         q = verify(self.out, self.root)
         self.assertEqual(q.returncode, 0, q.stdout + q.stderr)
         self.assertIn("OK", q.stdout)

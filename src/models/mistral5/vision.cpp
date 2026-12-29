@@ -3,6 +3,7 @@
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
@@ -74,6 +75,25 @@ bool blas_ok(cublasStatus_t s, const char* what, std::string& err) {
 
 }  // namespace
 
+void q8_0_tail_to_bf16(uint8_t* out, uint64_t n) {
+    const uint64_t blocks = n / 32;
+    const uint8_t* src = out + n * 2 - blocks * 34;
+    for (uint64_t b = 0; b < blocks; ++b) {
+        uint8_t q[34];   // a block's values reach over its own bytes, never over a later block's
+        std::memcpy(q, src + b * 34, 34);
+        uint16_t h, row[32];
+        std::memcpy(&h, q, 2);
+        const float d = basalt::fp16_to_fp32(h);
+        for (int i = 0; i < 32; ++i) {
+            const float v = d * (float) (int8_t) q[2 + i];
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            row[i] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);   // to nearest even, as dequant_bf16
+        }
+        std::memcpy(out + b * 64, row, 64);
+    }
+}
+
 ImagePlan plan_image(int w, int h, int image_size) {
     double fw = w, fh = h;
     const double ratio = std::max(fh / image_size, fw / image_size);
@@ -135,6 +155,20 @@ struct Want {
     uint64_t* at;
 };
 
+// The bytes a pack holds for a tensor the encoder reads as `type` in `bytes`: as they are, or a BF16 matrix stored Q8_0.
+bool stored_as(const TensorRef* t, int type, uint64_t bytes, bool& q8) {
+    q8 = t && type == kTypeBF16 && t->type == kTypeQ8_0 && bytes % 64 == 0 && t->bytes == bytes / 64 * 34;
+    return q8 || (t && t->type == type && t->bytes == bytes);
+}
+
+bool read_stored(int fd, uint8_t* dst, uint64_t bytes, uint64_t off, bool q8) {
+    if (!q8) return platform::pread_all(fd, dst, bytes, off);
+    const uint64_t packed = bytes / 64 * 34;
+    if (!platform::pread_all(fd, dst + bytes - packed, packed, off)) return false;
+    q8_0_tail_to_bf16(dst, bytes / 2);
+    return true;
+}
+
 struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
@@ -145,7 +179,8 @@ struct ImageEncoder::Impl {
     uint64_t host_bytes = 0;
     bool pinned_all = false;
     int fd = -1;
-    std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
+    struct Slice { uint64_t off = 0; bool q8 = false; };
+    std::vector<std::array<Slice, 6>> layer_off;   // where the pack file holds each layer's 6 slices (when !pinned_all)
     // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
     // region, which a full card cannot give while a picture is read.
     cublasHandle_t blas = nullptr;
@@ -295,11 +330,12 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
     }
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
         const TensorRef* t = pack.find(name);
-        if (!t || t->type != type || t->bytes != bytes) {
+        bool q8 = false;
+        if (!stored_as(t, type, bytes, q8)) {
             err = name + ": missing or not of the encoder's shape";
             return false;
         }
-        if (!platform::pread_all(fd, dst, bytes, t->offset)) {
+        if (!read_stored(fd, dst, bytes, t->offset, q8)) {
             err = "reading " + name + " failed";
             return false;
         }
@@ -332,18 +368,18 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
         }
     } else {
         m->layer_off.resize((size_t) m->layers);
-        auto locate = [&](const std::string& name, int type, uint64_t bytes, uint64_t& off) {
+        auto locate = [&](const std::string& name, int type, uint64_t bytes, Impl::Slice& at) {
             const TensorRef* t = pack.find(name);
-            if (!t || t->type != type || t->bytes != bytes) {
+            if (!stored_as(t, type, bytes, at.q8)) {
                 err = name + ": missing or not of the encoder's shape";
                 return false;
             }
-            off = t->offset;
+            at.off = t->offset;
             return true;
         };
         for (int l = 0; l < m->layers; ++l) {
             const std::string b = "v.blk." + std::to_string(l) + ".";
-            std::array<uint64_t, 6>& off = m->layer_off[(size_t) l];
+            std::array<Impl::Slice, 6>& off = m->layer_off[(size_t) l];
             if (!locate(b + "attn_qkv", kTypeBF16, (uint64_t) 3 * W * W * 2, off[0]) ||
                 !locate(b + "attn_out", kTypeBF16, (uint64_t) W * W * 2, off[1]) ||
                 !locate(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, off[2]) ||
@@ -453,14 +489,14 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             }
         }
         uint8_t* dst = stage_base + (uint64_t) b * m.ls.bytes;
-        const std::array<uint64_t, 6>& off = m.layer_off[(size_t) l];
+        const std::array<Impl::Slice, 6>& off = m.layer_off[(size_t) l];
         const bool read_ok =
-            platform::pread_all(m.fd, dst + m.ls.qkv, (uint64_t) 3 * W * W * 2, off[0]) &&
-            platform::pread_all(m.fd, dst + m.ls.out, (uint64_t) W * W * 2, off[1]) &&
-            platform::pread_all(m.fd, dst + m.ls.gate_up, (uint64_t) 2 * F * W * 2, off[2]) &&
-            platform::pread_all(m.fd, dst + m.ls.down, (uint64_t) W * F * 2, off[3]) &&
-            platform::pread_all(m.fd, dst + m.ls.attn_norm, (uint64_t) W * 4, off[4]) &&
-            platform::pread_all(m.fd, dst + m.ls.ffn_norm, (uint64_t) W * 4, off[5]);
+            read_stored(m.fd, dst + m.ls.qkv, (uint64_t) 3 * W * W * 2, off[0].off, off[0].q8) &&
+            read_stored(m.fd, dst + m.ls.out, (uint64_t) W * W * 2, off[1].off, off[1].q8) &&
+            read_stored(m.fd, dst + m.ls.gate_up, (uint64_t) 2 * F * W * 2, off[2].off, off[2].q8) &&
+            read_stored(m.fd, dst + m.ls.down, (uint64_t) W * F * 2, off[3].off, off[3].q8) &&
+            read_stored(m.fd, dst + m.ls.attn_norm, (uint64_t) W * 4, off[4].off, off[4].q8) &&
+            read_stored(m.fd, dst + m.ls.ffn_norm, (uint64_t) W * 4, off[5].off, off[5].q8);
         if (!read_ok) {
             err = "reading encoder layer " + std::to_string(l) + " failed";
             ok = false;
