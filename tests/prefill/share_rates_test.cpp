@@ -147,6 +147,20 @@ int main() {
         CHECK(k_with_lead > k_no_lead);
     }
 
+    // A pre-staging head start can pay for the expert but never for returning the rows.
+    // The main card alone takes 80/8 = 10 s. The peer pays 4/8 + 4/2 = 2.5 s for input,
+    // up to 16/2 = 8 s for the expert, then 8/2 = 4 s for the unreduced return.
+    {
+        const ShareRates links{8, 2, 128, 128};
+        const auto plan = [&](double ahead) {
+            return peer_plan(links, {4}, 0, 0, 0, 80, 1, 2, 0, 16, 4, 8, ahead, /*add_return=*/true);
+        };
+        const SharePlan cold = plan(0), staged = plan(8), early = plan(16);
+        CHECK(cold.take == 0 && cold.best_seconds == 10 && cold.none_seconds == 14.5);
+        CHECK(staged.take == 1 && staged.best_seconds == 6.5);
+        CHECK(early.take == staged.take && early.best_seconds == staged.best_seconds);
+    }
+
     if (g_fail == 0) std::printf("share_rates_test: ok\n");
     return g_fail ? 1 : 0;
 }
