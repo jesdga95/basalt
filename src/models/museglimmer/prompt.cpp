@@ -739,6 +739,11 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
         a.stage_k = tmp_;
         a.stage_v = mlp_;
         a.stage_bytes = stage_bytes_;
+        if (!s.window) {
+            // Each lane's packed down input is idle until the MLP on this stream.
+            a.stage_state = a4d_;
+            a.stage_state_bytes = fp4d::act_bytes(cap(), g.n_ff);
+        }
     }
     attn_prompt(a, rows, st);
     cudaEventRecord(read, st);
