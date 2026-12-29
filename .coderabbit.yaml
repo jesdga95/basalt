@@ -1,0 +1,45 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    base_branches:
+      - "^main$"
+  path_filters:
+    - "!docs/community/**"
+    - "!third_party/**"
+    - "!**/*.lock"
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Review pull requests against AGENTS.md and CONTRIBUTING.md.
+        Basalt-Ada targets NVIDIA Ada Lovelace (sm_89) as its primary architecture; optional peer expert tiers (such as -DPEER_AMPERE=ON) must default to OFF and must not alter or regress the primary sm_89 fast path.
+        Flag redundant runtime tuning flags, compatibility shims, dead code, env-var configuration knobs, or shipped .sh/.bat/.ps1 run wrappers (checks under tools/ excepted).
+        Comments must be brief and stateless (what and why only); flag hardware names, dates, or benchmark numbers in code comments.
+    - path: "src/**/*.cu"
+      instructions: |
+        Flag any unguarded sm_90+, sm_100+, or sm_120+ PTX/intrinsics (TMA cp.async.bulk*, thread-block clusters, mul.rn.bf16x2, cvt.rn.*.e2m1x2, griddepcontrol.*, FP4 block-scaled tensor cores) in code compiled for sm_89.
+        Note that cvt.rn.f16x2.e4m3x2 is supported on sm_89+ (PTX 8.1); any code compiled for < sm_89 (such as sm_86 peer kernels) must guard it or provide a software fallback.
+        On sm_89 paths converting FP32 activations to FP16 before Tensor Core MMA, check extreme-magnitude scaling (NaN on > 65504, underflow on < 6e-8) and consistent per-row scale (gs) application.
+        Flag any new #include "*.cu" not listed in tools/cu_includes.allow (enforced by tools/check_cu_includes.sh).
+        Prefer __device__ stage functions taking block/warp indices with thin __global__ wrappers. Never use cp.async.bulk.shared::cluster.
+        Prefill optimizations must not regress decode latency or throughput.
+    - path: "include/**/*.cuh"
+      instructions: |
+        Shared device headers must contain no __global__ kernels and must guard sm_90+ PTX/intrinsics cleanly so sm_89 (and sm_86 peer builds when applicable) compile without errors.
+    - path: "src/**/*.cpp"
+      instructions: |
+        Engine stderr output must go through include/basalt/log.hpp (basalt::log::info, warn, error), never raw stderr or std::fprintf(stderr, ...) (enforced by tools/check_stderr_logging.sh).
+        Keep shared code model-agnostic; model-specific logic belongs under src/models/<model>/.
+        Flag raw OS calls or OS/compiler #ifdefs outside the platform layer.
+    - path: "tests/**"
+      instructions: |
+        Kernel changes should include parity tests (vs existing Basalt kernel and double-precision CPU reference).
+        Tests exercising sm_90+-only hardware features (TMA, clusters) should cleanly return 77 (SKIP) on sm_89 instead of failing.

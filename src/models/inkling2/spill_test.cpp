@@ -368,8 +368,8 @@ int main() {
     {   // the plan's fixed charges: what a one-slot run shares is not the 64-slot figure
         expect(plan_batch_rows(1) == 16 && plan_batch_rows(2) == 32 && plan_batch_rows(20) == 320 && plan_batch_rows(64) == 320,
                "charge: a lone slot runs its own window, more slots pack up to the batch width");
-        expect(shared_batch_slab(1) == 6710886, "charge: a one-slot run pays a sixteenth of the slab");
-        expect(shared_batch_slab(20) == 134217728 && shared_batch_slab(64) == 134217728, "charge: 20 slots and up pay it whole");
+        expect(shared_batch_slab(1) == 38587596, "charge: a one-slot run pays a twentieth of the slab");
+        expect(shared_batch_slab(20) == 771751936 && shared_batch_slab(64) == 771751936, "charge: 20 slots and up pay it whole");
         expect((kSharedFixedMiB << 20) + shared_batch_slab(64) == 896ull << 20, "charge: the batch width is 0.6.0's 896 MiB");
         expect(vmm_margin(0) == 16777216, "charge: the margin at the least");
         expect(vmm_margin(1543575552ull) == 47648727, "charge: the margin follows the mapped bytes (1472 MiB)");
@@ -394,7 +394,8 @@ int main() {
         expect(pool_at(fits) + vmm_margin(pool_at(fits)) <= room, "charge: the reported context fits");
         expect(fits == 94208 || pool_at(fits + 1024) + vmm_margin(pool_at(fits + 1024)) > room,
                "charge: and the next grid point does not");
-        expect(fit_context(94208, room - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
+        const uint64_t tight = pool_at(fits) + vmm_margin(pool_at(fits));
+        expect(fit_context(94208, tight - (256ull << 20), 1024, pool_at) < fits, "charge: less room, less context");
         expect(fit_context(94208, 0, 1024, pool_at) == 0, "charge: no room, no context");
         expect(fit_context(94208, room + (64ull << 20), 1024, pool_at) == 94208, "charge: room for the asked context");
     }

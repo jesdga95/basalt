@@ -324,6 +324,12 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::diag_drafter_gpu: o.drafter_device = (int) v.number; break;
     case Flag::diag_tree_verify: basalt::core::diagnostic_names().exp["dense-tree-check"] = 1.0; break;
     case Flag::no_prompt_skip: o.no_prompt_skip = true; break;
+    case Flag::prompt_replay: o.prompt_replay = true; break;
+    case Flag::short_text_guard: o.short_text_guard = true; break;
+    case Flag::ablate:
+        if (text.empty()) { basalt::log::error("basalt", "--ablate needs a file path"); return 2; }
+        o.ablate_file = text;
+        break;
     case Flag::rope_scaling: o.rope.type = text; break;
     case Flag::rope_scale: o.rope.scale = v.real; break;
     case Flag::rope_freq_base: o.rope.freq_base = v.real; break;

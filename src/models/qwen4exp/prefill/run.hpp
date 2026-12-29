@@ -12,6 +12,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/adapters.hpp"
@@ -176,6 +177,7 @@ struct Prefill::Run::Chunk {
     enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };
     int64_t qsa_index = 0, gdn_index = 0;
     HistoryStage history_stage = HistoryStage::Undecided;
+    int64_t cur_step = 0;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
@@ -217,8 +219,8 @@ struct Prefill::Run::Chunk {
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all && m.tp_sync == nullptr;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.tp_sync == nullptr && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
-                                m.guess_cap >= T * K
+    const int ahead_n = !basalt::kernels::loop_adapter().loaded() && !stream_all && m.tp_sync == nullptr && m.host_res != nullptr &&
+                                m.cache != nullptr && m.src != nullptr && m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)

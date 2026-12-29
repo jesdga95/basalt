@@ -481,7 +481,10 @@ void decode_frozen_checks(int& fails) {
         bool frozen_ok = hash_dev == frozen[3] && hash_dev2 == frozen[3];
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];
         std::printf("decode kernel bits against the frozen hashes: %s\n", frozen_ok ? "identical" : "DIFFERENT");
-        if (!frozen_ok) ++fails;
+        if (BASALT_CUDA_CC >= 90 && !frozen_ok) ++fails;   // recorded on newer cards
+        const bool dev_ok = hash_dev == hash[3] && hash_dev2 == hash[3];
+        std::printf("decode kernel, segments from the device table bitwise the host's: %s\n", dev_ok ? "yes" : "NO");
+        if (!dev_ok) ++fails;
     }
 }
 

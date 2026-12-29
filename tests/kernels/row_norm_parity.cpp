@@ -138,12 +138,16 @@ int layernorm_rows_section(cudaStream_t s) {
         check(cudaStreamSynchronize(s), "layernorm_rows");
         check(cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost), "down");
         double worst = 0;
-        for (size_t i = 0; i < got.size(); ++i) worst = std::max(worst, std::fabs((double) got[i] - ref[i]) / (std::fabs(ref[i]) + 1.0));
+        bool finite = true;   // std::max drops a NaN
+        for (size_t i = 0; i < got.size(); ++i) {
+            finite &= std::isfinite(got[i]);
+            worst = std::max(worst, std::fabs((double) got[i] - ref[i]) / (std::fabs(ref[i]) + 1.0));
+        }
         basalt::kernels::layernorm_rows(dx + (size_t) 5 * n, dw, db, 1, n, 1e-6f, dy, s);
         check(cudaStreamSynchronize(s), "layernorm_rows");
         check(cudaMemcpy(one.data(), dy, one.size() * 4, cudaMemcpyDeviceToHost), "down");
         const bool alone = std::memcmp(one.data(), got.data() + (size_t) 5 * n, one.size() * 4) == 0;
-        const bool ok = worst < 4e-6 && alone;
+        const bool ok = finite && worst < 4e-6 && alone;
         bad += !ok;
         std::printf("n %4d, %d rows: worst %.2e of FP64, a row alone %s  %s\n", n, rows_n, worst, alone ? "the same bits" : "DIFFERS",
                     ok ? "ok" : "FAIL");

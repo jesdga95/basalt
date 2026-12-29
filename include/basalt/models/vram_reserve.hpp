@@ -61,7 +61,9 @@ inline constexpr VramReserveDefault kGlm5nextReserve = {
     "nothing beyond the floor: the pass's footprint and its scratch are counted by the model's own floor", ""};
 
 inline constexpr VramReserveDefault kDeepseek41Reserve = {
-    "deepseek41", 0, 0, "nothing: the model's plan counts what it allocates", ""};
+    "deepseek41", 384, 384,
+    "a fixed allowance for the CUDA graphs built while serving, which the model's plan does not count",
+    "384 MiB on DeepSeek V4.1 Flash, on each card of a split"};
 
 inline constexpr VramReserveDefault kErnie55Reserve = {
     "ernie55", 0, 0, "nothing: the model's plan counts what it allocates", ""};

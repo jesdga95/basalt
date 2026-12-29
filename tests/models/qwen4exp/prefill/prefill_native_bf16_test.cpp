@@ -32,10 +32,11 @@ int main() {
     if (cudaGetDeviceCount(&count) != cudaSuccess || !count) return 77;
     using namespace basalt::kernels;
     constexpr int K = 2048, N = 2048, T = 17;
-    // Small binary fractions keep the products and all partial sums exact in FP32.
+    // Small binary fractions: any 64 products in steps of 1/128 sum to 16 at most, exact in the FP16 partial sums of the
+    // product below sm_90 (prefill/f16_gemm.hpp) and in FP32.
     std::mt19937 rng(31);
     std::vector<uint16_t> x(T * K);
-    for (auto& v : x) v = f16_from_f32(((int) (rng() % 9) - 4) * 0.25f);
+    for (auto& v : x) v = f16_from_f32(((int) (rng() % 3) - 1) * 0.25f);
     std::vector<uint8_t> w(N * (K / 256) * 210);
     std::vector<float> row(K);
     std::vector<uint16_t> ref(T * N);
@@ -43,7 +44,7 @@ int main() {
         for (int k = 0; k < K; k += 256) {
             uint8_t* block = w.data() + (r * K + k) / 256 * 210;
             for (int i = 0; i < 192; ++i) block[i] = (uint8_t) rng();
-            for (int i = 192; i < 208; ++i) block[i] = (uint8_t) ((int) (rng() % 7) - 3);
+            for (int i = 192; i < 208; ++i) block[i] = (uint8_t) ((int) (rng() % 3) - 1);
             block[208] = 0;
             block[209] = 0x28;   // Q6_K block scale 1/32
             basalt::dequantize_q6_K(block, row.data() + k);
@@ -79,7 +80,8 @@ int main() {
     run(0, T, N, N + 4, 0, 0, 5);
     run(3, 1, N, N, 0, 0, 1);
     run(3, 5, N, N, 1, 0, 2);
-    run(3, 5, N, N, 0, 1, 5);
+    // the cuBLASLt product takes a buffer on 16 bytes only, as the engine's is
+    run(3, 5, N, N, 0, BASALT_CUDA_CC < 90 ? 4 : 1, 5);
     run(0, T, N - 1, N + 1, 0, 0, 4);
     check(cudaFree(dx));
     check(cudaFree(dw));

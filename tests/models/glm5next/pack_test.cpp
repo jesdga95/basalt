@@ -65,7 +65,7 @@ int main() {
     const std::string path = fixture();
     if (path.empty()) {
         std::printf("SKIP: no tiny pack (set GLM5NEXT_TINY_PACK or provide python + the converter)\n");
-        return 0;
+        return 77;
     }
 
     basalt::models::glm5next::Pack p;

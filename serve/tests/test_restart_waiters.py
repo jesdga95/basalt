@@ -117,9 +117,8 @@ class RestartWaiters(unittest.TestCase):
         out, threads = self.waiters(2)
         self.kill()
 
-        def refuse(*a, **k):
-            return REAL_POPEN([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              text=True)
+        def refuse(*args, **kw):
+            return REAL_POPEN([sys.executable, "-c", "pass"], **kw)
 
         with mock.patch("serve.engine.lifeline.popen", refuse):
             with self.assertRaisesRegex(RuntimeError, r"exited \(code 0\) before it was ready"):

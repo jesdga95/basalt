@@ -271,6 +271,66 @@ int main() {
         err.clear();
         check(!mp.open(basalt::core::FileRange(tmp), err) && !err.empty(), "mmproj refuses zero image_std");
     }
+    {
+        // Case 5: an F16 projector tensor served as BF16 and F32 copies, made once and kept until release().
+        const std::vector<uint16_t> h = {
+            0x3C00u,   // 1.0
+            0x8000u,   // -0.0
+            0x0001u,   // the smallest subnormal, 2^-24
+            0x7BFFu,   // the largest finite half, 65504
+            0x7C00u,   // +inf
+            0xFC00u,   // -inf
+            0x7E00u,   // a quiet NaN
+            0x3C04u,   // 1 + 2^-8: a BF16 tie, rounds down to the even 1.0
+            0x3C0Cu,   // 1 + 3 * 2^-8: a BF16 tie, rounds up to the even 1 + 2^-6
+        };
+        auto b = make_base_gguf(2, 0);
+        append_str(b, "f16.weight"); append_u32(b, 1u); append_u64(b, h.size()); append_u32(b, 1u); append_u64(b, 0u);
+        append_str(b, "f32.weight"); append_u32(b, 1u); append_u64(b, 1u); append_u32(b, 0u); append_u64(b, 32u);
+        b.resize((b.size() + 31) / 32 * 32, 0);
+        const size_t data0 = b.size();
+        for (uint16_t v : h) { b.push_back((uint8_t) v); b.push_back((uint8_t) (v >> 8)); }
+        b.resize(data0 + 32, 0);
+        append_f32(b, 2.0f);
+        b.resize(b.size() + 28, 0);
+        check(write_gguf(tmp, b), "wrote F16 tensor fixture");
+        Mmproj mp;
+        err.clear();
+        check(mp.open(basalt::core::FileRange(tmp), err), "mmproj opens an F16 projector");
+        const int64_t n = (int64_t) h.size();
+        const TensorRef* bf = mp.need("f16.weight", 30u, n, err);
+        const TensorRef* f32 = mp.need("f16.weight", 0u, n, err);
+        check(bf != nullptr && bf->type == 30u && bf->bytes == h.size() * 2, "F16 tensor served as BF16");
+        check(f32 != nullptr && f32->type == 0u && f32->bytes == h.size() * 4, "F16 tensor served as F32");
+        if (bf != nullptr && f32 != nullptr) {
+            const uint16_t* bv = static_cast<const uint16_t*>(bf->data);
+            const float* fv = static_cast<const float*>(f32->data);
+            const uint16_t want_bf[] = {0x3F80u, 0x8000u, 0x3380u, 0x4780u, 0x7F80u, 0xFF80u, 0x7FC0u, 0x3F80u, 0x3F82u};
+            bool bf_ok = true, f32_ok = true;
+            for (size_t i = 0; i < h.size(); ++i) {
+                bf_ok = bf_ok && bv[i] == want_bf[i];
+                uint32_t fb = 0;
+                std::memcpy(&fb, &fv[i], 4);
+                const uint32_t want_f32[] = {0x3F800000u, 0x80000000u, 0x33800000u, 0x477FE000u, 0x7F800000u,
+                                             0xFF800000u, 0x7FC00000u, 0x3F808000u, 0x3F818000u};
+                f32_ok = f32_ok && fb == want_f32[i];
+            }
+            check(bf_ok, "BF16 copy: exact bits, ties to even, specials kept");
+            check(f32_ok, "F32 copy: exact bits for every class");
+        }
+        check(mp.need("f16.weight", 30u, n, err) == bf && mp.need("f16.weight", 0u, n, err) == f32,
+              "the converted views are reused, not rebuilt");
+        const TensorRef* raw = mp.need("f16.weight", 1u, n, err);
+        check(raw != nullptr && raw->type == 1u && raw->data != (bf ? bf->data : nullptr), "an F16 request still gets the file's tensor");
+        err.clear();
+        check(mp.need("f16.weight", 30u, n + 1, err) == nullptr && !err.empty(), "a wrong element count is refused");
+        err.clear();
+        check(mp.need("f16.weight", 8u, n, err) == nullptr && !err.empty(), "another type is refused");
+        err.clear();
+        check(mp.need("f32.weight", 30u, 1, err) == nullptr && !err.empty(), "an F32 tensor is not converted to BF16");
+        mp.release();
+        check(mp.find("f16.weight") == nullptr, "release() drops the tensors and their copies");
+    }
     std::remove(tmp.c_str());
 
     // CpuEncoder must refuse uninitialized or odd/zero canvas grids cleanly.

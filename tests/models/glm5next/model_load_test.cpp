@@ -1,7 +1,8 @@
 // tests/models/glm5next/model_load_test.cpp - GlmModel's plan/attach against a tiny generated pack: the geometry reaches
 // ModelDesc, the dense tensors land on the device (non-null pointers) with their reads queued, and per-layer tensor
 // lookups resolve by layer kind. The fixture is the same tiny pack the pack test uses: GLM5NEXT_TINY_PACK names one, or
-// the test generates it, or it SKIPs - and, needing a device, it skips without an sm_120 card.
+// the test generates it, or it SKIPs - and, needing a device, it skips without a card of the build's architecture.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/model.hpp"
 
 #include "basalt/core/loader.hpp"
@@ -43,13 +44,13 @@ std::string fixture() {
     return "";
 }
 
-bool have_sm120() {
+bool have_device() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
     for (int d = 0; d < n; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) return true;
     }
     return false;
 }
@@ -60,10 +61,10 @@ int main() {
     const std::string path = fixture();
     if (path.empty()) {
         std::printf("SKIP: no tiny pack (set GLM5NEXT_TINY_PACK or provide python + the converter)\n");
-        return 0;
+        return 77;
     }
-    if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+    if (!have_device()) {
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 

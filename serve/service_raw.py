@@ -49,9 +49,8 @@ class ServiceRaw:
         emb = getattr(self.embeddings, "path", None)
         with self.status_lock:
             self.status["queued"] += 1
-            if not par:
-                self.waiting[id(wait_key)] = {"api": "completions", "model": self.model,
-                                              "prompt_tokens": len(ids), "started": time.time()}
+            self.waiting[id(wait_key)] = {"api": "completions", "model": self.model,
+                                          "prompt_tokens": len(ids), "started": time.time(), "live": live}
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)
@@ -102,6 +101,7 @@ class ServiceRaw:
                     with (self.fifo if par else contextlib.nullcontext()):
                         self.ensure_loaded()
                     with self.status_lock:
+                        self.slot_requests[id(st)] = live
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids), generated=0,
                                   started=time.time(), first_token=None, tool=None, tail="", max_tokens=max_new,
                                   slot=None, reused=None, thread=threading.get_ident(), api="completions",
@@ -148,6 +148,8 @@ class ServiceRaw:
                                     finish = "stop"
                                     break
                                 n += 1
+                                if live is not None and n == 1:
+                                    live.state = "answering"
                                 seg.append(t)
                                 piece = detok.push(t)
                                 if stops is not None:
@@ -235,6 +237,7 @@ class ServiceRaw:
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
                     with self.status_lock:
+                        self.slot_requests.pop(id(st), None)
                         if st.get("busy"):
                             last = dict(getattr(self.engine, "last", {}) or {}) \
                                 if getattr(self.engine, "last", None) is not engine_last0 else {}

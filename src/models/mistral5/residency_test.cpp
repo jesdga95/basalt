@@ -274,6 +274,9 @@ int main() {
                 const uint64_t v = single_window_graph_key(keys, false, head, rows, 1), d = single_window_graph_key(keys, false, head, rows, 2);
                 check(v != a && v != b && d != a && d != b && d != v && v != single_window_graph_key(keys, true, head, rows, 1),
                       "single-window bit 15 distinguishes the two-stage head without collision");
+                const uint64_t s = single_window_graph_key(keys, false, head, rows, 0, true);
+                check(s != a && s != b && s != v && s != d && single_window_graph_keys(s) == keys,
+                      "single-window bit 17 distinguishes a window with filtered routes without collision");
                 check(single_window_graph_keys(a) == keys && single_window_graph_keys(b) == keys &&
                           single_window_graph_keys(v) == keys && single_window_graph_keys(d) == keys,
                       "single_window_graph_keys extracts exact keys bucket regardless of residency bit");

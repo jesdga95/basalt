@@ -204,7 +204,7 @@ class DenseInt8Test(unittest.TestCase):
                 self.assertEqual(s.read(name), a.read(name), name)
             self.assertTrue(s.verify("gguf") and s.verify("meta"))
             # another row format: the table's record changes, every other tensor keeps its bytes
-            for q in ("q8_0",):
+            for q in ("q8_0", "bf16"):
                 built, other = Path(tmp) / f"{q}.basalt", Path(tmp) / f"{q}-spliced.basalt"
                 self.convert(tmp, "--checkpoint", d, "--out", built, "--ple-q", q)
                 self.convert(tmp, "--splice", fresh, "--ple-q", q, "--checkpoint", d, "--out", other)

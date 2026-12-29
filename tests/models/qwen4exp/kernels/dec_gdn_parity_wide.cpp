@@ -68,6 +68,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     for (int t = 1; t < W; ++t) parents[t] = (t - 1) / 2;
     CK(cudaMemcpy(tree_parent, parents.data(), parents.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());   // a small pageable copy can return before it lands
     rec(L.state, 0, W, h1, g1, b1, y1);
     CK(cudaStreamSynchronize(s));
     const auto tree_y = down(y1, (size_t) W * ZV);
@@ -137,7 +138,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     }
     tree_parent = branches;
     CK(cudaFree(trace));
-    // the split kernels hold kSegMaxT rows: the split run is at SplitW rows against the cluster run's first SplitW
+    // the split run at SplitW rows against the cluster run's first SplitW (parity_split covers the wider ones)
     constexpr int SplitW = W < basalt::kernels::kSegMaxT ? W : basalt::kernels::kSegMaxT;
     tree_split = true;
     rec(L.state, 0, SplitW, h1, g1, b1, y1);
@@ -500,6 +501,137 @@ void bench_seg(cudaStream_t s) {
                     nseg, NL, us[0], us[1], us[2], us[3]);
         CK(cudaFree(st));
     }
+}
+
+// The split recurrence at the three block widths: rows [0, T) of every window up to kRecBlockRows are the widest
+// window's, bitwise (the 16-row and the 32-row kernels meet at 16/17).  Its gates are gdn_ab_multi's, bitwise, and its
+// h and y match the CPU.  A window writes no row past T.  A tree window's rows hold the same way, and each
+// matches the CPU's run over that row's ancestors.
+bool parity_split(cudaStream_t s, bool timing) {
+    constexpr int W = kRecBlockRows;
+    std::mt19937 rng(137);
+    const size_t SF = (size_t) S * HV * S + (size_t) C * 3;
+    Layer L = make_layer(14, 23, 14, rng);
+    const std::vector<float> st0 = down(L.state, SF), cw = down(L.conv_w, (size_t) C * 4), gam = down(L.gamma, S);
+    const std::vector<float> qkv = randn((size_t) W * C, 1.f, rng), z = randn((size_t) W * ZV, 1.f, rng);
+    float *d_qkv = upload(qkv), *d_z = upload(z);
+    struct Out { float *h, *g, *b, *o, *y; uint8_t* yq; } wide{}, narrow{};
+    const size_t yb = (size_t) W * (ZV / 32) * 36;
+    for (Out* p : {&wide, &narrow}) {
+        CK(cudaMalloc(&p->h, (size_t) W * C * 4)); CK(cudaMalloc(&p->g, (size_t) W * HV * 4)); CK(cudaMalloc(&p->b, (size_t) W * HV * 4));
+        CK(cudaMalloc(&p->o, (size_t) W * ZV * 4)); CK(cudaMalloc(&p->y, (size_t) W * ZV * 4)); CK(cudaMalloc(&p->yq, yb));
+    }
+    bool ok = true;
+    std::normal_distribution<float> weight(0.f, 0.03f);   // make_layer's
+    for (const int width : {2048, 2560, 5120}) {
+        std::vector<uint16_t> wa((size_t) HV * width), wb(wa.size());
+        for (auto& v : wa) v = bf16(weight(rng));
+        for (auto& v : wb) v = bf16(weight(rng));
+        const std::vector<float> x = randn((size_t) W * width, 1.f, rng);
+        uint16_t *d_wa = upload(wa), *d_wb = upload(wb);
+        float* d_x = upload(x);
+        const int32_t* tree = nullptr;
+        const auto run = [&](const Out& p, int T) {
+            DecRecArgs a;
+            a.state = L.state; a.qkv = d_qkv; a.conv_w = L.conv_w; a.x = d_x; a.w_alpha = d_wa; a.w_beta = d_wb;
+            a.dt = L.dt; a.ssm_a = L.ssm_a; a.z = d_z; a.gamma = L.gamma; a.h = p.h; a.gate = p.g; a.beta = p.b;
+            a.o = p.o; a.y = p.y; a.yq = p.yq; a.C = C; a.n_embd = width; a.h_k = HK; a.h_v = HV; a.eps = EPS;
+            a.tree_parent = tree;
+            dec_gdn_rec_split(a, T, s);
+            dec_gdn_rec_norm(a, T, s);
+        };
+        run(wide, W);
+        CK(cudaStreamSynchronize(s));
+        const auto rows_differ = [&](const void* a, const void* b, size_t bytes) {
+            return down(static_cast<const uint8_t*>(a), bytes) != down(static_cast<const uint8_t*>(b), bytes);
+        };
+        gdn_ab_multi(d_x, d_wa, d_wb, L.dt, L.ssm_a, narrow.g, narrow.b, width, HV, W, s);
+        CK(cudaStreamSynchronize(s));
+        if (rows_differ(narrow.g, wide.g, (size_t) W * HV * 4) || rows_differ(narrow.b, wide.b, (size_t) W * HV * 4)) {
+            std::printf("split H=%d: the gates differ from gdn_ab_multi's\n", width);
+            ok = false;
+        }
+        const auto prefixes = [&](const char* what) {
+            for (int T = 1; T < W; ++T) {
+                bool same = true;
+                const struct { void *narrow, *wide; size_t row; } outs[] = {
+                    {narrow.h, wide.h, (size_t) C * 4}, {narrow.g, wide.g, (size_t) HV * 4}, {narrow.b, wide.b, (size_t) HV * 4},
+                    {narrow.o, wide.o, (size_t) ZV * 4}, {narrow.y, wide.y, (size_t) ZV * 4}, {narrow.yq, wide.yq, yb / W}};
+                for (const auto& p : outs) CK(cudaMemsetAsync(p.narrow, 0xff, W * p.row, s));
+                run(narrow, T);
+                CK(cudaStreamSynchronize(s));
+                for (const auto& p : outs) {
+                    const auto got = down((const uint8_t*) p.narrow, W * p.row), want = down((const uint8_t*) p.wide, T * p.row);
+                    same = same && std::equal(want.begin(), want.end(), got.begin()) &&
+                           std::all_of(got.begin() + (ptrdiff_t) want.size(), got.end(), [](uint8_t v) { return v == 0xff; });
+                }
+                if (!same) {
+                    std::printf("split H=%d T=%d %s: rows differ from the %d-row window's, or a row past T was written\n", width, T, what, W);
+                    ok = false;
+                }
+            }
+        };
+        prefixes("sequence");
+        const CpuSeg c = cpu_seg(st0, qkv, z, cw, gam, down(wide.g, (size_t) W * HV), down(wide.b, (size_t) W * HV), W);
+        const auto h = down(wide.h, (size_t) W * C), y = down(wide.y, (size_t) W * ZV);
+        const double eh = max_err(h.data(), c.h.data(), c.h.size()), ey = max_err(y.data(), c.y.data(), c.y.size());
+        std::printf("split H=%d, %d rows against the CPU: h %.3g, y %.3g max relative error\n", width, W, eh, ey);
+        ok = ok && eh < 1e-3 && ey < 1e-3;
+        std::vector<int32_t> parents(W);
+        for (int k = 0; k < W; ++k) parents[k] = k - 1;
+        int32_t* const d_tree = upload(parents);
+        tree = d_tree;
+        run(narrow, W);
+        CK(cudaStreamSynchronize(s));
+        const auto chain = down(narrow.y, (size_t) W * ZV);
+        const double ec = max_err(chain.data(), c.y.data(), c.y.size());
+        double eb = 0;
+        for (int k = 1; k < W; ++k) parents[k] = (k - 1) / 2;
+        CK(cudaMemcpy(d_tree, parents.data(), parents.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());   // a small pageable copy can return before it lands
+        run(wide, W);
+        CK(cudaStreamSynchronize(s));
+        prefixes("tree");
+        const auto th = down(wide.h, (size_t) W * C), ty = down(wide.y, (size_t) W * ZV), tg = down(wide.g, (size_t) W * HV), tb = down(wide.b, (size_t) W * HV);
+        for (int k = 0; k < W; ++k) {
+            std::vector<int> path;
+            for (int u = k; u >= 0; u = parents[u]) path.insert(path.begin(), u);
+            std::vector<float> pq, pz, pg, pb;
+            for (const int u : path) {
+                pq.insert(pq.end(), qkv.begin() + (ptrdiff_t) u * C, qkv.begin() + (ptrdiff_t) (u + 1) * C);
+                pz.insert(pz.end(), z.begin() + (ptrdiff_t) u * ZV, z.begin() + (ptrdiff_t) (u + 1) * ZV);
+                pg.insert(pg.end(), tg.begin() + (ptrdiff_t) u * HV, tg.begin() + (ptrdiff_t) (u + 1) * HV);
+                pb.insert(pb.end(), tb.begin() + (ptrdiff_t) u * HV, tb.begin() + (ptrdiff_t) (u + 1) * HV);
+            }
+            const CpuSeg ref = cpu_seg(st0, pq, pz, cw, gam, pg, pb, (int) path.size());
+            eb = std::max({eb, max_err(th.data() + (size_t) k * C, ref.h.data() + (path.size() - 1) * C, C),
+                           max_err(ty.data() + (size_t) k * ZV, ref.y.data() + (path.size() - 1) * ZV, ZV)});
+        }
+        tree = nullptr;
+        CK(cudaFree(d_tree));
+        std::printf("split H=%d, trees against the CPU: chain y %.3g, branching h and y %.3g max relative error\n", width, ec, eb);
+        ok = ok && ec < 1e-3 && eb < 1e-3;
+        if (timing) {
+            cudaEvent_t begin, end;
+            CK(cudaEventCreate(&begin)); CK(cudaEventCreate(&end));
+            for (const int T : {8, 16, 17, 24, 32}) {
+                for (int i = 0; i < 20; ++i) run(narrow, T);
+                CK(cudaEventRecord(begin, s));
+                for (int i = 0; i < 500; ++i) run(narrow, T);
+                CK(cudaEventRecord(end, s));
+                CK(cudaEventSynchronize(end));
+                float ms;
+                CK(cudaEventElapsedTime(&ms, begin, end));
+                const double bytes = SF * 4.0 + HV * width * 4.0 + T * (width + C + ZV * 2 + C + HV * 2) * 4.0;
+                std::printf("split+norm T=%d H=%d cache-warm %.2f us, %.1f effective GB/s\n", T, width, ms * 2.0, bytes / (ms * 2.0) / 1e3);
+            }
+            CK(cudaEventDestroy(begin)); CK(cudaEventDestroy(end));
+        }
+        CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_x));
+    }
+    for (const Out& p : {wide, narrow}) { for (void* q : {(void*) p.h, (void*) p.g, (void*) p.b, (void*) p.o, (void*) p.y, (void*) p.yq}) CK(cudaFree(q)); }
+    CK(cudaFree(d_qkv)); CK(cudaFree(d_z));
+    return ok;
 }
 
 }  // namespace dec_gdn_parity_test

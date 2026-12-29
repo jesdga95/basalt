@@ -48,6 +48,10 @@ class Arch:
         """A quantized tensor the engine reads from the source bytes as they are."""
         return self.form_of(name) is None
 
+    def needs_q8_proj(self, name: str, type_name: str, shape) -> bool:
+        """A float dense projection the engine only reads in quantized form (rounded to Q8_0 under --compat-bf16)."""
+        return False
+
     def split_source(self, model, kv: dict) -> None:
         """Rewrites the source model's tensor table before anything reads it (a weight a converter stored merged is two tensors
         of the pack)."""
@@ -73,7 +77,7 @@ class Arch:
     def check(self, kv: dict, own: dict) -> None:
         """Raise ConvertError when the source does not fit this architecture."""
 
-    def check_tensors(self, tensors: dict) -> None:
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
         """Raise ConvertError when any source tensor's type or layout does not fit this architecture."""
 
 

@@ -5,17 +5,18 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
 
 // One block, one thread per window entry.
-__global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
+__global__ void __launch_bounds__(kRouteTailSkipWide) route_tail_skip_kernel(int32_t* __restrict__ ids, float* __restrict__ w,
                                                                            ResidentTabs held, int n, int k, int R,
                                                                            int n_expert, unsigned long long* counts) {
-    __shared__ int32_t s_ids[kRouteTailSkipMax];
-    __shared__ uint8_t s_tail[kRouteTailSkipMax];   // the entry's weight rank in its token is R or lower
+    __shared__ int32_t s_ids[kRouteTailSkipWide];
+    __shared__ uint8_t s_tail[kRouteTailSkipWide];   // the entry's weight rank in its token is R or lower
     const int tid = threadIdx.x;
     bool miss = false;
     if (tid < n) {
@@ -41,10 +42,10 @@ __global__ void __launch_bounds__(kRouteTailSkipMax) route_tail_skip_kernel(int3
 }  // namespace
 
 void route_tail_skip(int32_t* ids, float* weights, const ResidentTabs& held, int n_entries, int k, int rank, int n_expert,
-                     unsigned long long* counts, void* stream) {
-    if (rank < 1 || rank >= k || n_entries < 1 || n_entries > kRouteTailSkipMax || k < 1) return;
-    route_tail_skip_kernel<<<1, kRouteTailSkipMax, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
-                                                                               n_expert, counts);
+                     unsigned long long* counts, void* stream, int max_entries) {
+    if (rank < 1 || rank >= k || n_entries < 1 || n_entries > std::min(max_entries, kRouteTailSkipWide) || k < 1) return;
+    route_tail_skip_kernel<<<1, (n_entries + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(ids, weights, held, n_entries, k, rank,
+                                                                                         n_expert, counts);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "route_tail_skip: %s", cudaGetErrorString(e));

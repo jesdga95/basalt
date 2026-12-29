@@ -332,8 +332,14 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
-    if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+    if (kOneRowAlt && T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+#if BASALT_CUDA_CC >= 90
     kernels::dec_gdn_rec(a, T, s);
+#else
+    a.o = b.y;
+    kernels::dec_gdn_rec_split(a, T, s);
+    kernels::dec_gdn_rec_norm(a, T, s);
+#endif
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 

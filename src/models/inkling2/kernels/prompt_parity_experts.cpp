@@ -453,6 +453,13 @@ float e2m1_round(float x) {
 // a row as the FP4 experts round it, dequantized: token scale amax / (6 * 448), per 16 values an E4M3 scale of their
 // largest |value| / 6, then the same for what the first term leaves (two terms)
 std::vector<float> fp4_two_round(const float* x, int cols) {
+#if BASALT_CUDA_CC < 100
+    // no FP4 tensor cores: the product reads the activations as FP16 (prefill/moe_fp4_ada.cuh; a row scale only for an
+    // amax above 1024 or below 1e-3, which these inputs do not reach)
+    std::vector<float> h((size_t) cols);
+    for (int i = 0; i < cols; ++i) h[(size_t) i] = __half2float(__float2half_rn(x[i]));
+    return h;
+#else
     float amax = 0.f;
     for (int i = 0; i < cols; ++i) amax = std::max(amax, std::fabs(x[i]));
     const float g = amax * (1.0f / (6.0f * 448.0f)), inv_g = amax > 0.f ? 1.0f / g : 0.f;
@@ -473,6 +480,7 @@ std::vector<float> fp4_two_round(const float* x, int cols) {
         }
     }
     return out;
+#endif
 }
 
 
@@ -581,8 +589,9 @@ void test_experts_fp4() {
         sr += ref[i] * ref[i];
     }
     const double rms = std::sqrt(se / std::max(sr, 1e-30));
-    std::printf("%-44s %.3e %s\n", "  relative rms vs CPU", rms, rms < 3e-3 ? "ok" : "FAIL");
-    failures += rms >= 3e-3;
+    const double rms_tol = BASALT_CUDA_CC < 100 ? 3e-4 : 3e-3;
+    std::printf("%-44s %.3e %s\n", "  relative rms vs CPU", rms, rms < rms_tol ? "ok" : "FAIL");
+    failures += rms >= rms_tol;
     // the first 100 rows as a chunk of their own: every row's codes, chain over K and H are its own
     float* y2 = zeros<float>((size_t) 100 * E);
     run(100, dids, dx, dw, y2, true);

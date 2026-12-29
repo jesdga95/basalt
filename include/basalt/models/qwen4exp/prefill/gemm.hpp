@@ -81,6 +81,9 @@ public:
     /// buffer holds; a token's rows do not depend on how many share the product.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
                      int64_t ldy = 0);
+    /// `native_bf16` for a resident BF16 matrix (a pack that keeps a projection there): Y[T, N] BF16 rows = X[T, K]
+    /// (BF16) . W[N, K]^T (BF16), the FP32 product rounded once; a token's rows do not depend on how many share it.
+    void bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
 
     /// One Q8_0 output of `q8_multi`: ggml blocks [N][K / 32], Y rows ldy apart (0: N), FP32 or (StoreBF16) BF16.
     struct Q8Out {

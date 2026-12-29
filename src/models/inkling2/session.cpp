@@ -258,8 +258,13 @@ bool Session::init(std::string& err) {
         const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
         if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
             core::PooledKv& pk = pooled_[slot_card_[(size_t) v.slot]];
+            const size_t step = g_.hierarchical ? zha::summary_step(kKvHeads) : bytes / (size_t) c.cap;
             for (int j = 0; j < 2 && ok; ++j)
-                if (!((j ? c.v : c.k) = pk.add(bytes / (size_t) c.cap, c.cap, err))) ok = false;
+                if (!((j ? c.v : c.k) = pk.add(step, c.cap, err))) ok = false;
+            if (ok && g_.hierarchical) {
+                const auto& a = m_.hierarchy().bind(v.slot, c.k, c.v, (int) step);
+                c.k = a.k, c.v = a.v;
+            }
         } else {
             c.k = alloc(bytes, ok);
             c.v = alloc(bytes, ok);

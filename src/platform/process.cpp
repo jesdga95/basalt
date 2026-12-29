@@ -666,6 +666,10 @@ void on_crash_signal(int sig, siginfo_t* info, void*) noexcept {
 #endif
 }  // namespace
 
+bool crash_in_progress() noexcept {
+    return g_crash_logged.load(std::memory_order_relaxed);
+}
+
 void install_crash_handler() {
     (void) std::set_terminate(on_terminate);
 #if defined(_WIN32)

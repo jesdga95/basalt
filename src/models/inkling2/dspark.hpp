@@ -86,6 +86,7 @@ public:
     /// Q8_0 head (`head`, n_vocab rows), and the target's embedding (BF16 rows, device-readable) and embedding norm noted.
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
     DsHead head_args() const;
 
     DsparkGeometry geo;

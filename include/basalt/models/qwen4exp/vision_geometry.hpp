@@ -6,11 +6,12 @@
 
 namespace basalt::models::qwen4exp {
 
-/// Qwen4-35B-A3B takes its processor's own limit (preprocessor_config.json's longest_edge, 16,777,216 pixels: 16,384
-/// merged tokens); the other shapes keep the shared default. The encoder's arena is sized for the image being read.
+/// Qwen4-35B-A3B and Qwen3.8-Flash-Next take their processor's own limit (preprocessor_config.json's longest_edge,
+/// 16,777,216 pixels: 16,384 merged tokens); the other shapes keep the shared default. The encoder's arena is sized for
+/// the image being read.
 inline basalt::vision::Geometry vision_geometry() {
     basalt::vision::Geometry g;
-    if (shape_index() == kA3bShape) g.max_tokens = 16384;
+    if (shape_index() == kA3bShape || shape_is_flash()) g.max_tokens = 16384;
     return g;
 }
 

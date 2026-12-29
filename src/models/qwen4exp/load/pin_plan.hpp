@@ -45,7 +45,7 @@ inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::
 inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots) {
     if (serve_bytes == 0) return 0;
     const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots);
-    if (pool < 2) return 0;
+    if (pool == 0) return 0;
     const uint64_t have = held / serve_bytes;
     return pool + 1 > have ? (pool + 1 - have) * serve_bytes : 0;
 }

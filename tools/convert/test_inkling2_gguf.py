@@ -19,6 +19,7 @@ from gguf_writer import GGUFWriter, dequantize_q2_0  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 import checkpoint as C  # noqa: E402
 import hy4flash_bf16 as H  # noqa: E402
+import ggufq  # noqa: E402
 import inkling2_gguf as IG  # noqa: E402
 import model_sections as S  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
@@ -323,8 +324,8 @@ class Inkling2GgufTest(unittest.TestCase):
                 return packed[t["offset"]:t["offset"] + t["bytes"]]
 
             def deq(raw: bytes, type_name: str) -> np.ndarray:
-                return IG.ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
-                                           IG.ggufq.GGMLQuantizationType[type_name]).reshape(-1)
+                return ggufq.dequantize(np.frombuffer(raw, dtype=np.uint8),
+                                           ggufq.GGMLQuantizationType[type_name]).reshape(-1)
 
             for l in range(2):
                 for suffix, st in MIXED_DENSE.items():

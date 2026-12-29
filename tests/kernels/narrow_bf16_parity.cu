@@ -44,13 +44,11 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_scaled(e2m1_word(i), sc, h);
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
-        unsigned d;
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+        const unsigned d = bk::bf16x2_mul(t[k], bk::e4m3x2_bf16x2_via_f16(s | (s << 8)));
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
 }
-
 
 __global__ void kv4_decode(unsigned* got) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -59,6 +57,20 @@ __global__ void kv4_decode(unsigned* got) {
     got[4 * i + 1] = v.y;
     got[4 * i + 2] = v.z;
     got[4 * i + 3] = v.w;
+}
+
+// the same words as a group's first and second half under one scale, through the group's table
+__global__ void e2m1_group(unsigned* got, unsigned* alt) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned s = i >> 8, w = e2m1_word(i);
+    const unsigned sc = bk::e4m3x2_bf16x2(s | (s << 8));
+    unsigned h[8], t[4];
+    bk::e2m1x16_bf16x2_scaled(make_uint2(w, ~w), s, h);
+    bk::e2m1x8_bf16x2_scaled(w, sc, t);
+    for (int k = 0; k < 4; ++k) got[4 * i + k] = h[k], alt[4 * i + k] = t[k];
+    bk::e2m1x8_bf16x2_scaled(~w, sc, t);
+    for (int k = 0; k < 4; ++k)
+        if (h[4 + k] != t[k]) got[4 * i + k] = ~alt[4 * i + k];   // a second half that differs shows as a failure
 }
 
 float e4m3f(unsigned b) {
@@ -124,7 +136,6 @@ int main() {
                 check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
     }
 
-
     kv4_decode<<<kN / 256, 256>>>(got);
     if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
         std::printf("FAIL: kv4_decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -144,6 +155,17 @@ int main() {
                                 (unsigned) __half_as_ushort(__float2half_rn(want)));
             }
     }
+    // the group's table (scales as a pack has them: finite, positive)
+    e2m1_group<<<kN / 256, 256>>>(got, alt);
+    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(a.data(), alt, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        std::printf("FAIL: e2m1 group kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
+        return 1;
+    }
+    for (unsigned i = 0; i < (0x7fu << 8); ++i)
+        for (int k = 0; k < 4; ++k)
+            for (int half = 0; half < 2; ++half)
+                check("e2m1x16 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(e2m1_word(i) >> (8 * k + 4 * half)) * e4m3f(i >> 8));
 
     std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
                 BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",

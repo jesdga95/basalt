@@ -34,7 +34,21 @@ class Qwen(Dialect):
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
     def template(self, source):
+        self._native_high = "'high'" in source or '"high"' in source
+        self._native_medium = "'medium'" in source or '"medium"' in source
         return _Renderer(source)
+
+    def effort_level(self, level):
+        """Map frontend effort names to the loaded template's effort vocabulary."""
+        if isinstance(level, int):
+            raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
+        if getattr(self, "_native_high", False):
+            if level == "max":
+                return "xhigh"
+            if level == "medium" and not getattr(self, "_native_medium", False):
+                return "high"
+            return level
+        return super().effort_level(level)
 
     def parser(self, thinking, tools, stream_tools=True):
         return frontend.OutputParser(thinking=thinking, tools=tools, stream_tools=stream_tools)

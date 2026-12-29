@@ -60,6 +60,7 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
 // times its E4M3 scale is exact in fp16 (no rounding).
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
     asm("{\n"
@@ -78,6 +79,19 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
     return out;
+#else
+    const float s = __half2float(__ushort_as_half(sh));
+    auto val = [](uint32_t code) {
+        return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
+    };
+    __half2 h[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+        h[e] = __floats2half2_rn(val(b & 15u) * s, val(b >> 4) * s);
+    }
+    return *reinterpret_cast<uint4*>(h);
+#endif
 }
 
 // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).

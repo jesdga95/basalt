@@ -461,6 +461,58 @@ int main() {
               "a one-file pack is a one-part pack: " + e2);
     }
 
+    std::printf("10. dflash2 section resolution\n");
+    {
+        const std::string legacy_df(64, 'L');
+        const std::string data_df(96, 'D');
+        const std::string meta_named =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"dflash2":{"section":"dflash2/data"}})";
+        const std::string p_named = write_model(
+            d.path / "df_named.basalt",
+            {{"meta", meta_named}, {"dflash2", legacy_df}, {"dflash2/data", data_df}});
+        ModelFile mf_named;
+        std::string derr;
+        ModelSources s_named;
+        check(mf_named.open(p_named, derr) && mf_named.load_meta(derr), "open pack with legacy dflash2 and dflash2/data");
+        model_sources(mf_named, s_named);
+        check(s_named.dflash2.offset == mf_named.range("dflash2/data").offset &&
+                  s_named.dflash2.bytes == data_df.size(),
+              "meta.dflash2.section takes precedence over legacy dflash2 section");
+
+        const std::string meta_missing_sec =
+            R"({"format":"basalt","gguf_kv":{},"tensors":{},"dflash2":{"section":"dflash2/absent"}})";
+        const std::string p_fallback = write_model(
+            d.path / "df_fallback.basalt",
+            {{"meta", meta_missing_sec}, {"dflash2", legacy_df}, {"dflash2/data", data_df}});
+        ModelFile mf_fb;
+        ModelSources s_fb;
+        check(mf_fb.open(p_fallback, derr) && mf_fb.load_meta(derr), "open pack with absent meta.dflash2.section");
+        model_sources(mf_fb, s_fb);
+        check(s_fb.dflash2.offset == mf_fb.range("dflash2").offset && s_fb.dflash2.bytes == legacy_df.size(),
+              "absent meta.dflash2.section falls back to dflash2");
+
+        const std::string meta_plain = R"({"format":"basalt","gguf_kv":{},"tensors":{}})";
+        const std::string p_data_only = write_model(
+            d.path / "df_data_only.basalt",
+            {{"meta", meta_plain}, {"dflash2/data", data_df}});
+        ModelFile mf_do;
+        ModelSources s_do;
+        check(mf_do.open(p_data_only, derr) && mf_do.load_meta(derr), "open pack with only dflash2/data");
+        model_sources(mf_do, s_do);
+        check(s_do.dflash2.offset == mf_do.range("dflash2/data").offset && s_do.dflash2.bytes == data_df.size(),
+              "dflash2/data still resolves when dflash2 section is absent");
+
+        const std::string p_no_df = write_model(d.path / "df_none.basalt", {{"meta", meta_plain}});
+        ModelFile mf_none;
+        check(mf_none.open(p_no_df, derr) && mf_none.load_meta(derr), "open pack with no dflash2 section");
+        model_sources(mf_none, s_named);
+        check(s_named.dflash2.empty() && s_named.model_path == p_no_df,
+              "reusing ModelSources resets prior dflash2 range when next pack has none");
+        model_sources(mf_fb, s_do);
+        check(s_do.dflash2.path == p_fallback && s_do.dflash2.offset == mf_fb.range("dflash2").offset &&
+                  s_do.dflash2.bytes == legacy_df.size(),
+              "reusing ModelSources overwrites prior dflash2 range on fallback");
+    }
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

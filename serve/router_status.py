@@ -90,7 +90,8 @@ class RouterStatus:
                                               key=lambda r: r["time"], reverse=True)[:REQUESTS_SHOWN]
         now = self.clock()
         with self.cv:
-            waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
+            waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1),
+                        **({"request_id": t.request_id, "request_state": "queued"} if t.request_id else {})}
                        for t in self.queue if t.holds and (not model_queue or t.svc is svc)]
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting

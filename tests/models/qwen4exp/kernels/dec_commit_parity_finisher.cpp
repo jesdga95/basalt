@@ -1,5 +1,7 @@
 #include "dec_commit_parity.hpp"
 
+#include "basalt/kernels/native_mmvq.hpp"
+
 namespace dec_commit_parity_test {
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -424,6 +426,61 @@ void lazy_pass(Lazy& z, cudaStream_t s, uint32_t go, int blocks) {
     }
 }
 
+// what the read-ahead is for: beside a waiting combine it leaves a projection's weights in L2 (the projection then takes
+// about as long as its own repeat), beside one that does not wait it reads nothing (as long as from memory)
+bool read_ahead_lands(const Lazy& z, cudaStream_t s, char* w, const int32_t* ids, unsigned long long* ptab) {
+    constexpr int NI = 2048, ROWS = 4096, Q8_0 = 8, REPS = 15;
+    constexpr size_t WB = (size_t) ROWS * (NI / 32) * 34, FB = (size_t) 256 << 20;
+    constexpr uint32_t ring = 5;
+    std::vector<uint8_t> hw(WB, 1);
+    for (size_t b = 0; b < WB; b += 34) { hw[b] = 0; hw[b + 1] = 0x14; }   // each block's scale, a half float
+    CK(cudaMemcpy(w, hw.data(), WB, cudaMemcpyHostToDevice));
+    CK(cudaMemset(ptab, 0, 512 * 8));   // every entry off CUDA0
+    const std::vector<float> hx(NI, 1.0f);
+    float *x = nullptr, *y = nullptr;
+    char *xq = nullptr, *flush = nullptr;
+    CK(cudaMalloc(&x, NI * 4)); CK(cudaMalloc(&y, ROWS * 4)); CK(cudaMalloc(&xq, NI * 4)); CK(cudaMalloc(&flush, FB));
+    CK(cudaMemcpy(x, hx.data(), NI * 4, cudaMemcpyHostToDevice));
+    native_quantize_q8_1(x, xq, NI, 1, s);
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+    auto project = [&] { native_mmvq(Q8_0, w, xq, y, NI, ROWS, 1, s); };
+    auto after = [&](auto&& before) {   // the projection's median time once L2 was flushed and `before` ran
+        std::vector<float> us;
+        for (int r = 0; r < REPS; ++r) {
+            CK(cudaMemsetAsync(flush, 0, FB, s));
+            before();
+            CK(cudaEventRecord(e0, s));
+            project();
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            us.push_back(ms * 1000.0f);
+        }
+        std::sort(us.begin(), us.end());
+        return us[REPS / 2];
+    };
+    GdnLazyPf pf;
+    pf.p[0] = w; pf.n[0] = WB & ~(size_t) 15;
+    pf.ids = ids; pf.n_ids = 80; pf.n_expert = 512; pf.ptab = ptab;
+    auto read_ahead = [&](uint32_t word) {
+        CK(cudaMemcpy(z.stop, &word, 4, cudaMemcpyHostToDevice));
+        return after([&] { gdn_commit_lazy(lazy_args(z), z.ctl, 0, z.stop, ring, s, FIN_BLOCKS, &pf); });
+    };
+    const float cold = after([] {}), hot = after(project), half = (cold + hot) / 2;
+    const float waiting = read_ahead(ring | 0x80000000u), idle = read_ahead(ring);
+    std::printf("lazy read-ahead, a %.1f MB projection: from memory %.1f us, repeated %.1f, after a waiting combine %.1f, "
+                "after one that does not wait %.1f\n", WB / 1e6, cold, hot, waiting, idle);
+    bool ok = true;
+    if (hot > 0.75f * cold) { std::printf("  lazy read-ahead: L2 does not speed the projection up (no power)\n"); ok = false; }
+    if (waiting > half) { std::printf("  lazy read-ahead: the weights are not in L2 after a waiting combine\n"); ok = false; }
+    if (idle < half) { std::printf("  lazy read-ahead: weights were read beside a combine that does not wait\n"); ok = false; }
+    CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    CK(cudaFree(x)); CK(cudaFree(y)); CK(cudaFree(xq)); CK(cudaFree(flush));
+    return ok;
+}
+
 bool lazy_tests(cudaStream_t s) {
     std::mt19937 rng(23);
     constexpr int NL = 5;
@@ -651,6 +708,7 @@ bool lazy_tests(cudaStream_t s) {
             if (host(z.g.state, bytes) != ref) { std::printf("  lazy read-ahead form %d: the state differs\n", form); ok = false; }
         }
         CK(cudaStreamDestroy(o));
+        ok &= read_ahead_lands(z, s, wbuf, ids, ptab);
         CK(cudaFree(wbuf)); CK(cudaFree(ids)); CK(cudaFree(ptab));
     }
     // Reuse the contiguous input rows as one wide layer. Compare with the ordinary commit,

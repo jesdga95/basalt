@@ -93,9 +93,12 @@ std::vector<T> host(const T* p, size_t n) {
 }
 
 // The largest |got - ref| / (|ref| + floor) over the values.
+// The larger of two errors, and a NaN once either is one (std::max(m, NaN) keeps m, so a check would pass).
+inline double worse(double m, double e) { return m != m || e <= m ? m : e; }
+
 inline double rel_err(const std::vector<float>& got, const std::vector<double>& ref, double floor) {
     double m = 0;
-    for (size_t i = 0; i < ref.size(); ++i) m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
+    for (size_t i = 0; i < ref.size(); ++i) m = worse(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
     return m;
 }
 

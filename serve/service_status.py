@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 from serve.engine.console import engine_facts, hardware_view
+from serve.live import request_fields
 from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ, RATE_MIN_SPAN_S, RATE_WINDOW_S,
                                 REQUESTS_SHOWN, spill_of)
 
@@ -107,8 +108,10 @@ class ServiceStatus:
                 if st.get("slot") is None or st["slot"] >= total:
                     st["slot"] = next((i for i in range(total) if i not in taken), None)
                     taken.add(st["slot"])
-            by_slot = {st["slot"]: (dict(st), rates.get(id(st), [])) for st in running}
+            by_slot = {st["slot"]: ({**st, **request_fields(self.slot_requests.get(id(st)))}, rates.get(id(st), []))
+                       for st in running}
             queue = [{"api": st.get("api"), "model": st.get("model"), "prompt_tokens": st.get("prompt_tokens"),
+                      **request_fields(self.slot_requests.get(id(st)) or st.get("live")),
                       "waited_s": round(now - (st.get("started") or now), 1)}
                      for st in waiting + sorted(self.waiting.values(), key=lambda w: w["started"])]
             last = {k: dict(v) for k, v in self.slot_last.items()}
@@ -151,6 +154,8 @@ class ServiceStatus:
                 row["ctx_used"] = view[i]["held"]
             if i in by_slot:
                 st, rate = by_slot[i]
+                if "request_id" in st:
+                    row.update(request_id=st["request_id"], request_state=st["request_state"])
                 prompt, gen = int(st.get("prompt_tokens") or 0), int(st.get("generated") or 0)
                 decoding = st.get("first_token") is not None
                 done = prompt if decoding else (min(progress[0], prompt) if progress and reading == [i] else None)

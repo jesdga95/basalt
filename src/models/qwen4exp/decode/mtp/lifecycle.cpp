@@ -63,6 +63,8 @@ MtpDrafter::~MtpDrafter() {
     if (dense_) cudaFree(dense_);
     if (experts_) cudaFree(experts_);
     qsa_state_release(st_);
+    if (expert_ptrs_) cudaFree(expert_ptrs_);
+    if (experts_host_) cudaFreeHost(experts_host_);
     if (state_arena_) cudaFree(state_arena_);
     if (arena_) cudaFree(arena_);
     if (head_logits_) cudaFree(head_logits_);
@@ -76,7 +78,7 @@ MtpDrafter::~MtpDrafter() {
     if (proxy_) cudaFree(proxy_);
     if (proxy_scratch_) cudaFree(proxy_scratch_);
     if (gstamp_) cudaFree(gstamp_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, diag_, h_pout_};
+    void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, diag_, h_pout_, h_ehits_};
     for (void* h : hosts) if (h) cudaFreeHost(h);
 }
 

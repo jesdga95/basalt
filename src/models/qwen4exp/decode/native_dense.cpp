@@ -29,6 +29,9 @@ bool in_range(const std::string& name) {
 bool eligible(const basalt::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
+    // The Qwen4 pack keeps BF16 attention keys and values in the dense arena, including with --compat-bf16.
+    // They have no quantized row for a native MMVQ override.
+    if (tensor.type == 30 && (name.ends_with(".attn_k.weight") || name.ends_with(".attn_v.weight"))) return false;
     // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
     // fallback.
     if (name == "blk.1.ple_key.weight")

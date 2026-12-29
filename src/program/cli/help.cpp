@@ -14,7 +14,7 @@ void usage() {
                  "    tree; --model and --config paths are made absolute.  It runs the checks of basalt doctor first and\n"
                  "    stops with their lines when one fails.\n"
                  "basalt doctor [--config FILE | MODEL.basalt] [--python PY] [--json] [--models-dir DIR] [server args...]\n"
-                 "    checks what serving needs, one line each: the NVIDIA driver (CUDA 13), a Blackwell GPU, cuBLAS, the\n"
+                 "    checks what serving needs, one line each: the NVIDIA driver (CUDA 13), a GPU this build runs on, cuBLAS, the\n"
                  "    Python environment against uv.lock, the model files the settings name and the server's port. A\n"
                  "    problem is one error line with its fix; the exit code is 1 when there is one, else 0.  --json writes one\n"
                  "    JSON object to standard output instead (docs/configuration/doctor-json.md); --models-dir names the\n"

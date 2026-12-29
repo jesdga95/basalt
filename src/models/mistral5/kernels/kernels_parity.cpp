@@ -278,7 +278,7 @@ void test_gdp() {
         const auto got = host(committed, S.size());
         expect(got == host(d_S, S.size()), "gdp_commit: prefix splits are bitwise the full scan");
         double abs_err = 0;
-        for (size_t i = 0; i < S.size(); ++i) abs_err = std::max(abs_err, std::fabs(got[i] - S[i]));
+        for (size_t i = 0; i < S.size(); ++i) abs_err = worse(abs_err, std::fabs(got[i] - S[i]));
         std::printf("gdp_commit vs FP64: max abs %.2e, max relative %.2e\n", abs_err, rel_err(got, S, 0));
         expect(rel_err(got, S, 1e-2) < 1e-3, "gdp_commit vs FP64");
         cudaFree(committed);
@@ -331,9 +331,21 @@ void test_gdp() {
         report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
+        const auto whole = host(d_o2, oref.size());
+        const auto whole_S = host(d_S2, S.size());
+        for (int first : {1, 2, 3, 4, 5, R - 1}) {   // slices shorter and longer than the ring: a row's bits do not depend on the cut
+            float* d_S3 = dev(S0);
+            float* d_o3 = zeros<float>(oref.size());
+            gdp_scan_prompt(d_conv, C, d_abw, LW, d_S3, d_S3, first, s, d_o3, nullptr);
+            gdp_scan_prompt(d_conv + (size_t) first * C, C, d_abw + (size_t) first * LW, LW, d_S3, d_S3, R - first, s,
+                            d_o3 + (size_t) first * H * kGdpV, nullptr);
+            expect(host(d_o3, oref.size()) == whole && host(d_S3, S.size()) == whole_S,
+                   "gdp_scan_prompt in two slices is bitwise the call");
+            cudaFree(d_S3);
+            cudaFree(d_o3);
+        }
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
-                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(host(d_o2, oref.size()), oref, 1e-2),
-                    rel_err(host(d_S2, S.size()), S, 1e-2));
+                    rel_err(host(d_S, S.size()), S, 1e-2), rel_err(whole, oref, 1e-2), rel_err(whole_S, S, 1e-2));
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);
     }
 
@@ -430,7 +442,7 @@ void test_sdsa(KvFmt fmt) {
         for (int part = 0; part < 2; ++part)
             for (int i = 0; i < D; ++i) {
                 const double ref = kv[(size_t) p * ld + part * D + i];
-                qerr = std::max(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
+                qerr = worse(qerr, std::fabs(kv_host(rows.data() + (size_t) p * kv_row_bytes(fmt), part, i, fmt) - ref));
             }
     std::printf("kv_store %s: max |stored - value| %.4f\n", tag, qerr);
     expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
@@ -738,8 +750,8 @@ void test_vision() {
                 const double x0 = qkv[(size_t) r * 3 * heads * hd + h * hd + 2 * i], x1 = qkv[(size_t) r * 3 * heads * hd + h * hd + 2 * i + 1];
                 const double y0 = x0 * std::cos(a) - x1 * std::sin(a), y1 = x0 * std::sin(a) + x1 * std::cos(a);
                 const size_t at = ((size_t) r * heads + h) * hd + 2 * i;
-                qerr = std::max({qerr, std::fabs(bf16(q[at]) - y0), std::fabs(bf16(q[at + 1]) - y1)});
-                verr = std::max(verr, (double) std::fabs(bf16(v[at]) - qkv[(size_t) r * 3 * heads * hd + 2 * heads * hd + h * hd + 2 * i]));
+                qerr = worse(worse(qerr, std::fabs(bf16(q[at]) - y0)), std::fabs(bf16(q[at + 1]) - y1));
+                verr = worse(verr, std::fabs(bf16(v[at]) - qkv[(size_t) r * 3 * heads * hd + 2 * heads * hd + h * hd + 2 * i]));
             }
     expect(qerr < 0.02 && verr < 0.01, "v_qkv_rope");
 
@@ -753,7 +765,7 @@ void test_vision() {
         double mx = -1e300, sum = 0;
         for (int i = 0; i < 77; ++i) mx = std::max(mx, (double) s[r * 77 + i]);
         for (int i = 0; i < 77; ++i) sum += std::exp(s[r * 77 + i] - mx);
-        for (int i = 0; i < 77; ++i) perr = std::max(perr, std::fabs(bf16(p[r * 77 + i]) - std::exp(s[r * 77 + i] - mx) / sum));
+        for (int i = 0; i < 77; ++i) perr = worse(perr, std::fabs(bf16(p[r * 77 + i]) - std::exp(s[r * 77 + i] - mx) / sum));
     }
     expect(perr < 4e-3, "v_softmax_bf16");
 
@@ -784,7 +796,7 @@ void test_vision() {
     for (int r = 0; r < 3; ++r)
         for (int i = 0; i < 40; ++i) {
             const double g = gu[r * 80 + i], ref = g * sig(g) * gu[r * 80 + 40 + i];
-            herr = std::max(herr, std::fabs(bf16(hh[r * 40 + i]) - ref) / (std::fabs(ref) + 1e-2));
+            herr = worse(herr, std::fabs(bf16(hh[r * 40 + i]) - ref) / (std::fabs(ref) + 1e-2));
         }
     expect(herr < 8e-3, "v_swiglu");
     for (void* x : {(void*) d_qkv, (void*) d_q, (void*) d_k, (void*) d_v, (void*) d_s, (void*) d_p, (void*) d_x, (void*) d_u,
@@ -859,12 +871,13 @@ void test_head_screen() {
         const float lp = host(d_lp, 1)[0];
         ++trials;
         found += id == best;
-        if (id == best) worst_lp = std::max(worst_lp, std::fabs(lp - (-std::log(sum))));
+        if (id == best) worst_lp = worse(worst_lp, std::fabs(lp - (-std::log(sum))));
         if (t % 4) expect(id == best, "mx_screen_top1: a confident pick is the head's argmax");
         cudaFree(d_x);
     }
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
                 rows_same ? "the bits of the head" : "DIFFER");
+    expect(std::isfinite(worst_lp), "mx_screen_top1: the log prob is a number");
     expect(rows_same, "native_mxfp8_mmvq_rows: the bits of native_mxfp8_mmvq");
     {   // rows rewritten in place and repacked: the copy a whole pack of the new head makes
         std::vector<uint8_t> h2(head.rbegin(), head.rend());   // another head of the same size

@@ -1,6 +1,8 @@
 // src/vision/mmproj.cpp - see basalt/vision/mmproj.hpp.
 #include "basalt/vision/mmproj.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/f16_bits.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 
@@ -103,11 +105,12 @@ void Mmproj::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    converted_.clear();
 }
 
 Mmproj::~Mmproj() { release(); }
 
-bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector) {
+bool Mmproj::open(const core::FileRange& range, std::string& err, const char* projector, bool map_only) {
     release();
     hp_ = {};
     projector_.clear();
@@ -128,7 +131,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     size_ = (size_t) file_bytes;
     // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
-    {
+    if (!map_only) {
         constexpr size_t kAlign = 4096, kChunk = 16u << 20;
         const int dfd = range.file ? platform::open_unbuffered(range.file->fd()) : platform::open_unbuffered(path);
         void* mem = nullptr;
@@ -292,6 +295,31 @@ const TensorRef* Mmproj::find(const std::string& name) const {
 const TensorRef* Mmproj::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {
     const TensorRef* t = find(name);
     if (!t) { err = "the projector has no tensor " + name; return nullptr; }
+    if (t->type == 1 && (type == 30 || type == 0) && t->elems() == elems) {
+        std::lock_guard<std::mutex> lock(conversion_mu_);
+        const auto key = std::make_pair(name, type);
+        if (auto it = converted_.find(key); it != converted_.end()) return &it->second.ref;
+        Converted copy;
+        copy.ref = *t;
+        copy.ref.type = type;
+        const size_t n = (size_t) elems;
+        auto read = [&](size_t i) {
+            uint16_t h;
+            std::memcpy(&h, (const uint8_t*) t->data + 2 * i, sizeof h);
+            return kernels::f32_from_f16(h);
+        };
+        if (type == 30) {
+            copy.bf16.resize(n);
+            for (size_t i = 0; i < n; ++i) copy.bf16[i] = kernels::bf16_from_f32(read(i));
+            copy.ref.data = copy.bf16.data();
+        } else {
+            copy.f32.resize(n);
+            for (size_t i = 0; i < n; ++i) copy.f32[i] = read(i);
+            copy.ref.data = copy.f32.data();
+            copy.ref.bytes = n * sizeof(float);
+        }
+        return &converted_.emplace(key, std::move(copy)).first->second.ref;
+    }
     if (t->type != type || t->elems() != elems) {
         err = "tensor " + name + " has an unexpected type or size";
         return nullptr;

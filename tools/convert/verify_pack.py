@@ -352,7 +352,11 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             pass
         else:
             e = loc[3]
-            if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            if loc[0] == "gguf" and name in converted and converted[name].get("dst_type") == "Q8_0":
+                q8_nb = (t.elements // 32) * 34
+                if e["type"] != "Q8_0" or e["type_id"] != 8 or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] or e["bytes"] != q8_nb:
+                    bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, expected Q8_0 {list(t.shape)} {q8_nb}")
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -404,13 +408,14 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
             return name, None
         rng = source_range(name)
         t = src.where[name][1]
+        q8 = name in converted and converted[name].get("dst_type") == "Q8_0"
         converted_locs = []
         for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
+            if (loc[0] in ("dense", "mtp/dense") and name in converted) or (loc[0] == "gguf" and q8):
                 q, sec_off, sec_size = m.at(loc[0])
                 if loc[1] < 0 or loc[2] < 0 or loc[1] + loc[2] > sec_size:
                     return name, False
-                converted_locs.append((q, sec_off + loc[1], loc[2], loc[3]))
+                converted_locs.append((q, sec_off + loc[1], loc[2], loc[3]["type"] if q8 else loc[3]))
             elif not pack_range_equal(rng, loc):
                 return name, False
         if converted_locs:
@@ -435,7 +440,8 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
                     source_hash.update(raw)
                 elif src_sha is not None and single_chunk:
                     got_sha = sha(raw)
-                got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
+                got = ("Q8_0", S.q8_0_tensor(raw, t.type_name)[0]) if q8 else S.convert_tensor(
+                    name, t.type_name, raw, compat_bf16, arch)
                 if isinstance(got, str):
                     return name, False
                 exp_k, exp_bytes = got[0], np.frombuffer(got[1], dtype=np.uint8)
@@ -480,9 +486,12 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         for loc in locs:
             key = loc[0] + (" (bf16/f32 pool)" if loc[0].endswith("dense") else "")
             if loc[0] == "gguf":
-                key = "gguf (" + t.type_name + ")"
-            role[key][0] += 1
-            role[key][1] += arch.own_section_bytes(name, t)
+                key = "gguf (" + loc[3]["type"] + ")"
+                role[key][0] += 1
+                role[key][1] += loc[3]["bytes"]
+            else:
+                role[key][0] += 1
+                role[key][1] += arch.own_section_bytes(name, t)
     print("by section:")
     for k, (n, b) in sorted(role.items()):
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")

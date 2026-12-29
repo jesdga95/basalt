@@ -406,6 +406,9 @@ int main(int argc, char** argv) {
         }
         {
             Rig rig(sms, s);
+            if (mmq::Context::fixup_bytes(dev) != (size_t) sms * 128 * 128 * sizeof(float) ||
+                !rig.ctx.reserve_fixup() || !rig.ctx.reserve_fixup())
+                throw std::runtime_error("cannot reserve and reuse stream-k scratch");
             for (ggml_type t : kFormats) ok = format(rig, t, list) && ok;
         }
         cudaStreamDestroy(s);

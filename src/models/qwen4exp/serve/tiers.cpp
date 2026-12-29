@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
+#include "basalt/core/progress.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -16,6 +17,19 @@ bool sync_event(cudaEvent_t ev, const char* what) {
     return true;
 }
 
+// A failed event cannot prove completion. Only a successful drain permits reuse of either end of a copy.
+bool check_fence(cudaError_t status, cudaStream_t stream, const char* what) {
+    const auto result = swap_fence(status == cudaSuccess, [&] {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt serve", "%s: %s, draining copy stream", what, cudaGetErrorString(status));
+        const cudaError_t drain = cudaStreamSynchronize(stream);
+        if (drain != cudaSuccess)
+            basalt::log::error("basalt serve", "adaptive copy stream drain failed: %s", cudaGetErrorString(drain));
+        return drain == cudaSuccess;
+    });
+    if (result == SwapFence::failed) basalt::core::end_engine(1);
+    return result == SwapFence::event;
+}
 }  // namespace
 
 // Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
@@ -194,6 +208,7 @@ SwapRankInput Engine::rank_input() {
 bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, size_t cap, size_t saturation,
                            std::vector<Swap>& swaps) {
     if (across) return swap_ranker_.across(input, base, cap, saturation, swaps);
+    if (xq_pools > 0) return swap_ranker_.by_pool(input, xq_pool_of, xq_pools, cap, saturation, swaps);
     return swap_ranker_.by_layer(input, promote_load, cap, saturation, swaps);
 }
 
@@ -201,8 +216,13 @@ bool Engine::rank_swaps(const SwapRankInput& input, bool across, size_t base, si
 // drafts; xq_round takes it if its arguments and the tables it read are unchanged by then.
 void Engine::rank_ahead() {
     ahead_ready_ = false;
-    if (!batch_adapt || xq_stage != 0 || (ba_win + 1) % o.adapt_every != 0) return;
-    const SwapRankInput input = rank_input();
+    if (!batch_adapt || xq_stage == 1 || (xq_stage == 2 && xq_pools == 0) || (ba_win + 1) % o.adapt_every != 0) return;
+    SwapRankInput input = rank_input();
+    if (xq_stage == 2) {   // the copies in flight land before that round (batch.cpp): it reads the table with them in
+        ahead_res_ = host_res;
+        for (const XSwap& x : xq) ahead_res_[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        input.res = ahead_res_;
+    }
     const size_t base = (size_t) o.adapt_swaps;
     ahead_across_ = xq_across;
     ahead_base_ = base;
@@ -327,7 +347,7 @@ bool Engine::adapt() {
 
 void Engine::xq_settle() {
     if (!xq_unsettled) return;
-    (void) sync_event(adapt_ev, "adaptive settle sync");
+    check_fence(cudaEventSynchronize(adapt_ev), adapt_stream, "adaptive settle");
     for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
     xq_spare_released.clear();
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
@@ -336,8 +356,69 @@ void Engine::xq_settle() {
     xq_unsettled = false;
 }
 
-bool Engine::xq_round() {
+bool Engine::ensure_adapt_stage() {
+    if (adapt_stage_ != nullptr) return true;
+    if (adapt_stage_tried_) return false;
+    adapt_stage_tried_ = true;
+    const size_t stride = (size_t) basalt::kernels::cpu::expert_layout().max_blob;
+    if (stride == 0) return false;
+    const basalt::core::OnDevice on(0);
+    for (int i = 0; i < 2; ++i) {
+        if (cudaEventCreateWithFlags(&adapt_stage_ev_[i], cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            release_adapt_stage();
+            adapt_stage_tried_ = true;
+            return false;
+        }
+    }
+    for (int n : {kAdaptStageSlots, 16, 8, 4, 2}) {
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, (size_t) n * stride, cudaHostAllocPortable) == cudaSuccess && p != nullptr) {
+            adapt_stage_ = (uint8_t*) p;
+            adapt_stage_stride_ = stride;
+            adapt_stage_slots_ = n;
+            return true;
+        }
+        cudaGetLastError();
+    }
+    release_adapt_stage();
+    adapt_stage_tried_ = true;
+    return false;
+}
+
+void Engine::release_adapt_stage() {
+    for (int i = 0; i < 2; ++i) {
+        if (adapt_stage_ev_[i] != nullptr) {
+            cudaEventDestroy(adapt_stage_ev_[i]);
+            adapt_stage_ev_[i] = nullptr;
+        }
+        adapt_stage_busy_[i] = false;
+    }
+    if (adapt_stage_ != nullptr) {
+        cudaFreeHost(adapt_stage_);
+        adapt_stage_ = nullptr;
+    }
+    adapt_stage_stride_ = 0;
+    adapt_stage_slots_ = 0;
+    adapt_stage_tried_ = false;
+}
+
+void Engine::wait_adapt_stage_bank(int bank) {
+    if (!adapt_stage_busy_[bank]) return;
+    check_fence(cudaEventSynchronize(adapt_stage_ev_[bank]), adapt_stream, "adaptive bank wait");
+    adapt_stage_busy_[bank] = false;
+}
+
+void Engine::record_adapt_stage_bank(int bank) {
+    adapt_stage_busy_[bank] = check_fence(cudaEventRecord(adapt_stage_ev_[bank], adapt_stream),
+                                          adapt_stream, "adaptive bank record");
+}
+
+bool Engine::xq_round(bool defer_copies) {
     xq_settle();
+    struct EvictCopy { uint8_t* dst; const void* src; size_t bytes; int64_t layer; int32_t slot; size_t xq_idx; bool pinned; };
+    std::vector<EvictCopy> evicts;
+    bool any_evict_pageable = false;
     const bool timing = basalt::core::diagnostics().decode_timing;
     // The base share goes first, then the peer, then the extra swaps of a saturated round.
     const size_t base = (size_t) o.adapt_swaps;
@@ -381,7 +462,7 @@ bool Engine::xq_round() {
         }
         const int32_t slot = host_res[(size_t) s.lout * g.n_expert + s.out];
         if (slot < 0) return true;
-        if (lay.has_per_expert(s.layer) && xcache.slot_offsets() != nullptr) {
+        if (xcache.slot_offsets() != nullptr) {
             const uint64_t* soff = xcache.slot_offsets();
             const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
             if (lay.blob_size(s.layer, s.in) > cap) return true;
@@ -393,15 +474,21 @@ bool Engine::xq_round() {
             uint8_t* dst = src.spare_take(s.lout, off, s.out);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_size(s.lout, s.out);
-            if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
-                                cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
-                basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
-                             (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
-                (void) cudaStreamSynchronize(adapt_stream);
-                src.spare_return(s.lout, off);
-                return false;
+            if (defer_copies) {
+                const bool ev_pinned = src.spare_pinned(s.lout, off, s.out);
+                any_evict_pageable |= !ev_pinned;
+                evicts.push_back({dst, xcache.device_slot(slot), bytes, s.lout, slot, xq.size(), ev_pinned});
+            } else {
+                if (cudaMemcpyAsync(dst, xcache.device_slot(slot), bytes,
+                                    cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                    basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                 (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                    if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) basalt::core::end_engine(1);
+                    src.spare_return(s.lout, off);
+                    return false;
+                }
+                if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
             }
-            if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         }
         if (p2p) peer.hold(s.layer, s.in);
         xq.push_back({s.layer, s.in, s.out, s.lout, slot, off, xchg,
@@ -410,15 +497,22 @@ bool Engine::xq_round() {
     };
     auto rollback_xq = [&]() {
         if (xq.empty()) return;
-        (void) cudaStreamSynchronize(adapt_stream);
-        for (const XSwap& x : xq)
-            if (x.xchg) src.spare_return(x.lout, x.off);
+        if (cudaStreamSynchronize(adapt_stream) != cudaSuccess) basalt::core::end_engine(1);
+        for (const XSwap& x : xq) x.cancel(src, peer);
         xq.clear();
     };
     const size_t n_base = std::min(swaps.size(), base);
     for (size_t i = 0; i < n_base; ++i)
         if (!plan(swaps[i])) { rollback_xq(); return false; }
-    for (size_t i = 0; i < heat.size(); ++i) heat[i] += (double) drive.d.usage[i];
+    // rounds of shared slots come one or more windows apart and the counts keep the same rate by window: a round decays them by
+    // its share of the three windows a round otherwise takes, and adds that share to `heat`
+    const double thirds = xq_pools > 0 ? (double) std::clamp<int64_t>(ba_win - xq_win_, 1, 3) / 3.0 : 1.0;
+    const double decay = fast_decay, kept = thirds == 1.0 ? decay : std::pow(decay, thirds);   // (in double: near 1 the share divides small differences)
+    const float keep = (float) kept;
+    xq_win_ = ba_win;
+    // (without a decay the share's limit is the windows' own)
+    const double share = thirds == 1.0 ? 1.0 : decay == 1.0 ? thirds : (1.0 - kept) / (1.0 - decay);
+    for (size_t i = 0; i < heat.size(); ++i) heat[i] += share * (double) drive.d.usage[i];
     std::vector<size_t> peer_takes;
     if (peer.valid()) {   // the peer tiers take the next most-routed CPU misses (not the ones moving to CUDA0)
         // r0 is CUDA0 after the round: its victims are gone, so a peer copy of one is no second copy to drop
@@ -454,47 +548,114 @@ bool Engine::xq_round() {
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
     if (!xq.empty()) {
-        if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) {
-            rollback_xq();
-            return false;
+        xq_evict_ok.assign(xq.size(), 1);
+        const auto path = swap_path(defer_copies, !any_evict_pageable, [this] { return ensure_adapt_stage(); });
+        if (evicts.empty()) {
+            check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
+        } else if (path == SwapPath::staged) {
+            ver.set_post_launch([this, evicts = std::move(evicts), timing] {
+                const basalt::core::OnDevice on(0);
+                const int half = adapt_stage_slots_ / 2;
+                struct StagedEvict { const EvictCopy* ev; uint8_t* stage; };
+                std::vector<StagedEvict> bank_pending[2];
+                bank_pending[0].reserve((size_t) half);
+                bank_pending[1].reserve((size_t) half);
+                auto drain_bank = [&](int b) {
+                    if (bank_pending[b].empty()) return;
+                    wait_adapt_stage_bank(b);
+                    for (const StagedEvict& se : bank_pending[b]) {
+                        std::memcpy(se.ev->dst, se.stage, se.ev->bytes);
+                        if (timing) adapt_out_bytes.fetch_add(se.ev->bytes, std::memory_order_relaxed);
+                    }
+                    bank_pending[b].clear();
+                };
+                int bank = 0, used = 0;
+                for (const EvictCopy& ev : evicts) {
+                    if (ev.pinned) {
+                        if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                            xq_evict_ok[ev.xq_idx] = 0;
+                            basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                              (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
+                        } else if (timing) adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (ev.bytes > adapt_stage_stride_) {
+                        xq_evict_ok[ev.xq_idx] = 0;
+                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): blob exceeds staging slot",
+                                              (int) ev.layer, (int) ev.slot);
+                        continue;
+                    }
+                    if (used == 0) wait_adapt_stage_bank(bank);
+                    uint8_t* dst_stage = adapt_stage_ + (size_t) (bank * half + used) * adapt_stage_stride_;
+                    if (cudaMemcpyAsync(dst_stage, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                        xq_evict_ok[ev.xq_idx] = 0;
+                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                          (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
+                        continue;
+                    }
+                    bank_pending[bank].push_back({&ev, dst_stage});
+                    if (++used == half) {
+                        record_adapt_stage_bank(bank);
+                        (void) cudaStreamQuery(adapt_stream);
+                        bank ^= 1; used = 0;
+                        drain_bank(bank);
+                    }
+                }
+                if (used > 0) record_adapt_stage_bank(bank);
+                check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
+                (void) cudaStreamQuery(adapt_stream);
+                drain_bank(bank ^ 1);
+                drain_bank(bank);
+            });
+        } else {
+            auto direct_evicts = [this, evicts = std::move(evicts), timing] {
+                const basalt::core::OnDevice on(0);
+                for (const EvictCopy& ev : evicts) {
+                    if (cudaMemcpyAsync(ev.dst, ev.src, ev.bytes, cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
+                        xq_evict_ok[ev.xq_idx] = 0;
+                        basalt::log::warn("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
+                                          (int) ev.layer, (int) ev.slot, cudaGetErrorString(cudaGetLastError()));
+                    } else if (timing) adapt_out_bytes.fetch_add(ev.bytes, std::memory_order_relaxed);
+                }
+                check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
+                (void) cudaStreamQuery(adapt_stream);
+            };
+            if (path == SwapPath::direct) ver.set_post_launch(std::move(direct_evicts));
+            else direct_evicts();
         }
         xq_stage = 1;
     }
-    for (float& v : drive.d.usage) v *= fast_decay;
+    for (float& v : drive.d.usage) v *= keep;
     return true;
 }
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
-bool Engine::xq_advance(bool wait) {
+bool Engine::xq_advance(bool wait, bool defer_copies) {
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
-    if (xq_stage == 2) ver.flush_post_launch();
+    ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+    if (!nowait) check_fence(cudaEventSynchronize(adapt_ev), adapt_stream, "adaptive advance");
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
-        // A failure after the eviction landings below must drop the round: re-entering stage 1 would
-        // land them twice.  The victims are already non-resident and the incoming experts were never
-        // marked resident, so dropping the bookkeeping leaves the CPU computing the incoming experts.
         auto drop_round = [&]() {
             xq.clear();
             xq_stage = 0;
             return false;
         };
+        size_t kept = 0;
         for (size_t i = 0; i < xq.size(); ++i) {
-            const XSwap& x = xq[i];
-            // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
-            // victim is in RAM then, and the place taken for it goes back
-            if (x.xchg && src.has_resident(x.lout, x.out)) src.spare_return(x.lout, x.off);
-            else if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
-                basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
-                             (int) x.lout, (int) x.out);
-                for (size_t j = i; j < xq.size(); ++j)
-                    if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
-                res_upload();
-                return drop_round();
-            }
+            XSwap& x = xq[i];
+            if (!x.accept_eviction(xq_evict_ok[i] != 0, src, peer)) continue;
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
+            if (kept != i) xq[kept] = x;
+            ++kept;
+        }
+        xq.resize(kept);
+        xq_evict_ok.clear();
+        if (xq.empty()) {
+            xq_stage = 0;
+            return true;
         }
         {   // the residency uploads go ahead of the incoming copies in the copy queue
             std::string perr;
@@ -503,12 +664,15 @@ bool Engine::xq_advance(bool wait) {
             ver.dm_fence(adapt_stream);
         }
         bool deferred = false, p2p = false;
-        for (const XSwap& x : xq) {   // stream order keeps each behind its slot's eviction copy
+        xq_copy_ok.assign(xq.size(), 1);
+        for (size_t i = 0; i < xq.size(); ++i) {
+            const XSwap& x = xq[i];
             std::string perr;
             if (x.p2p) {
                 if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
-                    basalt::log::error("basalt serve", "%s", perr.c_str());
-                    return drop_round();
+                    basalt::log::warn("basalt serve", "%s", perr.c_str());
+                    xq_copy_ok[i] = 0;
+                    continue;
                 }
                 if (timing)
                     adapt_in_bytes.fetch_add((uint64_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in),
@@ -518,7 +682,7 @@ bool Engine::xq_advance(bool wait) {
             }
             deferred = true;
         }
-        if (p2p && !record_event(p2p_ev, adapt_stream, 0, "adaptive p2p event record")) return drop_round();
+        if (p2p) check_fence(cudaEventRecord(p2p_ev, adapt_stream), adapt_stream, "adaptive peer record");
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
         // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
@@ -540,50 +704,67 @@ bool Engine::xq_advance(bool wait) {
             }
             pw = w;
         }
-        xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
-        if (deferred) {   // the RAM copies are queued once the next window is launched, and run beside it
-            auto copies = [this, pw, timing] {
-                const auto& lay2 = basalt::kernels::cpu::expert_layout();
-                std::vector<uint32_t> ord;   // layer order: a layer's word goes up right after its own copies
+        if (deferred) {
+            const bool all_pinned = std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) {
+                return x.p2p || srcp->pinned(x.layer, x.in);
+            });
+            const auto path = swap_path(defer_copies, all_pinned, [this] { return ensure_adapt_stage(); });
+            auto copies = [this, pw, timing, path] {
+                const basalt::core::OnDevice on(0);
+                const auto& lay = basalt::kernels::cpu::expert_layout();
+                std::vector<uint32_t> ord;
                 for (uint32_t i = 0; i < (uint32_t) xq.size(); ++i)
                     if (!xq[i].p2p) ord.push_back(i);
                 std::stable_sort(ord.begin(), ord.end(), [&](uint32_t a, uint32_t b) { return xq[a].layer < xq[b].layer; });
+                const int half = adapt_stage_slots_ / 2;
+                int bank = 0, used = 0;
                 uint64_t copied = 0;
                 for (size_t k = 0; k < ord.size(); ++k) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
-                    const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
+                    const size_t bytes = (size_t) lay.blob_size(x.layer, x.in);
+                    const bool stage = path == SwapPath::staged && !srcp->pinned(x.layer, x.in);
+                    if (stage && b && bytes <= adapt_stage_stride_) {
+                        if (used == 0) wait_adapt_stage_bank(bank);
+                        uint8_t* ptr = adapt_stage_ + (size_t) (bank * half + used) * adapt_stage_stride_;
+                        std::memcpy(ptr, b, bytes);
+                        b = ptr;
+                    }
+                    const cudaError_t result = !b || (stage && bytes > adapt_stage_stride_) ? cudaErrorInvalidValue :
+                        cudaMemcpyAsync(xcache.device_slot(x.slot), b, bytes, cudaMemcpyHostToDevice, adapt_stream);
+                    if (result != cudaSuccess) {
                         xq_copy_ok[idx] = 0;
-                        basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
-                    } else if (timing) {
-                        copied += bytes;
+                        (void) cudaGetLastError();
+                        basalt::log::warn("basalt serve", "adaptive refill failed (layer %d, slot %d): %s",
+                                          (int) x.layer, (int) x.slot, cudaGetErrorString(result));
+                    } else {
+                        if (timing) copied += bytes;
+                        if (stage && ++used == half) {
+                            record_adapt_stage_bank(bank);
+                            (void) cudaStreamQuery(adapt_stream);
+                            bank ^= 1;
+                            used = 0;
+                        }
                     }
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
                         cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
                                         adapt_stream) != cudaSuccess) {
                         xq_word_failed = true;
                         basalt::log::warn("basalt serve", "the landed word's copy failed (layer %d): %s", (int) x.layer,
-                                     cudaGetErrorString(cudaGetLastError()));
+                                          cudaGetErrorString(cudaGetLastError()));
                     }
                 }
+                if (used) record_adapt_stage_bank(bank);
                 if (timing) adapt_in_bytes.fetch_add(copied, std::memory_order_relaxed);
-                if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record"))
-                    for (auto& ok : xq_copy_ok) ok = 0;   // the drain failed: keep the incoming experts non-resident
+                check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
                 (void) cudaStreamQuery(adapt_stream);
             };
-            // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
-            // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
-                ver.set_post_launch(std::move(copies));
-            else
-                copies();
+            if (path == SwapPath::inline_copy) copies();
+            else ver.set_post_launch(std::move(copies));
         } else {
-            if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) return drop_round();
+            check_fence(cudaEventRecord(adapt_ev, adapt_stream), adapt_stream, "adaptive round record");
             (void) cudaStreamQuery(adapt_stream);
         }
         xq_stage = 2;
@@ -592,11 +773,22 @@ bool Engine::xq_advance(bool wait) {
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
-        if (!sync_event(p2p_ev, "adaptive p2p sync")) return false;   // a promotion's peer slot is refilled below
+        check_fence(cudaEventSynchronize(p2p_ev), adapt_stream, "adaptive peer wait");   // a promotion's peer slot is refilled below
     for (size_t i = 0; i < xq.size(); ++i) {
         const XSwap& x = xq[i];
-        const bool ok = i >= xq_copy_ok.size() || xq_copy_ok[i] != 0;
-        if (!ok) continue;
+        if (!xq_copy_ok[i]) {
+            auto& mapping = host_res[(size_t) x.lout * g.n_expert + x.out];
+            if (!x.restore(src, peer, mapping, [&] {
+                    const uint8_t* victim = srcp->blob(x.lout, x.out);
+                    const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(x.lout, x.out);
+                    return victim && cudaMemcpyAsync(xcache.device_slot(x.slot), victim, bytes, cudaMemcpyHostToDevice,
+                                                     adapt_stream) == cudaSuccess && cudaStreamSynchronize(adapt_stream) == cudaSuccess;
+                })) {
+                basalt::log::error("basalt serve", "cannot restore adaptive slot %d", (int) x.slot);
+                basalt::core::end_engine(1);
+            }
+            continue;
+        }
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
         if (x.xchg && !x.p2p) {
             if (nowait) xq_spare_released.emplace_back(x.layer, x.in);
@@ -719,6 +911,24 @@ int Engine::init_tiers() {
     // a drain), and the RAM pages of its experts
     xq_unsettled = false;
     return 0;
+}
+
+// One card and a pack of several expert sizes, one a layer: the layers of one size share their slots. Not when only the
+// file holds some experts at the start (`tier_spill`): the more frequent swaps can then cost more than their hits save.
+void Engine::share_slots() {
+    xq_pools = 0;
+    bool per_layer = !xq_across && !peer.valid() && xpeers.empty() && !multi_gpu && tier_spill.experts == 0;
+    for (int64_t l = 0; per_layer && l < g.n_layers; ++l) per_layer = !basalt::kernels::cpu::expert_layout().has_per_expert(l);
+    if (per_layer) {
+        std::map<int64_t, int32_t> size;
+        for (int64_t l = 0; l < g.n_layers; ++l) size.emplace((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), 0);
+        for (auto& s : size) s.second = xq_pools++;
+        xq_pool_of.clear();
+        for (int64_t l = 0; l < g.n_layers; ++l) xq_pool_of.push_back(size.at((int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l)));
+        if (xq_pools == g.n_layers) xq_pools = 0;
+        else if (!drive.d.usage.empty() && o.adapt_every > 0 && o.adapt_swaps > 0)
+            basalt::log::info("basalt serve", "adaptive tier: layers of one expert size share their slots (%d sizes)", xq_pools);
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve

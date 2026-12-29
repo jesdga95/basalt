@@ -11,7 +11,8 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
                                               const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
     // the shared expert and its scalar gate
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                    {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
+                    {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err,
+                    i8::Epilogue::StoreBF16, m.mixed_bf))
         return false;
     using basalt::models::qwen4exp::Proj;
     const int64_t l = v.layer();
@@ -22,18 +23,18 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
         if (m.tp_sync != nullptr) {
             swiglu_pair_i8_tp(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, SFF, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
                               (void*) m.tp_sync);
-            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.tp_bo32}}, err, i8::Epilogue::Store))
+            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.tp_bo32}}, err, i8::Epilogue::Store, nullptr))
                 return false;
         } else {
             swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, SFF);
-            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16))
+            if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down_shexp.weight", wsd, m.shared}}, err, i8::Epilogue::StoreBF16, nullptr))
                 return false;
         }
     } else {   // native GGUF blocks: the SwiGLU's FP16 rows (over the gate's) against the dequantized down
         swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, SFF, m.cs);
         if (!dense_proj(m.gemm, true, v, m.sgate, T,
                         {{"ffn_down_shexp.weight", wsd, m.tp_sync != nullptr ? (void*) m.tp_bo32 : (void*) m.shared}}, err,
-                        m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16))
+                        m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16, nullptr))
             return false;
     }
     if (adapted(l, Proj::Down)) {

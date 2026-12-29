@@ -566,7 +566,7 @@ PeerExperts::SlotStats PeerExperts::slot_stats() const {
 bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
     const size_t i_in = (size_t) (layer * n_expert_ + in), i_out = (size_t) (lout * n_expert_ + out);
     const int32_t slot = res_[i_in];
-    hold_[i_in] = 0;
+    unhold(layer, in);
     if (slot < 0) { ++refill_skips_.no_source_mapping; return true; }
     for (const auto& p : pending_)
         if (p.second == slot) {

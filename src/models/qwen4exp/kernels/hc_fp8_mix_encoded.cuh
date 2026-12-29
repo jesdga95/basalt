@@ -108,6 +108,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
 
 // a stage for every K step of a partition (or 2 stages for wider tiles so SMEM stays compact):
 // the first Ahead weight tiles are requested before the wait
+#if BASALT_CUDA_CC >= 90
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
 struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16,
                                                Stages, 1> {};
@@ -253,6 +254,108 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
         }
     }
 }
+#else
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
+struct SmallDownSchedule : Fp8A8MmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 8,
+                                            Stages, 2, Cache::cg, Cache::ca,
+                                            Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {};
+
+template <class S, int Columns, int Rows, int K, int Steps, int Kt>
+__device__ __forceinline__ void down_small_run_stages(const std::uint8_t* x, const std::uint8_t* w,
+                                                      float (&sum)[S::kMmaTokens][S::kMmaRows][4], int warp, int lane) {
+    cp_wait<Steps - 1 - Kt>();
+    __syncthreads();
+    fp8_mma_compute_stage<S>(x + Kt * Columns * K, w + Kt * Rows * K, sum, warp, lane);
+    if constexpr (Kt + 1 < Steps)
+        down_small_run_stages<S, Columns, Rows, K, Steps, Kt + 1>(x, w, sum, warp, lane);
+}
+
+template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128>
+__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads,
+                             SmallDownSchedule<Sg, Columns, Stages>::kMinBlocksPerSm) void down_small(
+    const std::uint8_t* __restrict__ activation, const std::uint8_t* __restrict__ weight, float* partials, int columns) {
+    using S = SmallDownSchedule<Sg, Columns, Stages>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK;
+    constexpr int Steps = Sg::kSegmentK / K;
+    constexpr int Ahead = Stages < Steps ? Stages : Steps;
+    constexpr int SegsPerRow = S::kSegmentsPerRow;
+    static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
+    extern __shared__ __align__(128) unsigned char storage[];
+    auto* x = storage;
+    auto* w = x + Stages * Columns * K;
+    const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
+    const int part = blockIdx.x % Sg::kSegmentPartitions;
+    const int first_k = part * Steps;
+    const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+    const int tid = threadIdx.x;
+
+    auto stage_tile = [&](int stage, int kt) {
+        const int k_base = (first_k + kt) * K;
+        auto* xs = x + stage * Columns * K;
+        auto* ws = w + stage * Rows * K;
+#pragma unroll
+        for (int task = tid; task < Columns * SegsPerRow; task += S::kThreads) {
+            const int r = task / SegsPerRow;
+            const int seg = task - r * SegsPerRow;
+            const int logical_byte = seg * 16;
+            const int physical_byte = fp8_mma_shared_byte<S>(r, logical_byte);
+            const int tok = token0 + r;
+            const bool valid = tok < columns;
+            cp_async_zfill<16, Cache::ca>(
+                xs + r * K + physical_byte,
+                activation + (std::size_t) (valid ? tok : 0) * Sg::kTotal + k_base + logical_byte,
+                valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int task = tid; task < Rows * SegsPerRow; task += S::kThreads) {
+            const int r = task / SegsPerRow;
+            const int seg = task - r * SegsPerRow;
+            const int logical_byte = seg * 16;
+            const int physical_byte = fp8_mma_shared_byte<S>(r, logical_byte);
+            cp_async<16, Cache::cg>(
+                ws + r * K + physical_byte,
+                weight + (std::size_t) (row + r) * Sg::kTotal + k_base + logical_byte);
+        }
+        cp_commit();
+    };
+
+#pragma unroll
+    for (int kt = 0; kt < Ahead; ++kt) stage_tile(kt, kt);
+
+    const int warp = tid >> 5, lane = tid & 31;
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+    if constexpr (Stages == Steps) {
+        down_small_run_stages<S, Columns, Rows, K, Steps, 0>(x, w, sum, warp, lane);
+    } else {
+        for (int kt = 0; kt < Steps; ++kt) {
+            const int stage = kt % Stages;
+            if (kt + Ahead < Steps) cp_wait<Ahead - 1>();
+            else cp_wait<0>();
+            __syncthreads();
+            fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+            __syncthreads();
+            if (kt + Ahead < Steps) stage_tile(stage, kt + Ahead);
+        }
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+        for (int mr = 0; mr < S::kMmaRows; ++mr) {
+            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+            auto* out = Sg::kTokenMajorPartials
+                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            if (token0 + token < columns)
+                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            if (token0 + token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        }
+    }
+}
+#endif  // BASALT_CUDA_CC >= 90
 
 template <class Sg>
 inline int down_control_elements(int columns, bool injection) {

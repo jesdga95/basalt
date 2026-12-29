@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
 #include <atomic>
 #include <exception>
@@ -44,6 +45,13 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
 // the stage's GDN layers from its first (only that one when the later ones are lazy)
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_args() const {
     const ModelGeometry& g = *g_;
+    const auto& la = basalt::kernels::loop_adapter();
+    if (la.loaded()) {
+        basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(0);
+        ga.n_layers = (int) n_gdn_virt_;
+        if (lazy_on()) ga.n_layers = std::min(ga.n_layers, 1);
+        return ga;
+    }
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
     basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(gdn_index);
@@ -59,7 +67,7 @@ bool Verifier::finisher_on() const {
 }
 
 bool Verifier::lazy_on() const {
-    return finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
+    return !basalt::kernels::loop_adapter().loaded() && finisher_on() && !prof_on_ && tail_on() && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
 bool Verifier::settle_commit(std::string& err) {
@@ -83,6 +91,12 @@ bool Verifier::settle_commit(std::string& err) {
 // the stage's GDN layers after its first, the lazy ones
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
     const ModelGeometry& g = *g_;
+    const auto& la = basalt::kernels::loop_adapter();
+    if (la.loaded()) {
+        basalt::kernels::GdnCommitLayers ga = commit_gdn_layer(1);
+        ga.n_layers = (int) std::max<int64_t>(n_gdn_virt_ - 1, 0);
+        return ga;
+    }
     int64_t gdn_index = 0, n = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
     for (int64_t l = lb_; l < le_; ++l) n += is_qsa_layer(g, l) ? 0 : 1;
@@ -133,19 +147,25 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
     }
     bool ok = true;
     try {
-        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 3), cm_);
-        const int64_t nG = g.n_gdn_layers();
+        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 3), cm_);
+        const int64_t nG = n_gdn_virt_;
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT + nG, cm_);
         gdn_commit_begin(commit_ctl_, m_commit_ + 2 + MT + nG, m_pend_, cm_);
+        const auto& la = basalt::kernels::loop_adapter();
         int64_t qsa_index = 0;
-        for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
+        if (!la.loaded()) {
+            for (int64_t l = 0; l < lb_; ++l) qsa_index += is_qsa_layer(g, l) ? 1 : 0;
+        }
         {   // every QSA layer's indexer appends in one launch, every GDN layer's replay in another
             const GdnCommitLayers ga = commit_gdn_args();
             QsaCommitLayers qa;
             qa.pos = commit_ + 2; qa.epsilon = EPS; qa.n_tok = (int) MT;
             // the kept rows rotate as the window's appends did (pos_ holds them until the next window, after this graph)
             qa.rope_pos = pos_ + MT * g.n_head; qa.rope_stride = (int) g.n_head_kv;
-            for (int64_t l = lb_; l < le_ && ok; ++l) {
+            const int64_t step_lo = la.loaded() ? 0 : lb_;
+            const int64_t step_hi = la.loaded() ? n_steps_ : le_;
+            for (int64_t step = step_lo; step < step_hi && ok; ++step) {
+                const int64_t l = la.loaded() ? la.step(step).phys_layer : step;
                 if (!is_qsa_layer(g, l)) continue;
                 const LayerView v(*wt_, l);
                 const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
@@ -163,7 +183,7 @@ bool Verifier::capture_commit_bucket(int b, std::string& err) {
             if (ok) gdn_commit_layers_dyn(ga, commit_ctl_, cm_, ar_on() ? kCommitBlocksResident : kCommitBlocks,
                                           b == 0 ? 8 : (b == 1 ? basalt::kernels::kSegMaxT : basalt::kernels::kVerifySegMaxT));
         }
-        if (prof_on_) gpu_stamp(prof_, (int) (g.n_layers * kProfPer + 4), cm_);
+        if (prof_on_) gpu_stamp(prof_, (int) (n_steps_ * kProfPer + 4), cm_);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
@@ -203,8 +223,8 @@ bool Verifier::commit_in_window() const {
     const std::vector<uint8_t>& ip = in_place_[in_place_run_];
     int64_t gi = 0;
     for (int64_t l = 0; l < lb_; ++l) gi += is_qsa_layer(g, l) ? 0 : 1;
-    for (int64_t l = lb_; l < le_; ++l) {
-        if (is_qsa_layer(g, l)) continue;
+    for (int64_t k = 0; k < window_steps(); ++k) {
+        if (is_qsa_layer(g, step_layer(k))) continue;
         if ((size_t) gi >= ip.size() || ip[(size_t) gi] == 0) return false;
         ++gi;
     }
@@ -212,7 +232,7 @@ bool Verifier::commit_in_window() const {
 }
 
 void Verifier::stage_commit(int n_keep) {
-    const int64_t nG = g_->n_gdn_layers();
+    const int64_t nG = n_gdn_virt_;
     h_commit_[0] = n_keep;
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;

@@ -173,9 +173,13 @@ uint64_t fnv(uint64_t h, const void* p, size_t n) {
 // The bf16 projections and the compressor's rows, index keys and state at the real geometry hash to the bits of the
 // kernels they replaced (frozen): their sums are bitwise-neutral.
 void test_frozen(Verdict& v) {
-    constexpr uint64_t kGemv = 0xbcf5bf9e8c0478ccull, kComp = 0xf66492ac94ff28d9ull;
     uint64_t hg = 1469598103934665603ull, hc = hg;
     const auto x = randn((size_t) kMaxT * D, 61, 1.f);
+    // normal_distribution draws differ across standard libraries. Select the frozen kernel's
+    // reference pair solely by the input bytes, before computing either output.
+    const bool alternate = fnv(hg, x.data(), x.size() * sizeof(float)) == 0x3d24859015dad7cfull;
+    const uint64_t kGemv = alternate ? 0x258e734e874cae57ull : 0xbcf5bf9e8c0478ccull;
+    const uint64_t kComp = alternate ? 0xd2ec8ec03dfea810ull : 0xf66492ac94ff28d9ull;
     Dev<float> dx(x);
     const int shapes[][2] = {{D, kLatent}, {D, kIdxHeads}, {1280, kIdxHeads * kIdxDim}};
     for (const auto& sh : shapes) {

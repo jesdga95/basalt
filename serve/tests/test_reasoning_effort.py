@@ -480,5 +480,49 @@ class HarnessReplay(unittest.TestCase):
                 self.assertEqual(svc.dialect.caps["supports_preserve_reasoning"], True)
 
 
+class Qwen4NativeHighEffort(unittest.TestCase):
+    """A Qwen4 template accepting xhigh/high/low/off (no medium) preserves native high and maps medium -> high."""
+
+    TEMPLATE = (
+        "{%- set reasoning_effort = reasoning_effort | default(none) -%}"
+        "{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}"
+        "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported efforts are xhigh, high, low and off.') -}}"
+        "{%- endif -%}"
+        "{%- if enable_thinking is defined and enable_thinking is sameas false -%}"
+        "{%- set effort = 'off' -%}"
+        "{%- else -%}"
+        "{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}"
+        "{%- endif -%}"
+        "{{- '<|im_start|>system\\nReasoning effort is set to ' ~ effort ~ '.<|im_end|>\\n' -}}"
+        "{%- for m in messages -%}{{ m.content }}{%- endfor -%}"
+    )
+
+    def _service(self):
+        tok = ByteTokenizer()
+        dialect = Qwen()
+        tmpl = dialect.template(self.TEMPLATE)
+        return Service(MockEngine(tok, "</think>ok", max_context=4096), tok, tmpl, model_name="qwen4", dialect=dialect)
+
+    def test_native_high_and_xhigh_stay_distinct(self):
+        svc = self._service()
+        for req_effort, expected in (("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"),
+                                     ("medium", "high"), ("low", "low"), ("off", "off")):
+            with self.subTest(effort=req_effort):
+                msgs, tools, kw = openai_to_messages({"model": "qwen4", "messages": HISTORY, "reasoning_effort": req_effort})
+                prompt = svc.render_prompt(msgs, tools, kw)
+                self.assertIn(f"Reasoning effort is set to {expected}.", prompt)
+
+    def test_anthropic_mid_budget_maps_to_high_without_error(self):
+        svc = self._service()
+        msgs, tools, kw = anthropic_to_messages({
+            "model": "qwen4",
+            "max_tokens": 8192,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+        prompt = svc.render_prompt(msgs, tools, kw)
+        self.assertIn("Reasoning effort is set to high.", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

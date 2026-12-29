@@ -2,11 +2,13 @@
 // every KV format: a layer range's state from a whole session into a prompt session carved for that range
 // (session_copy_state through StagedCopy), the range's new cells back, and the range into a whole-model checkpoint
 // (conversation_checkpoint_save_layers). Every byte is checked against the source, the rest against what was there.
-// With KV streaming the whole session's cells are its host copy.
+// With KV streaming the whole session's cells are its host copy.  Also a slot of a streamed session that has no memory yet.
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/staged_copy.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
@@ -71,8 +73,10 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     const bool h = st.kv_mode == 1;
     const uint64_t mul = (!h && st.page_mul > 1 && st.kv_group != nullptr) ? (uint64_t) st.page_mul : 1;
     std::vector<Arr> v;
-    if (st.kv_hybrid) v = {{st.k_q, code, 0, 0}, {st.k_scale, scale, 0, 0}, {st.v_q4, q4, 0, 0}};
-    else if (st.kv_k8v5) v = {{st.k_q80, k80, 0, 0}, {st.v_q51, q51, 0, 0}};
+    if (st.kv_hybrid)
+        v = {{h ? st.host.k_q : st.k_q, code, 0, 0}, {h ? st.host.k_scale : st.k_scale, scale, 0, 0},
+             {h ? st.host.v_q4 : st.v_q4, q4, 0, 0}};
+    else if (st.kv_k8v5) v = {{h ? st.host.k_q80 : st.k_q80, k80, 0, 0}, {h ? st.host.v_q51 : st.v_q51, q51, 0, 0}};
     else if (st.kv_q4) v = {{h ? st.host.k_q4 : st.k_q4, q4, 0, 0}, {h ? st.host.v_q4 : st.v_q4, q4, 0, 0}};
     else if (st.kv_int8)
         v = {{h ? st.host.k_q : st.k_q, code, 0, 0}, {h ? st.host.v_q : st.v_q, code, 0, 0},
@@ -252,6 +256,57 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     session_release(ss);
     cudaFree(sb);
 }
+
+// A streamed slot past the first, as the server starts it: its state's range is reserved and not backed, so its
+// initialization writes nothing there, its size leaves the pooled keys out, and its first cells back it.
+void run_lazy_streamed_slot() {
+    if (!vmm::supported()) { std::printf("prompt_split_state_test: lazy streamed slot: no VMM, skipped\n"); return; }
+    qsa_set_kv_int8(true);
+    qsa_set_kv_fp4(false);
+    qsa_set_kv_hybrid(false);
+    qsa_set_kv_k8v5(false);
+    const ModelGeometry g;
+    const int64_t K = 10, cells = qsa_kv_resident_min() + 3000;
+    const int fails = g_fail;
+    std::string err;
+    qsa_set_kv_resident(qsa_kv_resident_min());
+    qsa_set_kv_elastic(1024);
+    CHECK(slot_state_bytes(g, cells, 0, -1, true) < slot_state_bytes(g, cells, 0, -1, false));
+    SessionState ss, slot;
+    void* sb = nullptr;
+    CHECK(cudaMalloc(&sb, session_bytes(g, cells, K)) == cudaSuccess && session_init(g, cells, K, sb, ss) > 0);
+    {
+        KvArena base;
+        CHECK(base.open({slot_state_bytes(g, cells)}, 1, cells, err));
+        qsa_set_kv_lazy(true);
+        CHECK(slot_state_init(g, cells, K, base.array(0), slot, ss) > 0);
+        qsa_set_kv_lazy(false);
+        slot.kv_extra.push_back(&base);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        CHECK(session_kv_cells(slot) == 0 && session_kv_mapped_bytes(slot) == 0);
+        CHECK(session_kv_map(slot, 1024, err) && slot_state_remap(slot, err));
+        CHECK(session_kv_cells(slot) >= 1024);
+        const QsaState& st = slot.qsa_states[slot.qsa_primary()];
+        CHECK(st.kv_mode == 1 && st.kv_arena != nullptr && st.kv_group == nullptr);
+        const std::vector<uint8_t> table = get(st.page_table, (size_t) st.n_pages * sizeof(*st.page_table));
+        CHECK(std::all_of(table.begin(), table.end(), [](uint8_t b) { return b == 0xff; }));   // no page resident
+        // grown past the pages kept in VRAM: a new conversation clears those pages and no more
+        CHECK(session_kv_map(slot, cells, err) && session_kv_cells(slot) > st.n_slots * basalt::kernels::qsa_real_shapes().page_size);
+        const QsaState& next = slot.qsa_states[slot.qsa_primary() + 1];   // the layer whose pools follow this one's
+        fill(next.k_q, 64);
+        const std::vector<uint8_t> kept = get(next.k_q, 64);
+        qsa_state_zero(st, g, nullptr);
+        CHECK(get(next.k_q, 64) == kept);
+        slot_state_zero(slot, g, nullptr);
+        CHECK(cudaDeviceSynchronize() == cudaSuccess);
+        session_release(slot);
+    }
+    qsa_set_kv_resident(0);
+    qsa_set_kv_elastic(0);
+    session_release(ss);
+    cudaFree(sb);
+    std::printf("prompt_split_state_test: lazy streamed slot: %s\n", g_fail == fails ? "ok" : "FAILED");
+}
 }  // namespace
 
 int main() {
@@ -268,6 +323,8 @@ int main() {
         run_format("fp16", false, false, false, dev, true);
         run_format("int8", true, false, false, dev, true);
         run_format("nvfp4", false, true, false, dev, true);
+        run_format("hybrid K8V4", false, false, true, dev, true);
+        run_format("K8V5", false, false, false, dev, true, false, true);
         // Elastic grouped KV (QsaKvGroup, page_mul > 1): both StagedCopy::copy_2d and per-page DeviceCopy fallback.
         run_format("fp16", false, false, false, dev, false, true);
         run_format("int8", true, false, false, dev, false, true);
@@ -277,6 +334,8 @@ int main() {
         run_format("int8", true, false, false, dev, false, true, false, false);
         if (n < 2) break;
     }
+    cudaSetDevice(0);
+    run_lazy_streamed_slot();
     if (g_fail) { std::printf("prompt_split_state_test: %d failures\n", g_fail); return 1; }
     std::printf("prompt_split_state_test: ok\n");
     return 0;

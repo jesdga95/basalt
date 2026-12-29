@@ -564,7 +564,12 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.mtp_dense_index = m.range("mtp/dense.index");
     s.mtp_experts = m.range("mtp/experts");
     s.mtp_draft_vocab = m.range("mtp/draft_vocab");
-    s.dflash2 = m.range("dflash2");
+    s.dflash2 = {};
+    if (const Json* df = m.meta().get("dflash2"))
+        if (const Json* sec = df->get("section"); sec && sec->is_string() && !sec->s.empty())
+            s.dflash2 = m.range(sec->s);
+    if (s.dflash2.empty()) s.dflash2 = m.range("dflash2");
+    if (s.dflash2.empty()) s.dflash2 = m.range("dflash2/data");
     s.dmtp = m.range("dmtp");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();

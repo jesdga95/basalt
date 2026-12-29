@@ -579,6 +579,11 @@ int main() {
     fail |= !(rp.ok && rp.locked_bytes == bytes && rising);
     basalt::platform::unlock_resident(p, bytes);
     std::free(p);
+    const bool grace_ok = basalt::platform::kRamTrimGraceMs == 30000;
+    std::printf("ram trim grace: %llu ms%s\n", (unsigned long long) basalt::platform::kRamTrimGraceMs,
+                grace_ok ? "" : "   <-- WRONG");
+    fail |= !grace_ok;
+    basalt::platform::trim_working_set();
     std::printf("platform_memory_test: %s\n", fail ? "FAILED" : "OK");
     // Watchdog rapid start/stop/restart cycling must join cleanly without racing or leaking threads.
     for (int i = 0; i < 5; ++i) {

@@ -31,6 +31,15 @@ else:
 
 
 class CrashTraceback(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "Windows terminates the process directly for os.kill(SIGSEGV)")
+    def test_windows_server_enables_tracebacks(self):
+        code = ("import faulthandler; faulthandler.disable(); import serve.server; "
+                "assert faulthandler.is_enabled(); faulthandler.dump_traceback()")
+        proc = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        self.assertIn("<string>", proc.stderr)
+
+    @unittest.skipIf(sys.platform == "win32", "requires POSIX signal delivery and exit status")
     def test_a_segfault_after_the_server_is_imported_dumps_a_python_traceback(self):
         proc = subprocess.run([sys.executable, "-c", CRASH], cwd=ROOT, capture_output=True, text=True,
                               timeout=120)

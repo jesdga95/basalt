@@ -425,6 +425,23 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         tok = Lazy(lambda: tokenizer_of(files))
     else:
         tok = tokenizer_of(files)
+    # the model's exported template, else the bundled one; the dialect, which also reads the reply back, stays the
+    # pack's: its markers are the model's, whatever renders the conversation. A template from disk is read and compiled
+    # here, before the model gets a vision sidecar or an engine log tail.
+    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
+        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
+    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
+    given = None
+    if a.chat_template_file:
+        if not dialect.uses_template_source:
+            raise ModelError(f"--chat-template-file: {dialect.name} writes its chat with its own encoder, not with Jinja")
+        from jinja2 import TemplateError      # the template's own failures, named by the file that holds it
+        try:
+            template = Path(a.chat_template_file).read_text(encoding="utf-8")
+            # built here, so a template that cannot be read or compiled stops the start, not the first request
+            given = dialect.template(template)
+        except (OSError, ValueError, TemplateError) as e:
+            raise ModelError(f"--chat-template-file {a.chat_template_file}: {e}") from None
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
     if not a.mock_engine:
@@ -496,13 +513,11 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
-    # the model's exported template, else the bundled one
-    template = files["chat_template.jinja"].decode("utf-8") if "chat_template.jinja" in files else \
-        (ROOT / "serve/chat_template.jinja").read_text(encoding="utf-8")
-    dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
-    if cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
+    if a.chat_template_file:
+        print(tagged("model", f"{cfg.get('model_name', 'basalt')}: chat template {a.chat_template_file}"), flush=True)
+    elif cfg.get("tokenizer") is not None and "chat_template.jinja" not in files and dialect.uses_template_source:
         print(tagged("model", f"{cfg.get('model_name', 'basalt')}: no chat template in pack; using bundled template"), flush=True)
-    svc = Service(engine, tok, Lazy(lambda: dialect.template(template)),
+    svc = Service(engine, tok, given if given is not None else Lazy(lambda: dialect.template(template)),
                   model_name=cfg.get("model_name", "basalt"), vision=vision,
                   sampling_defaults=sampling_defaults, fit_max_tokens=a.fit_max_tokens, grammar=a.grammar,
                   grammar_engine=bool(a.mock_engine or has_grammar), dialect=dialect,
@@ -512,6 +527,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
+    svc.min_free_vram_wait_s = a.min_free_vram_wait or 0      # 0: the wait has no limit
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room

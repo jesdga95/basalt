@@ -49,8 +49,8 @@ class Up(unittest.TestCase):
         self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
-        self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
 
     def call(self, method, path, body=None, headers=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -386,9 +386,48 @@ class BackgroundChecks(unittest.TestCase):
             server.build_model(a, {"arch": "qwen4exp"}, None, False, set())
             out.assert_not_called()
 
+    def test_a_chat_template_file_replaces_the_pack_s(self):
+        custom = "{% for m in messages %}<|{{ m.role }}|>{{ m.content }}{% endfor %}<|assistant|>"
+        cfg = {"tokenizer": {"chat_template.jinja": b"the pack's template"}, "arch": "qwen35moe", "model_name": "My model"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
+            path = Path(d) / "custom.jinja"
+            path.write_text(custom, encoding="utf-8")
+            a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                       gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
+                       chat_template_file=str(path))
+            svc = server.build_model(a, cfg, None, False, set())
+            self.assertEqual(svc.template.source, custom)
+            self.assertEqual(svc.template.render(MSGS), "<|user|>hi<|assistant|>")
+            # a model that renders its chat with its own encoder has no Jinja to replace
+            with self.assertRaisesRegex(server.ModelError, "mistral5 writes its chat with its own encoder"):
+                server.build_model(a, {**cfg, "arch": "mistral5"}, None, False, set())
+            # a template that does not compile, or a file that is not there, fails the start and names the file
+            path.write_text("{% for m in messages %}", encoding="utf-8")
+            with self.assertRaisesRegex(server.ModelError, r"custom\.jinja"):
+                server.build_model(a, cfg, None, False, set())
+            a.chat_template_file = str(Path(d) / "gone.jinja")
+            with self.assertRaisesRegex(server.ModelError, r"gone\.jinja"):
+                server.build_model(a, cfg, None, False, set())
+
+    def test_a_chat_template_file_without_the_pack_markers_stays_with_the_pack(self):
+        # a Hy4-flash pack names the tokens its model writes in its template; a file that writes them as literals
+        # renders with them and the reply is still read with the pack's own
+        pack = '{%- set HYTK = ":pack" -%}{{ messages | length }}'
+        cfg = {"tokenizer": {"chat_template.jinja": pack.encode()}, "arch": "hy4flash", "model_name": "My model"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(server, "tokenizer_of", return_value=ByteTokenizer()):
+            path = Path(d) / "custom.jinja"
+            path.write_text("{% for m in messages %}<|x|>{{ m.content }}{% endfor %}", encoding="utf-8")
+            a = self.a(mock_engine=True, script=["hello"], max_running=0, sampling_launch={}, more_samplers="off",
+                       gbnf_grammar="off", fit_max_tokens=False, grammar=False, video_max_tokens=None, idle_unload=0,
+                       chat_template_file=str(path))
+            svc = server.build_model(a, cfg, None, False, set())
+            self.assertEqual(svc.template.source, "{% for m in messages %}<|x|>{{ m.content }}{% endfor %}")
+            self.assertEqual(svc.dialect.tags.suffix, ":pack")
+
     def a(self, **kw):
         base = dict(gpu=None, gpu_mode=None, gpu_share=None, mock_engine=False, model="/m/x.basalt", engine_bin="/e/basalt",
-                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False)
+                    config="c.json", vision="off", alias="X", skipped=[], grammar=True, debug=False,
+                    chat_template_file=None)
         return mock.Mock(**{**base, **kw})
 
     def test_a_failed_engine_plan_is_a_model_error_not_an_exit(self):

@@ -77,6 +77,15 @@ inline bool native_of(const WeightRef* w, const std::string& name, std::string& 
     return true;
 }
 
+// A QSA projection may be a native quantized matrix or a resident BF16 one.  The latter is read through the
+// same BF16 GEMV as the indexer and router; it has no native GGUF blocks.
+inline bool native_or_bf16_of(const WeightRef* w, const std::string& name, std::string& err) {
+    if (w == nullptr) return false;
+    if (w->native_data != nullptr || (w->kind == WeightKind::Bf16InF32 && w->data != nullptr)) return true;
+    err = "verify: " + name + " is neither served natively nor a BF16 matrix";
+    return false;
+}
+
 // The commit graph is two launches, its GDN part from 32 persistent blocks so it trickles beside the draft instead of
 // filling the card
 constexpr int kCommitBlocks = 32;
@@ -100,6 +109,8 @@ inline float* gdn_layer0(const ModelGeometry& g, const SessionState& s) {
 // and its commit is the conv history alone; Flash-Next's width keeps its own batch path
 inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
+bool dense_proj_weight(int bit, const WeightRef& w, const void* xq, const float* xf, float* y, int n_in, int n_out,
+                       int n, void* s, const std::string& name, std::string& err);
 double card_bandwidth(int dev);
 
 }  // namespace basalt::core::verify_detail

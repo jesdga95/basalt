@@ -143,7 +143,7 @@ class IdleSleep(unittest.TestCase):
         self.engine.parked = {0: 30000}
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         with mock.patch("serve.service_load.vram.free_mib", return_value=1000), \
                 mock.patch("serve.service_load.vram.holders", return_value="pid 7 (some-program) 25.0 GiB on GPU 0"):
             body = {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
@@ -162,7 +162,7 @@ class IdleSleep(unittest.TestCase):
         self.assertEqual(self.engine.wakes, 1)
 
     def test_the_wake_check_is_per_card(self):
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         free = {0: 1000, 1: 60000}                                       # a idle second card must not hide a full main one
         with mock.patch("serve.service_load.vram.free_mib", side_effect=lambda g: free[g]), \
                 mock.patch("serve.service_load.vram.holders", return_value="pid 9 (x) 28.0 GiB on GPU 0"):
@@ -172,6 +172,20 @@ class IdleSleep(unittest.TestCase):
             free[0] = 31000
             self.assertIsNone(self.svc._wake_vram_check({0: 30000, 1: 5000}))
             self.assertIsNone(self.svc._wake_vram_check(None))           # nothing known: nothing refused
+
+    def test_an_unlimited_wake_wait_ends_at_the_shutdown(self):
+        self.engine.parked = {0: 30000}
+        with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
+            self.assertEqual(self.svc.sleep(), "asleep")
+        self.svc.min_free_vram_wait_s = 0                                # no ceiling: only a shutdown ends the wait
+        self.svc.stop()
+        with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take it back
+            with self.assertRaises(EngineDied):                          # the shutdown, not the shortage message
+                self.svc._wake_vram_check({0: 30000})
+            with self.assertRaises(EngineDied):                          # and the failed wake does not swallow it
+                self.svc._wake()
+        self.assertEqual(self.engine.wakes, 0)                           # nothing was restored into a full card
+        self.assertTrue(self.engine.asleep)
 
     def test_an_unlisted_engine_falls_back_to_the_cards_used_memory(self):
         self.engine.proc = SimpleNamespace(pid=4242)
@@ -192,7 +206,7 @@ class IdleSleep(unittest.TestCase):
     def test_unload_does_not_wake_it(self):
         with mock.patch.object(self.svc, "_sleep_fits", return_value=None):
             self.assertEqual(self.svc.sleep(), "asleep")
-        self.svc.WAKE_VRAM_WAIT_S = 0.0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         with mock.patch("serve.service_load.vram.free_mib", return_value=1000):   # a card that could not take a wake
             self.assertEqual(self.svc.unload(), "unloaded")
         self.assertEqual((self.engine.wakes, self.engine.closes), (0, 1))   # close() resumes or kills it itself

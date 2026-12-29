@@ -4,6 +4,7 @@
 // tolerance on the score rather than bit-exactness: what is checked is the arithmetic, the visibility rule
 // (p < (pos+1)/pool, -INFINITY beyond it) and that a token's scores do not depend on its window. Model geometry
 // 32 heads x 128, pool 4; 5 heads x 64 pool 3 as an asymmetric canary.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/idx_score.hpp"
 
 #include <cuda_runtime.h>
@@ -44,6 +45,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -56,10 +60,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 
@@ -124,7 +128,7 @@ int main() {
                 if (ai != bi) vis_bad = true;
                 else if (!ai) {
                     const float d = std::fabs(a - b);
-                    worst = std::fmax(worst, d);
+                    worst = worse(worst, d);
                     if (std::fabs(b) > 1e-3f) worst_rel = std::fmax(worst_rel, d / std::fabs(b));
                 }
             }
@@ -152,7 +156,7 @@ int main() {
             cudaMemcpy(one.data(), d_one, n_pool * 4, cudaMemcpyDeviceToHost);
             for (int p = 0; p < n_pool; ++p)
                 if (!std::isinf(one[p]))
-                    alone = std::fmax(alone, std::fabs(one[p] - gpu[(size_t) t * n_pool + p]));
+                    alone = worse(alone, std::fabs(one[p] - gpu[(size_t) t * n_pool + p]));
         }
         std::printf("heads=%d dim=%d pool=%d: lone token against its window row: %.3e\n", g.n_head, g.head_dim,
                     g.pool, alone);

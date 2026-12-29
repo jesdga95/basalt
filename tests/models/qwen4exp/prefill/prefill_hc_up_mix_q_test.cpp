@@ -194,7 +194,11 @@ void check_case(bool f8, int64_t T, bool bench) {
     }
     std::printf("%s T=%lld: vs CPU double: max abs %.3g, max rel (floor 1e-3) %.3g, |ref| max %.3g\n", name, (long long) T,
                 max_abs, max_rel, ref_max);
-    expect(max_abs < 1e-4 * std::max(1.0, ref_max), std::string(name) + ": mix within 1e-4 of the double reference");
+    double tol = 1e-4;
+#if BASALT_CUDA_CC < 90
+    if (f8) tol = 2e-3;   // the FP8 tensor cores drop low bits of every sum there
+#endif
+    expect(max_abs < tol * std::max(1.0, ref_max), std::string(name) + ": mix within " + std::to_string(tol) + " of the double reference");
     // chunk width and place do not change a token's bits: rows [T/3, T/3 + 77) run as a chunk of their own
     const int64_t r0 = T / 3, nr = 77;
     Dev e;

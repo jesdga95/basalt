@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -31,6 +32,7 @@ struct VerifyHits {
 /// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
 /// stamps of the window's first and last kernels and the drafter's), summed for profile_report.
 struct DecodeGaps {
+    std::mutex mu;
     unsigned long long verify_end = 0, draft_end = 0, verify_prev_end = 0;
     double v2d = 0, d2v = 0, draft_gpu = 0;
     long long n_v2d = 0, n_d2v = 0;
@@ -42,7 +44,9 @@ struct DecodeGaps {
         DecodeHostTiming::mark(i);
         if (!host_on) return;
         const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
+        std::lock_guard<std::mutex> lk(mu);
+        if (i >= 0 && hlast != std::chrono::steady_clock::time_point{})
+            hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
         hlast = n;
     }
 };

@@ -84,6 +84,7 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::ahead_n)& ahead_n = chunk.ahead_n;
     decltype(Chunk::guess_for)& guess_for = chunk.guess_for;
     decltype(Chunk::normed)& normed = chunk.normed;
+    decltype(Chunk::cur_step)& cur_step = chunk.cur_step;
     int64_t l;
     // The Q2_0 pack's experts on the fused int8 kernels (moe_fused.hpp),
     // grouped on the GPU: no host sync.  Only where every expert's place is known before the routing -
@@ -103,7 +104,8 @@ struct Prefill::Run::Chunk::Experts {
         form.scale_down = mmq_dt == GGML_TYPE_NVFP4;
         return form;
     }
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
+    // NVFP4 experts: read in place from the blobs, on the FP4 block-scaled tensor cores or, on sm_89, as FP16 products a
+    // group at a time and FP8 ones for the streamed walk's flat batches
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
     // (the fused int8 kernels keep no FP32 input of the down product: a run whose adapter needs it takes MMQ)
@@ -202,6 +204,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::ahead_n)& ahead_n = experts.ahead_n;
     decltype(Experts::guess_for)& guess_for = experts.guess_for;
     decltype(Experts::normed)& normed = experts.normed;
+    decltype(Experts::cur_step)& cur_step = experts.cur_step;
     decltype(Experts::chunk)& chunk = experts.chunk;
     decltype(Experts::l)& l = experts.l;
     decltype(Experts::lay)& lay = experts.lay;

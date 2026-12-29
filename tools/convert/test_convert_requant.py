@@ -51,6 +51,37 @@ class PleFp8Test(unittest.TestCase):
         step = np.abs(ref).max(axis=1, keepdims=True) / 127.0
         self.assertTrue((np.abs(deq - ref) <= step * 0.6 + 1e-9).all())
 
+    def test_bf16_rows_round_the_product_once(self):
+        # E4M3 1.125 (code 0x39) times this F32 scale lands just above the BF16 midpoint between
+        # 1.984375 and 1.9921875: one rounding of the exact product gives 1.9921875 (0x3FFF),
+        # a float32 product rounded twice would give 1.984375 (0x3FFE)
+        scale = 1.7673611640930176
+        codes = np.full((1, S.PLE_DIM), 0x39, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x3FFF).all())
+
+    def test_bf16_rows_round_subnormals_on_the_fixed_grid(self):
+        # a product below the BF16 minimum normal (2^-126) lives on the fixed 2^-133 subnormal
+        # grid, not the value-relative grid the significand rounding uses. E4M3 0.5 (0x30) times
+        # this scale is 64.50001526 * 2^-133: one rounding gives 65 (0x0041); rounding the
+        # significand first would land on the 64.5 tie and give 64 (0x0040)
+        scale = struct.unpack("<f", struct.pack("<I", 0x00810002))[0]
+        codes = np.full((1, S.PLE_DIM), 0x30, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x0041).all())
+        # E4M3 1.125 (0x39) times this scale is 0.50001526 * 2^-133: one rounding gives 1 (0x0001)
+        scale = struct.unpack("<f", struct.pack("<I", 0x000071c8))[0]
+        codes = np.full((1, S.PLE_DIM), 0x39, dtype=np.uint8)
+        got = np.frombuffer(S.fp8_rows_to_bf16(codes, scale), dtype="<u2")
+        self.assertTrue((got == 0x0001).all())
+
+    def test_bf16_rows_reject_a_scale_that_overflows_bf16(self):
+        # 448 (the largest finite E4M3) times a scale above ~7.57e35 exceeds the BF16 maximum;
+        # the float64 product is finite, so only the rounded bits reveal the Inf
+        codes = np.full((1, S.PLE_DIM), 0x7E, dtype=np.uint8)
+        with self.assertRaises(S.ConvertError):
+            S.fp8_rows_to_bf16(codes, 1e37)
+
     def test_iq4_nl_positive_peak_is_not_clipped(self):
         # the codebook ends at +113 but -127: a block whose largest value is positive takes a negative scale, so the
         # peak lands on -127 instead of being clipped to 113/127 of itself

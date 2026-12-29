@@ -3,8 +3,10 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -54,6 +56,10 @@ struct Geometry {
     int img_token = 10, img_break = 12, img_end = 13;
     int adapter_rank = 0;   ///< the highest rank an adapter has at a place; 0: the start has none
 
+    /// The widest product a decode window's scratch holds (session.cpp, ffh and xq).
+    int64_t widest_product() const {
+        return std::max<int64_t>({n_ff, n_ff_exp, (int64_t) n_head * head_dim, 2 * (int64_t) n_embd});
+    }
     int sdsa_layers() const {
         int n = 0;
         for (const Block& b : blocks) n += b.kind == Kind::Sdsa;
@@ -77,6 +83,7 @@ struct TensorRef {
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    kernels::NativeExpertLayout layout;
 };
 
 struct Pack {

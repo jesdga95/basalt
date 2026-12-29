@@ -6,6 +6,7 @@
 //      still gets its native upload.
 //   2. A quantized key row (a shape-only row) + a Q8_0 source key: the key stays skipped and is served natively.
 //   3. index_code_bits on a missing row and a missing index.
+//   4. BF16 attention K/V stay in the dense arena even when the shared MMVQ kernels support BF16.
 // Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "basalt/models/builtin.hpp"
 #include "gguf_fixture.hpp"
@@ -61,16 +62,16 @@ std::vector<fixture::Kv> arch_keys() {
 
 // A shape-only quantized row (what the converter writes for a tensor the source tensors serve) and, with `bf16_key`,
 // the key as a raw BF16 row (index kind 4) in dense.bin.
-void write_pack(const fs::path& dir, bool bf16_key) {
+void write_pack(const fs::path& dir, bool bf16_key, const char* key = KEY) {
     fs::create_directories(dir);
     const uint64_t key_bytes = NE0 * NE1 * 2;
     std::string idx = "# align 256 pool " + std::to_string(bf16_key ? 2048 + 256 : 256) + " tensors 2\n";
     idx += std::string(QKV) + " 0 0 0 0 0 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     if (bf16_key)
-        idx += std::string(KEY) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
+        idx += std::string(key) + " 0 4 0 " + std::to_string(key_bytes) + " 256 " + std::to_string(key_bytes) +
                " 256 4 0 0 1 0 0 0 0 0 0 0\n";
     else
-        idx += std::string(KEY) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
+        idx += std::string(key) + " 0 0 0 0 256 0 256 4 8 0 32 0 0 0 0 0 0 0\n";
     std::ofstream(dir / "index.txt", std::ios::binary) << idx;
     std::vector<char> bytes(bf16_key ? key_bytes : 16);
     for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = (char) fixture::pattern(9, i);
@@ -229,6 +230,24 @@ int main() {
         std::set<std::string> skip{QKV};
         check(NativeDense::keep_unquantized_ple_key(pack_of(tmp.path / "none"), skip, err) && skip.size() == 1,
               "no key in the skip set: the index is not read");
+    }
+
+    std::printf("4. BF16 attention keys and values, Q8_0 projection\n");
+    for (const char* name : {"blk.11.attn_k.weight", "blk.11.attn_v.weight"}) {
+        const fs::path pack = tmp.path / name;
+        write_pack(pack, true, name);
+        const std::string shard = pack.string() + ".gguf";
+        fixture::write(shard, arch_keys(), {{QKV, {NE0, NE1}, 8, 1}, {name, {NE0, NE1}, 30, 2}});
+        Loaded l;
+        load(pack, shard, l);
+        check(l.ok, std::string(name) + " loads " + l.err);
+        const auto* w = l.wt.find(name);
+        check(!l.skip.count(name) && w && w->resident && w->data && !w->quantized() && !w->native_data,
+              "the BF16 projection stays in the arena");
+        uint64_t planned = 0;
+        check(NativeDense::plan_bytes({shard}, true, 0, -1, planned, l.err) &&
+                  l.dense.tensor_count() == 1 && planned == l.dense.weight_bytes(),
+              "only the Q8_0 projection is planned and uploaded");
     }
 
     std::printf(g_fail ? "native_dense_ple_key_test: %d FAILED\n" : "native_dense_ple_key_test: all passed\n", g_fail);

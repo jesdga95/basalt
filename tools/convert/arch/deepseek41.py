@@ -132,7 +132,7 @@ class DeepSeek41(Arch):
         "indexer.attn_k.weight", "indexer.attn_q_b.weight", "indexer.proj.weight",
     })
 
-    def check_tensors(self, tensors: dict) -> None:
+    def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
         from model_sections import ConvertError
         for name, t in tensors.items():
             want = None

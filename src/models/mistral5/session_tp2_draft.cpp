@@ -210,7 +210,7 @@ model::Result Session::draft_begin_tp2(int32_t anchor, int64_t pos, int n) {
             try {
                 const bk::PdlScope pdl(true, true);
                 if (!gr.begin(st, er)) return false;
-                draft_chain_tp2(rank, steps, keys);
+                record(gr, st, [&] { draft_chain_tp2(rank, steps, keys); });
                 return gr.end(st, er, core::CapturedGraph::Priority::Captured);
             } catch (const std::exception& e) { er = e.what(); return false; }
         };

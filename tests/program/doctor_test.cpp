@@ -43,6 +43,15 @@ int main() {
         check(f.problem && has(f.text, "compute capability 12.0") && has(f.text, "found GPU 1 RTX 4090 (8.9)"),
               "an Ada card alone: a problem naming what was found");
     }
+    check(!check_gpus({b5090, b4090}, true, 89).problem, "an 8.9 build takes the RTX 4090 beside a 12.0 card");
+    {
+        const Finding none = check_gpus({}, true, 89), wrong = check_gpus({b5090}, true, 89);
+        check(none.problem && has(none.text, "no GPU is visible") && has(none.text, "Ada Lovelace") &&
+                  has(none.text, "compute capability 8.9") && !has(none.text, "Blackwell"), "an 8.9 build with no card visible names the GPU it needs");
+        check(wrong.problem && has(wrong.text, "found GPU 0 RTX 5090 (12.0)") && has(wrong.text, "Ada Lovelace") &&
+                  has(wrong.text, "compute capability 8.9") && !has(wrong.text, "Blackwell"),
+              "an 8.9 build with a 12.0 card alone: what was found and what it needs");
+    }
     check(check_gpus({b5090}, true, 121).problem, "a 12.1 build refuses a 12.0 card");
     check(!check_gpus({spark}, true, 121).problem, "a 12.1 build takes the GB10");
     {

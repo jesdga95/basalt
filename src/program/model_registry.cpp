@@ -110,7 +110,9 @@ std::string experts_quant(const std::string& layout, const core::Json& meta) {
     return heaviest(bytes);
 }
 
-// The dense weights' format: the quantized type with the most bytes among the tensors, else the heaviest full-precision one.
+// The dense weights' format: a UD pack with several quantized tensor types takes the UD tag in its name (as
+// experts_quant does); otherwise the quantized type with the most bytes among the tensors, else the heaviest
+// full-precision one.
 std::string dense_quant(const core::Json& meta) {
     const core::Json* tensors = meta.get("tensors");
     if (tensors == nullptr || !tensors->is_object()) return {};
@@ -121,6 +123,10 @@ std::string dense_quant(const core::Json& meta) {
         if (type == nullptr || !type->is_string()) continue;
         const uint64_t n = nb != nullptr && nb->is_number() ? nb->u64() : 1;
         (full_precision(type->s) ? full : quantized)[type->s] += n;
+    }
+    if (quantized.size() > 1) {
+        const std::string tag = ud_tag(meta);
+        if (!tag.empty()) return tag;
     }
     return quantized.empty() ? heaviest(full) : heaviest(quantized);
 }

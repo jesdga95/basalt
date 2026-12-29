@@ -21,18 +21,17 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     }
     const int E = (int) m.g->n_expert;
     const Fp4FusedPtrs fp = fp4_fused_ptrs(m.Xq, m.Hq, m.GU, m.T, E);
-    if (m.mixed32_ok) fp4::quantize_tokens(m.mixed, T, N, N, fp.a4x, fp.gsx, m.cs);
-    else fp4::quantize_tokens_f16(m.mixed_h, T, N, N, fp.a4x, fp.gsx, m.cs);
+    fp4::quantize_batch_tokens(m.mixed32_ok ? m.mixed : nullptr, m.mixed_h, T, (int) N, (int) FF, fp.a4x, fp.gsx, m.cs);
     fused::group(m.ids, T * K, (int) K, E, fp.grp, m.slot_dev, m.src_dev, m.cs);
     // Tables layout in moe_fused.cu: cnt[E] at offset 0, off[E + 1] immediately after at offset E.
     const int32_t* off_dev = reinterpret_cast<const int32_t*>(fp.grp) + E;
-    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate);
+    fp4::plan_blocks(off_dev, E, fp.tile_off, fp.blk_off, m.cs, fp.blk_gate, fp.map);
     // the TMA down product leaves BF16 slot rows in Dm's region
     const bool tma = fp4::tma_fits((int) N, (int) FF);
     const auto& f = lay.fmt[(size_t) l];
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[(size_t) cur_step];
+    const size_t kend = seq_start[(size_t) cur_step + 1];
     // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
     // expert is resident under TP
     const bool tp = m.tp_sync != nullptr;
@@ -70,6 +69,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.tile_off = fp.tile_off + e0;
         b.blk_off = fp.blk_off + e0;
         b.blk_gate = fp.blk_gate + e0;
+        b.map = fp.map;
+        b.first = e0;
         b.ids = m.src_dev;
         b.a4x = fp.a4x;
         b.gsx = fp.gsx;

@@ -36,7 +36,10 @@ import model_sections as S
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-import ggufq  # noqa: E402
+from gguf_rows import (  # noqa: E402
+    DEQUANT_TYPES, FLOAT_TYPES, expert_stored_job as _expert_stored_job, f32_to_bf16 as _f32_to_bf16,
+    read_f32 as _read_f32, row_bytes as _row_bytes,
+)
 from gguf_reader import BLOCK_GEOMETRY, GGUFFile, TensorInfo  # noqa: E402
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile, TENSOR_ALIGN, Stream  # noqa: E402
@@ -46,15 +49,12 @@ TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40}
 Q8_0 = 8
 NVFP4 = 40
 EXPERTS_PER_JOB = 16
-FLOAT_TYPES = ("F32", "BF16", "F16")
 # Expert encodings copied as stored: the engine's native expert kernels (CUDA kernels::native_expert_layout and the CPU
 # cpu::native_fmt) read them in place, gate/up and down each in its own type. Not Q2_0 gate/up: the CPU's Q2_0 gate/up
 # rows (kernels/cpu/pool_native.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
 STORED_GATE_UP_TYPES = frozenset({"Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"})
 STORED_MIXED_GU_TYPES = frozenset({"IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S"})
 STORED_DOWN_TYPES = frozenset({"Q8_0", "Q2_0", "IQ4_NL"})
-# Quantized types tools/ggufq.py dequantizes (dense tensors are rounded from their values to the engine's types).
-DEQUANT_TYPES = frozenset(t.name for t in ggufq.GGMLQuantizationType if t.name not in FLOAT_TYPES)
 
 # Attention projection suffixes (after `blk.N.`) that the inkling2 engine requires in Q8_0.
 Q8_SUFFIXES = frozenset({
@@ -78,41 +78,6 @@ CTRL_RE = re.compile(r"^loop_(q|k|v|ffn)_ctrl_(down|gain|forget)\.weight$")
 EXPERT_RE = re.compile(r"^blk\.(\d+)\.(ffn_gate_up_exps|ffn_down_exps)\.weight$")
 # NVFP4 expert tensors carry one FP32 scale per expert in a tensor beside them; the pack folds it into the blob's tail
 EXPERT_SCALE_RE = re.compile(r"^blk\.(\d+)\.(ffn_gate_up_exps|ffn_down_exps)\.scale$")
-
-
-def _f32_to_bf16(x: np.ndarray) -> np.ndarray:
-    """Round float32 array to BF16 (uint16) using round-to-nearest-even."""
-    u = np.ascontiguousarray(x, dtype="<f4").view("<u4")
-    # Preserve NaN payloads; round-to-nearest-even for finite/inf
-    lsb = (u >> 16) & 1
-    rounded = u + np.uint32(0x7FFF) + lsb
-    is_nan = (u & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
-    out = (rounded >> 16).astype("<u2")
-    if is_nan.any():
-        out = np.where(is_nan, ((u >> 16) | np.uint32(0x0040)).astype("<u2"), out)
-    return out
-
-
-def _read_f32(path: str, offset: int, nbytes: int, type_name: str) -> np.ndarray:
-    buf = H.pread(path, offset, nbytes)
-    if type_name == "F32":
-        return np.frombuffer(buf, dtype="<f4").copy()
-    if type_name == "BF16":
-        return H.bf16_values(buf)
-    if type_name == "F16":
-        return np.frombuffer(buf, dtype="<f2").astype(np.float32)
-    if type_name in DEQUANT_TYPES:
-        raw = np.frombuffer(buf, dtype=np.uint8)
-        return ggufq.dequantize(raw, ggufq.GGMLQuantizationType[type_name]).astype(np.float32).reshape(-1)
-    raise S.ConvertError(f"unsupported tensor type {type_name} for float read")
-
-
-def _row_bytes(type_name: str, cols: int) -> int:
-    """Bytes of one row of `cols` values in a ggml type."""
-    block_elems, block_bytes = BLOCK_GEOMETRY[type_name]
-    if cols % block_elems:
-        raise S.ConvertError(f"{type_name} width {cols} is not a multiple of {block_elems}")
-    return cols // block_elems * block_bytes
 
 
 def _read_bf16_bytes(path: str, offset: int, nbytes: int, type_name: str) -> bytes:
@@ -152,16 +117,6 @@ def _expert_nvfp4_job(args):
             out.append(C.nvfp4_rows(codes, sc).tobytes())
             tail.append(gs)
         out.append(np.array(tail + [0.0], dtype="<f4").tobytes())
-    return b"".join(out)
-
-
-def _expert_stored_job(args):
-    """Copy experts [e0, e1) of one layer as stored: [gate | up | down] blobs (gate_up is gate rows, then up rows)."""
-    gu_path, gu_off, gu_eb, dn_path, dn_off, dn_eb, e0, e1 = args
-    out = []
-    for e in range(e0, e1):
-        out.append(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)))
-        out.append(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)))
     return b"".join(out)
 
 

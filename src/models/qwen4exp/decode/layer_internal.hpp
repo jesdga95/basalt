@@ -121,6 +121,32 @@ if (w.has_offset || p.offset != nullptr) {            err = name + ": an S2 form
 // kind therefore comes from the manifest's `source_type`, through the index.
 if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);        return true;    }    s_gemv_q8k_split(xq8k, p.codes, p.scales, p.offset, y, n_in, n_out, f, stream);    return true;}
 
+// A QSA projection in either engine form: native GGUF blocks through `gemv_quantized`, or a resident BF16
+// matrix through the BF16 GEMV the indexer and router already use.  A BF16 tensor has no S-form or planes, so
+// the quantized path cannot be built for it.
+inline bool project_qsa(const WeightRef& w, const std::string& name, const float* x_f32, const uint8_t* x80,
+                        const uint8_t* xq8k, float* y, int64_t n_in, int64_t n_out, void* stream, std::string& err,
+                        bool x_q8_1_ready = false) {
+    if (w.native_data == nullptr && w.kind == WeightKind::Bf16InF32) {
+        if (x_f32 == nullptr || !w.data || !stream || n_in != w.ne0 || n_out != w.ne1) {
+            err = name + ": BF16 projection requires matching FP32 input";
+            return false;
+        }
+        try {
+            project_bf16(x_f32, (const uint16_t*) w.data, y, n_in, n_out, stream);
+        } catch (const std::exception& error) {
+            err = name + ": " + error.what();
+            return false;
+        }
+        return true;
+    }
+    basalt::kernels::SForm f;
+    Planes p;
+    if (!sform_of(w, f, name, err)) return false;
+    if (!plane_ptrs(w, name, p, err)) return false;
+    return gemv_quantized(w, p, f, x80, xq8k, y, n_in, n_out, name, stream, err, x_f32, x_q8_1_ready);
+}
+
 // the per-stage timer's events (layer_run.cpp has its switch and its report)
 constexpr int STAGE_SLOTS = 20;
 

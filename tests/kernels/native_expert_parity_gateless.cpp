@@ -1,5 +1,5 @@
 // tests/kernels/native_expert_parity_gateless.cpp - a gateless squared-ReLU expert (no gate rows: h = relu(c tanh(u /
-// c))^2) in MXFP4 at a 768-wide latent and 4,096 inner values, three ways: the float reference over ggml's dequantized
+// c))^2) at a 768-wide latent and 4,096 inner values, three ways: the float reference over ggml's dequantized
 // rows, the CPU tier (native_fmt_gateless) and the GPU's grouped kernel (native_expert_gateless). Each differs from the
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
@@ -11,19 +11,19 @@
 
 namespace native_expert_parity_test {
 
-int check_gateless(cudaStream_t s) {
+static int gateless_pair(cudaStream_t s, ggml_type up_type, ggml_type down_type) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
-    const int t39 = GGML_TYPE_MXFP4;
+    std::printf("gateless pair %d/%d\n", (int) up_type, (int) down_type);
     int failures = 0;
     cpu::NativeFmt f;
     std::string err;
-    if (!cpu::native_fmt(t39, t39, GH, GF, f, err)) {
+    if (!cpu::native_fmt(up_type, down_type, GH, GF, f, err)) {
         std::printf("gateless: %s\n", err.c_str());
         return 1;
     }
     cpu::native_fmt_gateless(f, cap);
-    auto L = basalt::kernels::native_expert_layout(t39, t39, GH, GF);
+    auto L = basalt::kernels::native_expert_layout(up_type, down_type, GH, GF);
     basalt::kernels::native_expert_gateless(L, cap);
     if (L.bytes != f.bytes || L.down_off != f.down_off) {
         std::printf("gateless: the GPU layout (%zu, down at %zu) and the CPU's (%zu, down at %zu) disagree\n", L.bytes,
@@ -34,17 +34,27 @@ int check_gateless(cudaStream_t s) {
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 0.05f);
     std::vector<uint8_t> blob(f.bytes);
-    const auto* tf = ggml_get_type_traits((ggml_type) t39);
+    const auto* tf = ggml_get_type_traits(up_type);
+    const auto* td = ggml_get_type_traits(down_type);
+    if (!tf->from_float_ref || !td->from_float_ref) {
+        blob = synthetic_blob(f, 5);
+        // IQ grid values include a sub-block multiplier. Keep the random rows on the same scale as MXFP4.
+        const uint16_t scale = 0x0C00;  // 2^-12
+        for (size_t off = 0; off < f.down_off; off += ggml_type_size(up_type))
+            std::memcpy(blob.data() + off, &scale, 2);
+        for (size_t off = f.down_off; off < f.bytes; off += ggml_type_size(down_type))
+            std::memcpy(blob.data() + off, &scale, 2);
+    }
     std::vector<float> U((size_t) GF * GH), D((size_t) GH * GF), row((size_t) std::max(GH, GF));
     for (int64_t r = 0; r < GF; ++r) {
         for (int64_t i = 0; i < GH; ++i) row[i] = nd(rng);
-        tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
+        if (tf->from_float_ref) tf->from_float_ref(row.data(), blob.data() + r * f.up_row, GH);
         tf->to_float(blob.data() + r * f.up_row, U.data() + r * GH, GH);
     }
     for (int64_t r = 0; r < GH; ++r) {
         for (int64_t i = 0; i < GF; ++i) row[i] = nd(rng);
-        tf->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
-        tf->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * GF, GF);
+        if (td->from_float_ref) td->from_float_ref(row.data(), blob.data() + f.down_off + r * f.d_row, GF);
+        td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * GF, GF);
     }
     std::normal_distribution<float> xd(0.f, 8.f);   // wide enough that the cap bites on some rows
     std::vector<float> x((size_t) NT * GH);
@@ -85,7 +95,7 @@ int check_gateless(cudaStream_t s) {
         }
         // Apply the original clamp to the same rounded projection. Include a split across an odd row.
         cpu::NativeFmt up;
-        if (!cpu::native_fmt(t39, t39, GF, GH, up, err) || up.d_row != f.up_row) return 1;
+        if (!cpu::native_fmt(up_type, up_type, GF, GH, up, err) || up.d_row != f.up_row) return 1;
         up.down_off = f.up_off;
         std::vector<float> raw(GF);
         float* rp[1] = {raw.data()};
@@ -100,6 +110,7 @@ int check_gateless(cudaStream_t s) {
                 }
                 if (std::memcmp(fp[k], raw.data(), GF * sizeof(float))) ++failures;
             }
+            if (up_type != GGML_TYPE_MXFP4 || down_type != GGML_TYPE_MXFP4) continue;
             const auto start = std::chrono::steady_clock::now();
             for (int i = 0; i < 400; ++i) cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, (int) GF);
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 400;
@@ -120,9 +131,9 @@ int check_gateless(cudaStream_t s) {
             differ += std::memcmp(one.data(), got_c.data() + k * GH, GH * 4) != 0;
         }
         const double r = rel(got_c, ref);
-        std::printf("gateless mxfp4 cpu: rel %.2e vs float (%d of %lld inner values past the cap); a token alone: %s\n", r,
+        std::printf("gateless cpu: rel %.2e vs float (%d of %lld inner values past the cap); a token alone: %s\n", r,
                     capped, (long long) (NT * GF), differ ? "MISMATCH" : "bitwise equal");
-        if (r > 2e-2 || differ) ++failures;
+        if (!std::isfinite(r) || r > 2e-2 || differ) ++failures;
     }
     // (c) the GPU: one group holding the NT entries, then each entry alone
     {
@@ -199,13 +210,14 @@ int check_gateless(cudaStream_t s) {
         std::printf("gateless mxfp4 gpu vs FP64: max abs %.3e, max relative %.3e (%.6g vs %.6g)\n",
                     max_abs, max_rel, got_g[worst], full[worst]);
         const double r = rel(got_g, ref);
-        std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
+        std::printf("gateless gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
                     same ? "bitwise equal" : "MISMATCH");
-        if (r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
+        if (!std::isfinite(r) || r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
+        if (up_type == GGML_TYPE_MXFP4 && down_type == GGML_TYPE_MXFP4) {
         // the fused up + squared ReLU + q8_1 kernel against the gate/up kernel then the squared ReLU: the same bits at every entry
         // count (one entry, two and more each have their own sums), and each entry the CPU tier's row to rounding
         {
-            bool eq = true;
+            bool eq = true, finite = true;
             double worst = 0, worst_abs = 0;
             std::vector<float> on((size_t) 16 * GH), off((size_t) 16 * GH);
             for (int n = 1; n <= 13; ++n) {
@@ -225,12 +237,14 @@ int check_gateless(cudaStream_t s) {
                 eq = eq && std::memcmp(on.data(), off.data(), (size_t) n * GH * 4) == 0;
                 std::vector<float> got(on.begin(), on.begin() + (size_t) n * GH), want((size_t) n * GH);
                 for (int k = 0; k < n; ++k) std::copy_n(got_c.begin() + (size_t) ent[k] * GH, GH, want.begin() + (size_t) k * GH);
-                worst = std::max(worst, rel(got, want));
+                const double r = rel(got, want);
+                finite &= std::isfinite(r);   // std::max drops a NaN
+                worst = std::max(worst, r);
                 for (size_t i = 0; i < got.size(); ++i) worst_abs = std::max(worst_abs, (double) std::fabs(got[i] - want[i]));
             }
             std::printf("gateless mxfp4 gpu: the fused up + squared ReLU kernel vs the two kernels at 1..13 entries: %s; worst vs the CPU: %.2e relative, %.2e absolute\n",
                         eq ? "bitwise equal" : "MISMATCH", worst, worst_abs);
-            if (!eq || worst > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
+            if (!eq || !finite || worst > 2e-2 || cudaGetLastError() != cudaSuccess) ++failures;
             const int32_t w1[2] = {0, 1};   // back to one token, as the microbench below expects
             cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);
             cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);
@@ -247,6 +261,7 @@ int check_gateless(cudaStream_t s) {
         cudaStreamSynchronize(s);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100;
         std::printf("bench gateless mxfp4 expert 768x4096, one token: %.1f us (%.0f GB/s)\n", us, blob.size() / us / 1e3);
+        }
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
             cudaFree(q);
     }
@@ -649,4 +664,41 @@ int bench_down_sparse(cudaStream_t s) {
     }
     return failures;
 }
+
+int check_gateless(cudaStream_t s) {
+    // Up/down pairs from Unsloth NemoChonk Nano GGUFs and the fork's earlier mixed packs.
+    constexpr ggml_type pairs[][2] = {
+        {GGML_TYPE_Q3_K, GGML_TYPE_Q2_K},
+        {GGML_TYPE_Q3_K, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_Q3_K, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_S},
+        {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_S},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_K},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XS},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_MXFP4},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_K},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_MXFP4, GGML_TYPE_IQ3_XXS},
+        {GGML_TYPE_MXFP4, GGML_TYPE_IQ3_S},
+        {GGML_TYPE_MXFP4, GGML_TYPE_IQ2_S},
+        {GGML_TYPE_MXFP4, GGML_TYPE_MXFP4},
+    };
+    int failures = 0;
+    for (const auto& pair : pairs) failures += gateless_pair(s, pair[0], pair[1]);
+    return failures;
+}
+
 }  // namespace native_expert_parity_test

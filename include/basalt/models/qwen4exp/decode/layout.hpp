@@ -54,9 +54,10 @@ struct ModelGeometry {
     // gated residual, on every layer
     int64_t hc = 4;
     int64_t hc_lr = 320;
-    /// The forms the pack's weights are in (from its sections, not its metadata): the prompt path's readers follow them.
+    /// The forms the pack's weights are in (its sections and its tensors' types): the prompt path's readers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
+    bool bf16_dense = false;     ///< a dense projection is a BF16 matrix (the prompt path's BF16 products need their buffer)
 
     // MoE, on every layer
     int64_t n_expert = 512;   ///< 0: a dense model

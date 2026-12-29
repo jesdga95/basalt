@@ -5,6 +5,7 @@
 //
 // Not a correctness test - the *_parity binaries are that - but the two run from the same fixtures, so a kernel that
 // gets slower between two builds shows up next to the number that says it still answers the same.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/cell_expand.hpp"
 #include "models/glm5next/kernels/expert_sum.hpp"
 #include "models/glm5next/kernels/head_transpose.hpp"
@@ -87,7 +88,7 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) {
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) {
             have = true;
             break;
         }

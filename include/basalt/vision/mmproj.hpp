@@ -9,7 +9,9 @@
 
 #include <cstdint>
 #include <map>
+#include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::vision {
@@ -41,7 +43,8 @@ public:
     /// Reads the projector GGUF at `range` in place (a whole file, or the `vision/mmproj` section of a .basalt; mapped
     /// when the file system refuses unbuffered reads), parses the header and checks it is the `projector` type.  False
     /// with `err` otherwise.
-    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger");
+    /// With map_only, read directly from the file view without allocating a second copy beside a running model.
+    bool open(const core::FileRange& range, std::string& err, const char* projector = "qwen3vl_merger", bool map_only = false);
 
     /// Drops the file's bytes: tensor pointers are invalid afterwards, hp() stays.  For callers that copied the weights.
     void release();
@@ -51,7 +54,8 @@ public:
     const std::string& projector() const { return projector_; }
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
-    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
+    /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.  A BF16 or F32
+    /// request for an F16 tensor (an F16 projector file) is served from a converted copy, made once on first use.
     const TensorRef* need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const;
 
 private:
@@ -62,6 +66,13 @@ private:
     Hparams hp_;
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;
+    struct Converted {
+        TensorRef ref;
+        std::vector<uint16_t> bf16;
+        std::vector<float> f32;
+    };
+    mutable std::mutex conversion_mu_;
+    mutable std::map<std::pair<std::string, uint32_t>, Converted> converted_;
 };
 
 }  // namespace basalt::vision

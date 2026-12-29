@@ -324,6 +324,23 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
     return {};
 }
 
+uint64_t DsparkWeights::fold_reclaim_bytes() const {
+    if (df2) return df2->fold_reclaim_bytes();
+    if (finished_) return 0;
+    const uint64_t ff = (uint64_t) geo.n_ff;
+    const struct {
+        uint64_t rows, K;
+    } m[kFp4Mats] = {{kQ, kE}, {kKV, kE}, {kKV, kE}, {kE, kQ}, {ff, kE}, {ff, kE}, {kE, ff}};
+    uint64_t per_layer = 0;
+    for (int i = 0; i < kFp4Mats; ++i) {
+        const size_t q8_b = q8_bytes(m[i].rows, m[i].K), fp4_b = bk::nvfp4p::bytes((int64_t) m[i].rows, (int64_t) m[i].K);
+        if (q8_b > fp4_b) per_layer += q8_b - fp4_b;
+    }
+    uint64_t total = per_layer * (uint64_t) layer.size();
+    if (rnn_w) total += (uint64_t) kDsRnn * (2 * kDsRank + 2 * kE) * 2;
+    return total;
+}
+
 DsHead DsparkWeights::head_args() const {
     DsHead h;
     h.head = head;

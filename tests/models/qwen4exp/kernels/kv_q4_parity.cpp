@@ -382,6 +382,9 @@ int main() {
         stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
         stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
 
+        // the kernels write the host pools: pin them, for a driver without pageable memory access
+        for (auto* v : {&h_kh_ref, &h_vh_ref, &h_kh_new, &h_vh_new})
+            ck(cudaHostRegister(v->data(), v->size(), cudaHostRegisterDefault), "host register");
         k::fwht256_inplace_cuda(d_kf, T * H, nullptr);
         k::fwht256_inplace_cuda(d_vf, T * H, nullptr);
         k::kv_append_q4(d_k_ref, d_v_ref, d_table, pos0, T, d_kf, d_vf, s, nullptr, &host_ref, &stage_ref, true);
@@ -419,6 +422,7 @@ int main() {
                         (void*) d_k_new, (void*) d_v_new, (void*) d_ks_ref, (void*) d_vs_ref, (void*) d_ks_new,
                         (void*) d_vs_new, (void*) d_kh_ref, (void*) d_vh_ref, (void*) d_kh_new, (void*) d_vh_new})
             cudaFree(p);
+        for (auto* v : {&h_kh_ref, &h_vh_ref, &h_kh_new, &h_vh_new}) ck(cudaHostUnregister(v->data()), "host unregister");
     }
 
     cudaFree(d_src);

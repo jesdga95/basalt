@@ -130,7 +130,7 @@ class SleepControl(unittest.TestCase):
     def test_failed_wake_keeps_automatic_admission_blocked(self):
         self.post("/sleep")
         self.engine.parked = {0: 30000}
-        self.svc.WAKE_VRAM_WAIT_S = 0
+        self.svc.min_free_vram_wait_s = 0.1                # the wait is short here: the memory never comes back
         with mock.patch("serve.service_load.vram.free_mib", return_value=100), \
                 mock.patch("serve.service_load.vram.holders", return_value="another process"):
             self.assertEqual(self.post("/wake")[0], 503)

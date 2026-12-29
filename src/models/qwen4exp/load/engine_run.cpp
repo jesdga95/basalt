@@ -15,6 +15,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
+#include "basalt/platform/vram_backing.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -29,6 +30,7 @@ namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     using namespace basalt::models::qwen4exp::generate;
+    if (o.serve && o.release_vram_commit) basalt::platform::protect_vram_context();
     Context context;
     std::string& ppl_base = o.ppl_base;
     std::string& ppl_out = o.ppl_out;
@@ -168,6 +170,19 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         };
         o.native_dense = !holds("attn_output.weight") && !holds("ssm_out.weight");
         o.hc_bf16 = !hc_fp8 && !holds("hc_attn_down.weight");
+        // a projection a pack keeps as a BF16 matrix (ISTA's GSQ-RCO quants keep the QSA K and V there): the prompt
+        // path reads it through its BF16 product, which needs the FP32 product buffer bound
+        const basalt::core::Json* tensors = model_file.meta().get("tensors");
+        if (tensors != nullptr && tensors->is_object()) {
+            for (const auto& [name, entry] : tensors->members) {
+                const basalt::core::Json* type = entry.get("type");
+                if (type != nullptr && type->is_string() && type->s == "BF16" &&
+                    basalt::core::NativeDense::projection_name(name)) {
+                    o.bf16_dense = true;
+                    break;
+                }
+            }
+        }
         basalt::core::NativeDense::set_served_elsewhere(std::move(i8_names));
     }
     const basalt::core::PackFiles pack_files = basalt::core::PackFiles::from(srcs);

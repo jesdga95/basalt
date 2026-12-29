@@ -35,6 +35,7 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
+                g.bf16_dense = o.bf16_dense;
                 K = g.n_expert_used;
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {

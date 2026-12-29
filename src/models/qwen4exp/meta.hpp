@@ -74,6 +74,11 @@ inline std::string geometry_from_meta(const Meta& g, core::ModelGeometry& out) {
             refused += std::string(refused.empty() ? "" : "; ") + f.key + " = " + std::to_string(*f.into) +
                        ", the kernels are built for " + std::to_string(f.builtin);
     }
+    if (const MetaValue* nn = g.get("qwen4exp.nextn_predict_layers")) {
+        const int64_t nextn = (int64_t) nn->u;
+        if (nextn > 0 && out.n_layers > nextn && (out.n_layers - nextn) % out.qsa_interval == 0)
+            out.n_layers -= nextn;
+    }
     // a dense model: no expert_count (llama.cpp writes none), its feed-forward width in feed_forward_length
     if (!g.get("qwen4exp.expert_count")) out.n_expert = 0;
     if (out.n_expert == 0) {

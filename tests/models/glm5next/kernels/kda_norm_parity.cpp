@@ -2,6 +2,7 @@
 // oracle: per lane the q-major fmaf chain of squares, the shfl_down butterfly, the fp32 scale and gate. The model's
 // head is 128 wide (ssm_norm[128], eps attention.layer_norm_rms_epsilon); 192 runs as the asymmetric canary, 16 as
 // the under-a-warp one - the launcher must still start for a row narrower than 32 channels.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/kda_norm.hpp"
 
 #include <cuda_runtime.h>
@@ -47,6 +48,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -59,10 +63,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 
@@ -110,7 +114,7 @@ int main() {
         float worst = 0.0f, worst_rel = 0.0f;
         for (size_t i = 0; i < n; ++i) {
             const float d = std::fabs(out_gpu[i] - out_cpu[i]);
-            worst = std::fmax(worst, d);
+            worst = worse(worst, d);
             const float m = std::fabs(out_cpu[i]);
             if (m > 1e-3f) worst_rel = std::fmax(worst_rel, d / m);
         }

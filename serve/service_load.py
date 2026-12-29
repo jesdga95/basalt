@@ -34,6 +34,10 @@ class ServiceLoad:
         except Exception:
             return None
 
+    def vram_wait_deadline(self) -> float | None:
+        """When a wait for VRAM gives up: None for no limit, which is what `min_free_vram_wait_s` 0 asks for."""
+        return None if not self.min_free_vram_wait_s else time.time() + self.min_free_vram_wait_s
+
     def stop(self):
         """Shutdown has begun: a request still in flight no longer restarts the engine."""
         self.stopping.set()
@@ -115,8 +119,12 @@ class ServiceLoad:
             reap()   # EngineStuck here means it is genuinely still exiting: the honest answer
         if self.min_free_vram_mib:
             free = self.free_vram_mib()
-            deadline = time.time() + 15                 # memory just released elsewhere may take a moment
-            while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
+            deadline = self.vram_wait_deadline()        # memory just released elsewhere may take a moment
+            while free is not None and free < self.min_free_vram_mib:
+                if deadline is not None and time.time() >= deadline:
+                    break
+                if self.stopping.is_set():              # a wait with no limit ends at the shutdown, not never
+                    raise EngineDied("the server is stopping")
                 time.sleep(0.5)
                 free = self.free_vram_mib()
             if free is not None and free < self.min_free_vram_mib:
@@ -274,6 +282,35 @@ class ServiceLoad:
             return {"pending": dict(self.vram_queued) if self.vram_queued is not None else None,
                     "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error}
 
+    def trim(self, wait: float = 2.0) -> dict:
+        """POST /v1/trim: the engine moves its parked and live conversations to the disk tier and gives back the RAM
+        it can without a reload. Runs between requests only; with one running the engine trims itself when RAM runs
+        low, so this reports busy instead of queueing."""
+        if not hasattr(self.engine, "trim"):
+            raise ValueError("this engine cannot trim its memory")
+        if not self.loaded():
+            return {"status": "not loaded"}
+        if getattr(self.engine, "asleep", False) is True:
+            return {"status": "asleep"}
+        busy = {"status": "busy", "note": "a request is running; the engine trims itself if RAM runs low"}
+        if not self.fifo.acquire(timeout=wait):
+            return busy
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not ctl.acquire(timeout=wait):
+            self.fifo.release()
+            return busy
+        try:
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy"):
+                    return busy
+            got = self.engine.trim()
+            print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
+            return {"status": "ok", **got}
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
+
     def trace(self) -> dict:
         """POST /v1/trace: a flight recorder dump of the running engine (--trace-ring), also while a request
         decodes."""
@@ -382,11 +419,12 @@ class ServiceLoad:
         except WakeBlocked as e:                        # nothing was touched: it stays asleep until the memory is free
             print(f"[server] error: the model cannot wake: {e}", flush=True)
             raise GpuBusy(f"the model cannot wake: {e}") from None
-        except (ValueError, EngineDied) as e:
-            log = getattr(self.engine, "log_path", None)
-            print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
-                  flush=True)
-            return False
+        except EngineDied as e:
+            if self.stopping.is_set():                  # the wait ended at the shutdown: there is nothing to restart
+                raise
+            return self._wake_failed(e)
+        except ValueError as e:                         # a wake the engine could not do: its state is gone
+            return self._wake_failed(e)
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept
@@ -396,7 +434,12 @@ class ServiceLoad:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
         return True
 
-    WAKE_VRAM_WAIT_S = 15.0                              # for memory just released elsewhere
+    def _wake_failed(self, e: Exception) -> bool:
+        """The wake failed and the engine is ended: the caller loads the model again at once."""
+        log = getattr(self.engine, "log_path", None)
+        print(f"[server] warning: waking the model failed ({e}); loading it again now{', log ' + log if log else ''}",
+              flush=True)
+        return False
 
     def _wake_vram_check(self, parked: dict[int, int] | None) -> str | None:
         """Whether the VRAM a sleeping engine's state needs is free again on each card; None if so (or unknown), else who
@@ -404,7 +447,7 @@ class ServiceLoad:
         restore into a card someone else filled fails halfway, and the state is then lost."""
         if not parked:
             return None
-        deadline = time.time() + self.WAKE_VRAM_WAIT_S
+        deadline = self.vram_wait_deadline()
         while True:
             short = {}
             for g, need in parked.items():
@@ -413,7 +456,9 @@ class ServiceLoad:
                     short[g] = (need, free)
             if not short:
                 return None
-            if time.time() >= deadline:
+            if self.stopping.is_set():                  # the shutdown ends the wait: say so, not "the memory is short"
+                raise EngineDied("the server is stopping")
+            if deadline is not None and time.time() >= deadline:
                 held = vram.holders(list(short))
                 what = "; ".join(f"GPU {g} needs {n} MiB and has {f} MiB free" for g, (n, f) in short.items())
                 return what + (f"; held by {held}" if held else "") + " - the model stays asleep until that is free"

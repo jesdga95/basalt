@@ -214,14 +214,4 @@ struct KvCompactPlan {
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);
 
-/// Output of GPU SpecInfer multi-child tree rejection sampling.
-struct TreeVerifyOut {
-    int32_t path[32];     // accepted node indices (path[0] = 0, length = len)
-    int32_t tokens[32];   // accepted draft tokens + final bonus token (length = len)
-    int32_t len;          // 1..T (accepted = len - 1)
-};
-/// SpecInfer multi-child rejection sampling over a verified DraftTree at temperature > 0.
-void tree_verify_sample(const float* logits, int n_vocab, int T, const DraftTree* tree, const int32_t* fallback_picks,
-                        float temperature, uint64_t seed, uint64_t counter, TreeVerifyOut* out, void* stream);
-
 }  // namespace basalt::kernels

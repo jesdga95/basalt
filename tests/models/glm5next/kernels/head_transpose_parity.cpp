@@ -2,6 +2,7 @@
 // activations in: a token-major [token][head][width] block against its head-major [head][token][width] copy, and one
 // head's [token][width] block stored back into a token-major row. Both have an exact answer, so every float is
 // compared bit for bit, and a token read alone must give the same bytes as the same token inside a window.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/head_transpose.hpp"
 
 #include <cuda_runtime.h>
@@ -54,7 +55,7 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12) {
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
             if (cudaSetDevice(d) != cudaSuccess) continue;
             have_device = true;
             break;

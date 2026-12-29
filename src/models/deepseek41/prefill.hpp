@@ -21,6 +21,8 @@ public:
     std::function<void(int layer, const float* x, int T, void* stream)> layer_tap;
     /// Optional: a chunk of T tokens at pos0 has run; false with `err` fails the read.
     std::function<bool(int T, int64_t pos0, std::string& err)> chunk_done;
+    /// The next run()'s text rows, but for position 0, keep off the first token's experts (first_token_experts.hpp).
+    bool short_text = false;
     /// Runs tokens[0..n) at positions pos0.. through the layers, chunk by chunk, leaving the layer state exactly as
     /// n single-token steps would for what any token from the read's stop on reads. `rows_after`: positions between these
     /// tokens and the stop (-1 unknown): rows further from it than the layers past the first ratio-1 layer can see stop at
@@ -30,6 +32,10 @@ public:
                      const int32_t* next_tokens = nullptr, int next_n = 0) = 0;
     /// The last run left rows short of the last layers.
     virtual bool left_rows() const = 0;
+    /// The layer rows before the cut stop at (its compressor), -1 where the model or --no-prompt-skip runs every row.
+    virtual int skip_layer() const { return -1; }
+    /// --prompt-replay: the next run() cuts no earlier than `from` (0 = the exact cut).
+    virtual void set_replay_from(int64_t from) { (void) from; }
     /// The same for n rows of input embeddings [n][n_embd] (an encoded picture) in place of token embeddings. The
     /// rows take the image router bias and no Engram; they enter `hist` as -1 (a dead id for the n-gram hash).
     virtual bool run_embeddings(const float* rows, int n, int64_t pos0, std::vector<int32_t>& hist, std::string& err,

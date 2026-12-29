@@ -20,6 +20,7 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #include <dxgi1_4.h>
+#include <psapi.h>    // K32EmptyWorkingSet
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
 #else
 #include <fcntl.h>

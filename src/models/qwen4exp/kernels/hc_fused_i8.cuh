@@ -165,6 +165,42 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
     if (!i8) tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
 }
 
+// Cooperative cp.async.cg equivalent of hc_up_tma for sm_80/sm_89 (all THREADS participate).
+__device__ void hc_up_cp(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
+    constexpr int NK = LR / 16;   // 16-byte k-chunks (20 for LR=320, 16 for LR=256)
+    for (int idx = tid; idx < NK * HC * UPCM_SL; idx += THREADS) {
+        const int k = idx / (HC * UPCM_SL);
+        const int slot = idx - k * (HC * UPCM_SL);
+        const int c = slot / UPCM_SL;
+        const int dd = slot - c * UPCM_SL;
+        char* dst = smem + k * UPCM_CH + slot * 16;
+        if (dd < sl.nc) {
+            const char* src = reinterpret_cast<const char*>(a.q_up + ((size_t) c * N + (sl.c0 + dd)) * LR + k * 16);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst)), "l"(src) : "memory");
+        } else {
+            *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+        }
+    }
+    constexpr int S16 = SU8 * 2 / 16;   // 16-byte chunks per up row's scales (2 for LR=320, 1 for LR=256)
+    static_assert(SU8 * 2 % 16 == 0, "SU8 scale row must be 16-byte aligned");
+    for (int idx = tid; idx < HC * UPCM_SL * S16; idx += THREADS) {
+        const int slot = idx / S16;
+        const int chunk16 = idx - slot * S16;
+        const int c = slot / UPCM_SL;
+        const int dd = slot - c * UPCM_SL;
+        char* dst = reinterpret_cast<char*>(sc + slot * SU8) + chunk16 * 16;
+        if (dd < sl.nc) {
+            const char* src = reinterpret_cast<const char*>(a.s_up + ((size_t) c * N + (sl.c0 + dd)) * SU8) + chunk16 * 16;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst)), "l"(src) : "memory");
+        } else {
+            *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+        }
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
 // Before the down items are done: R' for the slice and R' * w_norm.
 template <int T>
 __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
@@ -219,7 +255,12 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     __shared__ float s_rsv8[MAXT * HC];
     cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
     if (a.apply) hc_up_rout<T>(a, sl, tid, smem);   // every down item has read R (the down count is complete)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     mbar_wait(wbar, wph);   // the slice's 8-bit rows
+#else
+    (void) wbar; (void) wph;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
     __syncthreads();
     float rsr[2][HC];
 #pragma unroll
@@ -254,8 +295,8 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 #pragma unroll
         for (int s = 0; s < LR / 32; ++s) {
             uint32_t q[4];
-            asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-                : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                         : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks) : "memory");
             const HcQ81& xb = loq[(g < T ? g : 0) * (LR / 32) + s];
             const uint32_t b0 = g < T ? *reinterpret_cast<const uint32_t*>(xb.qs + 4 * t4) : 0u;
             const uint32_t b1 = g < T ? *reinterpret_cast<const uint32_t*>(xb.qs + 16 + 4 * t4) : 0u;
@@ -276,8 +317,8 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 #pragma unroll
     for (int s = 0; s < NG8; ++s) {
         uint32_t q[4];
-        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-            : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(q[0]), "=r"(q[1]), "=r"(q[2]), "=r"(q[3]) : "r"(addr + s * ks) : "memory");
         float gh[4] = {0.f, 0.f, 0.f, 0.f}, gl[4] = {0.f, 0.f, 0.f, 0.f};   // the group's hi and lo chains
 #pragma unroll
         for (int h = 0; h < 2; ++h) {

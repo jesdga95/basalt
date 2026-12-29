@@ -121,6 +121,15 @@ inline void rows_ahead(const uint8_t* p) {
     _mm_prefetch((const char*) p + 64, _MM_HINT_T0);
 }
 
+// Four 8-byte table entries as one vector, each loaded straight into its half (set_epi64x goes through general registers).
+BASALT_FORCEINLINE __m256i load4(const uint64_t* t, size_t a, size_t b, size_t c, size_t d) {
+    const __m128i lo = _mm_castpd_si128(
+        _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) (t + a))), (const double*) (t + b)));
+    const __m128i hi = _mm_castpd_si128(
+        _mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*) (t + c))), (const double*) (t + d)));
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+}
+
 // ---- per format: one 32-value half (values 64*j + 32*half .. +31) -> grid magnitudes, sign vector, scales
 template <int TY> struct Fmt32;
 
@@ -129,11 +138,9 @@ template <> struct Fmt32<16> {   // IQ2_XXS: d, qs[32] u16
     static constexpr float K = 0.125f;
     BASALT_FORCEINLINE static void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
         const uint8_t* q = b + 2 + 16 * j + 8 * half;
-        const uint32_t w0 = u32(q), w1 = u32(q + 4);
-        g = _mm256_set_epi64x((long long) iq2xxs_grid[w0 >> 24], (long long) iq2xxs_grid[(w0 >> 16) & 255],
-                              (long long) iq2xxs_grid[(w0 >> 8) & 255], (long long) iq2xxs_grid[w0 & 255]);
-        sgn = _mm256_set_epi64x((long long) even_signs.v[(w1 >> 21) & 127], (long long) even_signs.v[(w1 >> 14) & 127],
-                                (long long) even_signs.v[(w1 >> 7) & 127], (long long) even_signs.v[w1 & 127]);
+        const uint32_t w1 = u32(q + 4);
+        g = load4(iq2xxs_grid, q[0], q[1], q[2], q[3]);
+        sgn = load4(even_signs.v, w1 & 127, (w1 >> 7) & 127, (w1 >> 14) & 127, (w1 >> 21) & 127);
         sc = sc32(2 * (int) (w1 >> 28) + 1);
     }
 };
@@ -443,7 +450,28 @@ inline void row_dot_iq3xxs(const uint8_t* row, int nblocks, const block_q8_K* co
     }
 }
 
-template <int NT, bool Exact = false>
+#if !BASALT_IQ_BMI2
+// The 32 grid indices of an IQ2_S block as 16-bit lanes: qs[k] | (bits 2k, 2k+1 of the half's qh byte) << 8, the two bits moved by
+// one 16-bit multiply a lane.
+BASALT_FORCEINLINE void iq2s_indices(const uint8_t* blk, uint64_t* idx) {
+    alignas(32) static constexpr int8_t sel[2][32] = {
+        {0, -1, 0, -1, 0, -1, 0, -1, 1, -1, 1, -1, 1, -1, 1, -1, 2, -1, 2, -1, 2, -1, 2, -1, 3, -1, 3, -1, 3, -1, 3, -1},
+        {4, -1, 4, -1, 4, -1, 4, -1, 5, -1, 5, -1, 5, -1, 5, -1, 6, -1, 6, -1, 6, -1, 6, -1, 7, -1, 7, -1, 7, -1, 7, -1}};
+    const __m256i h = _mm256_set1_epi64x((long long) u64(blk + 66));
+    const __m256i mul = _mm256_set1_epi64x(0x0004001000400100LL), m300 = _mm256_set1_epi16(0x300);
+    for (int p = 0; p < 2; ++p) {
+        const __m256i hw = _mm256_shuffle_epi8(h, _mm256_load_si256((const __m256i*) sel[p]));
+        const __m256i lo = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*) (blk + 2 + 16 * p)));
+        _mm256_store_si256((__m256i*) (idx + 4 * p), _mm256_or_si256(lo, _mm256_and_si256(_mm256_mullo_epi16(hw, mul), m300)));
+    }
+}
+BASALT_FORCEINLINE __m256i iq2s_grid4(uint64_t v) {
+    const uint32_t a = (uint32_t) v, b = (uint32_t) (v >> 32);
+    return load4(iq2s_grid, a & 0xffff, a >> 16, b & 0xffff, b >> 16);
+}
+#endif
+
+template <int NT, bool Exact = false, bool Gather = true>
 inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t k_sc[128] = {   // half H -> scale bytes 2H (lanes 0-7), 2H+1 (lanes 8-15)
         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -469,12 +497,25 @@ inline void row_dot_iq2s(const uint8_t* row, int nblocks, const block_q8_K* cons
             acc[t][0] = _mm256_setzero_si256();
             if constexpr (kAcc == 2) acc[t][1] = _mm256_setzero_si256();
         }
+#if !BASALT_IQ_BMI2
+        alignas(32) uint64_t ix[8];
+        if constexpr (!Gather) iq2s_indices(blk, ix);
+#endif
         for (int j = 0; j < 4; ++j) {
-            const __m256i hw = _mm256_srlv_epi32(_mm256_set1_epi32((int) u16(blk + 66 + 2 * j)), hsel);
-            const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (blk + 2 + 8 * j))),
-                                                _mm256_and_si256(_mm256_sllv_epi32(hw, hsh), m300));
-            const __m256i g0 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_castsi256_si128(idx), 8);
-            const __m256i g1 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_extracti128_si256(idx, 1), 8);
+            __m256i g0, g1;
+#if !BASALT_IQ_BMI2
+            if constexpr (!Gather) {
+                g0 = iq2s_grid4(ix[2 * j]);
+                g1 = iq2s_grid4(ix[2 * j + 1]);
+            } else
+#endif
+            {
+                const __m256i hw = _mm256_srlv_epi32(_mm256_set1_epi32((int) u16(blk + 66 + 2 * j)), hsel);
+                const __m256i idx = _mm256_or_si256(_mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (blk + 2 + 8 * j))),
+                                                    _mm256_and_si256(_mm256_sllv_epi32(hw, hsh), m300));
+                g0 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_castsi256_si128(idx), 8);
+                g1 = _mm256_i32gather_epi64((const long long*) iq2s_grid, _mm256_extracti128_si256(idx, 1), 8);
+            }
             if constexpr (kAcc == 2) {
                 group_tokens<NT>(acc, y, i, 64 * j,
                                  g0, sgn_at(blk + 34 + 8 * j, k.spread, k.bsel, k.one8),
@@ -594,12 +635,75 @@ inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* con
     }
 }
 
+// IQ2_XXS with the signs and scales of four 32-value halves (one 32-byte load) taken at once: each half's second u32 holds four
+// 7-bit sign fields and the 4-bit scale.  A shuffle brings every field into its own 16-bit lane, one multiply lines it up.
+template <int NT, bool Exact = false>
+inline void row_dot_iq2xxs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    alignas(32) static constexpr int8_t k_field[32] = {4, 5, 4, 5, 5, 6, 6, 7, 12, 13, 12, 13, 13, 14, 14, 15,
+                                                       4, 5, 4, 5, 5, 6, 6, 7, 12, 13, 12, 13, 13, 14, 14, 15};
+    alignas(32) static constexpr uint8_t k_parity[32] = {   // 0x80 when the 4-bit index has odd popcount
+        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
+        0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00};
+    alignas(32) static constexpr int8_t k_sgn[2][32] = {
+        {0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 4, 4, 4, 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 6, 6},
+        {8, 8, 8, 8, 8, 8, 8, 8, 10, 10, 10, 10, 10, 10, 10, 10, 12, 12, 12, 12, 12, 12, 12, 12, 14, 14, 14, 14, 14, 14, 14, 14}};
+    const __m256i field = _mm256_load_si256((const __m256i*) k_field), parity = _mm256_load_si256((const __m256i*) k_parity);
+    const __m256i mul = _mm256_set1_epi64x(0x0010000800040200LL);   // << 9, 2, 3, 4
+    const __m256i sev = _mm256_load_si256((const __m256i*) k_sgn[0]), sod = _mm256_load_si256((const __m256i*) k_sgn[1]);
+    const __m256i bsel = _mm256_set1_epi64x((long long) 0x8040201008040201ull), one8 = _mm256_set1_epi8(1);
+    const __m256i one16 = _mm256_set1_epi16(1), sc0 = _mm256_set1_epi16(0x0706), sc1 = _mm256_set1_epi16(0x0f0e);
+    constexpr int kAcc = NT <= 2 ? 2 : 1;
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * Fmt32<16>::bytes;
+        rows_ahead(blk + prefetch_ahead);
+        __m256i acc[NT][kAcc];
+        for (int t = 0; t < NT; ++t)
+            for (int c = 0; c < kAcc; ++c) acc[t][c] = _mm256_setzero_si256();
+        for (int jj = 0; jj < 2; ++jj) {
+            const uint8_t* q = blk + 2 + 32 * jj;
+            const __m256i v = _mm256_loadu_si256((const __m256i*) q);
+            const __m256i p7 = _mm256_srli_epi16(_mm256_mullo_epi16(_mm256_shuffle_epi8(v, field), mul), 9);
+            const __m256i sb = _mm256_or_si256(p7, _mm256_shuffle_epi8(parity, _mm256_xor_si256(p7, _mm256_srli_epi16(p7, 4))));
+            const __m256i sc = _mm256_or_si256(_mm256_slli_epi16(_mm256_srli_epi16(v, 12), 1), one16);
+            for (int hh = 0; hh < 2; ++hh) {
+                const __m256i sl = hh ? _mm256_permute4x64_epi64(sb, 0xee) : _mm256_permute4x64_epi64(sb, 0x44);
+                const __m256i cl = hh ? _mm256_permute4x64_epi64(sc, 0xee) : _mm256_permute4x64_epi64(sc, 0x44);
+                for (int h = 0; h < 2; ++h) {
+                    const uint8_t* qh = q + 16 * hh + 8 * h;
+                    const __m256i g = load4(iq2xxs_grid, qh[0], qh[1], qh[2], qh[3]);
+                    const __m256i bits = _mm256_shuffle_epi8(sl, h ? sod : sev);
+                    const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(bits, bsel), bsel), one8);
+                    const __m256i scale = _mm256_shuffle_epi8(cl, h ? sc1 : sc0);
+                    const int off = 128 * jj + 64 * hh + 32 * h;
+                    for (int t = 0; t < NT; ++t) {
+                        const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
+                        const int c = kAcc == 2 ? h : 0;
+                        acc[t][c] = iq_acc(acc[t][c], _mm256_maddubs_epi16(g, _mm256_sign_epi8(yv, sgn)), scale);
+                    }
+                }
+            }
+        }
+        block_finish<NT, kAcc>(accf, acc, y, i, Exact ? h2f(u16(blk)) : h2f(u16(blk)) * Fmt32<16>::K);
+    }
+    if constexpr (Exact) {
+        for (int t = 0; t < NT; ++t) res[t] = Fmt32<16>::K * hsum8_ggml(accf[t]);
+    } else {
+        for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
+    }
+}
+
 template <int TY, int NT, int M, bool Exact = false>
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
-    if constexpr (TY == 17)                 row_dot_iq2xs<NT, Exact>(row, nblocks, y, res);
+    if constexpr (TY == 16 && NT == 1)      row_dot_iq2xxs<NT, Exact>(row, nblocks, y, res);
+    else if constexpr (TY == 17)            row_dot_iq2xs<NT, Exact>(row, nblocks, y, res);
     else if constexpr (TY == 21 && M == 1) row_dot_iq3s<NT, Exact>(row, nblocks, y, res);
     else if constexpr (TY == 18 && M == 1) row_dot_iq3xxs<NT, Exact>(row, nblocks, y, res);
     else if constexpr (TY == 22 && M == 1) row_dot_iq2s<NT, Exact>(row, nblocks, y, res);
+#if !BASALT_IQ_BMI2
+    else if constexpr (TY == 22)            row_dot_iq2s<NT, Exact, false>(row, nblocks, y, res);
+#endif
     else                                    row_dot<TY, NT, Exact>(row, nblocks, y, res);
 }
 

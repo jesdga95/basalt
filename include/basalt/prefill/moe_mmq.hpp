@@ -96,6 +96,9 @@ public:
     ~Context();
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
+    /// One partial tile per planned SM. Reserve before the first product on a memory-constrained card.
+    static size_t fixup_bytes(int device);
+    bool reserve_fixup();
     void run(const Product& p, void* stream);
 
 private:

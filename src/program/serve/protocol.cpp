@@ -278,12 +278,40 @@ int Runtime::next_line_within(std::string& out, int ms) {
 
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
-    if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    std::lock_guard<std::mutex> lock(ram_stop_mu);
-    if (!ram_stop_reason.empty()) return true;
     uint64_t avail = 0, floor = 0;
     bool cgroup = false, commit = false;
     basalt::platform::MemoryStalls stalls;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup, &commit) != basalt::platform::RamLevel::Critical) {
+        if (ram_trim_ms.load(std::memory_order_relaxed) >= 0 &&
+            basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok)
+            ram_trim_ms.store(-1);   // RAM came back: the next critical spell trims again
+        return false;
+    }
+    if (commit) {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        if (ram_stop_reason.empty())
+            ram_stop_reason = basalt::platform::commit_exhausted_message(": request stopped");
+        return true;
+    }
+    // Critical physical RAM: trim first (only the give-backs that are safe from any thread; the decode loop's shed
+    // moved the parked conversations to disk already), then let the request run on for a grace window while the OS
+    // pages the trimmed memory out. Below the hard floor, or still critical after the window, the request stops.
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t at = ram_trim_ms.load();
+    if (at < 0 && ram_trim_ms.compare_exchange_strong(at, now)) {
+        const long long got = trim_ram();
+        basalt::log::warn("basalt serve", "RAM critical (%llu MiB free < %llu MiB guard): trimmed %+lld MiB, the "
+                          "request runs on for up to %llu s", (unsigned long long) (avail >> 20),
+                          (unsigned long long) (floor >> 20), got,
+                          (unsigned long long) (basalt::platform::kRamTrimGraceMs / 1000));
+        at = now;
+    }
+    const uint64_t cur_avail = cgroup ? avail : basalt::platform::available_memory();
+    const bool above_hard = cur_avail >= basalt::platform::ram_hard_floor(floor);
+    if (above_hard && now - at < (int64_t) basalt::platform::kRamTrimGraceMs) return false;
+    std::lock_guard<std::mutex> lock(ram_stop_mu);
+    if (!ram_stop_reason.empty()) return true;
     if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup, &commit) != basalt::platform::RamLevel::Critical) return false;
     if (commit) {
         ram_stop_reason = basalt::platform::commit_exhausted_message(": request stopped");

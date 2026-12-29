@@ -27,6 +27,7 @@ struct Geometry {
     int loop_start = 0, loop_end = 0, loop_passes = 1, gate_rank = 0;
     int image_token = -1;
     int64_t context_length = 0;
+    bool hierarchical = false;   // opt-in --kv zha on global layers
     std::vector<bool> swa;           ///< per layer: a sliding-window layer
     std::vector<Visit> visits;       ///< the layer applications of one token, in order
     bool looped(int layer) const { return layer >= loop_start && layer < loop_end; }

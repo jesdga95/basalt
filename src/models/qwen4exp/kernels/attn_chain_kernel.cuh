@@ -96,12 +96,16 @@ __device__ __forceinline__ void spin_ge(const unsigned* c, unsigned target) {
     }
 }
 __device__ __forceinline__ void pf_l2(const void* p, size_t n) {   // n multiple of 16
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
 #pragma unroll 1
     for (size_t o = 0; o < n; o += 32768) {
         const unsigned sz = (unsigned) (n - o < 32768 ? n - o : 32768);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    (void) p; (void) n;
+#endif
 }
 
 enum { PB_WD = 0, PB_WU = 1, PB_A = 2, PB_SLOT = 3, PB_REC = 7, PB_OW = 8 };   // bits of the parity register

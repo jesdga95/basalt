@@ -228,6 +228,17 @@ int main() {
     check(core::session_host_bytes(g, 262144, 0, 22) == (uint64_t) (22 / I) * core::qsa_state_host_bytes(g, 262144),
           "a layer range pins its own QSA layers");
     core::qsa_set_kv_resident(32768);
+    core::qsa_set_kv_int8(false);
+    core::qsa_set_kv_hybrid(true);
+    // Per A3B cell: 512 key bytes, 16 scale bytes and 288 bytes of rotated Q4 values.
+    constexpr uint64_t hybrid_layer = 524288ull * (512 + 16 + 288) + 4 * 256;
+    check(core::qsa_state_host_bytes(g, 524288) == hybrid_layer &&
+              core::session_host_bytes(g, 524288) == (uint64_t) (g.n_layers / I) * hybrid_layer,
+          "streamed K8V4 pins only INT8 keys, scales and Q4 values");
+    check(core::qsa_state_host_bytes(g, 524287) == hybrid_layer && core::qsa_state_host_bytes(g, 32768) == 0,
+          "K8V4 rounds the last host page and skips the copy for a resident context");
+    core::qsa_set_kv_hybrid(false);
+    core::qsa_set_kv_int8(true);
     const int64_t million = 1048576;
     const uint64_t first = core::session_host_bytes(g, million, 0, 22);
     const uint64_t second = core::session_host_bytes(g, million, 22, g.n_layers);

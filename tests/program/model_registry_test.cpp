@@ -138,6 +138,18 @@ int main(int argc, char** argv) {
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"F8_E4M3\",\"bytes\":900},\"b\":{\"type\":\"F32\",\"bytes\":50}}").quant == "FP8", "F8_E4M3 is FP8");
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"MXFP8\",\"bytes\":900}}").quant == "MXFP8", "MXFP8");
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"BF16\",\"bytes\":900},\"b\":{\"type\":\"F32\",\"bytes\":50}}").quant == "BF16", "an unquantized pack is BF16");
+    check(identify("museglimmer", "museglimmer", 52, 6656, -1, "",
+                   "{\"a\":{\"type\":\"IQ3_S\",\"bytes\":900},\"b\":{\"type\":\"IQ3_XXS\",\"bytes\":800},\"c\":{\"type\":\"IQ2_XXS\",\"bytes\":100}}",
+                   "Muse-Glimmer-1.5-30B-UD-IQ2_XXS").quant == "IQ2_XXS",
+          "a dense UD pack takes its quant from the UD tag in its name");
+    check(identify("museglimmer", "museglimmer", 52, 6656, -1, "",
+                   "{\"a\":{\"type\":\"IQ3_S\",\"bytes\":900},\"b\":{\"type\":\"IQ3_XXS\",\"bytes\":800}}",
+                   "Muse-Glimmer-1.5-30B").quant == "IQ3_S",
+          "a mixed dense pack without a UD tag keeps its heaviest type");
+    check(identify("museglimmer", "museglimmer", 52, 6656, -1, "",
+                   "{\"a\":{\"type\":\"IQ3_S\",\"bytes\":900}}",
+                   "Muse-Glimmer-1.5-30B-UD-IQ2_XXS").quant == "IQ3_S",
+          "a single-type dense pack keeps its tensor type");
     check(std::string(kUnknownLabel) == "Unknown", "the unknown label is capitalised");
     return failures != 0;
 }

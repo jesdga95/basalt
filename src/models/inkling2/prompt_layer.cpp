@@ -103,7 +103,10 @@ bool Prompt::layer(const Step& s, int rows, int64_t pos0) {
     aa.nvfp4 = nvfp4;
     aa.window = c.ring ? g_.window : 0;
     aa.scale = 1.0f / std::sqrt((float) kHeadDim);
-    attention_prompt(aa, rows, b().attn, strm());
+    if (g_.hierarchical && full)
+        zha::attend(m_.hierarchy()[v.slot], {ap.pos, aa.q, kHeads, aa.scale, b().attn, aa.r, aa.rel_table, aa.sink}, rows, strm());
+    else
+        attention_prompt(aa, rows, b().attn, strm());
     if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows,
                               (int) std::min<int64_t>(c.cap, chunk_), kv_cache_row_bytes(fp8, int8, nvfp4), strm());
     attn_gate_q8_planes_prompt(b().attn, b().yq, one ? kProj : kProjQ, rows, b().xqd, strm());

@@ -112,10 +112,16 @@ void Engine::solo_leave(std::string& e) {
     solo_dpos_ = -1;
     clear_solo_proposal();
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
-        if (solo()) (void) ver.wait_commit(e);
+        if (solo()) {
+            (void) ver.wait_commit(e);
+            if (const std::string pr = ver.profile_report(); !pr.empty())
+                basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+        }
         return;
     }
     (void) ver.wait_commit(e);
+    if (const std::string pr = ver.profile_report(); !pr.empty())
+        basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
     if (solo_bound_ != &ss) {
         basalt::core::SessionState& t = slot_state(solo_b_);
         t.ple_prev[0] = solo_bound_->ple_prev[0];
@@ -259,6 +265,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
+    if (ver.profile_windows() >= 256 && !drive.d.prompt) {
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
+    }
     return {};
 }
 

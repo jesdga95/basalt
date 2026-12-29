@@ -74,7 +74,7 @@ bool SessionRuntime::reserve_checkpoints() {
         pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
     }
     size_t pinned = 0;
-    if (pool < 2) {
+    if (pool == 0) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom%s",

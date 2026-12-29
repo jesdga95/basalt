@@ -32,6 +32,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -241,7 +242,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const auto& la = basalt::kernels::loop_adapter();
+    const uint64_t nG = (uint64_t) (la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers());
+    const uint64_t nQ = (uint64_t) (la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers());
     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
@@ -274,7 +277,8 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
     hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
     plan_ = b.take<int32_t>((uint64_t) plan_i32_ + 16);
-    staging_ = b.take<uint8_t>((uint64_t) kStagingHost * basalt::kernels::cpu::expert_layout().max_blob);
+    const int64_t st_blobs = max_t <= 8 ? kStagingBlobs : kStagingHost;
+    staging_ = b.take<uint8_t>((uint64_t) st_blobs * basalt::kernels::cpu::expert_layout().max_blob);
     hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
     uint64_t nat_act = (N / 32) * 36, nat_scratch = basalt::kernels::native_expert_scratch_bytes((int64_t) (T * K), g.n_ff);
     for (const auto& f : basalt::kernels::cpu::expert_layout().fmt) {   // the EXL3 types need more of both
@@ -323,6 +327,18 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
         }
         if (need_v8)
             v8_descs_ = b.take<basalt::kernels::Exl3ExpertDesc>((uint64_t) g.n_layers * (uint64_t) g.n_expert);
+    }
+    if (la.loaded()) {
+        const uint64_t D = HC * N;
+        loop_anchor_ = b.take<float>(T * D);
+        loop_mprev_ = b.take<float>(T * D);
+        loop_m0_ = la.loopcd_omega() != 0.0f ? b.take<float>(T * D) : nullptr;
+        loop_cat_ = b.take<float>(T * 2 * D);
+        loop_mid_ = b.take<float>(T * (uint64_t) la.rank());
+        loop_delta_ = b.take<float>(T * D);
+        loop_rms_ = b.take<float>(T * 2 * HC);
+    } else {
+        loop_anchor_ = loop_m0_ = loop_mprev_ = loop_cat_ = loop_mid_ = loop_delta_ = loop_rms_ = nullptr;
     }
     return b.used;
 }
@@ -397,6 +413,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     if (le_ < 0) le_ = g.n_layers;
+    const auto& la = basalt::kernels::loop_adapter();
+    n_steps_ = la.loaded() ? la.n_steps() : g.n_layers;
+    n_gdn_virt_ = la.loaded() ? la.n_gdn_virt() : g.n_gdn_layers();
+    n_qsa_virt_ = la.loaded() ? la.n_qsa_virt() : g.n_qsa_layers();
     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
         (le_ < g.n_layers && hand_out_ == nullptr)) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
@@ -408,7 +428,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers();
+    const uint64_t nG = (uint64_t) n_gdn_virt_;
 
     // ---- mapped staging
     const auto mapped = [&](size_t n, void** h, void** d, const char* name = nullptr, std::string* why = nullptr) {
@@ -473,7 +493,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     }
     cudaMemset(arena_, 0, arena_b);
     {   // two stamps a layer around the staged copies of a batch window (read between windows to measure the link under load)
-        const size_t nst = (size_t) g.n_layers * 2;
+        const size_t nst = (size_t) n_steps_ * 2;
         if (cudaMalloc((void**) &link_st_, nst * 8) != cudaSuccess) { link_st_ = nullptr; (void) cudaGetLastError(); }
         else cudaMemset(link_st_, 0, nst * 8);
     }
@@ -481,7 +501,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (prof_on_) decode_gaps().host_on = true;
     if (next_ == nullptr && exp_flag("host_ev", 0) != 0) decode_events().enable(4000);
     if (prof_on_) {
-        const size_t np = (size_t) g.n_layers * kProfPer + 8;
+        const size_t np = (size_t) n_steps_ * kProfPer + 8;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
     }
@@ -503,12 +523,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return false;
         }
     }
-    sink_.staging_cap = kStagingHost;
+    sink_.staging_cap = max_t_ <= 8 ? kStagingBlobs : kStagingHost;
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&sh_cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
     }
+    int cs_greatest = 0;
     {
         int least = 0, greatest = 0;
         if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
@@ -526,9 +547,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             err = "verify: side stream create failed";
             return false;
         }
+        cs_greatest = greatest;
         basalt::log::info("basalt verify", "side branches at stream priority %d", greatest);
     }
-    if (cudaStreamCreateWithFlags(&cm_, cudaStreamNonBlocking) != cudaSuccess ||
+    if (cudaStreamCreateWithPriority(&cm_, cudaStreamNonBlocking, cs_greatest) != cudaSuccess ||
         cudaEventCreateWithFlags(&ev_commit_go_, cudaEventDisableTiming) != cudaSuccess ||
         cudaMalloc((void**) &commit_ctl_, sizeof(basalt::kernels::CommitCtl)) != cudaSuccess ||
         cudaMemset(commit_ctl_, 0, sizeof(basalt::kernels::CommitCtl)) != cudaSuccess) {
@@ -536,9 +558,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     {
-        int sms = 0;
+        int sms = 0, l2 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_ >= 0 ? device_ : 0);
-        fin_blocks_ = sms;
+        cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device_ >= 0 ? device_ : 0);
+        read_ahead_bytes_ = (uint64_t) l2 / 8 * 7;
+        // Leave SMs free for cm_ (indexer/PLE commit + gdn_commit_layers_dyn): both gdn_commit_finish_kernel and
+        // gdn_commit_layers_dyn_kernel use 168 regs x 256 threads (43,008 / 65,536 regs per SM = 1 block/SM), so
+        // fin_blocks_ == sms can starve cm_ and deadlock waiting on ctl_word(ctl, set, 3) (commit finisher: kind 3).
+        fin_blocks_ = std::max(1, sms - std::min(4, sms / 2));
+        commit_seg_blocks_ = std::max(1, std::min(kCommitSegBlocks, sms * 3 / 4));
         // Qwen4-35B-A3B's windows of five to eight rows take the mid chain on every card (bitwise the three kernels it
         // replaces there, and faster); Flash-Next's keep them at 160 SMs or more
         mid_max_t_ = sms < 160 || basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape

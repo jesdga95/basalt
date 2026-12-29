@@ -71,7 +71,7 @@ void bench(cudaStream_t s) {
     std::printf("bench: FP4 expert path, %d tokens x top %d over %d experts: quantize per row + plain gate/up + SwiGLU "
                 "%.1f us (%.1f TFLOP/s), token planes + fused SwiGLU %.1f us (%.1f TFLOP/s), x%.2f\n", T, K, E,
                 1e3 * ms4 / R, flop4 / (1e3 * ms4 / R) * 1e-6, 1e3 * msp / R, flop4 / (1e3 * msp / R) * 1e-6, ms4 / msp);
-    {
+    if (fp4::batch_supported(N, FF)) {
         std::vector<float> p_dm(cmp_rows * N);
         ck(cudaMemcpy(p_dm.data(), b.dm.p, p_dm.size() * 4, cudaMemcpyDeviceToHost), "p_dm");
         Dev a4x_b(fp4::token_bytes(T, N)), gsx_b((size_t) T * 4);

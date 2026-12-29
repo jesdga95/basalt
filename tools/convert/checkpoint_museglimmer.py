@@ -405,7 +405,6 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
 
 
 def build(a, Job, fingerprint, die) -> None:
-    import tokenizer
     out = pathlib.Path(a.out)
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
@@ -419,6 +418,17 @@ def build(a, Job, fingerprint, die) -> None:
         kv = model_kv(ck, g, name, plan.dg, vck)
     except S.ConvertError as e:
         die(str(e))
+    items = [(it[0], it[1], TYPE_ID[it[1]], it[2], Plan.type_bytes(it[1], it[2]),
+              lambda it=it: plan.tensor_bytes(it), it[4]) for it in plan.items]
+    write_pack(a, Job, die, kv, items,
+               lambda tens: meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck))
+
+
+def write_pack(a, Job, die, kv, items, metadata) -> None:
+    """Write a pack of `items` (name, type name, type id, shape, bytes, a function giving the data, how it was made);
+    `metadata` makes the pack's meta from the tensor table.  museglimmer_gguf.py writes through this too."""
+    import tokenizer
+    out = pathlib.Path(a.out)
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -429,13 +439,13 @@ def build(a, Job, fingerprint, die) -> None:
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
-            offs = w.add_parts("gguf", [plan.tensor_bytes(it) for it in plan.items], TENSOR_ALIGN)
+            offs = w.add_parts("gguf", [fn() for _, _, _, _, _, fn, _ in items], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tens = {}
-            for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
-                tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
-                               "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
+            for (name_, type_name, tid, ne, size, _, how), off in zip(items, offs):
+                tens[name_] = {"type": type_name, "type_id": tid, "shape": [int(x) for x in ne],
+                               "bytes": size, "offset": off, "how": how}
+            meta = metadata(tens)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

@@ -184,8 +184,10 @@ uint64_t complement_lend_room(bool derived_roof, bool peer_start, uint64_t budge
     return derived_roof && peer_start ? 0 : budget_lend_room(budget_bytes, complement_bytes);
 }
 
-uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram) {
-    return total_ram > 0 ? std::min(room, total_ram * kPinnedArenaRoofPercent / 100) : room;
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram, uint64_t existing) {
+    if (!total_ram) return room;
+    const uint64_t roof = total_ram * kPinnedArenaRoofPercent / 100;
+    return existing >= roof ? 0 : std::min(room, roof - existing);
 }
 
 bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t out) {
@@ -687,20 +689,23 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
     w.cv.notify_one();
 }
 
+bool FileExpertSource::offset_pinned(uint64_t off, uint64_t bytes) const {
+    if (!complement_ready_) return false;
+    if (off >= homes_start()) {
+        const int r = detail::home_region_find(homes_, off, bytes);
+        return r >= 0 && homes_[(size_t) r].pinned;
+    }
+    if (off >= complement_bytes_) return top_pinned_;
+    if (unpinned_ || !complement_pinned_ || complement_host_ == nullptr) return false;
+    // a partial pin (CS-T): only the registered prefix
+    return !complement_partial_ || detail::in_pinned_prefix(off, bytes, complement_pin_limit_);
+}
+
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
     if (index >= complement_offsets_.size() || complement_offsets_[index] == kNoComplement) return false;
-    const uint64_t bytes = blob_bytes_at(layer, expert);
-    if (complement_offsets_[index] >= homes_start()) {
-        const int r = detail::home_region_find(homes_, complement_offsets_[index], bytes);
-        return r >= 0 && homes_[(size_t) r].pinned;
-    }
-    if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
-    if (unpinned_ || !complement_pinned_ || complement_host_ == nullptr) return false;
-    // a partial pin (CS-T): only the registered prefix
-    return !complement_partial_ ||
-           complement_offsets_[index] + bytes <= complement_pin_limit_;
+    return offset_pinned(complement_offsets_[index], blob_bytes_at(layer, expert));
 }
 
 const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) const {

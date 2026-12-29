@@ -431,6 +431,44 @@ int q5_1_decode_check() {
     return bad ? 1 : 0;
 }
 
+// A Q4_1 PLE row (5 blocks of {fp16 d, fp16 m, 16-byte qs}) decoded by the shared dequantizer against
+// a plain reference that assembles each nibble and the min term by hand, on random rows with finite d and m.
+int q4_1_decode_check() {
+    std::mt19937 rng(17);
+    int bad = 0;
+    for (int t = 0; t < 2000; ++t) {
+        uint8_t row[k::PLE_ROW_BYTES_Q4_1];
+        for (auto& b : row) b = (uint8_t) rng();
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) {
+            const uint16_t d = (uint16_t) (0x2400 + (rng() % 0x1800));
+            const uint16_t m = (uint16_t) (0x2400 + (rng() % 0x1800));
+            std::memcpy(row + b * 20, &d, 2);
+            std::memcpy(row + b * 20 + 2, &m, 2);
+        }
+        float got[k::PLE_HEAD_DIM];
+        for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q4_1(row + b * 20, got + b * 32);
+        for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+            const uint8_t* blk = row + (i / 32) * 20;
+            uint16_t hd, hm;
+            std::memcpy(&hd, blk, 2);
+            std::memcpy(&hm, blk + 2, 2);
+            const int e = (hd >> 10) & 31, man = hd & 1023;
+            const float d = (e == 0 ? std::ldexp((float) man, -24) : std::ldexp((float) (man + 1024), e - 25)) *
+                            ((hd & 0x8000) ? -1.0f : 1.0f);
+            const int em = (hm >> 10) & 31, mm = hm & 1023;
+            const float m = (em == 0 ? std::ldexp((float) mm, -24) : std::ldexp((float) (mm + 1024), em - 25)) *
+                            ((hm & 0x8000) ? -1.0f : 1.0f);
+            const int j = i % 32;
+            const uint8_t* qs = blk + 4;
+            const int code = j < 16 ? (int) (qs[j] & 0x0F) : (int) (qs[j - 16] >> 4);
+            const float want = (float) code * d + m;
+            if (got[i] != want) ++bad;
+        }
+    }
+    std::printf("Q4_1 PLE row decode: %s\n", bad ? "FAILED" : "OK");
+    return bad ? 1 : 0;
+}
+
 template <class T> void put(std::vector<uint8_t>& b, T v) {
     const auto n = b.size();
     b.resize(n + sizeof(T));
@@ -734,21 +772,23 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--stress SECS]\n"); return 2; }
     }
     if (self) {
-        // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16) and 176
+        // ng::ROW_BYTES (90, IQ4_NL, production default), 100 (Q4_1), 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16) and 176
         // (a Q5_K deepseek41 Engram row) through the same generic row_bytes path -- see the comment on selftest().
         const int r90 = selftest(dir, ng::ROW_BYTES);
+        const int r100 = selftest(dir, k::PLE_ROW_BYTES_Q4_1);
         const int r110 = selftest(dir, k::PLE_ROW_BYTES_Q5_0);
         const int r120 = selftest(dir, k::PLE_ROW_BYTES_Q5_1);
         const int r170 = selftest(dir, k::PLE_ROW_BYTES_Q8_0);
         const int r320 = selftest(dir, k::PLE_ROW_BYTES_BF16);
         const int r176 = selftest(dir, 176);
         const int q8 = q8_decode_check();
+        const int q4_1 = q4_1_decode_check();
         const int q5_1 = q5_1_decode_check();
         const int bf16 = bf16_decode_check();
         const int warm = warm_rows_check(dir);
         const int window = window_prefetch_check(dir);
-        return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
+        return r90 != 0 ? r90 : r100 != 0 ? r100 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q4_1 != 0 ? q4_1 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm != 0 ? warm : window;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

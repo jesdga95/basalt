@@ -54,10 +54,10 @@ int Verifier::tile_format(int64_t l) const {
 }
 using namespace verify_detail;
 
-// The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
+// The staged copies of the last batch window, in ns: [step * 2] the copy's start and [step * 2 + 1] its end (0: none this window)
 bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
     if (link_st_ == nullptr) return false;
-    out.assign((size_t) (le_ - lb_) * 2, 0);
+    out.assign((size_t) window_steps() * 2, 0);
     const OnDevice on_device(device_);
     return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
 }
@@ -137,7 +137,7 @@ bool Verifier::dm_init(std::string& err) {
     dm_rows_ = std::min(max_t_, rows);
     if (allow_series_) series_rows_ = basalt::models::qwen4exp::series::rows(dm_rows_, solo_max_t());
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
-    d->rings = le_ - lb_;
+    d->rings = window_steps();
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
@@ -289,8 +289,12 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->layer_bytes.resize((size_t) g.n_layers);
+        w->layer_down_off.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            w->layer_bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
+            w->layer_down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
+        }
         w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
         d->warm = w;
     }

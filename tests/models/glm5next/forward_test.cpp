@@ -11,6 +11,7 @@
 // Positions have to be fed in order: the DSA cache scores pools of `kpool` tokens, and a pool is only complete once
 // every one of its cells has been written. Asking for position 2 without having written 0 and 1 would ask the model to
 // attend cells that were never computed.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/kernels/cell_expand.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
@@ -66,13 +67,13 @@ std::string fixture() {
     return "";
 }
 
-bool have_sm120() {
+bool have_device() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
     for (int d = 0; d < n; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) return true;
     }
     return false;
 }
@@ -94,10 +95,10 @@ int main() {
     const std::string path = fixture();
     if (path.empty()) {
         std::printf("SKIP: no runnable tiny pack (set GLM5NEXT_TINY_PACK or provide python + the converter)\n");
-        return 0;
+        return 77;
     }
-    if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+    if (!have_device()) {
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 

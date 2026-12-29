@@ -227,7 +227,7 @@ window.BASALT_LOCALES.ko = {
   "static.main.openLogsTitle": "로그 열기 (L)",
   "static.main.pricingAndTotals": "가격 및 누계",
   "static.main.supportBasalt": "Basalt 후원",
-  "static.monitor.basaltRequests": "Basalt 요청",
+  "static.monitor.basaltRequests": "Basalt-Ada 요청",
   "static.monitor.requests": "요청",
   "static.monitor.clearAll": "모두 지우기",
   "topbar.chat": "채팅",

@@ -837,7 +837,9 @@ namespace {
 __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, int k_per_tok, const uint8_t* base,
                                       long long blob, unsigned long long* __restrict__ grp_ptr,
                                       int32_t* __restrict__ grp_start, int32_t* __restrict__ counts,
-                                      int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
+                                      int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok,
+                                      const unsigned long long* __restrict__ ptr_table,
+                                      uint32_t* __restrict__ hit_counts) {
     __shared__ int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
     const int i = threadIdx.x;
     const int e = i < n ? ids[i] : -1;
@@ -859,7 +861,9 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
             if (first_s[j] == j) {
                 gidx_s[j] = gi;
                 gstart_s[gi] = acc;
-                grp_ptr[gi] = (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                grp_ptr[gi] = ptr_table != nullptr ? ptr_table[e_s[j]]
+                                                   : (unsigned long long) (base + (size_t) e_s[j] * (size_t) blob);
+                if (hit_counts != nullptr) atomicAdd(&hit_counts[e_s[j]], (uint32_t) size_s[j]);
                 grp_start[gi] = acc;
                 acc += size_s[j];
                 ++gi;
@@ -879,10 +883,11 @@ __global__ void group_resident_kernel(const int32_t* __restrict__ ids, int n, in
 
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
-                        int32_t* ent_tok, void* stream) {
+                        int32_t* ent_tok, void* stream,
+                        const unsigned long long* ptr_table, uint32_t* hit_counts) {
     if (n < 1 || n > 128) { basalt::log::error("basalt", "moe_group_resident: n must be 1..128"); std::exit(1); }
     group_resident_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n, k_per_tok, base, (long long) blob, grp_ptr,
-                                                               grp_start, counts, ent_dst, ent_tok);
+                                                               grp_start, counts, ent_dst, ent_tok, ptr_table, hit_counts);
     check("moe_group_resident", stream);
 }
 

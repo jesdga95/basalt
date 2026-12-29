@@ -2,6 +2,7 @@
 // kernel's operation order: the slot-max scan, exp(sc - max) accumulated in slot order, and the fmaf of the weighted
 // key. The model's pool is 4 slots x 128 channels; 3 slots x 96 and 8 x 128 run as asymmetric canaries so a
 // slot/channel stride swap cannot pass.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/kpool.hpp"
 
 #include <cuda_runtime.h>
@@ -40,6 +41,9 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -52,10 +56,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 
@@ -65,8 +69,9 @@ int main() {
     for (const Geom& geom : geoms) {
         const int kpool = geom.kpool, hd = geom.hd;
         const size_t n_pk = (size_t) kPools * kpool * hd;
+        const size_t n_out = (size_t) kPools * hd;   // one vector a pool
         Lcg rng;
-        std::vector<float> key(n_pk), gate(n_pk), ape((size_t) kpool * hd), out_gpu(n_pk), out_cpu(n_pk);
+        std::vector<float> key(n_pk), gate(n_pk), ape((size_t) kpool * hd), out_gpu(n_out), out_cpu(n_out);
         for (auto& v : key) v = rng();
         for (auto& v : gate) v = 2.0f * rng();
         for (auto& v : ape) v = rng();
@@ -74,7 +79,7 @@ int main() {
         float* d_key = d_alloc(n_pk * 4);
         float* d_gate = d_alloc(n_pk * 4);
         float* d_ape = d_alloc((size_t) kpool * hd * 4);
-        float* d_out = d_alloc(n_pk * 4);
+        float* d_out = d_alloc(n_out * 4);
         cudaMemcpy(d_key, key.data(), n_pk * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_gate, gate.data(), n_pk * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(d_ape, ape.data(), (size_t) kpool * hd * 4, cudaMemcpyHostToDevice);
@@ -82,7 +87,7 @@ int main() {
         basalt::models::glm5next::kpool_compress(d_key, d_gate, d_ape, d_out, kPools, kpool, hd, 0);
         check(cudaGetLastError() == cudaSuccess, "kpool launches");
         check(cudaDeviceSynchronize() == cudaSuccess, "kpool runs");
-        cudaMemcpy(out_gpu.data(), d_out, n_pk * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(out_gpu.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost);
 
         // the oracle, in the kernel's exact order
         for (int p = 0; p < kPools; ++p) {
@@ -105,7 +110,7 @@ int main() {
         }
 
         float worst = 0.0f;
-        for (size_t i = 0; i < n_pk; ++i) worst = std::fmax(worst, std::fabs(out_gpu[i] - out_cpu[i]));
+        for (size_t i = 0; i < n_out; ++i) worst = worse(worst, std::fabs(out_gpu[i] - out_cpu[i]));
         std::printf("kpool=%d head=%d: max |gpu - oracle| = %.3e\n", kpool, hd, worst);
         char what[96];
         std::snprintf(what, sizeof what, "kpool matches the oracle within 1e-4 at kpool=%d hd=%d", kpool, hd);

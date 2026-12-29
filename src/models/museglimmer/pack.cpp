@@ -134,6 +134,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return j && j->is_number() ? j->num() : 0.0;
     };
     Geometry& g = p.geo;
+    if (const Json* native = kv->get("museglimmer.native_gguf")) g.native = native->b;
     g.n_layers = (int) num("block_count");
     g.n_embd = (int) num("embedding_length");
     g.n_ff = (int) num("feed_forward_length");
@@ -158,6 +159,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (g.n_layers <= 0 || (int) g.swa.size() != g.n_layers || g.n_vocab <= 0 || g.n_embd % 256 || g.n_ff % 256 || g.window <= 0 ||
         g.softcap <= 0.f || g.rms_eps <= 0.f || g.post_eps <= 0.f || g.q_scale <= 0.f || g.out_mult <= 0.f) {
         err = path + ": meta.gguf_kv's museglimmer geometry is incomplete";
+        return false;
+    }
+    if (g.native && (g.n_layers != 52 || g.n_embd != 6656 || g.n_ff != 19968 || g.n_vocab != 202048 ||
+                     g.n_head != 32 || g.n_kv != 2 || g.window != 2048)) {
+        err = path + ": expected Glimmer 1.5 30B GGUF geometry";
         return false;
     }
     if (g.hd != kHeadDim || g.n_kv < 1 || g.n_head % g.n_kv || g.n_head > kMaxHeads || g.n_head / g.n_kv > kMaxGroup ||
@@ -194,6 +200,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             d.rank % 32 || d.rank < 32 || d.top_k < 1 || d.top_k > 64 || d.window < 1 || d.rope_base <= 0.f || d.eps <= 0.f) {
             err = path + ": a Muse Glimmer drafter this engine does not run (target layers 1, 13, 25, 37, 49, heads of 128, two-tap "
                   "convolutions, blocks of at most " + std::to_string(kRows) + " rows)";
+            return false;
+        }
+        if (g.native && (d.layers != 5 || d.n_head != 32 || d.n_kv != 8 || d.n_ff != g.n_ff || d.rank != 256 ||
+                         d.conv_group != 16 || d.window != 2048)) {
+            err = path + ": expected Glimmer 1.5 DFlash GGUF geometry";
             return false;
         }
     }

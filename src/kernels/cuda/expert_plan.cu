@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const int x = ids[i];
         sid[i] = x;
-        if (blob[x]) atomicAdd(&count[x], 1);
+        if (x >= 0 && blob[x]) atomicAdd(&count[x], 1);   // -1: a route dropped by --route-tail-skip
     }
     __syncthreads();
     const int c = e < n_expert ? count[e] : 0;

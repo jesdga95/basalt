@@ -32,6 +32,7 @@ class UIState:
             with svc.status_lock:
                 states = [svc.status] + [st for st, _ in svc.live_reqs.values()]
                 key.append((svc.loading, svc.requests_done, tuple(svc.waiting),
+                            tuple(req.state for req in getattr(svc, "slot_requests", {}).values() if req is not None),
                             tuple((s.get("started"), s.get("busy"), s.get("first_token"),
                                    s.get("phase"), s.get("queued")) for s in states)))
             key.append((svc.loaded(), getattr(svc.engine, "asleep", False)))

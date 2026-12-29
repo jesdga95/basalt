@@ -90,7 +90,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return false;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
+    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card",
                       d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
     draft_ = std::move(w);
     return true;

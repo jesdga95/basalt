@@ -307,14 +307,13 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
                 check(cudaMemcpyAsync(padded.p, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s),
                       "copying the DFlash 2 head");
             } else {
-                Pinned whole{nullptr, s};
-                check(cudaMallocHost(&whole.p, rb * (size_t) n_vocab), "pinning the DFlash 2 head for the shortlist");
-                check(cudaMemcpyAsync(whole.p, head_q8, rb * (size_t) n_vocab, cudaMemcpyDeviceToHost, s),
-                      "copying the DFlash 2 head");
+                std::vector<uint8_t> whole(rb * (size_t) n_vocab);
                 check(cudaStreamSynchronize(s), "copying the DFlash 2 head");
+                check(cudaMemcpy(whole.data(), head_q8, whole.size(), cudaMemcpyDeviceToHost),
+                      "copying the DFlash 2 head");
                 for (size_t c = 0; c < head_ids.size(); ++c)
                     std::memcpy(static_cast<uint8_t*>(padded.p) + c * rb,
-                                static_cast<const uint8_t*>(whole.p) + (size_t) head_ids[c] * rb, rb);
+                                whole.data() + (size_t) head_ids[c] * rb, rb);
                 check(cudaMemcpy(head_map, head_ids.data(), head_ids.size() * 4, cudaMemcpyHostToDevice),
                       "copying the DFlash 2 head map");
                 // the selector's shortlisted rows from the whole tables in host memory, and each token's row (-1: host)
@@ -376,6 +375,20 @@ model::Result Dflash2Weights::finish(const void* head_q8, const uint16_t* emb, c
     }
     finished_ = true;
     return {};
+}
+
+uint64_t Dflash2Weights::fold_reclaim_bytes() const {
+    if (finished_ || layer.empty()) return 0;
+    const uint64_t ff = (uint64_t) geo.n_ff;
+    const struct {
+        uint64_t rows, K;
+    } fp4[5] = {{kDf2Q, kE}, {kE, kDf2Q}, {ff, kE}, {ff, kE}, {kE, ff}};
+    uint64_t per_layer = 0;
+    for (const auto& m : fp4) {
+        const size_t q8_b = q8_bytes(m.rows, m.K), fp4_b = bk::nvfp4p::bytes((int64_t) m.rows, (int64_t) m.K);
+        if (q8_b > fp4_b) per_layer += q8_b - fp4_b;
+    }
+    return per_layer * (uint64_t) layer.size();
 }
 
 uint64_t dflash2_session_bytes(const Pack& pack) { return pack.dflash2.present ? 4096 : 0; }

@@ -26,28 +26,39 @@
 // a decode window.  warm() touches one kernel for all of them.
 
 #include "moe_fp4_common.cuh"
+#if BASALT_CUDA_CC >= 100
 #include "moe_fp4_quant.cuh"
 #include "moe_fp4_gemm.cuh"
 #include "moe_fp4_batch.cuh"
 #include "moe_fp4_tma.cuh"
+#endif
 
 namespace basalt::prefill::fp4 {
 
-bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
-
+#if BASALT_CUDA_CC >= 100
 size_t a4_bytes(int64_t rows, int64_t cols, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * (size_t) ((cols + kKTile - 1) / kKTile) * kAStage;
 }
 size_t scale_count(int64_t rows, int experts) {
     return (size_t) ((rows + kTileTokens - 1) / kTileTokens + experts) * kTileTokens;
 }
+size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
+
+bool batch_supported(int, int) { return true; }
+size_t batch_h_bytes(int64_t rows, int ff, int experts) { return a4_bytes(rows, ff, experts); }
+size_t map_bytes(int64_t, int) { return 0; }
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int, void* a4, float* gs, void* stream) {
+    if (x32) quantize_tokens(x32, tokens, cols, cols, a4, gs, stream);
+    else quantize_tokens_f16(x16, tokens, cols, cols, a4, gs, stream);
+}
+bool tma_fits(int n_embd, int ff) { return tma::fits(n_embd, ff); }
 
 void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
     plan_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off);
     ck(cudaGetLastError(), "plan");
 }
 
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate, void*) {
     if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
     plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
@@ -99,8 +110,6 @@ void quantize_tokens_f16(const uint16_t* x, int64_t tokens, int64_t cols, int64_
     else { basalt::log::error("basalt", "prefill fp4: %lld FP16 token columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize tokens f16");
 }
-
-size_t token_bytes(int64_t tokens, int64_t cols) { return (size_t) tokens * (size_t) (cols / 2 + cols / 16); }
 
 void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, void* a4, float* gs, void* stream,
                      bool two) {
@@ -358,3 +367,8 @@ void warm() {
     (void) cudaGetLastError();
 }
 }  // namespace basalt::prefill::fp4
+#else
+void run_batches_tp(const Batch*, int, const TpAmax&, void*) { std::exit(1); }
+}  // namespace basalt::prefill::fp4
+#include "moe_fp4_ada.cuh"
+#endif

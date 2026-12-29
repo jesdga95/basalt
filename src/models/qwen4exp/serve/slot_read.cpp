@@ -265,6 +265,10 @@ bool Engine::read_windows_ok(int64_t a, int64_t b) const {
 // draft layer takes the windows' residuals
 bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
     basalt::model::ModelSession* ms = &self;
+    if (ver.profile_windows() > 0) {
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+    }
     // without a drafter S is 1, so a read alone would take one token a window: it takes the solo windows' full width, whose
     // graphs warm_graphs captured. A row's bits do not depend on its window's width.
     int W = mtp_on || df_on || read_others_ ? S : std::max(S, ver.solo_max_t());
@@ -272,7 +276,11 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         W = solo_enter(self.slot(), a) ? ver.solo_max_t(rview(self.slot())) : basalt::kernels::kSegMaxT;
     std::vector<int32_t> win((size_t) W), nxt((size_t) W);
     for (int64_t q = a; q < b;) {
-        if (r.stop && r.stop()) { e = "cancelled"; return false; }
+        if (r.stop && r.stop()) {
+            if (q > a) (void) ver.profile_report();
+            e = "cancelled";
+            return false;
+        }
         const int T = (int) std::min<int64_t>(W, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
@@ -303,7 +311,10 @@ bool Engine::read_windows(Session& self, const int64_t* ids, int64_t a, int64_t 
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }
-    return ver.wait_commit(e);
+    if (!ver.wait_commit(e)) return false;
+    // Discard prompt-folding window samples so --profile decode reports reflect decode windows only.
+    (void) ver.profile_report();
+    return true;
 }
 
 bool Engine::read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e) {

@@ -194,6 +194,8 @@ int run_conv_cache_test() {
         check(pool_most(6, 0) == 6 && pool_most(6, 1) == 9 && pool_most(6, 2) == 18 && pool_most(0, 1) == 0,
               "the chains' pool bound stays unchanged for default two-slot startup");
         check(pool_checkpoints(200 * mib, 128 * mib, 6, 8) == 0, "a pool of fewer than two checkpoints: 0");
+        check(pool_checkpoints(256 * mib, 128 * mib, 6, 8) == 1, "a pool of exactly two checkpoints: one stored plus save");
+        check(pool_checkpoints(4096 * mib, 128 * mib, 1, 0) == 1, "one solo checkpoint: one stored plus save");
         check(pool_checkpoints(0, 0, 6, 4) == 24, "checkpoints of no bytes: the chains' own limit");
         check(pool_checkpoints(4096 * mib, 128 * mib, 0, 4) == 0, "--prompt-cache 0: none");
     }

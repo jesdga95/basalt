@@ -257,7 +257,12 @@ void experts_mxfp8_checks(std::mt19937& rng) {
                 ed = std::max(ed, std::fabs((double) pr.out[(size_t) pair * E + r] - o[(size_t) r]) / std::max(1.0, std::fabs(o[(size_t) r])));
         }
         expect(eh < 2e-3, "mxfp8 experts, prompt gate/up GELU vs double on its E4M3 rows (fp16 H)", eh);
-        expect(ed < 2e-5, "mxfp8 experts, prompt down (768 padded columns) vs double on its rows", ed);
+#if BASALT_CUDA_CC < 90
+        const double down_tol = 1e-3;   // the FP8 tensor cores drop low bits of every sum there
+#else
+        const double down_tol = 2e-5;
+#endif
+        expect(ed < down_tol, "mxfp8 experts, prompt down (768 padded columns) vs double on its rows", ed);
         expect(pad0, "mxfp8 experts, H's padded columns stay zero", 0);
     }
     // the decode product over a window

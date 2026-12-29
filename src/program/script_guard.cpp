@@ -173,6 +173,38 @@ uint16_t target_script(std::string_view line) {
     return 0;
 }
 
+// Recognise one complete instruction. A language mentioned as the source, in a quote, or in
+// ordinary prose is not evidence that its script should be allowed throughout the answer.
+uint16_t target_script(std::string_view line) {
+    auto next = [&] {
+        const size_t end = line.find(' ');
+        const auto word = line.substr(0, end);
+        line.remove_prefix(end == std::string_view::npos ? line.size() : end + 1);
+        return word;
+    };
+    auto word = next();
+    if (word == "please") word = next();
+    if (word != "translate") return 0;
+    word = next();
+    if (word == "the" || word == "this") word = next();
+    if (word == "following") word = next();
+    if (word == "english") word = next();
+    if (word == "text" || word == "sentence" || word == "phrase" || word == "word") word = next();
+    if (word != "into" && word != "to") return 0;
+    word = next();
+    if (word == "natural" || word == "polite" || word == "formal" || word == "informal") word = next();
+    if (!line.empty()) return 0;
+    if (word == "japanese") return kScriptKana;  // begin also allows Kanji for Kana
+    if (word == "chinese") return kScriptCJK;
+    if (word == "korean") return kScriptHangul;
+    if (word == "russian") return kScriptCyrillic;
+    if (word == "thai") return kScriptThai;
+    if (word == "arabic") return kScriptArabic;
+    if (word == "hebrew") return kScriptHebrew;
+    if (word == "hindi") return kScriptDevanagari;
+    return 0;
+}
+
 }  // namespace
 
 uint16_t translation_script(const int64_t* turn, size_t n, bool has_role,

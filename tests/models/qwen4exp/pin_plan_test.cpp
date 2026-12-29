@@ -97,6 +97,10 @@ int main() {
           "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
     check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
     check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
+    check(checkpoint_topup(0, sb, 2 * sb, 6, 4) == 2 * sb,
+          "a limit fitting exactly two checkpoints: one-slot pool plus save block");
+    check(checkpoint_topup(0, sb, 4096 * MiB, 1, 0) == 2 * sb,
+          "a solo --prompt-cache 1 chain: one-slot pool plus save block");
     // a layer split: the load holds every stage's part, the serve's checkpoint is the first card's running state alone
     const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
     const uint64_t first = 30 * MiB + 4108;

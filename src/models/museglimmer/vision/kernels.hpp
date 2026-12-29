@@ -59,7 +59,7 @@ void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w,
                               float eps, uint16_t* y, cudaStream_t s);
 
 /// y[i] = bf16(gelu_erf(x[i])) for `count` values.
-void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s);
+void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s, const float* bias = nullptr, int cols = 0);
 /// Each of `rows` rows of `cols` scaled by rsqrt(mean(x^2) + eps), in place.
 void launch_rms(float* x, int rows, int cols, float eps, cudaStream_t s);
 

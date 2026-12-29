@@ -228,6 +228,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
             read_expert_counts(d, f, 8);
+            if (f.size() >= 13) d.prompt_ms += std::atof(f[12].c_str());
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {

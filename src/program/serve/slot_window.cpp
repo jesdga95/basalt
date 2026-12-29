@@ -64,13 +64,17 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.tokens = w.win.data();
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
+        w.d.prompt_rows = true;
         w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];   // a forced row's pick is never used
         return;
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     const int own_limit = s.window_limit(sl.p);
     const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, limit, own_limit > 0 ? own_limit : INT64_MAX});
-    const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
+    // Sample the first token alone. A suffix match from an earlier turn can
+    // otherwise accept multiple tokens before the first continuation is seen.
+    const int most = o.prefill_only_cache && sl.produced == 0 ? 1 :
+        std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     const bool sampled_req = !(sp.greedy || sp.temperature <= 0.0f);
@@ -168,6 +172,12 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
+    w.d.first_continuation = sl.produced == 1 && sl.drawn0 == 0;
+    if (w.d.first_continuation && o.lptune) {
+        sl.lptune_edited = true;
+        sl.lptune_pending = false;
+    } else if (o.lptune && sl.produced == 0 && !sl.lptune_edited)
+        sl.lptune_pending = true;   // the first window that produces the reply leaves the edit pending; the boundary replay must catch it
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
@@ -431,6 +441,11 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!sl.pend.empty()) ckd_finish();
             if (first && !first->emitted) first->mark(FirstTokenTiming::Checkpoint, Clock::now());
         }
+        if (sl.pend.empty()) {
+            const Clock::time_point now = Clock::now();
+            sl.pend_read_ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
+            sl.t0 = now;
+        }
         sl.gap_armed = false;   // the first window after a read is not judged
         return true;
     }
@@ -559,10 +574,15 @@ void Runtime::end_slot(int b, const char* fin) {
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
     const SlotTally* tl = stats.slot(b);
     const LookupCounts lc = tl != nullptr ? tl->look : LookupCounts{};
-    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld\n", b, (long long) sl.produced, fin, ms,
+    const Clock::time_point now = Clock::now();
+    if (!sl.pend.empty()) {
+        sl.pend_read_ms += std::chrono::duration<double, std::milli>(now - sl.t0).count();
+        sl.t0 = now;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(now - sl.t0).count();
+    std::printf("BDONE %d %lld %s %.1f %lld %lld %lld %lld %lld %lld %lld %.1f\n", b, (long long) sl.produced, fin, ms,
                 (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows,
-                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files);
+                (long long) lc.hits, (long long) lc.lookups, (long long) lc.offloaded, (long long) lc.files, sl.pend_read_ms);
     if (sl.decode_timing && sl.windows > 0) {
         const auto& timing = *sl.decode_timing;
         const auto adapt = slot_session(b).decode_adapt_stats();
@@ -614,6 +634,10 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.swap.clear();
     sl.swap_state.clear();
     sl.active = false;
+    if (!batch_on()) {
+        if (const std::string pr = slot_session(b).take_profile_report(); !pr.empty())
+            basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
+    }
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     if (sl.decode_only) {
         slot_session(b).set_adapter(0);

@@ -259,6 +259,13 @@ int main(int argc, char** argv) {
         std::printf("i8p_head_parity: no CUDA device, skipped\n");
         return 77;
     }
+    int major = 0, minor = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0);
+    if (major < 8 || (major == 8 && minor < 9)) {
+        std::printf("i8p_head_parity: bit planes require sm_89+ (skipped on sm_%d%d)\n", major, minor);
+        return 77;
+    }
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
     float *x, *y, *yr;

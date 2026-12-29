@@ -10,6 +10,7 @@ import numpy as np
 
 import model_sections as S
 from checkpoint_file import E2M1, E4M3, Checkpoint, bounded_imap, fp8_block_dequant
+from quant_codecs import round_bf16 as _round_bf16  # noqa: F401  (re-exported through checkpoint.py)
 
 
 class _PleView:
@@ -102,11 +103,11 @@ class PleNvfp4:
 class PleFloat:
     """The n-gram table of a checkpoint that stores it as BF16 or F32 shards (`...ngram_embedding.shard_K.weight`, rows
     of one head's width) or as one `...ngram_embedding.weight`, as rows of `quant` (Q8_0 or IQ4_NL) rounded once from
-    the values."""
+    the values, or as BF16 rows kept as stored (an F32 value rounded once to BF16)."""
 
     def __init__(self, ck: Checkpoint, dim: int, chunk_rows: int = 65536, quant: str = "q8_0"):
-        if quant not in S.PLE_ROW_BLOCK_BYTES:
-            raise S.ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+        if quant not in S.PLE_QUANTS:
+            raise S.ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or bf16")
         if dim % 32:
             raise S.ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.chunk_rows, self.dim, self.quant = chunk_rows, dim, quant
@@ -125,10 +126,14 @@ class PleFloat:
             self.shards.append((ck.t[found[i]][0], ck.t[found[i]][1], dt, shape[0]))
         self.paths = sorted({sh[0] for sh in self.shards})
         self.rows = sum(sh[3] for sh in self.shards)
-        self.nbytes = self.rows * (dim // 32 * S.PLE_ROW_BLOCK_BYTES[quant])
+        self.nbytes = self.rows * S.ple_row_bytes(quant, dim)
         self.type_name, self.type_id = S.PLE_TYPES[quant]
         self.conversion = {"src_type": "BF16/F32", "dst_type": self.type_name,
-                           "method": f"{self.type_name} {S.PLE_FP8_METHOD[quant]} from the stored values"}
+                           "method": (("BF16 rows kept as stored (two bytes a value)"
+                                       if not any(sh[2] == "F32" for sh in self.shards) else
+                                       "BF16 rows; the F32 values rounded once (nearest even)")
+                                      if quant == "bf16" else
+                                      f"{self.type_name} {S.PLE_FP8_METHOD[quant]} from the stored values")}
 
     def jobs(self):
         for path, off, dt, rows in self.shards:
@@ -142,13 +147,25 @@ class PleFloat:
 
 def _ple_float_job(args):
     path, off, dt, rows, dim, quant = args
+    n = rows * dim
     if dt == "BF16":
-        x = S._bf16_to_f32(np.fromfile(path, dtype="<u2", count=rows * dim, offset=off))
+        raw = np.fromfile(path, dtype="<u2", count=n, offset=off)
+        x = S._bf16_to_f32(raw)
     else:
-        x = np.fromfile(path, dtype="<f4", count=rows * dim, offset=off)
+        raw = None
+        x = np.fromfile(path, dtype="<f4", count=n, offset=off)
     if not np.isfinite(x).all():
         raise S.ConvertError("the n-gram table holds a non-finite value")
-    return S.iq4_nl(x) if quant == "iq4_nl" else S.q8_0(x)
+    if quant == "iq4_nl":
+        return S.iq4_nl(x)
+    if quant == "q8_0":
+        return S.q8_0(x)
+    if raw is not None:
+        return raw.tobytes()
+    bits = _round_bf16(x)
+    if ((bits & 0x7FFF) == 0x7F80).any():
+        raise S.ConvertError("the F32 table overflows BF16")
+    return bits.tobytes()
 
 
 def _ple_nvfp4_job(args):
@@ -292,12 +309,6 @@ class CheckpointMtp:
         base = name[:-len(".weight")]
         si = self.ck.t.get(base + ".weight_scale_inv")
         return (p, off, dt, tuple(shape), None if si is None else (si[0], si[1], si[2], tuple(si[3])))
-
-
-def _round_bf16(x: np.ndarray) -> np.ndarray:
-    """float32 -> BF16 bits, round to nearest even."""
-    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
-    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
 
 
 def _ck_mat(ent) -> np.ndarray:

@@ -69,7 +69,7 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
     mn.st.s[mn.st.n++] = hid;
     mn.queries = w.attn_query;
     mn.eps = g_.rms_eps;
-    mn.kv_pos = view_ ? nullptr : x.pos_d_;   // the attention's older cells into L2 while this mix and the projections run
+    mn.kv_pos = (view_ || (full && g_.hierarchical)) ? nullptr : x.pos_d_;   // the attention's older cells into L2 while this mix and the projections run
     mn.kv_k = view_ ? nullptr : c.k;          // (one conversation's window only)
     mn.kv_v = c.v;
     mn.kv_cap = c.cap;
@@ -214,7 +214,15 @@ void Session::run_layer(const Visit& v, const float* hid, const float* const* bl
             previous = kMmaDeepMinKeys - 1;
         aa.min_full_keys = previous + 2 - rows;
     }
-    attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
+    if (g_.hierarchical && full) {
+        decode_prepare(ap, rows, k.stream);
+        auto* out = static_cast<float*>(x.att_scr_);
+        zha::attend(m_.hierarchy()[v.slot], {aa.pos, aa.q, kHeads, aa.scale, out, aa.r, aa.rel_table, aa.sink}, rows, k.stream);
+        attn_gate(out, ap.yq, rows, x.q_, k.stream, ap.ldq);
+        bk::native_quantize_q8_1(x.q_, x.xo_, kOutRows, rows, k.stream);
+    } else {
+        attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
+    }
     if (has_prev_guess && defer_guess) launch_guess_prefetch();
     bk::native_q8_planes_mmvq(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
     // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue

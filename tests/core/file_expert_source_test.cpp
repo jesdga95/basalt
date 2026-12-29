@@ -227,6 +227,9 @@ void test_v8_mixed_layout() {
 
 void test_complement_plan() {
     using namespace basalt::core::detail;
+    require(in_pinned_prefix(32, 32, 64), "last fully registered blob should be pinned");
+    require(!in_pinned_prefix(32, 33, 64), "a blob crossing the pin boundary must be staged");
+    require(!in_pinned_prefix(64, 1, 64) && !in_pinned_prefix(UINT64_MAX, 2, 64), "invalid pinned range");
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -292,6 +295,10 @@ void test_resident_lend_region() {
     require(budget_lend_room(experts + places, experts + places) == experts + places, "a budget holding both must keep it");
     require(budget_lend_room(3900, experts + places) == 3900, "a budget above both must give the lend region its rest");
     // the page-locked roof: 45% of total RAM caps the room; the lend region stays under it, or shrinks to fit
+    require(pinned_arena_roof(100, 100, 42) == 3 && pinned_arena_roof(2, 100, 42) == 2,
+            "top-up shares the complement roof and respects available room");
+    require(pinned_arena_roof(100, 100, 45) == 0 && pinned_arena_roof(100, 100, 60) == 0,
+            "a full or oversized complement cannot grow");
     require(pinned_arena_roof(100, 0) == 100, "no total RAM reading: the room stands");
     require(pinned_arena_roof(100, 64) == 28 && pinned_arena_roof(20, 64) == 20, "the roof is 45% of total, or the room if lower");
     {
@@ -944,6 +951,8 @@ void test_v8_spare_best_fit() {
     uint64_t off_small = 0, off_large = 0;
     uint8_t* p_small = src.spare_take(0, off_small, 2);
     require(p_small != nullptr, "spare_take for small expert failed");
+    require(!src.spare_pinned(0, off_small, 2), "pageable spare reported as pinned");
+    require(!src.spare_pinned(-1, off_small, 2), "invalid layer reported as pinned");
     uint8_t* p_large = src.spare_take(0, off_large, 0);
     require(p_large != nullptr && off_large != off_small,
             "spare_take for large expert failed (small take consumed the large spare)");

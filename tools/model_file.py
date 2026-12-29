@@ -283,26 +283,40 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         _sync(f)
 
 
-def undo_append(path: str, undo_dir: str) -> None:
-    """Restores the file append_section changed, bit for bit."""
+def undo_state(undo_dir: str) -> tuple[bytes, bytes, int, dict[str, tuple[int, int, bytes]]]:
+    """What append_section kept, checked: the header, the meta, the file's bytes and its sections."""
     with open(os.path.join(undo_dir, "header.bin"), "rb") as u:
         head = u.read()
     with open(os.path.join(undo_dir, "meta.bin"), "rb") as u:
         old_meta = u.read()
     if len(head) != HEADER_BYTES:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    magic, version, n, file_bytes, *_rest = HEADER.unpack_from(head, 0)
-    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS:
+    magic, version, n, file_bytes, part, extra, *_rest = HEADER.unpack_from(head, 0)
+    if magic != MAGIC or version not in (LEGACY_VERSION, VERSION) or n > MAX_SECTIONS or part or extra:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_sections: dict[str, tuple[int, int, bytes]] = {}
+    sections: dict[str, tuple[int, int, bytes]] = {}
     for i in range(n):
-        raw_name, off, size, digest, *_rest = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
-        old_sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
-    if "meta" not in old_sections:
+        raw_name, off, size, digest, pt, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        if pt:
+            raise ValueError(f"{undo_dir}: not what append_section kept")
+        sections[raw_name.rstrip(b"\0").decode()] = (off, size, digest)
+    if "meta" not in sections:
         raise ValueError(f"{undo_dir}: not what append_section kept")
-    old_off, old_size, old_digest = old_sections["meta"]
-    if old_off + old_size > file_bytes or len(old_meta) != old_size or hashlib.sha256(old_meta).digest() != old_digest:
+    off, size, digest = sections["meta"]
+    if off + size > file_bytes or len(old_meta) != size or hashlib.sha256(old_meta).digest() != digest:
         raise ValueError(f"{undo_dir}: meta.bin does not match header.bin")
+    at = HEADER_BYTES
+    for o, s, _ in sorted(sections.values()):   # the restored meta lands on no other section, and the cut takes none
+        if o < at or o + s > file_bytes:
+            raise ValueError(f"{undo_dir}: header.bin has overlapping sections")
+        at = o + s
+    return head, old_meta, file_bytes, sections
+
+
+def undo_append(path: str, undo_dir: str) -> None:
+    """Restores the file append_section changed, bit for bit."""
+    head, old_meta, file_bytes, old_sections = undo_state(undo_dir)
+    old_off = old_sections["meta"][0]
     cur = ModelFile(path)
     for k, v in old_sections.items():
         if k != "meta" and cur.sections.get(k) != v:

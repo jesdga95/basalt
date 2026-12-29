@@ -2,6 +2,7 @@
 // output contract only: the K highest finite scores (ties to the lower index), pool ids ascending, -1 padded, out_n the
 // count. The oracle is order-independent of the kernel's internals (it just sorts), so this checks the semantics, not
 // the radix/bitonic machinery. Rows mix finite and -INFINITY scores and repeat exact values to force ties.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/idx_select.hpp"
 
 #include <cuda_runtime.h>
@@ -126,10 +127,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 

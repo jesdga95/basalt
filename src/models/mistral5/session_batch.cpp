@@ -61,7 +61,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
-        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
+        segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys, v.reqs[i].prompt_rows});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
@@ -122,6 +122,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
+    const DropTail filter(drop_tail_, m_.experts()->tier()->route_lossy());
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
@@ -160,7 +161,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
 }
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
-    return draw(v.reqs[i], 0, v.head[i], v.stream, err);
+    return draw(v.reqs[i], v.reqs[i].n_tokens - v.head[i], v.head[i], v.stream, err);
 }
 
 // Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has a contiguous

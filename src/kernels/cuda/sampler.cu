@@ -158,6 +158,24 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
     return true;
 }
 
+namespace {
+void launched(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "%s launch: %s", what, cudaGetErrorString(e)); std::exit(1); }
+}
+}  // namespace
+
+void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
+    if (n <= 0) return;
+    map_ids_kernel<<<(unsigned) ((n + 63) / 64), 64, 0, (cudaStream_t) stream>>>(ids, table, n);
+    launched("map_ids");
+}
+
+void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {
+    row_top_prob_kernel<<<n_rows, 1024, 0, (cudaStream_t) stream>>>(logits, n_vocab, ids, probs);
+    launched("row_top_prob");
+}
+
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                    const SamplerParams& p, int* out, void* stream) {
     sample_tokens_probe(logits, n_tokens, n_vocab, history, history_len, p, out, nullptr, 0, nullptr, stream);

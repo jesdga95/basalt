@@ -577,6 +577,10 @@ int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
+#if BASALT_CUDA_CC < 90
+    std::printf("SKIP: moe_fp4_tma_test requires sm_90+ TMA\n");
+    return 77;
+#endif
     if (!fp4::tma_fits(N, FF)) {
         std::printf("FAIL: %d / %d do not take the TMA kernels\n", N, FF);
         return 1;

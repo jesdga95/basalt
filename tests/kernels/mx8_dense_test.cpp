@@ -8,7 +8,7 @@
 //   - sampled rows vs FP64 CPU reference on the quantized MXFP8 planes;
 //   - fused dense_relu2_mxfp8 and 3D+2D TMA dense_paired parity against moe_mxfp8::run (and unpaired dense when K%512==0);
 //   - compact microbench timing comparison printed directly (full sweep with --bench).
-// Exit 77 without a GPU.
+// Exit 77 without a GPU, and below sm_100, where dense_fits refuses every shape.
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 
@@ -765,6 +765,19 @@ int run_paired_tests(bool bench_full) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#if BASALT_CUDA_CC < 100
+    mx::DenseOut o;   // a shape that fits from sm_100 on: the callers fall back when it is refused
+    o.w = reinterpret_cast<decltype(o.w)>((uintptr_t) 4096);
+    o.dst = reinterpret_cast<decltype(o.dst)>((uintptr_t) 4096);
+    o.rows = o.ld_dst = 3072;
+    if (mx::dense_fits(3072, &o, 1) || mx::dense_paired_shape_fits(3072, 3072, o.w) || mx::dense_paired_fits(3072, o) ||
+        mx::dense_relu2_fits(3072, o.w, 3072, o.dst)) {
+        std::printf("FAIL: a dense shape is accepted below sm_100\n");
+        return 1;
+    }
+    std::printf("SKIP: mx8_dense_test requires sm_100+; every shape is refused below it\n");
+    return 77;
+#endif
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("mx8_dense_test: no CUDA device, skipped\n");

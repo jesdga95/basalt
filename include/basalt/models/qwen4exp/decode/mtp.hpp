@@ -448,6 +448,21 @@ private:
     uint8_t* dense_ = nullptr;
     uint64_t dense_bytes_ = 0;
     uint8_t* experts_ = nullptr;
+    int64_t mtp_n_expert_ = 0;   // MTP draft layer's own expert count (may be 512 when grafted onto a 256-expert pruned trunk)
+    // RAM-backed MTP experts with a hot VRAM LRU cache on <=16 GiB GPUs (reclaims ~590 MiB VRAM for trunk experts)
+    static constexpr int kMtpVramSlots = 64;
+    static int vram_slots_for_device(int64_t n_expert);
+    uint8_t* experts_host_ = nullptr;
+    uint64_t experts_host_dev_ = 0;
+    int mtp_vram_slots_ = 0;
+    unsigned long long* expert_ptrs_ = nullptr;
+    std::vector<unsigned long long> h_eptr_;
+    uint32_t *h_ehits_ = nullptr, *m_ehits_ = nullptr;
+    std::vector<uint32_t> prev_ehits_;
+    std::vector<float> mtp_score_;
+    std::vector<int> mtp_slot_of_;
+    std::vector<int> mtp_slot_exp_;
+    void adapt_experts();
     void* state_arena_ = nullptr;
     QsaState st_;
     void* arena_ = nullptr;

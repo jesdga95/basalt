@@ -68,6 +68,16 @@ __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
+
+/// Widen E4M3 exactly and accumulate both halves in f32. The native FP8 product drops low accumulator bits.
+__device__ __forceinline__ void mma_e4m3_f32(float (&c)[4], const uint32_t* a, uint32_t b0, uint32_t b1) {
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const uint32_t lo = a[2 * k], hi = a[2 * k + 1], b = k ? b1 : b0;
+        const uint32_t h[4] = {e4m3x2_half2(lo), e4m3x2_half2(hi), e4m3x2_half2(lo >> 16), e4m3x2_half2(hi >> 16)};
+        mma_f16_k16(c, h, e4m3x2_half2(b), e4m3x2_half2(b >> 16), c);
+    }
+}
 #endif
 
 }  // namespace basalt::kernels::mxmma

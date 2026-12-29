@@ -73,8 +73,8 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
     // batches of at most kTableMax experts in id order, of which at most a third of the ring streamed: the next
     // batch's blobs arrive while one computes
     const size_t per = (size_t) std::min<int>(mxfp8::kTableMax, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[(size_t) cur_step];
+    const size_t kend = seq_start[(size_t) cur_step + 1];
     for (int32_t e = 0; e < E;) {
         mxfp8::BlobTable t;
         const int32_t e0 = e;

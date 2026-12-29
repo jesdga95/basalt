@@ -304,6 +304,9 @@ public:
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     uint64_t backing_epoch() const { return backing_epoch_; }
     bool tier_failed() const { return tier_failed_; }
+    /// A prompt may borrow the settled reader between windows. Drain it before returning to decode.
+    FileReads* prompt_reader() { return reads_open() ? &reads_ : nullptr; }
+    bool registered_layer(int layer) const { return cuda_pinned(layer); }
     bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
@@ -322,6 +325,11 @@ public:
     /// Pass as shared_pool to share one CPU worker budget across split stages.
     const std::shared_ptr<kernels::cpu::ExpertPool>& pool_shared() const { return pool_; }
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
+    /// One expert's format: a layer whose experts have types of their own has one per expert.
+    const kernels::cpu::NativeFmt& fmt(int layer, int e) const {
+        return fmt_at_.empty() || !has_per_expert(layer) ? fmt_[(size_t) layer]
+                                                         : fmt_at_[(size_t) layer * (size_t) n_expert_ + (size_t) e];
+    }
 
     /// The VRAM slots open now, every layer's.
     int64_t slots() const { return live_base() + ext_live_slots(); }

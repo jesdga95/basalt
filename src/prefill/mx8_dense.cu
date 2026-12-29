@@ -112,22 +112,30 @@ __device__ __forceinline__ void quad_transpose(unsigned (&w)[4], int q) {
 __device__ __forceinline__ void mma_mx(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1, unsigned sfa,
                                        unsigned sfb, unsigned short bid) {
     constexpr unsigned short tid = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "h"(bid), "h"(tid), "r"(sfb),
                    "h"(bid), "h"(tid));
+#else
+    (void) c; (void) a; (void) b0; (void) b1; (void) sfa; (void) sfb; (void) bid; (void) tid;
+#endif
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
 __device__ __forceinline__ void tma_load_3d(void* destination, const CUtensorMap* map, int c0, int c1, int c2,
                                             std::uint64_t* barrier) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3, %4}], [%5];"
                  :
                  : "r"(ft::smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(ft::smem_addr(barrier))
                  : "memory");
+#else
+    (void) destination; (void) map; (void) c0; (void) c1; (void) c2; (void) barrier;
+#endif
 }
 
 // The whole product for the tiles of CTA `cta` of `ctas` (tiles cta, cta + ctas, ...): the producer warp's copies, the
@@ -497,6 +505,9 @@ int l2_bytes() {
 }  // namespace
 
 bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
+#if BASALT_CUDA_CC < 100
+    return false;
+#endif
     if (n < 1 || n > kDenseMaxOut || cols <= 0 || cols % 512 != 0) return false;   // the row pitch a multiple of 16 bytes
     for (int i = 0; i < n; ++i) {
         const DenseOut& o = outs[i];
@@ -508,15 +519,24 @@ bool dense_fits(int64_t cols, const DenseOut* outs, int n) {
 }
 
 bool dense_paired_shape_fits(int64_t cols, int64_t rows, const void* w) {
+#if BASALT_CUDA_CC < 100
+    return false;
+#endif
     return cols > 0 && cols % 128 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0;
 }
 
 bool dense_paired_fits(int64_t cols, const DenseOut& o) {
+#if BASALT_CUDA_CC < 100
+    return false;
+#endif
     return dense_paired_shape_fits(cols, o.rows, o.w) && ((uintptr_t) o.dst & 7) == 0 && o.ld_dst % 2 == 0 &&
            o.ld_dst >= o.rows;
 }
 
 bool dense_relu2_fits(int64_t cols, const void* w, int64_t rows, const void* out_mxfp8) {
+#if BASALT_CUDA_CC < 100
+    return false;
+#endif
     return cols > 0 && cols % 512 == 0 && rows > 0 && rows % 128 == 0 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) out_mxfp8 & 15) == 0;
 }

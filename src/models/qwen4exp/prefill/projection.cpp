@@ -32,50 +32,78 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     return r;
 }
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
-                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi) {
-    Gemm::I8Out o[5];
-    int n = 0;
+                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi,
+                const uint16_t* X_bf16) {
+    // which form each output takes: the pack's int8 copies or native GGUF blocks (`native` picks which), or a BF16
+    // matrix a pack keeps there
+    Gemm::I8Out i8o[5];
+    const DenseOut* nato[5];
+    const DenseOut* bfo[5];
+    int ni = 0, nn = 0, nb = 0;
     int64_t K = 0;
     for (const DenseOut& p : outs) {
-        if (native ? p.w->native_data == nullptr : p.w->i8 == nullptr) {
-            err = "prefill: " + v.name(p.suffix) +
-                  (native ? " has no GGUF blocks (the pack has no dense_i8 section)" : " has no int8 copy (the pack's dense_i8 section)");
-            return false;
-        }
-        if (n == 5 || (K != 0 && p.w->ne0 != K)) {
+        if (ni + nn + nb == 5 || (K != 0 && p.w->ne0 != K)) {
             err = "prefill: " + v.name(p.suffix) + " does not fit one product with the others";
             return false;
         }
         K = p.w->ne0;
-        o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
+        if (!native && p.w->i8 != nullptr) {
+            i8o[ni++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
+        } else if (native && p.w->native_data != nullptr) {
+            nato[nn++] = &p;
+        } else if (p.w->kind == core::WeightKind::Bf16InF32 && p.w->data != nullptr) {
+            if (epi == prefill::i8::Epilogue::Add) {
+                err = "prefill: " + v.name(p.suffix) + ": a BF16 matrix product has no add epilogue";
+                return false;
+            }
+            bfo[nb++] = &p;
+        } else {
+            err = "prefill: " + v.name(p.suffix) +
+                  (native ? " has no GGUF blocks (the pack has no dense_i8 section)" : " has no int8 copy (the pack's dense_i8 section)");
+            return false;
+        }
     }
-    if (!native) {
-        gm.i8_multi(X, 1, T, K, o, n, epi);
-        return true;
-    }
-    // native GGUF blocks: Q8_0 on the int8 tensor cores (the FP16 rows rounded per 32 values), Q6_K dequantized to FP16
-    // once, against the FP16 rows
-    if (X == nullptr) {
-        err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
+    if (nb > 0 && X_bf16 == nullptr) {
+        err = "prefill: " + v.name(bfo[0]->suffix) + ": a BF16 matrix needs its BF16 rows";
         return false;
     }
-    bool all_q8 = true;
-    for (const DenseOut& p : outs) all_q8 = all_q8 && p.w->native_type == 8;
-    if (all_q8) {   // X rounded once for every output
-        Gemm::Q8Out q[5];
-        int nq = 0;
-        for (const DenseOut& p : outs) q[nq++] = {p.w->native_data, p.w->ne1, p.Y, p.ldy};
-        const prefill::q8::Epilogue qe = epi == prefill::i8::Epilogue::StoreBF16 ? prefill::q8::Epilogue::StoreBF16
-                                         : epi == prefill::i8::Epilogue::Add     ? prefill::q8::Epilogue::Add
-                                                                                 : prefill::q8::Epilogue::Store;
-        gm.q8_multi(X, T, K, q, nq, qe);
-        return true;
+    // int8 copies: X rounded once, one launch (X null: the bound plane already holds it)
+    if (ni > 0) gm.i8_multi(X, 1, T, K, i8o, ni, epi);
+    // native GGUF blocks: Q8_0 on the int8 tensor cores (the FP16 rows rounded per 32 values), Q6_K dequantized to FP16
+    // once, against the FP16 rows
+    if (nn > 0) {
+        if (X == nullptr) {
+            err = "prefill: " + v.name(nato[0]->suffix) + ": a native product needs its FP16 rows";
+            return false;
+        }
+        bool all_q8 = true;
+        for (int i = 0; i < nn; ++i) all_q8 = all_q8 && nato[i]->w->native_type == 8;
+        if (all_q8) {   // X rounded once for every output
+            Gemm::Q8Out q[5];
+            for (int i = 0; i < nn; ++i)
+                q[i] = {nato[i]->w->native_data, nato[i]->w->ne1, nato[i]->Y, nato[i]->ldy};
+            const prefill::q8::Epilogue qe = epi == prefill::i8::Epilogue::StoreBF16 ? prefill::q8::Epilogue::StoreBF16
+                                             : epi == prefill::i8::Epilogue::Add     ? prefill::q8::Epilogue::Add
+                                                                                     : prefill::q8::Epilogue::Store;
+            gm.q8_multi(X, T, K, q, nn, qe);
+        } else {
+            for (int i = 0; i < nn; ++i) {
+                const core::WeightRef& w = *nato[i]->w;
+                if (epi == prefill::i8::Epilogue::StoreBF16)
+                    gm.native_bf16(X, w.native_type, w.native_data, static_cast<uint16_t*>(nato[i]->Y), T, w.ne1, w.ne0,
+                                   nato[i]->ldy);
+                else
+                    gm.native(X, w.native_type, w.native_data, static_cast<float*>(nato[i]->Y), T, w.ne1, w.ne0, nato[i]->ldy);
+            }
+        }
     }
-    for (const DenseOut& p : outs) {
+    // BF16 matrices: the BF16 activation's product, the rows leaving FP32 or rounded once to BF16
+    for (int i = 0; i < nb; ++i) {
+        const core::WeightRef& w = *bfo[i]->w;
         if (epi == prefill::i8::Epilogue::StoreBF16)
-            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+            gm.bf16_bf16(X_bf16, (const uint16_t*) w.data, static_cast<uint16_t*>(bfo[i]->Y), T, w.ne1, w.ne0, bfo[i]->ldy);
         else
-            gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+            gm.bf16_w(X_bf16, (const uint16_t*) w.data, static_cast<float*>(bfo[i]->Y), T, w.ne1, w.ne0, bfo[i]->ldy);
     }
     return true;
 }

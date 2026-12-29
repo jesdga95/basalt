@@ -27,17 +27,18 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap) {
     // the experts' buffers, from the arena's base: the MLP's input (mix, its controller, nrm) is read before any is written
     Carve x = c;
     x.at = arena;
-    b.xq = x.take<uint8_t>(mmq::q8_bytes((int64_t) P, (int64_t) E));
+    // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows): the packed planes are narrower
+    // than the Q8_1 rows they replace, the fallback path's FP16 rows wider, so the buffer is as large as either needs
+    const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
+    const size_t xq_bytes = std::max(mmq::q8_bytes((int64_t) P, (int64_t) E), a4h + 256 + a4x);
+    b.xq = x.take<uint8_t>(xq_bytes);
     b.gu = x.take<float>(P * 2 * (size_t) g.n_ff_exp);
     b.h = x.take<float>(P * (size_t) g.n_ff_exp);
     b.moe = b.h;
-    // the NVFP4 experts' FP4 planes take xq's place (an NVFP4 layer has no q8_1 rows)
-    const size_t a4h = fp4::a4_bytes((int64_t) P, 2 * g.n_ff_exp, (int) g.n_expert), a4x = fp4::token_bytes((int64_t) R, 2 * (int64_t) E);
-    if (a4h + 256 + a4x > mmq::q8_bytes((int64_t) P, (int64_t) E)) throw std::logic_error("inkling2 prompt: the FP4 planes outgrow xq");
     b.a4h = b.xq;
     b.a4x = b.xq ? (uint8_t*) b.xq + ((a4h + 255) & ~(size_t) 255) : nullptr;
     // the experts' input rows are rounded from nrm while it is read, so they end before it
-    if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
+    if (c.base && (uint8_t*) b.xq + xq_bytes > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
     b.xqd = c.take<uint8_t>(std::max(mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)), q8::act_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut))));

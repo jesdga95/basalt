@@ -3,6 +3,7 @@
 // softmaxes over exactly the cells the kernel gathers (ids in [0, cache_len), -1 and out-of-range skipped), so it checks
 // the selection semantics and the attention math, not the chunked fp32 accumulation order; the chunk stage and full
 // softmax agree to a few 1e-6. The same tolerance style the DeepSeek-V4.1 sparse-MQA parity uses.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/mla_sparse.hpp"
 
 #include <cuda_runtime.h>
@@ -145,9 +146,9 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
-    if (!have) { std::printf("SKIP: no sm_120 device\n"); return 77; }
+    if (!have) { std::printf("SKIP: no device the engine kernels are built for\n"); return 77; }
 
     Lcg rng;
     run_case("model64x64", 2, 64, 64, 300, rng);      // exact chunk, model heads

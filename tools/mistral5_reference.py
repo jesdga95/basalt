@@ -54,6 +54,14 @@ def mxfp8_dequant(raw: np.ndarray, rows: int, cols: int) -> torch.Tensor:
     return (codes * torch.pow(2.0, sc.to(torch.float32))[..., None]).reshape(rows, cols)
 
 
+def q8_0_dequant(raw: np.ndarray, rows: int, cols: int) -> torch.Tensor:
+    """A Q8_0 matrix (ggml blocks of 32: an fp16 scale, then 32 int8 codes) as float32."""
+    b = torch.from_numpy(raw.reshape(rows, cols // 32, 34).copy())
+    d = b[:, :, :2].view(torch.float16).squeeze(-1).to(torch.float32)
+    q = b[:, :, 2:].view(torch.int8).to(torch.float32)
+    return (q * d[..., None]).reshape(rows, cols)
+
+
 def mxfp4_dequant(raw: np.ndarray, rows: int, cols: int) -> torch.Tensor:
     b = torch.from_numpy(raw.reshape(rows, cols // 32, 17).copy())
     s = torch.pow(2.0, b[:, :, 0].to(torch.float32) - 127)
@@ -133,6 +141,8 @@ class PackWeights:
         if t["type"] == "BF16":
             u = torch.from_numpy(raw.view("<u2").astype(np.int32) << 16)
             return u.view(torch.float32).reshape(shape)
+        if t["type"] == "Q8_0":
+            return q8_0_dequant(raw, shape[0], int(np.prod(shape[1:])))
         if t["type"] == "MXFP8":
             return mxfp8_dequant(raw, shape[0], int(np.prod(shape[1:])))
         raise ValueError(f"{name}: type {t['type']}")

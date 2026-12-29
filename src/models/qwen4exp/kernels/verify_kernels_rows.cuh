@@ -1,5 +1,5 @@
 // src/models/qwen4exp/kernels/verify_kernels_rows.cuh - the row kernels of verify_kernels.cu: embedding gather, stream
-// broadcast and copies, the PLE histogram, blob fetch, id gather and map, the row top probability and the dense steps.
+// broadcast and copies, the PLE histogram, blob fetch, id gather and the dense steps.
 #pragma once
 
 #include "verify_kernels_common.cuh"

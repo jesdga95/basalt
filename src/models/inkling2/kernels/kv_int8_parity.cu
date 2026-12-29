@@ -581,7 +581,7 @@ static bool check_decode_graph(bool reduced) {
                     "finite=%d pdl_launches=%ld\n", shape.depth, rows, mma_plan_name(plan),
                     info.stages == 0 ? (info.ping_pong ? "registers-ping-pong" : "registers") : mma_ring_name(info), replays,
                     info.prime_span, identical, (long long) bucket, (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0 && primed;
+        pass &= identical && finite && (BASALT_CUDA_CC < 90 || pdl_launches > 0) && primed;   // no programmatic launches there
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,

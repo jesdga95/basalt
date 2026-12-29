@@ -57,6 +57,8 @@ int main(int argc, char** argv) {
     {
         program::CommonOptions o;
         o.model = pack;
+        o.spec_given = true;
+        o.spec = 16;
         if (a->planned_spec(o) == 0) {
             std::printf("skip: %s carries no drafter\n", pack.c_str());
             return 77;

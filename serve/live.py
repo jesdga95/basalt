@@ -11,6 +11,11 @@ FINISHED_KEPT = 1024                # finished ids remembered, so a late call he
 STATES = ("queued", "prompt", "thinking", "answering", "finished")
 
 
+def request_fields(req: LiveRequest | None) -> dict:
+    """Only the server-issued id and current phase belong in a public status row."""
+    return {"request_id": req.id, "request_state": req.state} if req is not None else {}
+
+
 class LiveRequest:
     """One request's id, session and state, and its answer-now signal, which Service.run reads in its token loop."""
 

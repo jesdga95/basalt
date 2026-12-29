@@ -339,13 +339,19 @@ inline std::vector<float> cpu_commit(const std::vector<float>& st0, const float*
     return r;
 }
 
+/// The largest relative error; infinite when an element of either side is not finite.
 inline double max_err(const float* a, const float* b, size_t n) {
     double m = 0;
-    for (size_t i = 0; i < n; ++i) m = std::max(m, std::fabs((double) a[i] - b[i]) / (1.0 + std::fabs((double) b[i])));
+    for (size_t i = 0; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return HUGE_VAL;
+        m = std::max(m, std::fabs((double) a[i] - b[i]) / (1.0 + std::fabs((double) b[i])));
+    }
     return m;
 }
 
 bool parity_wide(cudaStream_t s, bool timing);
+/// dec_gdn_rec_split at every row count up to kRecBlockRows and every block width; needs no thread-block clusters.
+bool parity_split(cudaStream_t s, bool timing);
 void bench(cudaStream_t s);
 void bench_seg(cudaStream_t s);
 

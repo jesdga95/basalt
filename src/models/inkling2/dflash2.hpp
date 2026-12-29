@@ -48,6 +48,7 @@ public:
     ~Dflash2Weights();
     model::Result finish(const void* head, const uint16_t* embedding, const float* embed_norm, float target_eps, void* stream);
     uint64_t bytes() const { return bytes_; }
+    uint64_t fold_reclaim_bytes() const;
 
     Dflash2Geometry geo;
     int n_vocab = 0;

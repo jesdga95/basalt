@@ -2,6 +2,7 @@
 // operation order exactly: the conv's tap-3-first fmaf chain, the per-warp butterfly fold of the L2 sums, the
 // ascending warp sum, and the bounded sigmoid decay. Any remaining difference is CUDA libm vs host libm ULP noise,
 // checked to be tiny. One token, 4 heads of 128 channels (the model's head geometry).
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/kda_front.hpp"
 
 #include <cuda_runtime.h>
@@ -51,6 +52,9 @@ float* d_alloc(size_t bytes) {
 
 void copy_h2d(float* dst, const std::vector<float>& src) { cudaMemcpy(dst, src.data(), src.size() * 4, cudaMemcpyHostToDevice); }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
@@ -63,10 +67,10 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) { have = true; break; }
     }
     if (!have) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 
@@ -147,12 +151,12 @@ int main() {
 
     float worst = 0.0f;
     for (size_t i = 0; i < n; ++i) {
-        worst = std::fmax(worst, std::fabs(qn_gpu[i] - qn_cpu[i]));
-        worst = std::fmax(worst, std::fabs(kn_gpu[i] - kn_cpu[i]));
-        worst = std::fmax(worst, std::fabs(v_gpu[i] - v_cpu[i]));
-        worst = std::fmax(worst, std::fabs(g_gpu[i] - g_cpu[i]));
+        worst = worse(worst, std::fabs(qn_gpu[i] - qn_cpu[i]));
+        worst = worse(worst, std::fabs(kn_gpu[i] - kn_cpu[i]));
+        worst = worse(worst, std::fabs(v_gpu[i] - v_cpu[i]));
+        worst = worse(worst, std::fabs(g_gpu[i] - g_cpu[i]));
     }
-    for (int h = 0; h < kHeads; ++h) worst = std::fmax(worst, std::fabs(beta_gpu[h] - beta_cpu[h]));
+    for (int h = 0; h < kHeads; ++h) worst = worse(worst, std::fabs(beta_gpu[h] - beta_cpu[h]));
     std::printf("max |gpu - oracle| = %.3e\n", worst);
     if (worst >= 1e-4f) {
         float m_q = 0, m_k = 0, m_v = 0, m_g = 0, m_b = 0;
@@ -192,10 +196,10 @@ int main() {
     cudaMemcpy(g2.data(), d_g, n * 4, cudaMemcpyDeviceToHost);
     float worst2 = 0.0f;
     for (size_t i = 0; i < n; ++i) {
-        worst2 = std::fmax(worst2, std::fabs(qn2[i] - qn_gpu[i]));
-        worst2 = std::fmax(worst2, std::fabs(kn2[i] - kn_gpu[i]));
-        worst2 = std::fmax(worst2, std::fabs(v2[i] - v_gpu[i]));
-        worst2 = std::fmax(worst2, std::fabs(g2[i] - g_gpu[i]));
+        worst2 = worse(worst2, std::fabs(qn2[i] - qn_gpu[i]));
+        worst2 = worse(worst2, std::fabs(kn2[i] - kn_gpu[i]));
+        worst2 = worse(worst2, std::fabs(v2[i] - v_gpu[i]));
+        worst2 = worse(worst2, std::fabs(g2[i] - g_gpu[i]));
     }
     std::printf("max |strided - contiguous| = %.3e\n", worst2);
     check(worst2 == 0.0f, "a strided layout gives the same answer");

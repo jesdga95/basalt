@@ -566,8 +566,13 @@ int main(int argc, char** argv) {
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);
         // the decay's extremes, and a whole production chunk in one call
         for (int64_t T : {100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);
-        fails += check(32768, seed + 32768);
-        fails += check(32768, seed + 32769, 1);
+        size_t free_bytes = 0, total_bytes = 0;
+        ck(cudaMemGetInfo(&free_bytes, &total_bytes), "memory");
+        // 32768 tokens take 8.4 GiB
+        const int64_t whole = free_bytes >= size_t{9} << 30 ? 32768 : 16384;
+        if (whole < 32768) std::printf("less than 9 GiB free: the whole chunk is %lld tokens\n", (long long) whole);
+        fails += check(whole, seed + (uint64_t) whole);
+        fails += check(whole, seed + (uint64_t) whole + 1, 1);
         int ndev = 0;
         ck(cudaGetDeviceCount(&ndev), "devices");
         // the launch's shared-memory opt-in is per device: every other device must run it too

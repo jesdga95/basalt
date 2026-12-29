@@ -192,8 +192,9 @@ void test_compress(Verdict& v) {
     }
 }
 
-void test_indexer(Verdict& v) {
-    const int n_comp = 900, N = 48;
+void test_indexer(Verdict& v, int n_comp, int windows) {
+    const int N = 4 * windows;   // compare complete four-query decode windows with one batch
+    std::printf("[%s] indexer: %d rows, %d queries\n", packed() ? "fp8" : "fp16", n_comp, N);
     const auto freq = make_table();
     Dev<uint16_t> wq(rand_bf16((size_t) kIdxHeads * kIdxDim * 1280, 41, 0.03f)), wp(rand_bf16((size_t) kIdxHeads * D, 42, 0.03f));
     Dev<uint8_t> dik(key_rows(n_comp, 43));
@@ -246,8 +247,7 @@ void test_indexer(Verdict& v) {
         std::printf("indexer_select_batch mode=%d: %zu of %zu selected ids differ\n", (int) mode, diff, total);
         v.expect(diff * 200 <= total, "indexer_select_batch ids vs decode-width indexer");
         if (mode == IndexMode::Level2) continue;   // its scores carry the candidate mask, so only the ids are compared
-        // The scores themselves: the batch path (the tensor cores in the fp8 format, idx_score_tc_kernel) against
-        // one-token calls of the decode path (idx_score_kernel), and both against the double-precision scores. Both
+        // Compare the batch path with one-token decode calls and both against double-precision scores. Both
         // workspaces carry [T][32*128] iq, [T][32] iw, then [T][n_comp] scores.
         const auto kv = unpacked(dik.down(), kIdxDim, idx_row_bytes(g_fmt), Round::Fp4Pow2);
         const size_t b_head = (size_t) kIdxHeads * kIdxDim + kIdxHeads;
@@ -329,6 +329,18 @@ void bench() {
     bench_line("indexer_select_batch Level1 T=1024",
                bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, dpos.p, T, ws.p, s); }, 10),
                (double) n_comp * kIdxRowBytes);
+    // the prompt's call shapes: tokens a call and key rows
+    for (const auto& [t, n] : {std::pair{183, 98304}, std::pair{343, 49152}}) {
+        Dev<uint8_t> keys(packed_rows(n, kIdxDim, kIdxRowBytes, Round::Fp4Pow2, 57));
+        for (int i = 0; i < t; ++i) pos[i] = 2 * n - t + i;
+        Dev<int32_t> at(std::vector<int32_t>(pos.begin(), pos.begin() + t));
+        Dev<char> room(indexer_batch_workspace_bytes(t, n));
+        a.mode = IndexMode::Full; a.n_comp = n; a.comp_ik = keys.p;
+        char name[96];
+        std::snprintf(name, sizeof name, "indexer_select_batch Full T=%d n=%d", t, n);
+        bench_line(name, bench_stream_us([&](void* s) { indexer_select_batch(a, qr.p, x.p, at.p, t, room.p, s); }, 20),
+                   (double) n * kIdxRowBytes);
+    }
 }
 
 }  // namespace
@@ -340,7 +352,12 @@ int main() {
         g_fmt = f;
         test_window(v);
         test_compress(v);
-        test_indexer(v);
+        test_indexer(v, 900, 12);
+        test_indexer(v, 20, 1);      // less than one 64-row tile
+        test_indexer(v, 4100, 57);   // a block walks several tiles, the last one partial, and the last tokens are under eight
+        // Ratio two, with no spare key rows. Cover the reported 6708 and 12288 token offsets,
+        // cross the 16K boundary, and reach 32K.
+        for (int rows : {3354, 6144, 8193, 16384}) test_indexer(v, rows, 1);
     }
     g_fmt = CacheFormat::Fp8;
     bench();

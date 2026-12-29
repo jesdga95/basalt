@@ -155,10 +155,28 @@ void test_conv2_and_qk_prep() {
     }
     check_close("conv2_pack fp32", host(y_d, (size_t) R * E), ref_pre, 1e-6);
     check_close("conv2_add residual", host(x_d, (size_t) R * E), ref_add, 1e-6);
+#if BASALT_CUDA_CC >= 90
     const bool fus_ok = (host(x_d, (size_t) R * E) == host(x2_d, (size_t) R * E)) &&
                         (host(xn_sep_d, (size_t) R * E) == host(xn_fus_d, (size_t) R * E)) &&
                         (host(act_sep_d, (size_t) R * E) == host(act_fus_d, (size_t) R * E));
     std::printf("  %-44s %s\n", "conv2_add_norm_pack bitwise vs unfused", fus_ok ? "PASS" : "FAIL");
+#else   // the two kernels' sums can differ in the last bit there
+    const auto near = [](const std::vector<float>& a, const std::vector<float>& b) {
+        for (size_t i = 0; i < a.size(); ++i)
+            if (!(std::fabs(a[i] - b[i]) <= 1e-6f)) return false;
+        return true;
+    };
+    const auto act_sep = host(act_sep_d, (size_t) R * E), act_fus = host(act_fus_d, (size_t) R * E);
+    const auto step = [](uint16_t u) { return (u & 0x8000) != 0 ? -(int) (u & 0x7fff) : (int) u; };   // in the values' order
+    int ulp = 0;
+    for (size_t i = 0; i < act_sep.size(); ++i) {
+        if ((act_sep[i] & 0x7f80) == 0x7f80 || (act_fus[i] & 0x7f80) == 0x7f80) ulp = 0x7fff;
+        ulp = std::max(ulp, std::abs(step(act_sep[i]) - step(act_fus[i])));
+    }
+    const bool fus_ok = near(host(x_d, (size_t) R * E), host(x2_d, (size_t) R * E)) &&
+                        near(host(xn_sep_d, (size_t) R * E), host(xn_fus_d, (size_t) R * E)) && ulp <= 1;
+    std::printf("  %-44s %s\n", "conv2_add_norm_pack vs unfused", fus_ok ? "PASS" : "FAIL");
+#endif
     if (!fus_ok) ++failures;
 
     const auto got_bf16 = host(act_d, (size_t) R * E);

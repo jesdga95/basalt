@@ -54,6 +54,10 @@ inline uint64_t cache_complement_stride(uint64_t bytes, uint64_t alignment) {
     return bytes + (alignment - bytes % alignment) % alignment;
 }
 
+inline bool in_pinned_prefix(uint64_t off, uint64_t bytes, uint64_t limit) {
+    return off <= limit && bytes <= limit - off;
+}
+
 /// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
 inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 
@@ -109,8 +113,8 @@ inline constexpr uint64_t kPinnedArenaRoofPercent = 45;
 
 /// The most one page-locked arena may take under the Windows driver model (Windows, and WSL2 through it):
 /// the RAM room the machine offers, capped at kPinnedArenaRoofPercent of its total RAM (0 total: no cap). The complement, the adaptive swaps' places and the prompt path's lend region all count
-/// against it.
-uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram);
+/// against it. A top-up shares the roof with the existing arena.
+uint64_t pinned_arena_roof(uint64_t room, uint64_t total_ram, uint64_t existing = 0);
 
 /// The adaptive tier swapped `in` into a GPU slot and `out` out of it: `out` takes `in`'s place in the compact copy
 /// (the caller copies out's bytes there).  False, and nothing changed, unless `in` is in the copy and `out` is not.
@@ -385,6 +389,8 @@ public:
     bool complement_shared_attached() const { return complement_shared_.valid() && !complement_shared_.is_owner(); }
     /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
     uint8_t* spare_take(int64_t layer, uint64_t& off, int64_t expert = -1);
+    /// Whether the spare place at `off` returned by `spare_take` is pinned host memory.
+    bool spare_pinned(int64_t layer, uint64_t off, int64_t expert = -1) const;
     /// `out` (held by no place) is read from the place at `off` from now on.
     bool spare_land(int64_t layer, int64_t out, uint64_t off);
     /// `in`'s place is free (it is resident on the GPU now).
@@ -502,6 +508,7 @@ private:
     uint64_t homes_start() const { return complement_bytes_ + top_bytes_; }
     /// The host address of a blob of `bytes` at offset `off` (either region), or nullptr.
     const uint8_t* host_at(uint64_t off, uint64_t bytes) const;
+    bool offset_pinned(uint64_t off, uint64_t bytes) const;
     std::vector<uint64_t> complement_offsets_;
     bool complement_pinned_ = false;
     bool unpinned_ = false;                   ///< SLEEP dropped the copy's registration; WAKE puts it back

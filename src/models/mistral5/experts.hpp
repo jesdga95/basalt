@@ -45,6 +45,8 @@ public:
 
     /// The current tables have at least one expert off the main card.
     bool off_card() const;
+    /// The tier the placement is read from (its held table and counters are --route-tail-skip's).
+    const core::ExpertTier* tier() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
     /// Whether step 0 of solo MTP drafting should wait on RAM experts through the doorbell.

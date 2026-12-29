@@ -47,6 +47,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
+        const int row0 = t0 + n - head;   // the first row picked: its history and its draw's counter
         const bool no_modifiers =
             draws_.bias() == nullptr &&
             (r.sampling == nullptr ||
@@ -89,7 +90,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 bk::SamplerParams sp;
                 if (r.sampling) sp = *r.sampling;
                 else { sp.greedy = true; sp.temperature = 0.f; }
-                sp.counter += (uint64_t) t0;
+                sp.counter += (uint64_t) row0;
                 sp.logit_bias = draws_.bias();
                 sampling_ = sp;
                 history_len_ = 0;
@@ -97,7 +98,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                     return {model::Status::Error, "mistral5: the pick failed"};
                 p = pick_h_;
             } else {
-                p = draw(r, t0, head, stream_, err, &compact);
+                p = draw(r, row0, head, stream_, err, &compact);
             }
             if (p && div && cudaMemcpyAsync(div_h_, div_d_[0], 3 * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the draft-in-verify read-back failed"};
@@ -114,7 +115,7 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                 }
             }
             if (sync_ok && compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
-                p = draw(r, t0, head, stream_, err, nullptr);
+                p = draw(r, row0, head, stream_, err, nullptr);
                 sync_ok = p && core::window_sync::host_sync(stream_) == cudaSuccess;
             }
             if (!sync_ok) {
@@ -145,15 +146,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
                               r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
                               r.sampling->dyna_low == r.sampling->dyna_high;
         const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead, !r.prompt_rows)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
         bool compact = false;
-        const int32_t* p = draw(r, t0, head, stream_, err, &compact);
+        const int32_t* p = draw(r, row0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
-            p = draw(r, t0, head, stream_, err, nullptr);
+            p = draw(r, row0, head, stream_, err, nullptr);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: the pick failed"};
         }

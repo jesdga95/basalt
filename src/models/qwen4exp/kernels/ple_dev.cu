@@ -72,6 +72,25 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
         o[i] = __fmul_rn((float) (int8_t) blk[2 + i % 32], sc);
         return;
     }
+    if (d.fmt == 3) {   // Q4_1: 20-byte blocks, f16 scale, f16 min, then split halves
+        const uint8_t* blk = (const uint8_t*) s_w + (size_t) (i / 32) * 20;
+        const int j = i % 32;
+        const float sc = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+        const float mn = f32_from_f16((uint16_t) (blk[2] | (blk[3] << 8)));
+        const uint8_t q = blk[4 + (j & 15)];
+        const int code = j < 16 ? (q & 15) : (q >> 4);
+        o[i] = __fadd_rn(__fmul_rn((float) code, sc), mn);
+        return;
+    }
+    if (d.fmt == 4) {   // Q4_0: 18-byte blocks, f16 scale then split halves
+        const uint8_t* blk = (const uint8_t*) s_w + (size_t) (i / 32) * 18;
+        const int j = i % 32;
+        const float sc = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));
+        const uint8_t q = blk[2 + (j & 15)];
+        const int code = (j < 16 ? (q & 15) : (q >> 4)) - 8;
+        o[i] = __fmul_rn((float) code, sc);
+        return;
+    }
     // EXL3 tail-biting ring: step i's 16-bit state is its own K bits lowest, the earlier steps' above
     const int k = d.exl3_k, words = hd * k / 16;
     const uint32_t mask = (1u << k) - 1;

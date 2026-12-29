@@ -410,6 +410,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_finish_kernel(GdnCommitLay
 // commits every item it claims.
 constexpr int kLazyPfBlocks = 32;          // the blocks that read ahead into L2
 constexpr uint64_t kLazyPfStep = 128 << 10;  // bytes a block requests before it looks at the stop word again
+constexpr int kLazyPfSectors = 4;          // without bulk requests: the sectors a thread has in flight between two looks
 constexpr unsigned long long kLazyPfWaitNs = 1000000;   // how long a block waits for the combine to start its wait
 template <int MAXT>
 __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayers a, int conv_blocks, CommitCtl* ctl,
@@ -457,7 +458,11 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         if (threadIdx.x == 0) s_i = off ? 1 : 0;
     }
     __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (s_i == 0 || !lead) return;
+#else
+    if (s_i == 0) return;   // every thread reads
+#endif
     // the combine marks its wait: the ring with bit 31 (the CPU pool) or bit 30 (only the peers' rows).  The wait for
     // the combine to start is bounded: a block waiting here holds its SM (one block an SM: every SM) at a shared memory
     // configuration a launch the combine waits for may not fit beside (the shared expert's, on its side stream), so
@@ -468,12 +473,13 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
          v = ld_acquire(stop))
         __nanosleep(256);
     if (!tier_wait(v)) return;
+    const int pf_blocks = min((int) gridDim.x, kLazyPfBlocks);
+    uint32_t acc = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     // step k of every block covers [k * blocks + b, +1) * step of the ranges laid end to end; after its requests a block
     // reads the step's last word (it lands once that part is in L2), then looks at the stop word again
     uint64_t total_b = 0;
     for (int r = 0; r < kLazyPfRanges; ++r) total_b += pf.n[r];
-    const int pf_blocks = min((int) gridDim.x, kLazyPfBlocks);
-    uint32_t acc = 0;
     for (uint64_t o0 = (uint64_t) blockIdx.x * kLazyPfStep; o0 < total_b; o0 += (uint64_t) pf_blocks * kLazyPfStep) {
         const uint64_t o1 = min(o0 + kLazyPfStep, total_b);
         const char* last = nullptr;
@@ -495,6 +501,25 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         }
         if (!tier_wait(ld_acquire(stop))) break;
     }
+#else
+    // no bulk request here: L2 fills by 32-byte sectors, so a word of every sector is read.  The warps of all blocks take
+    // turns along each range, a round of kLazyPfSectors rows of 32 sectors each, and look at the stop word every round
+    constexpr uint64_t round = 32 * kLazyPfSectors;
+    const uint64_t stride = round * RG * pf_blocks;
+    bool on = true;
+    for (int r = 0; r < kLazyPfRanges && on; ++r) {
+        const uint64_t sectors = (pf.n[r] + 31) / 32;
+        for (uint64_t i = round * (blockIdx.x * RG + threadIdx.y) + threadIdx.x; i < sectors && on; i += stride) {
+            uint32_t w[kLazyPfSectors];
+#pragma unroll
+            for (int j = 0; j < kLazyPfSectors; ++j)
+                w[j] = i + 32 * j < sectors ? __ldcg((const uint32_t*) ((const char*) pf.p[r] + (i + 32 * j) * 32)) : 0u;
+            on = tier_wait(ld_acquire(stop));
+#pragma unroll
+            for (int j = 0; j < kLazyPfSectors; ++j) acc ^= w[j];
+        }
+    }
+#endif
     if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 

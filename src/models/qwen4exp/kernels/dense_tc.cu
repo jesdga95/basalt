@@ -162,8 +162,12 @@ void launch_one(const void* w, const void* x, float* y, int n_in, int n_out, int
 // leave SMs idle, two warp groups per tile taking alternate 512-value halves of 1024.
 template<int TYPE>
 DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
+#if BASALT_CUDA_CC >= 90
     if (one_ok<TYPE>(w, n_in, n_out)) return DenseTcLayout::one;
     if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
+#else
+    (void) w;
+#endif
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
 }
 
@@ -222,8 +226,13 @@ void launch_wide(PairMat m0, PairMat m1, const void* x, int n_in, int ncols, cud
 bool two_ctas(int pb, int n_in) { return 2 * (128 + pb + 16 * (n_in + 16) + 1024) <= 100 * 1024; }
 // the int8-row form takes the wide launch past kMaxCols columns where its tile fits in shared memory
 bool wide_ok(int type, const void* w, const void* x, int n_in) {
+#if BASALT_CUDA_CC >= 90
     return type == kNativeI8Row && n_in % 512 == 0 && 128 + 24 * 1024 + 16 * (n_in + 16) <= 99 * 1024 && ((uintptr_t) w & 15) == 0 &&
            ((uintptr_t) x & 3) == 0;
+#else
+    (void) type; (void) w; (void) x; (void) n_in;
+    return false;
+#endif
 }
 // one matrix: the tree of the layout launch<kNativeI8Row> picks for the shape
 void launch_wide_one(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
@@ -326,12 +335,17 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
+#if BASALT_CUDA_CC >= 80
     auto ok = [&](int t) {
         return t == 12 || t == 13 || t == 14 || t == 21 || t == 23 || t == 11 || t == 42 || t == 8 || t == kNativeI8Row;
     };
     if (!ok(t0) || !ok(t1) || n_in <= 0 || n_in % 512 != 0) return false;
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     return 128 + 8 * 16 * kMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024;
+#else
+    (void) t0; (void) t1; (void) n_in;
+    return false;
+#endif
 }
 
 static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, int t1, const void* w1, float* y1, int n_out1,
@@ -411,8 +425,12 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
 }
 
 void dense_tc_l2_prefetch(const void* w, size_t bytes, void* stream) {
+#if BASALT_CUDA_CC >= 90
     if (((uintptr_t) w & 15) != 0 || bytes < 16) return;
     launch_pdl(dense_tc_l2_kernel, dim3(16), dim3(32), 0, (cudaStream_t) stream, (const uint8_t*) w, bytes);
+#else
+    (void) w; (void) bytes; (void) stream;
+#endif
 }
 
 int dense_tc_pair_mask() { return g_pair; }

@@ -481,7 +481,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
         const size_t bs = ggml_type_size((ggml_type) type);
         for (size_t o = 0; o + bs <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };
-    fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
+    if (!f.relu2_cap) fill(blob.data(), f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2C00);
     fill(blob.data() + f.up_off, f.down_off - f.up_off, f.gu_type, FF, H, f.gu_row, (uint16_t) 0x2A00);
     fill(blob.data() + f.down_off, f.bytes - f.tail - f.down_off, f.d_type, H, f.n_ffk, f.d_row, (uint16_t) 0x2800);
     if (f.tail == cpu::kNvfp4Tail) {

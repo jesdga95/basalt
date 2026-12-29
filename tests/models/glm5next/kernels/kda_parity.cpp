@@ -3,6 +3,7 @@
 // The oracle is the recurrence from kda.hpp written in plain float in the same operation order the kernel uses (the
 // shared products q*g / k*g, the ascending dot(q,k), the fmaf update), so agreement is exact up to fmaf contraction.
 // Two steps in sequence, so a carry of the state into a second step is checked too. Random inputs from a fixed seed.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/kernels/kda.hpp"
 
 #include <cuda_runtime.h>
@@ -62,10 +63,13 @@ float* d_alloc(size_t bytes) {
     return (float*) p;
 }
 
+// The larger one; a NaN stays (fmax would drop it).
+float worse(float a, float b) { return b > a || std::isnan(b) ? b : a; }
+
 }  // namespace
 
 int main() {
-    // the engine kernels build for sm_120 only; pick the first card that runs them (a peer Ada card would refuse
+    // the engine kernels build for one architecture; pick the first card that runs them (another one would refuse
     // the launch with cudaErrorNoKernelImageForDevice)
     int n_gpus = 0;
     if (cudaGetDeviceCount(&n_gpus) != cudaSuccess) {
@@ -76,14 +80,14 @@ int main() {
     for (int d = 0; d < n_gpus; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12) {
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor)) {
             if (cudaSetDevice(d) != cudaSuccess) continue;
             have_device = true;
             break;
         }
     }
     if (!have_device) {
-        std::printf("SKIP: no sm_120 device\n");
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
     // the model's geometry is 64 heads of 128x128 (the head and value dims are equal: ssm_conv1d_v is 8192 = 64*128).
@@ -127,8 +131,8 @@ int main() {
             cudaMemcpy(out_gpu.data(), d_out, n_v * 4, cudaMemcpyDeviceToHost);
             cudaMemcpy(state.data(), d_state, n_state * 4, cudaMemcpyDeviceToHost);
             oracle_step(state_cpu, sq, sk, sv, sg, sb, out_cpu, kHeads, kDk, kDv);
-            for (size_t i = 0; i < n_v; ++i) worst = std::fmax(worst, std::fabs(out_gpu[i] - out_cpu[i]));
-            for (size_t i = 0; i < n_state; ++i) worst = std::fmax(worst, std::fabs(state[i] - state_cpu[i]));
+            for (size_t i = 0; i < n_v; ++i) worst = worse(worst, std::fabs(out_gpu[i] - out_cpu[i]));
+            for (size_t i = 0; i < n_state; ++i) worst = worse(worst, std::fabs(state[i] - state_cpu[i]));
         }
         std::printf("dk=%d dv=%d: max |gpu - oracle| = %.3e\n", kDk, kDv, worst);
         if (worst >= 1e-4f) {

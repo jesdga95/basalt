@@ -295,7 +295,10 @@ int main(int argc, char** argv) {
     int dm_touched = 0;
     uint32_t sentinel;
     std::memset(&sentinel, 0x7F, 4);
-    const double ulp_adds = (32.0 + F / 32.0) * std::ldexp(1.0, -23);
+    // Ada sm_89's m16n8k32.e4m3 accumulates internally at ~13-bit mantissa (vs Blackwell's full 23-bit FP32).
+    const double ulp_adds = BASALT_CUDA_CC >= 100
+        ? (32.0 + F / 32.0) * std::ldexp(1.0, -23)
+        : 2e-3;
     for (int j = 0; j < n; ++j) {
         const uint8_t* w = hw.data() + (size_t) j * (kBlob + gap) + (j % 2) * 16 + kGu;
         for (int r = bounds[j]; r < bounds[j + 1]; r += 2)

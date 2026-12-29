@@ -137,7 +137,8 @@ void check_ref(const Inputs& in, const std::vector<float>& out, const std::vecto
             }
             const double sc = (double) in.xs[(size_t) t] * (double) bf16f(in.ws[(size_t) r]);
             const double ref = s * sc;
-            const double acc = (K * std::ldexp(1.0, -24) * a * sc) * (1.0 + std::ldexp(1.0, -8));
+            const double u_acc = BASALT_CUDA_CC >= 100 ? std::ldexp(1.0, -24) : std::ldexp(1.0, -22);
+            const double acc = (K * u_acc * a * sc) * (1.0 + std::ldexp(1.0, -8));
             const double tol = acc + std::ldexp(1.0, -8) * (std::fabs(ref) + acc) * 1.01 + 1e-30;
             const double got = out[(size_t) t * ROWS + r];
             const double e = std::fabs(got - ref) / tol;
@@ -175,6 +176,7 @@ template <typename F> double time_us(F f, cudaEvent_t a, cudaEvent_t b) {
     return best;
 }
 
+#if BASALT_CUDA_CC >= 120
 struct Bench {
     ft::Fp8A8Operands p;
     float* y;
@@ -208,6 +210,7 @@ struct Bench {
                     same ? "bitwise" : "DIFFERS");
     }
 };
+#endif
 
 }  // namespace
 
@@ -350,10 +353,14 @@ int main(int argc, char** argv) {
                             stress, TMAX);
         };
         repeat("fp8_a8_gemm_f32", [&] { bk::fp8_a8_gemm_f32(g, dy, s1); });
+#if BASALT_CUDA_CC >= 120
         repeat("64x128 2x4 two CTAs a SM", [&] {
             ft::launch_fp8_a8_tma_mma<ft::Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>(p, F32Out{dy, ROWS},
                                                                                        ft::LinearIdentityEpilogue{}, s1);
         });
+#else
+        (void) p;
+#endif
         cudaFree(d1);
         cudaFree(d2);
         cudaFreeHost(host);
@@ -371,6 +378,7 @@ int main(int argc, char** argv) {
             std::printf("bench fp8_a8_gemm_f32 T %d k %d rows %d: %.1f us a call (%.0f TFLOP/s)\n", T, K, ROWS, us,
                         2.0 * T * K * ROWS / us * 1e-6);
             if (!tiers) continue;
+#if BASALT_CUDA_CC >= 120
             Bench bt{{dx, dxs, dw, reinterpret_cast<const __nv_bfloat16*>(dws), ROWS, K, T}, dy, full, a, b};
             using ft::Fp8A8TmaMmaSchedule;
             using R = ft::Fp8MmaRaster;
@@ -380,6 +388,7 @@ int main(int argc, char** argv) {
             bt.run<Fp8A8TmaMmaSchedule<64, 256, 128, 1, 8, 2, 1>>("64x256 k128 1x8");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1>>("64x128 k128 1x4 token-fast");
             bt.run<Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 1, R::RowFast>>("64x128 k128 1x4 row-fast");
+#endif
         }
     }
     cudaFree(dx);

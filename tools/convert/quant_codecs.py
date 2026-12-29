@@ -113,6 +113,36 @@ def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
     return out.view(np.float32)
 
 
+def round_bf16(x: np.ndarray) -> np.ndarray:
+    """float32 values -> BF16 bits (uint16), round to nearest even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
+
+
+def round_bf16_f64(x: np.ndarray) -> np.ndarray:
+    """float64 values -> BF16 bits (uint16), round to nearest even.
+
+    The rounding happens on the float64 value, so a product wider than float32's 24
+    significand bits (an E4M3 code times an F32 scale) is rounded once, not twice.
+    Values below the BF16 minimum normal (2^-126) are subnormal: their grid spacing is
+    the fixed 2^-133, not the value-relative step the significand rounding uses, so
+    they are rounded on that fixed grid instead.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    m, e = np.frexp(x)                                # x = m * 2^e, m in [0.5, 1)
+    k = np.rint(m * 256.0)                            # significand x 2^7, ties to even
+    xr = k * np.exp2((e - 8).astype(np.float64))      # exact in float64, BF16-representable
+    out = round_bf16(xr.astype(np.float32))
+    sub = np.abs(x) < 2.0 ** -126                     # BF16 subnormal range (and zero)
+    if sub.any():
+        # 2^-126 = 128 * 2^-133 is the smallest normal, so a subnormal's magnitude in
+        # units of 2^-133 rounds to 0..128 and is already its BF16 magnitude field.
+        xs = x[sub]
+        mag = np.rint(np.abs(xs) * 2.0 ** 133).astype(np.uint16)
+        sign = np.signbit(xs).astype(np.uint16) << np.uint16(15)
+        out[sub] = mag | sign
+    return out
+
 
 def _build_fp8_e4m3_table() -> np.ndarray:
     """All 256 E4M3 (finite-only, bias 7) codes as float32; the two NaN codes are NaN."""

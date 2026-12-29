@@ -72,10 +72,20 @@ public:
         return true;
     }
 
-    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}, {"zha", true}}; }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt inkling2")) return code;
+        if (o.kv == "zha") {
+            if ((o.spec_given && o.spec != 0) || o.max_running > 1) {
+                basalt::log::error("basalt inkling2", "--kv zha requires --spec 0 and --max-running 1");
+                return 2;
+            }
+            o.lossy.push_back({"--kv=zha", "--kv zha approximates distant attention using chunk summaries"});
+            o.suffix_draft = 0;
+            o.spec = 0;
+            return std::nullopt;
+        }
         dspark_finish_flags(o);   // DSPARK HOOK
         return std::nullopt;
     }

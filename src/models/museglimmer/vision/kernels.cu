@@ -218,9 +218,9 @@ __global__ void post_pool_shuffle_k(const float* x, const int32_t* at, const flo
         y[(size_t) m * 4 * W + (size_t) c * 4 + q] = __float2bfloat16_rn(pool == 1 ? acc[c] : acc[c] * scale);
 }
 
-__global__ void gelu_bf16_k(const float* x, __nv_bfloat16* y, int64_t count) {
+__global__ void gelu_bf16_k(const float* x, __nv_bfloat16* y, int64_t count, const float* bias, int cols) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) y[i] = __float2bfloat16_rn(gelu_erf(x[i]));
+    if (i < count) y[i] = __float2bfloat16_rn(gelu_erf(bias ? x[i] + bias[i % cols] : x[i]));
 }
 
 __global__ void rms_k(float* x, int cols, float eps) {
@@ -287,8 +287,8 @@ void launch_post_pool_shuffle(const float* x, const int32_t* at, const float* w,
     if (cells > 0) post_pool_shuffle_k<<<cells, kThreads, (size_t) W * 4, s>>>(x, at, w, b, W, gw, pool, eps, (__nv_bfloat16*) y);
 }
 
-void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s) {
-    if (count > 0) gelu_bf16_k<<<blocks((size_t) count, 256), 256, 0, s>>>(x, (__nv_bfloat16*) y, count);
+void launch_gelu_bf16(const float* x, uint16_t* y, int64_t count, cudaStream_t s, const float* bias, int cols) {
+    if (count > 0) gelu_bf16_k<<<blocks((size_t) count, 256), 256, 0, s>>>(x, (__nv_bfloat16*) y, count, bias, cols);
 }
 
 void launch_rms(float* x, int rows, int cols, float eps, cudaStream_t s) {

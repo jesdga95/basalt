@@ -298,6 +298,7 @@ private:
     void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, const kernels::CandidateDraw* draw_dev = nullptr);
     void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
     void run_part(int k, cudaStream_t s);
+    void collect_gstamp() const;
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -414,6 +415,7 @@ private:
     SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;
     kernels::CandidateDraw* d_solo_draw_ = nullptr;
     bool graphs_ = true;
+    unsigned long long* gstamp_ = nullptr;   // --profile: start/end globaltimer stamps of a draft
 };
 
 }  // namespace basalt::core

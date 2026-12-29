@@ -48,7 +48,7 @@ bool Verifier::WindowRecorder::ple_fork() {
 
 bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
-    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
+    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (v_.n_steps_ * kProfPer + 2), cs);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs; in the
     // zero-doorbell graph too, where ar_handoff raises the rows' flag with its own
@@ -121,10 +121,19 @@ bool Verifier::WindowRecorder::inputs() {
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     }
 
-    // per-layer state indices (GDN and QSA layers are numbered separately)
-    gdn_idx.assign((size_t) g.n_layers, -1);
-    qsa_idx.assign((size_t) g.n_layers, -1);
-    {
+    // per-step state indices (GDN and QSA steps are numbered separately)
+    const auto& la = loop_adapter();
+    step_lo = la.loaded() ? 0 : v_.lb_;
+    step_hi = la.loaded() ? la.n_steps() : v_.le_;
+    const int64_t n_steps = la.loaded() ? la.n_steps() : g.n_layers;
+    gdn_idx.assign((size_t) n_steps, -1);
+    qsa_idx.assign((size_t) n_steps, -1);
+    if (la.loaded()) {
+        for (int64_t s_i = 0; s_i < n_steps; ++s_i) {
+            gdn_idx[(size_t) s_i] = la.step(s_i).gdn_slot;
+            qsa_idx[(size_t) s_i] = la.step(s_i).qsa_slot;
+        }
+    } else {
         int64_t qi = 0, gi = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
@@ -133,7 +142,7 @@ bool Verifier::WindowRecorder::inputs() {
     }
     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
     gdn_first = -1;
-    for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
+    for (int64_t s_i = step_lo; s_i < step_hi && gdn_first < 0; ++s_i) gdn_first = gdn_idx[(size_t) s_i];
     lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;

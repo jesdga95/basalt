@@ -255,6 +255,7 @@ public:
     /// The parked cells' format (ConversationKv::format: 3 fp16, 1 E4M3, 4 scaled int8, 5 NVFP4) and a global layer's cell bytes
     int cell_format() const {
         const KvType t = m_.kv_type();
+        if (g_.hierarchical) return 6;   // keep approximate histories separate from ordinary INT8
         return t == KvType::N4 ? 5 : t == KvType::I8 ? 4 : t == KvType::F8 ? 1 : 3;
     }
     size_t cell_bytes() const { return (size_t) kv_cell_bytes(layer_kv(m_.kv_type(), false), g_.n_kv, g_.hd); }

@@ -65,6 +65,7 @@ function(_basalt_labelled_test label)
   add_test(${ARGN})
   cmake_parse_arguments(_t "" "NAME" "" ${ARGN})
   set_property(TEST ${_t_NAME} APPEND PROPERTY LABELS ${label})
+  set_tests_properties(${_t_NAME} PROPERTIES SKIP_RETURN_CODE 77)   # a test that cannot run here (no card, pack or feature for it) returns 77
 endfunction()
 function(basalt_cpu_test)
   _basalt_labelled_test(cpu ${ARGN})

@@ -284,6 +284,32 @@ int main() {
     embed_case(6, 20);
     embed_case(24, 24);
     pool_case(8, 4, 2);    // a video group: 4 x 2 pooled patches, 2 x 1 merged rows
+    {
+        constexpr int width = 8960, count = width * 3;
+        std::vector<float> x(count), bias(width);
+        for (int i = 0; i < count; ++i) x[i] = (i % 73 - 36) / 12.f;
+        for (int i = 0; i < width; ++i) bias[i] = (i % 31 - 15) / 16.f;
+        float *dx = upload(x), *db = upload(bias);
+        uint16_t* out = upload(std::vector<uint16_t>(count));
+        launch_gelu_bf16(dx, out, count, nullptr, db, width);
+        const auto got = download(out, count);
+        double abs_max = 0, rel_max = 0;
+        for (int i = 0; i < count; ++i) {
+            x[i] += bias[i % width];
+            const double ref = 0.5 * x[i] * std::erfc(-x[i] / std::sqrt(2.0));
+            const double err = std::abs(bf16_to_float(got[i]) - ref);
+            abs_max = std::max(abs_max, err);
+            rel_max = std::max(rel_max, err / std::max(1e-5, std::abs(ref)));
+        }
+        std::printf("bias GELU vs double: max abs %g, max rel %g\n", abs_max, rel_max);
+        check(abs_max < .009 && rel_max < .006, "GGUF vision bias and GELU");
+        CU(cudaMemcpy(dx, x.data(), count * 4, cudaMemcpyHostToDevice));
+        for (int j = 0; j < 3; ++j) launch_gelu_bf16(dx + j * width, out + j * width, width, nullptr);
+        check(got == download(out, count), "biased rows match single-row GELU on bias-added input");
+        cudaFree(dx);
+        cudaFree(db);
+        cudaFree(out);
+    }
     pool_case(12, 20, 2);
     pool_case(4, 6, 1);    // a picture: no pooling, the shuffle alone
     std::printf("%s\n", failures ? "FAILED" : "all ok");

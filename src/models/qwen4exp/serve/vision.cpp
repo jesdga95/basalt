@@ -373,6 +373,14 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     // the encoder runs on the main card: make it current for the whole borrow, refill and table upload (the caller's
     // thread may have been left on a stage's device).  The stage cards are touched only by the res_upload below.
     const basalt::core::OnDevice on_main(0);
+    // Load once per server, before borrowing any slots. A failed read or allocation leaves text serving intact.
+    if (!vis_enc.staged()) {
+        basalt::vision::Mmproj mp;
+        if (!mp.open(model_file.range("vision/mmproj"), e, "qwen3vl_merger", true) || !vis_enc.stage(mp, true, e)) {
+            e = "the image encoder could not stage its weights: " + e;
+            return false;
+        }
+    }
     if (!ver.wait_commit(e) || !finish_loan_return(true, e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }

@@ -89,6 +89,8 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                            std::to_string(o.peer_reserves_mib.size());
         }
     }
+    if (choice.error.empty() && o.route.tail_skip != 0 && choice.cards.size() > 1 && adapter != nullptr && !adapter->route_tail_skip_multi_card())
+        choice.error = "--route-tail-skip runs on one card";
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;

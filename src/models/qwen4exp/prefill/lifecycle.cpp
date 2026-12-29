@@ -226,6 +226,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
+    if (mmq_plan().any && !m.mmq_ctx->reserve_fixup()) {
+        err = "prefill: no room for MMQ stream-k scratch";
+        return false;
+    }
     return true;
 }
 

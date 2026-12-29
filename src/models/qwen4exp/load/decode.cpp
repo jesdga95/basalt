@@ -88,7 +88,7 @@ int decode(Context& context) {
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, 2), err)) {
             return fatal_start_error(err);
         }
         const bool use_mtp = !o.mtp.empty();
@@ -384,6 +384,8 @@ int decode(Context& context) {
         if (!ver.wait_commit(err)) {
             return fatal_start_error(err);
         }
+        if (const std::string pr = ver.profile_report(); !pr.empty())
+            basalt::log::raw("basalt solo GPU stages (ms/window):%s\n", pr.c_str());
         cli::print_speculation({
             .o = o, .g = g, .drive = drive,
             .pool = pool, .src = src, .srcp = srcp,

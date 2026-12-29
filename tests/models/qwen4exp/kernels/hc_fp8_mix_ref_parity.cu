@@ -563,8 +563,9 @@ int main_(int argc, char** argv) {
     }
     int n = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major != 12) {
-        std::printf("hc_fp8_mix_ref_parity: no sm_120 device\n");
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || cudaGetDeviceProperties(&prop, 0) != cudaSuccess ||
+        prop.major * 10 + prop.minor < 89) {
+        std::printf("hc_fp8_mix_ref_parity: no sm_89+ device\n");
         return 77;
     }
     e4m3_init();

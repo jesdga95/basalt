@@ -1,7 +1,7 @@
 """Pictures through a running Mistral 5 server (`--vision dynamic`), greedy: one question a picture, a two-picture turn, a
 picture in an earlier turn that a later turn asks about, and the decode speed of a text request before and after them.
 
-    python tools/mistral5_vision_gate.py --base http://127.0.0.1:PORT --images DIR [--out answers.json]
+    python tools/mistral5_vision_gate.py --base http://127.0.0.1:PORT --images DIR [--key APIKEY] [--out answers.json]
 
 Each answer is checked for the words the picture makes certain (the shapes, colours and text the images in DIR show);
 the answers are saved so two runs (two builds) can be held side by side with --compare A.json B.json.
@@ -14,6 +14,9 @@ import pathlib
 import sys
 import time
 import urllib.request
+
+# the server's --api-key, when it runs with one: --key
+KEY = ""
 
 # name -> (question, words of which every group needs one in the answer; answers are lower-cased)
 CASES = {
@@ -32,7 +35,10 @@ CASES = {
 
 
 def post(base, body, timeout=900):
-    req = urllib.request.Request(base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
+    headers = {"Content-Type": "application/json"}
+    if KEY:
+        headers["Authorization"] = "Bearer " + KEY
+    req = urllib.request.Request(base + "/v1/chat/completions", headers=headers,
                                  data=json.dumps({"model": "m", "temperature": 0, "max_tokens": 700, "reasoning_effort": "low", **body}).encode())
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
@@ -63,7 +69,11 @@ def text_speed(base, warm=1, runs=3):
 def make(d):
     from PIL import Image, ImageDraw, ImageFont
     d.mkdir(parents=True, exist_ok=True)
-    f = lambda s: ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", s)
+    font_paths = ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "C:/Windows/Fonts/DejaVuSans-Bold.ttf")
+    font = next((p for p in font_paths if pathlib.Path(p).is_file()), None)
+    if font is None:
+        raise SystemExit("no bold font; expected one of " + ", ".join(font_paths))
+    f = lambda s: ImageFont.truetype(font, s)
 
     def new(w=448, h=336, c="white"):
         im = Image.new("RGB", (w, h), c)
@@ -139,10 +149,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base")
     ap.add_argument("--images", required=True)
+    ap.add_argument("--key", default="", help="the server's --api-key, when it runs with one")
     ap.add_argument("--out")
     ap.add_argument("--make", action="store_true", help="draw the synthetic pictures into --images and stop")
     ap.add_argument("--compare", nargs=2, metavar="JSON")
     a = ap.parse_args()
+    global KEY
+    KEY = a.key
     d = pathlib.Path(a.images)
     if a.make:
         make(d)

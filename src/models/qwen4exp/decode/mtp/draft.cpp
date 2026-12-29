@@ -196,6 +196,7 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         unsigned long long st[2] = {0, 0};
         basalt::core::device_copy(st, gstamp_, 16, cudaMemcpyDeviceToHost);
         DecodeGaps& dg = decode_gaps();
+        std::lock_guard<std::mutex> lk(dg.mu);
         if (dg.verify_end != 0 && st[0] > dg.verify_end && st[1] > st[0]) {
             dg.v2d += (double) (st[0] - dg.verify_end);
             dg.draft_gpu += (double) (st[1] - st[0]);
@@ -204,9 +205,56 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         dg.draft_end = st[1];
     }
     decode_gaps().mark(10);
+    adapt_experts();
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+}
+
+void MtpDrafter::adapt_experts() {
+    if (mtp_vram_slots_ <= 0 || !experts_host_ || !expert_ptrs_ || !h_ehits_) return;
+    const bool warm = rounds < 20;
+    if (!warm && (rounds & 3) != 0) return;
+    const int ne = (int) h_eptr_.size();
+    for (int e = 0; e < ne; ++e) {
+        const uint32_t cur = ((volatile uint32_t*) h_ehits_)[e];
+        const uint32_t d = cur - prev_ehits_[(size_t) e];
+        prev_ehits_[(size_t) e] = cur;
+        mtp_score_[(size_t) e] = mtp_score_[(size_t) e] * 0.90f + (float) d;
+    }
+    const int max_swaps = warm ? 4 : 2;
+    const uint64_t blob = basalt::kernels::cpu::q2_blob_bytes(g_->n_embd, g_->n_ff);
+    int swapped = 0;
+    for (int sw = 0; sw < max_swaps; ++sw) {
+        int best_in = -1;
+        float best_s = 0.0f;
+        for (int e = 0; e < ne; ++e) {
+            if (mtp_slot_of_[(size_t) e] >= 0) continue;
+            if (mtp_score_[(size_t) e] > best_s) { best_s = mtp_score_[(size_t) e]; best_in = e; }
+        }
+        if (best_in < 0 || best_s <= 0.0f) break;
+        int worst_slot = -1;
+        float worst_s = 1e30f;
+        for (int s = 0; s < mtp_vram_slots_; ++s) {
+            const int oe = mtp_slot_exp_[(size_t) s];
+            if (mtp_score_[(size_t) oe] < worst_s) { worst_s = mtp_score_[(size_t) oe]; worst_slot = s; }
+        }
+        if (worst_slot < 0) break;
+        if (worst_s > 0.0f && best_s < worst_s * 1.25f + 0.5f) break;
+        const int out = mtp_slot_exp_[(size_t) worst_slot];
+        h_eptr_[(size_t) out] = (unsigned long long) (experts_host_dev_ + (uint64_t) out * blob);
+        mtp_slot_of_[(size_t) out] = -1;
+        cudaMemcpyAsync(experts_ + (size_t) worst_slot * blob, experts_host_ + (size_t) best_in * blob,
+                        (size_t) blob, cudaMemcpyHostToDevice, cs_);
+        h_eptr_[(size_t) best_in] = (unsigned long long) (experts_ + (size_t) worst_slot * blob);
+        mtp_slot_of_[(size_t) best_in] = worst_slot;
+        mtp_slot_exp_[(size_t) worst_slot] = best_in;
+        ++swapped;
+    }
+    if (swapped > 0) {
+        cudaMemcpyAsync(expert_ptrs_, h_eptr_.data(), h_eptr_.size() * sizeof(unsigned long long),
+                        cudaMemcpyHostToDevice, cs_);
+    }
 }
 
 // The drafts the device made past the ones draft() waited for: its conditional graph runs the chain on while the host

@@ -149,13 +149,24 @@ bool Session::init(std::string& err) {
     }
     h_dfeat_ = wr.h_dfeat;
     h_feat_ = wr.h_feat;
+    if (m_.tiers().short_text_guard) {   // the first window fills them: the weights may not be on the card yet
+        head_bias_.assign((size_t) g_.n_layers, nullptr);
+        for (int il = 0; il < g_.n_layers; ++il) {
+            ToCard there(*this, m_.card_of(il));
+            if (cudaMalloc(&head_bias_[(size_t) il], (size_t) g_.n_expert * sizeof(float)) != cudaSuccess) {
+                err = "deepseek41: out of memory for the router biases of --short-text-guard";
+                return false;
+            }
+            allocs_.push_back(head_bias_[(size_t) il]);
+        }
+    }
     return true;
 }
 
 // One card's streams, events, decode rows, Engram pieces, graphs and layer state, on that card's device.
 bool Session::init_card(int card, std::string& err) {
     // the layer's chain runs ahead of the mixes branch, one step below the attention's branches, which hold the chain
-    // up on the compressor's layers (graph nodes keep their stream's priority)
+    // up on the compressor's layers (the batch path and reads without a graph: run_graph's graphs take no node priorities)
     int least = 0, greatest = 0;
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) != cudaSuccess ||
         cudaStreamCreateWithPriority(&stream_, cudaStreamDefault, greatest < least ? greatest + 1 : greatest) != cudaSuccess ||
@@ -281,7 +292,7 @@ bool Session::init_drafter(std::string& err) {
     if (!drafter_) {
         // the ranking that says which experts each stage keeps ships beside the expert profiles
         drafter_ = DsparkDrafter::create(m_, drafter_dev_, dspark_ranking_path(m_.tiers().profile_dir), m_.tiers().draft_experts,
-                                         m_.sessions(), err);
+                                         m_.tiers().draft_follow, m_.sessions(), err);
         if (!drafter_) return false;
         m_.shared_drafter() = drafter_;
         basalt::log::info("basalt deepseek41", "drafter on GPU %d: %.2f GiB, %s, windows of at most %d tokens (--spec 0: off)", drafter_dev_,

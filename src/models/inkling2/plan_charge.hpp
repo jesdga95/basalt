@@ -19,10 +19,11 @@ constexpr uint64_t kPlanMiB = 1ull << 20;
 /// A batched window's rows at 64 slots (kBatchRows), and a lone slot's window (kDecodeRows, kWindowRows).
 constexpr int kPlanBatchRows = 320;
 constexpr int kPlanSlotRows = 16;
-/// What every run shares: the prompt path's carve, MMQ's books and the kernels' modules (the reserve 0.5.7 kept).
-constexpr uint64_t kSharedFixedMiB = 768;
-/// The batch-width scratch above it at kPlanBatchRows rows (the zero-spill slab and the window buffers, #703).
-constexpr uint64_t kSharedBatchSlabMiB = 128;
+/// What every run shares beside prompt_bytes: MMQ's books, kernel modules, fixed scratch and allocator rounding.
+constexpr uint64_t kSharedFixedMiB = 160;
+/// The row-proportional Shared::alloc_scratch and batch-width slab at kPlanBatchRows rows (summing with
+/// kSharedFixedMiB to 896 MiB at full batch width).
+constexpr uint64_t kSharedBatchSlabMiB = 736;
 /// The VMM margin: the tables and maps for what VMM backs, plus the driver's rounding. 2% of the mapped bytes over the
 /// base, never above the maximum.
 constexpr uint64_t kVmmMarginBaseMiB = 16;

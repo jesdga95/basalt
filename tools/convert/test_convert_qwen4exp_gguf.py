@@ -216,5 +216,110 @@ class MtpLostTest(unittest.TestCase):
             self.assertEqual(convert.mtp_lost_matrices(m, meta), [])
 
 
+class Bf16ProjTest(unittest.TestCase):
+    """A qwen4exp GGUF's BF16 attn_k stays BF16 by default (the engine reads it), or becomes Q8_0 under --compat-bf16."""
+
+    def convert_attn_k(self, d, compat_bf16):
+        from gguf_writer import GGUFWriter
+
+        rng = np.random.default_rng(7)
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("qwen4exp.block_count", 1, "u32")
+        g.add("qwen4exp.embedding_length", 64, "u32")
+        g.add("qwen4exp.ssm.state_size", 8, "u32")
+        g.add("qwen4exp.ssm.group_count", 2, "u32")
+        g.add("qwen4exp.ssm.time_step_rank", 4, "u32")
+        g.add("qwen4exp.hyper_connection.low_rank", 6, "u32")
+        g.add("qwen4exp.hyper_connection.count", 4, "u32")
+        g.add("tokenizer.ggml.tokens", ["<a>", "<b>"])
+        g.add("tokenizer.chat_template", "{{ x }}")
+        w_f32 = (rng.standard_normal((16, 64)) * 0.2).astype(np.float32)
+        w_bf16 = ((w_f32.view(np.uint32) >> 16) & 0xFFFF).astype("<u2")
+        g.add_raw("blk.0.attn_k.weight", [64, 16], "BF16", w_bf16.tobytes())
+        g.add_raw("blk.0.attn_v.weight", [64, 16], "BF16", w_bf16.tobytes())
+        g.add_raw("blk.0.attn_q.weight", [64, 16], "BF16", w_bf16.tobytes())
+        gate = rng.standard_normal((2, 64)).astype(np.float32)
+        gate = ((gate.view(np.uint32) >> 16) << 16).view(np.float32)   # F32 values BF16 holds exactly
+        g.add_f32("blk.0.ffn_gate_inp.weight", gate)
+        gguf = g.write(d / "m-00001-of-00001.gguf")
+        out = d / "out.basalt"
+
+        orig_exp = convert.export_tokenizer
+        convert.export_tokenizer = lambda *_: []
+        try:
+            tok_dir = d / "tok"
+            tok_dir.mkdir()
+            files = []
+            for name, data in (("tokenizer.json", b"{}"), ("vocab.json", b'{"<a>":0,"<b>":1}'),
+                               ("merges.txt", b""), ("token_type.json", b"[1,1]"),
+                               ("chat_template.jinja", b"{{ x }}")):
+                p = tok_dir / name
+                p.write_bytes(data)
+                files.append(p)
+            convert.export_tokenizer = lambda *_: files
+            args = convert.argparse.Namespace(
+                gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
+                out=str(out), mtp_source=None, mtp_dense=None, draft_vocab=None,
+                name="Tiny", compat_bf16=compat_bf16, no_vision=True, force=True,
+                sections_from=None, dry_run=False, workers=1, dense_q6k=False,
+                nvfp4=False, checkpoint=None, dflash2=None, legacy_pack=False,
+            )
+            convert.convert(args)
+        finally:
+            convert.export_tokenizer = orig_exp
+            return out, gguf
+
+    def test_bf16_attn_k_and_v_stay_bf16_while_other_native_projs_quantize_to_q8_0(self):
+        import verify_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, gguf = self.convert_attn_k(Path(tmp), compat_bf16=True)
+            mf = ModelFile(str(out))
+            meta = json.loads(mf.read("meta"))
+            tk = meta["tensors"]["blk.0.attn_k.weight"]
+            tv = meta["tensors"]["blk.0.attn_v.weight"]
+            self.assertEqual((tk["type"], tk["type_id"], tk["shape"]), ("BF16", 30, [64, 16]))
+            self.assertEqual(tk["bytes"], 64 * 16 * 2)
+            self.assertEqual((tv["type"], tv["type_id"], tv["shape"]), ("BF16", 30, [64, 16]))
+            self.assertEqual(tv["bytes"], 64 * 16 * 2)
+            tq = meta["tensors"]["blk.0.attn_q.weight"]
+            self.assertEqual((tq["type"], tq["type_id"], tq["shape"]), ("Q8_0", 8, [64, 16]))
+            self.assertEqual(tq["bytes"], (64 * 16 // 32) * 34)
+            idx = {r.split()[0]: r.split() for r in mf.read("dense.index").decode().splitlines() if r and not r.startswith("#")}
+            self.assertEqual(idx["blk.0.attn_q.weight"][2], "0")
+            convs = {r["name"]: r for r in meta["conversions"]["tensors"]}
+            self.assertNotIn("blk.0.attn_k.weight", convs)
+            self.assertNotIn("blk.0.attn_v.weight", convs)
+            self.assertEqual(convs["blk.0.attn_q.weight"]["dst_type"], "Q8_0")
+            self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=1))
+
+    def test_bf16_attn_k_stays_bf16_and_verifies(self):
+        import verify_pack
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, gguf = self.convert_attn_k(Path(tmp), compat_bf16=False)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            tk = meta["tensors"]["blk.0.attn_k.weight"]
+            self.assertEqual((tk["type"], tk["type_id"], tk["shape"]), ("BF16", 30, [64, 16]))
+            self.assertEqual(tk["bytes"], 64 * 16 * 2)
+            self.assertNotIn("blk.0.attn_k.weight", {r["name"] for r in meta["conversions"]["tensors"]})
+            self.assertTrue(verify_pack.verify(str(out), str(gguf), workers=1))
+
+
+class PleTypeCheckTest(unittest.TestCase):
+    def test_accepted_and_refused_ple_types(self):
+        arch = A.for_architecture("qwen4exp")
+        for tid, tname in ((20, "IQ4_NL"), (2, "Q4_0"), (3, "Q4_1"), (6, "Q5_0"), (7, "Q5_1"),
+                           (8, "Q8_0"), (30, "BF16"), (183, "EXL3R_3")):
+            arch.check_tensors({"per_layer_token_embd.weight": TensorInfo("per_layer_token_embd.weight", [128, 8], tid, tname, 0)})
+        arch.check_tensors({"token_embd.weight": TensorInfo("token_embd.weight", [128, 8], 8, "Q8_0", 0)})
+        for tid, tname in ((12, "Q4_K"), (23, "IQ4_XS"), (1, "F16")):
+            with self.assertRaises(S.ConvertError) as ctx:
+                arch.check_tensors({"per_layer_token_embd.weight": TensorInfo("per_layer_token_embd.weight", [128, 8], tid, tname, 0)})
+            self.assertIn("per_layer_token_embd.weight", str(ctx.exception))
+            self.assertIn("--ple-q", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

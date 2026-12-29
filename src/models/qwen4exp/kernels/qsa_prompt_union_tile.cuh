@@ -56,7 +56,7 @@ __global__ void __launch_bounds__(512, 1)
     constexpr int NG = S::NG;
     constexpr int NG_H = NG / 2;   // key-block count per warp half (2 for Q8, 1 for FP16)
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    S& s = *reinterpret_cast<S*>(smem_raw);
+    S& s = *reinterpret_cast<S*>(smem_raw + smem_shift(smem_raw));
     const int group = (int) gridDim.x - 1 - (int) blockIdx.x, head = blockIdx.y;
     // split-D, launched after this grid, may start on the SMs these CTAs leave free: it reads only the tiles (written
     // by the union kernel, complete before this grid began) and writes only the other tiles' rows

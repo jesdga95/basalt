@@ -39,7 +39,12 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
 /// The plan of a layer's experts all at once (n <= 1024, rows grouped by expert, bounds on the device): tile_off as
 /// plan() gives it, and blk_off[0..n] the first GEMM block (two tiles, 128 rows) of each expert and the total.
 ///  With blk_gate (n + 1 entries), also the first gate/up block of each expert in the TMA kernels' wider blocks.
-void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate = nullptr);
+///  With `map` (map_bytes, 16-byte aligned; sm_89, needs blk_gate), also each of those wide blocks' expert and rows.
+void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate = nullptr,
+                 void* map = nullptr);
+size_t map_bytes(int64_t rows, int n);
+/// Bytes of run_batch's rounded hidden rows a4h over `experts` experts (a4_bytes; sm_89: E4M3 values).
+size_t batch_h_bytes(int64_t rows, int ff, int experts);
 /// The most GEMM blocks plan_blocks can give for `rows` rows over n experts.
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + 2 * kTileTokens - 1) / (2 * kTileTokens) + n; }
 
@@ -139,6 +144,8 @@ struct Batch {
     const int32_t* tile_off = nullptr;      ///< device tile_off + e0 (n + 1 absolute tile offsets)
     const int32_t* blk_off = nullptr;       ///< device blk_off + e0 (n + 1 absolute block offsets)
     const int32_t* blk_gate = nullptr;      ///< device blk_gate + e0 (plan_blocks' blk_gate; the TMA kernels' gate/up blocks)
+    const void* map = nullptr;              ///< plan_blocks' map, the whole layer's (sm_89's FP8 kernels)
+    int first = 0;                          ///< e0
     const int32_t* ids = nullptr;           ///< row -> token (for gate/up)
     const void* a4x = nullptr;              ///< layer's token planes (quantize_tokens)
     const float* gsx = nullptr;
@@ -156,6 +163,11 @@ struct Batch {
 };
 /// Whether run_batch takes the TMA kernels for these widths.
 bool tma_fits(int n_embd, int ff);
+/// Whether run_batch is the path the prompt layout picks for experts of these widths; the others run through run_group.
+bool batch_supported(int n_embd, int ff);
+/// The token planes of run_batch, from FP32 rows x32 or, null, the FP16 rows x16: quantize_tokens' where the batch
+/// reads those, E4M3 rows with one scale a token where it runs on the FP8 tensor cores (sm_89, tma_fits).
+void quantize_batch_tokens(const float* x32, const uint16_t* x16, int64_t tokens, int cols, int ff, void* a4, float* gs, void* stream);
 /// Runs gate/up (SwiGLU -> BF16 H), single-pass BF16->FP4 quantize, and down for the batch on GPU.
 void run_batch(const Batch& b, void* stream);
 /// TP=2: one layer's batches with the down product's FP4 rows scaled by the full row's amax (both ranks' ff halves),

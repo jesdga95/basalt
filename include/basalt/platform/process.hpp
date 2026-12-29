@@ -102,6 +102,9 @@ void ignore_broken_pipe();
 /// `basalt crash: error: ...` line with the fault kind, address and `basalt::core::progress()` stage before exiting.
 void install_crash_handler();
 
+/// A fatal handler has claimed the crash report. Background guards must leave the exit to that handler.
+bool crash_in_progress() noexcept;
+
 /// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the
 /// call differently; neither keeps a value that is already there, so a caller that means "only when unset" asks
 /// `getenv` first.

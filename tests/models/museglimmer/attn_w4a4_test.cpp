@@ -160,15 +160,18 @@ int main(int argc, char** argv) {
     }
     const auto& m = dynamic_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
     const auto& g = m.geo();
-    if (m.pack().mx8) {
-        std::printf("skip: an 8-bit pack (these products are an NVFP4 pack's)\n");
+    if (m.pack().mx8 || g.native) {
+        std::printf("skip: W4A4 needs an NVFP4 pack\n");
         return 77;
     }
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, T = 300;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;
+    int tested = 0;
     for (const int l : {0, 3}) {   // a window layer and a global one
         const auto& w = m.layer(l);
+        // Mixed packs choose PAIR1 per projection. Only NVFP4 matrices have a W4A4 view.
+        if (w.stq_qgkv.blob && w.stq_o.blob) continue;
         // the residual: rows of different sizes, a token with outliers
         std::vector<float> x((size_t) (T * E));
         for (size_t i = 0; i < x.size(); ++i) x[i] = nd(rng) * (0.5f + (float) (i / (size_t) E % 5));
@@ -182,9 +185,13 @@ int main(int argc, char** argv) {
             for (int64_t k = 0; k < E; ++k) xn[(size_t) (t * E + k)] = x[(size_t) (t * E + k)] * inv * nw[(size_t) k];
         }
         const std::string tag = "layer " + std::to_string(l);
-        product_case((tag + " q/gate/k/v").c_str(), w.qgkv, x, xn, T, [&](const float* dx, int64_t rows, void* act, float* gs) {
-            fd::rms_norm_quantize(dx, w.attn_norm, g.rms_eps, rows, E, act, gs, nullptr, nullptr);
-        });
+        if (!w.stq_qgkv.blob) {
+            product_case((tag + " q/gate/k/v").c_str(), w.qgkv, x, xn, T, [&](const float* dx, int64_t rows, void* act, float* gs) {
+                fd::rms_norm_quantize(dx, w.attn_norm, g.rms_eps, rows, E, act, gs, nullptr, nullptr);
+            });
+            ++tested;
+        }
+        if (w.stq_o.blob) continue;
         // the gated attention: heads of different sizes
         std::vector<float> att((size_t) (T * qd));
         for (size_t i = 0; i < att.size(); ++i) att[i] = nd(rng) * 0.05f * (1.0f + (float) (i / (size_t) g.hd % 9));
@@ -192,6 +199,11 @@ int main(int argc, char** argv) {
         product_case((tag + " o").c_str(), w.o, att, att16, T, [&](const float* dx, int64_t rows, void* act, float* gs) {
             fd::quantize(dx, rows, qd, qd, act, gs, nullptr);
         });
+        ++tested;
+    }
+    if (!tested) {
+        std::printf("skip: sampled attention projections are all STQ_PAIR1\n");
+        return 77;
     }
     std::printf(g_failures ? "%d FAILED\n" : "all ok\n", g_failures);
     return g_failures ? 1 : 0;

@@ -82,8 +82,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
 }
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
-                        int32_t* ent_tok, void* stream) {
-    S2_CALL(moe_group_resident, ids, n, k_per_tok, base, blob, grp_ptr, grp_start, counts, ent_dst, ent_tok, stream);
+                        int32_t* ent_tok, void* stream, const unsigned long long* ptr_table, uint32_t* hit_counts) {
+    S2_CALL(moe_group_resident, ids, n, k_per_tok, base, blob, grp_ptr, grp_start, counts, ent_dst, ent_tok, stream, ptr_table, hit_counts);
 }
 void moe_grouped_select_old(int old) {
     s2_flash::moe_grouped_select_old(old);

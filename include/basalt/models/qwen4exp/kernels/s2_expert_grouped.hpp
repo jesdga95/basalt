@@ -102,7 +102,8 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
 /// layer's 512 experts): counts[0] groups, counts[1] entries; entry dst = routing index, tok = index / k_per_tok.
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
-                        int32_t* ent_tok, void* stream);
+                        int32_t* ent_tok, void* stream,
+                        const unsigned long long* ptr_table = nullptr, uint32_t* hit_counts = nullptr);
 /// The per-hit kernels (`moe_hit_grouped_s2`, `_dev`, `_multi`) and the grouped ones (`moe_grouped_s2`)
 /// were rewritten with bitwise-identical outputs: conflict-free staged activations, `hx` once per chunk, wide loads,
 /// two rows per warp.  The previous kernels stay for A/B: `OLD_GROUPED=1` in the environment selects them,

@@ -152,6 +152,24 @@ class Settings(unittest.TestCase):
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
+        self.assertIn("--config FILE", lines[0])
+
+    def test_configured_port_replaces_busy_default(self):
+        cfg = self.here / "basalt_config.json"
+        cfg.write_text(json.dumps({"version": 2, "models": [{"model": self.model.name}], "server": {"port": 8123}}))
+        with mock.patch("serve.server.check_listener") as check, mock.patch.object(doctor, "serves_basalt", return_value=False):
+            check.side_effect = OSError("busy")
+            self.assertEqual(run(self.args("--quiet"))[0], doctor.PROBLEMS)
+            check.assert_called_once_with("127.0.0.1", 8080, "--port")
+            check.reset_mock()
+            check.side_effect = None
+            self.assertEqual(run(self.args("--quiet", "--config", str(cfg))), (0, []))
+            check.assert_called_once_with("127.0.0.1", 8123, "--port")
+            check.side_effect = OSError("busy")
+            code, lines = run(self.args("--quiet", "--config", str(cfg)))
+            self.assertEqual(code, doctor.PROBLEMS)
+            self.assertIn("port 8123", lines[0])
+            self.assertNotIn("--config FILE", lines[0])
 
     def test_port_held_by_this_server_is_ok(self):
         self.check_basalt_port()

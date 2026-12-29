@@ -2,6 +2,7 @@
 // lands every dense tensor's bytes exactly where the plan says. Reads a loaded weight back off the device and byte-
 // compares it to the pack file at that tensor's offset - a wrong section, offset or conversion shows up here, not in
 // the shape-only load test. GPU-gated and fixture-gated like the load test.
+#include "basalt/core/cuda_cc.hpp"
 #include "models/glm5next/model.hpp"
 #include "models/glm5next/pack.hpp"
 
@@ -47,13 +48,13 @@ std::string fixture() {
     return "";
 }
 
-bool have_sm120() {
+bool have_device() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) return false;
     for (int d = 0; d < n; ++d) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) continue;
-        if (prop.major == 12 && cudaSetDevice(d) == cudaSuccess) return true;
+        if (basalt::core::cuda_cc_is_ours(prop.major, prop.minor) && cudaSetDevice(d) == cudaSuccess) return true;
     }
     return false;
 }
@@ -64,10 +65,10 @@ int main() {
     const std::string path = fixture();
     if (path.empty()) {
         std::printf("SKIP: no tiny pack\n");
-        return 0;
+        return 77;
     }
-    if (!have_sm120()) {
-        std::printf("SKIP: no sm_120 device\n");
+    if (!have_device()) {
+        std::printf("SKIP: no device the engine kernels are built for\n");
         return 77;
     }
 

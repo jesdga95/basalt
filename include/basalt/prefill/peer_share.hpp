@@ -42,7 +42,7 @@ public:
     };
     /// Device bytes on each card, and pinned host bytes, `open` takes.
     static uint64_t main_bytes(const Dims& d);
-    static uint64_t peer_bytes(const Dims& d);
+    static uint64_t peer_bytes(const Dims& d, int peer_device);
     static uint64_t host_bytes(const Dims& d);
 
     PeerShare();

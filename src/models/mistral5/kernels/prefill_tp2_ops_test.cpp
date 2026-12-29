@@ -126,7 +126,11 @@ inline size_t mxfp8_scale_off(int64_t rows, int64_t cols) { return ((size_t) row
 
 double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
     double m = 0.0;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, (double) std::fabs(a[i] - b[i]));
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double e = std::fabs(a[i] - b[i]);
+        if (std::isnan(e)) return e;   // std::max drops it
+        m = std::max(m, e);
+    }
     return m;
 }
 

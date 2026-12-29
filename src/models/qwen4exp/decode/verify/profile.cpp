@@ -2,6 +2,7 @@
 #include "common.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/compiler.hpp"
@@ -44,28 +45,32 @@ std::string Verifier::profile_report() {
     out += b;
     ms_launch = 0;
     DecodeGaps& dg = decode_gaps();
-    if (dg.n_v2d > 0 && dg.n_d2v > 0) {
-        std::snprintf(b, sizeof b, " | GPU idle verify->draft %.3f, draft GPU %.3f, idle draft->verify %.3f ms",
-                      dg.v2d / 1e6 / (double) dg.n_v2d, dg.draft_gpu / 1e6 / (double) dg.n_v2d,
-                      dg.d2v / 1e6 / (double) dg.n_d2v);
-        out += b;
-    }
-    if (dg.host_on) {
-        const auto& hn = DecodeHostTiming::names;
-        out += " | host ms/window:";
-        for (int i = 0; i < 31; ++i) {
-            if (!hn[i][0]) continue;
-            std::snprintf(b, sizeof b, " %s %.3f", hn[i], dg.hms[i] / (double) prof_windows_);
+    {
+        std::lock_guard<std::mutex> lk(dg.mu);
+        if (dg.n_v2d > 0 && dg.n_d2v > 0) {
+            std::snprintf(b, sizeof b, " | GPU idle verify->draft %.3f, draft GPU %.3f, idle draft->verify %.3f ms",
+                          dg.v2d / 1e6 / (double) dg.n_v2d, dg.draft_gpu / 1e6 / (double) dg.n_v2d,
+                          dg.d2v / 1e6 / (double) dg.n_d2v);
             out += b;
-            dg.hms[i] = 0;
         }
-        const double gs = prof_graph0_ / 1e6 / (double) prof_windows_;
-        std::snprintf(b, sizeof b, " | graph start->layer0 %.3f ms", gs);
-        out += b;
-        prof_graph0_ = 0;
+        if (dg.host_on) {
+            const auto& hn = DecodeHostTiming::names;
+            out += " | host ms/window:";
+            for (int i = 0; i < 31; ++i) {
+                if (!hn[i][0]) continue;
+                std::snprintf(b, sizeof b, " %s %.3f", hn[i], dg.hms[i] / (double) prof_windows_);
+                out += b;
+                dg.hms[i] = 0;
+            }
+            const double gs = prof_graph0_ / 1e6 / (double) prof_windows_;
+            std::snprintf(b, sizeof b, " | graph start->layer0 %.3f ms", gs);
+            out += b;
+            prof_graph0_ = 0;
+        }
+        dg.v2d = dg.d2v = dg.draft_gpu = 0;
+        dg.n_v2d = dg.n_d2v = 0;
+        dg.hlast = {};
     }
-    dg.v2d = dg.d2v = dg.draft_gpu = 0;
-    dg.n_v2d = dg.n_d2v = 0;
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;
@@ -248,7 +253,8 @@ std::string DecodeEvents::report() {
 void Verifier::collect_profile() {
     const ModelGeometry& g = *g_;
     basalt::core::device_copy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
-    const int64_t L = g.n_layers;
+    const auto& la = basalt::kernels::loop_adapter();
+    const int64_t L = n_steps_ > 0 ? n_steps_ : g.n_layers;
     auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
     // the derived columns read stamps the hc-read kernels write themselves or the next layer's first; a slot no kernel
     // stamped is 0, so a missing or out-of-order stamp contributes nothing instead of an unsigned wrap
@@ -256,7 +262,8 @@ void Verifier::collect_profile() {
         return (from != 0 && to != 0 && to >= from) ? (double) (to - from) : 0.0;
     };
     for (int64_t l = 0; l < L; ++l) {
-        const int kind = is_qsa_layer(g, l) ? 1 : 0;
+        const int64_t phys_l = la.loaded() ? la.step(l).phys_layer : l;
+        const int kind = is_qsa_layer(g, phys_l) ? 1 : 0;
         unsigned long long prev = at(l, 0);
         for (int i = 1; i <= 24; ++i) {
             const unsigned long long x = at(l, i);
@@ -276,16 +283,23 @@ void Verifier::collect_profile() {
     prof_sum_[0][26] += gap(at(L, 1), at(L, 0));
     prof_graph0_ += gap(at(0, 0), at(L, 2));
     DecodeGaps& dg = decode_gaps();
-    if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
-        dg.d2v += (double) (at(0, 0) - dg.draft_end);
-        ++dg.n_d2v;
-        dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;          // the commit's GPU span
-        dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;      // the commit still running after the draft
-        dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+    {
+        std::lock_guard<std::mutex> lk(dg.mu);
+        const bool fresh_commit = dg.verify_prev_end != 0 && at(L, 3) >= dg.verify_prev_end && at(L, 4) >= at(L, 3);
+        if (fresh_commit) {
+            dg.hms[28] += gap(at(L, 4), at(L, 3)) / 1e6;             // the commit's GPU span
+            dg.hms[30] += gap(at(L, 3), dg.verify_prev_end) / 1e6;   // the window's end to the commit's start
+        }
+        if (dg.draft_end != 0 && at(0, 0) > dg.draft_end) {
+            dg.d2v += (double) (at(0, 0) - dg.draft_end);
+            ++dg.n_d2v;
+            if (fresh_commit && at(L, 4) > dg.draft_end)
+                dg.hms[29] += gap(at(L, 4), dg.draft_end) / 1e6;     // the commit still running after the draft
+        }
+        dg.verify_prev_end = at(L, 1);
+        dg.draft_end = 0;
+        dg.verify_end = at(L, 1);
     }
-    dg.verify_prev_end = at(L, 1);
-    dg.draft_end = 0;
-    dg.verify_end = at(L, 1);
     ++prof_windows_;
 }
 

@@ -227,7 +227,7 @@ window.BASALT_LOCALES.ru = {
   "static.main.openLogsTitle": "Открыть логи (L)",
   "static.main.pricingAndTotals": "Цены и итоги",
   "static.main.supportBasalt": "Поддержать Basalt",
-  "static.monitor.basaltRequests": "Basalt — запросы",
+  "static.monitor.basaltRequests": "Basalt-Ada — запросы",
   "static.monitor.requests": "Запросы",
   "static.monitor.clearAll": "Очистить всё",
   "topbar.chat": "Чат",

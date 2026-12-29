@@ -323,22 +323,24 @@ uint64_t qsa_kv_host_bytes();
 /// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
 /// arenas lay it out in the format set now (its pool arrays, pooled keys and, for the session that owns it, the rope
 /// table; whole pages and granules of `gran` bytes): a pure function of the geometry, for the KV floor. 0 when such a
-/// state is not elastic. `draft`: the MTP drafter's one state (its format, its own ranges); `ring_cells` as in
-/// qsa_state_bytes.
+/// state's K/V pools are not elastic (a streamed state's are not, and no KV floor is held for it). `draft`: the
+/// MTP drafter's one state (its format, its own ranges); `ring_cells` as in qsa_state_bytes.
 uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
                             bool draft = false, int64_t ring_cells = 0);
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
-/// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
-/// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
+/// The elastic KV: states initialized while `floor_cells` > 0 (and not a ring) put their K/V pools, pooled keys and rope
+/// tables in a KvArena with the first `floor_cells` cells backed, instead of in the session arena; a streamed state keeps
+/// its fixed K/V pools in the session arena and puts only the other two there. 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
 /// While set, a whole (not streamed, not elastic) state's K/V pool arrays are the caller's: qsa_state_bytes leaves them out
 /// and qsa_state_init leaves their pointers null for the caller to set.
 void qsa_set_kv_external(bool external);
 bool qsa_kv_external();
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
-/// that holds no conversation costs no VRAM).
+/// that holds no conversation costs no VRAM).  A streamed or ring state's page tables are not written either, until
+/// slot_state_remap.
 void qsa_set_kv_lazy(bool lazy);
 /// One session's elastic states share their K/V pools: each pool array of every layer is a tenant of one range per page size
 /// (the pool arrays of equal page bytes interleave, tenant t at t pages' bytes into each page's stride), so a conversation
@@ -372,14 +374,9 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5 / kKvHybrid).
 inline int qsa_kv_format(const QsaState& st) {
-    // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
-    // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
-    if (st.kv_hybrid) {
-        basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
-        std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
-    }
+    if (st.kv_hybrid) return basalt::kernels::kKvHybrid;
     return st.kv_k8v5 ? basalt::kernels::kKvK8V5
          : st.kv_q4   ? basalt::kernels::kKvQ4
          : st.kv_int8 ? basalt::kernels::kKvInt8

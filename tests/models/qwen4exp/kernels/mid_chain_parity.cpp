@@ -327,6 +327,10 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+#if BASALT_CUDA_CC < 90
+    std::printf("mid_chain_parity: requires sm_90+ TMA; skipped\n");
+    return 77;
+#endif
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--a3b-bench") == 0) {
             int ty = 14, tq = 14;

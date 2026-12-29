@@ -415,12 +415,15 @@ struct MemoryWatchdog {
                     std::lock_guard<std::mutex> lk(wait_mu);
                     if (stop) return;
                 }
+                if (crash_in_progress()) return;
                 LoadMemorySample sample{floor_bytes};
                 const HostMemory now = sample_memory(&sample);
+                if (crash_in_progress()) return;
                 const LoadStop why = load_stop(now, floor_bytes);
                 if (why == LoadStop::Commit) {
                     basalt::log::error("basalt", "%s", commit_exhausted_message(" while loading").c_str());
                     std::fflush(basalt::log::stream());
+                    if (crash_in_progress()) return;
                     hard_exit(1);
                 }
                 if (why == LoadStop::Ram) {
@@ -437,6 +440,7 @@ struct MemoryWatchdog {
                                        ram_exhausted_message(avail, g_resident_mode.load(), g_resident_copy.load(),
                                                              eff_reserve).c_str());
                     std::fflush(basalt::log::stream());
+                    if (crash_in_progress()) return;
                     hard_exit(1);
                 }
                 std::unique_lock<std::mutex> lk(wait_mu);
@@ -574,6 +578,12 @@ void release_free_heap() {
     (void) _heapmin();
 #elif defined(__GLIBC__)
     (void) malloc_trim(0);
+#endif
+}
+
+void trim_working_set() {
+#if defined(_WIN32)
+    (void) SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
 #endif
 }
 

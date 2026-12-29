@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/prefill/f16_gemm.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -193,6 +194,14 @@ void thin_launch(bool f16, const uint16_t* X, ThinSegs& sg, int64_t T, int64_t K
         basalt::log::error("basalt", "prefill gemm: thin product: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+}
+
+// Whether an FP16 product runs on the FP16-accumulate kernel (prefill/f16_gemm.hpp).  The thin products stay on theirs, and
+// those under kWideMinN outputs on cuBLAS: too few blocks for the card in a short prompt.  The two round differently, so the
+// choice never looks at T: a token's bits must not depend on the rows beside it.
+constexpr int64_t kWideMinN = 512;
+bool f16_wide(const uint16_t* X, const uint16_t* W, const void* Y, f16::Out out, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    return N >= kWideMinN && f16::supported(X, W, Y, out, T, N, K, ldy);
 }
 
 // One handle made ahead of time per device, taken by the first Gemm that starts there.
@@ -456,8 +465,10 @@ bool Gemm::prepare_handle(std::string& err) {
     // The prompt path's kernel files, and cuBLAS's products at the prompt's shapes, now, on zeroed memory of its own:
     // each loads its kernels on the first launch (milliseconds to tens of milliseconds each, cuBLAS's heuristics too),
     // which would otherwise stall the first prompt.  The thin products (N <= 256) are our own kernel; cuBLAS keeps the
-    // FP16 native projections and the PLE block's key and value products (BF16, at the chunk sizes of the list below).
+    // FP16 native projections (below sm_90 the wide ones run on f16_gemm) and the PLE block's key and value products (BF16,
+    // at the chunk sizes of the list below).
     warm_prompt_kernels();
+    f16::warm();
     {
         cudaFuncAttributes fa;
         (void) cudaFuncGetAttributes(&fa, thin_kernel<false>);
@@ -653,6 +664,10 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
                    float beta, const char* what) {
     if ((type == CUDA_R_16BF || type == CUDA_R_16F) && thin_fits(X, W, N, K, beta)) {
         thin(type == CUDA_R_16F, X, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+        return;
+    }
+    if (type == CUDA_R_16F && beta == 0.0f && f16_wide(X, W, Y, f16::Out::FP32, T, N, K, ldy)) {
+        f16::gemm(X, W, Y, f16::Out::FP32, T, N, K, ldy, stream_);
         return;
     }
     const float alpha = 1.0f;
@@ -908,6 +923,10 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
         basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        if (f16_wide(X, scratch_, Y + r0, f16::Out::BF16, T, n, K, ldy)) {   // the BF16 rows leave the product itself, all tokens in one launch
+            f16::gemm(X, scratch_, Y + r0, f16::Out::BF16, T, n, K, ldy, stream_);
+            continue;
+        }
         const int64_t tb = nat_elems_ / n;
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
@@ -921,6 +940,24 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
         }
     }
 }
+
+void Gemm::bf16_bf16(const uint16_t* X, const uint16_t* W, uint16_t* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
+    if (T <= 0 || N <= 0) return;
+    if (ldy <= 0) ldy = N;
+    // the matrix stays resident: the tokens go through the bound FP32 buffer a batch at a time
+    if (K <= 0 || nat_ == nullptr || nat_elems_ < N) {
+        basalt::log::error("basalt", "prefill gemm: no buffer for a BF16 product of %lld x %lld", (long long) N, (long long) K);
+        std::exit(1);
+    }
+    const int64_t tb = nat_elems_ / N;
+    for (int64_t t0 = 0; t0 < T; t0 += tb) {
+        const int64_t m = std::min<int64_t>(tb, T - t0);
+        product(CUDA_R_16BF, X + t0 * K, W, nat_, m, N, K, N, 0.0f, "cublasGemmEx bf16");
+        narrow_bf16_kernel<1><<<blocks_of(m * N), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy, m, N, ldy);
+    }
+}
+
+
 
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {
     if (rows > 0) swiglu_pair_f16_kernel<<<blocks_of(rows * width), 256, 0, (cudaStream_t) stream>>>(g, u, out, rows * width);

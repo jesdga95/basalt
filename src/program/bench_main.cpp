@@ -19,11 +19,14 @@ Hardware measure_hardware() {
     h.cpu = basalt::program::cpu_label(c.name, c.physical_cores);
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
     const std::string dev = device_default();
-    if (!dev.empty() && fs::exists(dev))
+    if (!dev.empty() && fs::exists(dev)) {
         if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) {
             h.h2d = basalt::program::parse_link_rates(*out);
             h.integrated = basalt::program::parse_integrated_devices(*out);
         }
+    } else {
+        basalt::log::warn("basalt-bench", "GPU link rates not measured: basalt-device helper not found");
+    }
     return h;
 }
 

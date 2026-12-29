@@ -29,8 +29,8 @@ inline constexpr int64_t kKvDiskDefaultRingBlocks = 512;
 /// Maximum distinct blocks a single 8-row verify window (main's widest: 8 queries x 514 blocks) can select: the
 /// staging floor. Wider windows size their staging with kv_disk_staging_blocks.
 inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
-/// Bounded wait timeout (30 s) for host disk read completion before aborting via wait_abort.
-inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
+/// Bounded wait timeout (15 s, below verify's 20 s layer watchdog) for host disk read completion before aborting via wait_abort.
+inline constexpr uint64_t kKvDiskWaitTimeoutNs = 15000000000ull;
 /// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
 inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
 inline constexpr uint32_t kKvDiskMaxReadInFlight = 256;

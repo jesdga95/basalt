@@ -19,7 +19,7 @@ import model_sections as S  # noqa: E402
 import qwen4moe_spec as Q  # noqa: E402
 import test_checkpoint_qwen35 as Q35T  # noqa: E402
 from model_file import ModelFile  # noqa: E402
-from test_checkpoint import bf16, needs_regex, write_safetensors  # noqa: E402
+from test_checkpoint import bf16, needs_regex, small_checkpoint, write_safetensors  # noqa: E402
 
 FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_tiny.json").read_text())
 PREFIX = "model.language_model."
@@ -229,6 +229,45 @@ class Qwen4MoeCheckpointTest(unittest.TestCase):
         L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
         want = b"".join(S.iq4_nl(self.v[L + f"shard_{i}.weight"].reshape(-1)) for i in range(s.ple_parts))
         self.assertEqual(got, want)
+
+    def test_ple_table_from_bf16_shards_as_bf16(self):
+        """--ple-q bf16: the table's BF16 rows come back byte for byte, as stored."""
+        s = self.spec
+        ple = C.ple_table(self.ck, s.ple_head_dim, quant="bf16")
+        self.assertEqual((ple.type_name, ple.type_id, ple.nbytes),
+                         ("BF16", 30, s.ple_rows(0) * s.ple_head_dim * 2))
+        with multiprocessing.Pool(2) as pool:
+            got = b"".join(ple.chunks(pool))
+        L = PREFIX + "layers.0.ple.ple_embedding.ngram_embedding."
+        want = b"".join(bf16(self.v[L + f"shard_{i}.weight"].reshape(-1)).tobytes() for i in range(s.ple_parts))
+        self.assertEqual(got, want)
+
+    def test_f32_table_rejects_bf16_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            x = np.full((1, 128), np.finfo(np.float32).max, dtype=np.float32)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", x.shape, x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            with multiprocessing.Pool(1) as pool, self.assertRaisesRegex(S.ConvertError, "overflows BF16"):
+                b"".join(ple.chunks(pool))
+
+    def test_ple_table_from_f32_shards_as_bf16_rounds_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # raw F32 patterns around BF16 midpoints, with their nearest-even codes fixed independently of the
+            # production rounding: a tie to even down, a value just above that tie, a tie to even up, and a tie
+            # carrying into the exponent. Truncation would give 0x3F80, 0x3F80, 0x3F81, 0x3FFF instead.
+            pats = np.tile(np.array([0x3F808000, 0x3F808001, 0x3F818000, 0x3FFF8000], np.uint32), 3 * 128 // 4)
+            x = pats.view(np.float32).reshape(3, 128)
+            want = np.tile(np.array([0x3F80, 0x3F81, 0x3F82, 0x4000], "<u2"), 3 * 128 // 4)
+            small_checkpoint(d, {PREFIX + "layers.0.ple.ple_embedding.ngram_embedding.shard_0.weight":
+                                 ("F32", (3, 128), x.tobytes())})
+            ple = C.ple_table(C.Checkpoint(d), 128, quant="bf16")
+            self.assertEqual((ple.type_name, ple.nbytes), ("BF16", 3 * 128 * 2))
+            with multiprocessing.Pool(2) as pool:
+                got = b"".join(ple.chunks(pool))
+            self.assertEqual(got, want.tobytes())
 
 
 class Bf16ExpertsTest(unittest.TestCase):

@@ -2,10 +2,11 @@
 //
 // WHY THIS EXISTS WHEN `s_gemv` ALREADY DOES.  `s_gemv` decodes the S-family canonical forms (S2/S4/S8) from
 // `codes` + `scales`, and a BF16 weight is not one of them - it has no codes and no scales, it is a plain
-// 16-bit matrix.  Six tensors per layer are in that state:
+// 16-bit matrix.  A layer's BF16 tensors include:
 //
 //     ssm_alpha.weight, ssm_beta.weight                 GDN,  [n_embd, 48]
 //     indexer.q_proj.weight, indexer.k_proj.weight      QSA,  [n_embd, 512] and [n_embd, 128]
+//     attn_k.weight, attn_v.weight                      a pack that keeps QSA K/V at BF16
 //     ple_value.weight                                  layer 1, [n_embd, n_embd]
 //     ffn_gate_inp.weight                               handled inside `router_top10`
 //

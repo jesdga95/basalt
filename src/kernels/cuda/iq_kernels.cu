@@ -514,17 +514,24 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
                        ent_tok, X, L, hq, (uint32_t*) nullptr);
     } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
-        if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
-            basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
-                               L.gu_type, L.up_type);
-            std::exit(1);
-        }
-        const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
         switch (L.gu_type * 100 + L.up_type) {
-#define GU_MIX_CASE(TG, TU) case TG * 100 + TU: \
-            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-            GU_MIX(GU_MIX_CASE)
-#undef GU_MIX_CASE
+#define GU2_MIX_CASE(TG, TU) case TG * 100 + TU: { \
+            if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) { \
+                basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels", \
+                                   L.gu_type, L.up_type); \
+                std::exit(1); \
+            } \
+            const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y); \
+            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break; \
+        }
+            GU2_MIX(GU2_MIX_CASE)
+#undef GU2_MIX_CASE
+#define GU_MULTI_MIX_CASE(TG, TU) case TG * 100 + TU: \
+            native_gu_multi_kernel<TG, false, 0, TU><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break;
+            GU_MULTI_MIX(GU_MULTI_MIX_CASE)
+#undef GU_MULTI_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
     } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
