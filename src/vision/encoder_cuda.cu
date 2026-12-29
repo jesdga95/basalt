@@ -83,6 +83,8 @@ constexpr size_t kBlasWorkspace = 32u << 20;
 constexpr size_t kNewlineRows = 1024;
 // rows of one product of the class-token tower: its work buffers hold a chunk of rows, not the whole sequence
 constexpr int kChunkRows = 8192;
+// rows of one product of the 1152-wide Qwen/Hy4 towers (multiple of 4 patches per merged token and 64-query attention tiles)
+constexpr int kQwenChunkRows = 2048;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
 
@@ -248,10 +250,14 @@ struct CudaEncoder::Impl {
                     up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2), up((size_t) H * T * DP * 2),
                     up(N / 4 * (size_t) proj * 4), kBlasWorkspace};
         }
-        // On the same stream the patch product finishes before g is needed, and the last norm consumes x
-        // before the merged rows are written. Keep separate storage for the tower with extra newline rows.
+        // On the same stream the patch product finishes before g is needed, and each chunk's post-norm consumes x
+        // before its merged rows are written (with proj <= 4 * E, writes never overtake unread patch rows). Keep
+        // separate storage for the tower with extra newline rows.
+        const size_t C = std::min<size_t>(N, kQwenChunkRows);
+        const size_t gcols = std::max<size_t>({(size_t) 3 * E, (size_t) F, ((size_t) proj + 3) / 4});
+        const size_t acols = std::max<size_t>((size_t) E, (size_t) F);
         const bool reuse = !hy4 && F >= 1536 && proj <= 4 * E;
-        return {reuse ? 0 : up(N * 768 * 4), up(N * E * 4), up(N * F * 4), up(N * F * 2), up(N * 36 * 2 * 4),
+        return {reuse ? 0 : up(C * 768 * 4), up(N * E * 4), up(C * gcols * 4), up(C * acols * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
                 reuse ? 0 : up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
@@ -463,8 +469,13 @@ struct CudaEncoder::Impl {
         };
         // a video group's rows are twice as wide: they go to the FFN buffer, which is free until the first layer
         float* in = pair ? g : d_patches;
-        CK(cudaMemcpyAsync(in, patches.data(), patches.size() * 4, cudaMemcpyHostToDevice, stream));
-        if (!gemm_f32(in, pair ? wpatch2 : wpatch, x, n, E, pair ? 1536 : 768)) return false;
+        const int patch_cols = pair ? 1536 : 768;
+        for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
+            const int c = std::min(kQwenChunkRows, n - r0);
+            CK(cudaMemcpyAsync(in, patches.data() + (size_t) r0 * patch_cols, (size_t) c * patch_cols * 4,
+                               cudaMemcpyHostToDevice, stream));
+            if (!gemm_f32(in, pair ? wpatch2 : wpatch, x + (size_t) r0 * E, c, E, patch_cols)) return false;
+        }
         if (hy4) launch_embed_finish_interp(x, bpatch, pos, n, gx, gy, edge, stream);
         else launch_embed_finish(x, bpatch, pos, n, gx, gy, stream);
         if (!hy4) launch_rope_table(rope, n, gx, stream);
@@ -486,34 +497,59 @@ struct CudaEncoder::Impl {
             basalt::core::progress_beat();
             if (layerwise) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             const Layer& y = L[layerwise ? (l & 1) : l];
-            launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
-            if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
-            launch_bias_residual(x, g, y.bo, n, E, stream);
+            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
+                const int c = std::min(kQwenChunkRows, n - r0);
+                launch_layernorm(x + (size_t) r0 * E, y.ln1w, y.ln1b, act, c, E, eps, stream);
+                if (!gemm_bf16(act, y.wqkv, g, c, 3 * E, E)) return false;
+                if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, r0, c, stream);
+                else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, r0, c, stream);
+            }
+            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
+                const int c = std::min(kQwenChunkRows, n - r0);
+                float* xr = x + (size_t) r0 * E;
+                launch_attention(qh, kh, vh, act, n, r0, r0 + c, D, scale_log2, stream);
+                if (!gemm_bf16(act, y.wo, g, c, E, E)) return false;
+                launch_bias_residual(xr, g, y.bo, c, E, stream);
+            }
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
-            launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
-            launch_bias_gelu(g, y.bup, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
-            launch_bias_residual(x, g, y.bdown, n, E, stream);
+            for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
+                const int c = std::min(kQwenChunkRows, n - r0);
+                float* xr = x + (size_t) r0 * E;
+                launch_layernorm(xr, y.ln2w, y.ln2b, act, c, E, eps, stream);
+                if (!gemm_bf16(act, y.wup, g, c, F, E)) return false;
+                launch_bias_gelu(g, y.bup, act, c, F, stream);
+                if (!gemm_bf16(act, y.wdown, g, c, E, F)) return false;
+                launch_bias_residual(xr, g, y.bdown, c, E, stream);
+            }
             if (layerwise) {
                 CK(cudaEventRecord(done[l & 1], stream));
                 if (l + 2 < layers && !issue(l + 2)) return false;
             }
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
-        if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
-        else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
-        if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
-        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
-        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
-        if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
-        else launch_bias_copy(g, bm2, d_out, m, proj, stream);
+        constexpr int m_chunk = kQwenChunkRows / 4;
+        std::vector<float> post_ln_tap;
+        if (tap) post_ln_tap.reserve((size_t) n * E);
+        for (int c0 = 0; c0 < m; c0 += m_chunk) {
+            const int cm = std::min(m_chunk, m - c0);
+            const int cp = cm * 4;
+            const float* xr = x + (size_t) c0 * 4 * E;
+            if (hy4) launch_rmsnorm(xr, postw, act, cp, eps, stream);
+            else launch_layernorm(xr, postw, postb, act, cp, E, eps, stream);
+            if (tap) {
+                CK(cudaStreamSynchronize(stream));
+                std::vector<__nv_bfloat16> b((size_t) cp * E);
+                CK(basalt::core::device_copy(b.data(), act, b.size() * 2, cudaMemcpyDeviceToHost));
+                for (__nv_bfloat16 v : b) post_ln_tap.push_back(__bfloat162float(v));
+            }
+            if (!gemm_bf16(act, wm0, g, cm, 4 * E, 4 * E)) return false;
+            if (hy4) launch_bias_gelu_erf(g, bm0, act, cm, 4 * E, stream);
+            else launch_bias_gelu(g, bm0, act, cm, 4 * E, stream);
+            if (!gemm_bf16(act, wm2, g, cm, proj, 4 * E)) return false;
+            if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, c0, cm, proj, ow, stream);
+            else launch_bias_copy(g, bm2, d_out + (size_t) c0 * proj, cm, proj, stream);
+        }
+        if (tap) tap("post_ln", post_ln_tap.data(), post_ln_tap.size());
         out.resize((size_t) out_rows * proj);
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));

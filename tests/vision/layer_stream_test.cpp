@@ -22,14 +22,16 @@ namespace {
 
 constexpr int E = 1152, F = 4304, P = 16, H = 16, PROJ = 128;
 constexpr int DP = 80;
-constexpr size_t kArenaAlign = 256, kBlasWorkspace = 32u << 20;
+constexpr size_t kArenaAlign = 256, kBlasWorkspace = 32u << 20, kQwenChunkRows = 2048;
 
 constexpr size_t arena_up(size_t n) { return (n + kArenaAlign - 1) / kArenaAlign * kArenaAlign; }
 
-// The input and output fit in the feed-forward product and residual buffers, respectively.
+// The input and output fit in the feed-forward product and residual buffers, respectively, and the temporary
+// projection buffers hold at most one chunk of patch rows.
 constexpr size_t compact_qwen_work(size_t tokens) {
     const size_t n = 4 * tokens;
-    return arena_up(n * E * 4) + arena_up(n * F * 4) + arena_up(n * F * 2) +
+    const size_t c = n < kQwenChunkRows ? n : kQwenChunkRows;
+    return arena_up(n * E * 4) + arena_up(c * F * 4) + arena_up(c * F * 2) +
            arena_up(n * 36 * 2 * 4) + 3 * arena_up((size_t) H * n * DP * 2) + kBlasWorkspace;
 }
 
@@ -262,6 +264,40 @@ int run_case(int layers) {
     if (!streamed.encode(exact_input, exact, reattached)) return 2;
     failures += !bitwise(full, reattached);
     streamed.detach(); fallback.detach(); resident.detach();
+    // Multi-chunk exercise (3072 patches = 2048 + 1024 tail): verifies chunked arena sizing, streamed/resident
+    // bitwise parity, post_ln tap completeness, and video pair chunking across chunk boundaries.
+    if (layers == 5) {
+        constexpr int big_tokens = 768;
+        const size_t big_full = resident.arena_bytes(big_tokens);
+        const size_t big_min = streamed.arena_bytes(big_tokens);
+        failures += big_full != resident.weights_bytes() + compact_qwen_work(big_tokens);
+        failures += !(big_min < big_full);
+        DeviceBuffer da, db;
+        if (!da.allocate(big_full) || !db.allocate(big_min)) return 2;
+        if (!resident.attach(da.p, big_full, big_tokens, err) || !streamed.attach(db.p, big_min, big_tokens, err)) {
+            std::printf("multi-chunk attach failed: %s\n", err.c_str());
+            return 2;
+        }
+        const Size big_canvas{1024, 768};   // 64 x 48 = 3072 patches -> 768 merged tokens
+        const int big_patches = (big_canvas.w / P) * (big_canvas.h / P);
+        std::vector<float> big_in = random_values((size_t) big_patches * 768, 0.2f), big_cpu, big_res, big_str, big_tap;
+        if (!cpu.encode(big_in, big_canvas, big_cpu) || !resident.encode(big_in, big_canvas, big_res) ||
+            !streamed.encode(big_in, big_canvas, big_str)) return 2;
+        failures += !bitwise(big_res, big_str);
+        compare_cpu(big_str, big_cpu, "multi-chunk 768-tok");
+        bool saw_post = false, saw_out = false;
+        const TapFn tap = [&](const std::string& name, const float*, size_t n) {
+            if (name == "post_ln") saw_post = n == (size_t) big_patches * E;
+            if (name == "out") saw_out = n == (size_t) big_tokens * PROJ;
+        };
+        if (!streamed.encode(big_in, big_canvas, big_tap, tap)) return 2;
+        failures += !saw_post || !saw_out || !bitwise(big_str, big_tap);
+        std::vector<float> big_vid = random_values((size_t) big_patches * 1536, 0.2f), big_vid_res, big_vid_str;
+        if (!resident.encode(big_vid, big_canvas, big_vid_res) || !streamed.encode(big_vid, big_canvas, big_vid_str)) return 2;
+        failures += !bitwise(big_vid_res, big_vid_str);
+        resident.detach();
+        streamed.detach();
+    }
     return failures ? 1 : 0;
 }
 

@@ -267,9 +267,24 @@ void test_embed_rope_qkv() {
         std::vector<float> gm = randn((size_t) n * 3 * E, 1.f), bq = randn(3 * E, 0.3f);
         float *dg = dev(gm), *dbq = dev(bq);
         __half *q = dev_empty<__half>((size_t) H * n * DP), *k = dev_empty<__half>((size_t) H * n * DP), *v = dev_empty<__half>((size_t) H * n * DP);
-        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0);
+        launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0, n, 0);
         CHECK(cudaDeviceSynchronize());
         const auto qh = host(q, (size_t) H * n * DP), kh = host(k, (size_t) H * n * DP), vh = host(v, (size_t) H * n * DP);
+        // Chunked qkv_epilogue over a non-zero offset matches the full-sequence output bit-for-bit.
+        if (n >= 16) {
+            const int split = n / 3;
+            __half *qc = dev_empty<__half>((size_t) H * n * DP), *kc = dev_empty<__half>((size_t) H * n * DP),
+                   *vc = dev_empty<__half>((size_t) H * n * DP);
+            launch_qkv_epilogue(dg, dbq, tab, qc, kc, vc, n, 0, split, 0);
+            launch_qkv_epilogue(dg + (size_t) split * 3 * E, dbq, tab, qc, kc, vc, n, split, n - split, 0);
+            CHECK(cudaDeviceSynchronize());
+            const auto qhc = host(qc, (size_t) H * n * DP), khc = host(kc, (size_t) H * n * DP), vhc = host(vc, (size_t) H * n * DP);
+            const bool chunk_same = std::memcmp(qh.data(), qhc.data(), qh.size() * 2) == 0 &&
+                                    std::memcmp(kh.data(), khc.data(), kh.size() * 2) == 0 &&
+                                    std::memcmp(vh.data(), vhc.data(), vh.size() * 2) == 0;
+            if (!chunk_same) { std::printf("  chunked qkv epilogue mismatch  FAIL\n"); ++g_fail; }
+            cudaFree(qc); cudaFree(kc); cudaFree(vc);
+        }
         std::vector<double> g2, r2;
         bool pad_zero = true;
         for (int t = 0; t < n; t += std::max(1, n / 20))
@@ -294,7 +309,7 @@ void test_embed_rope_qkv() {
         verdict(name, rel_l2(g2, r2), 1e-3);
         if (!pad_zero) { std::printf("  padding columns not zero  FAIL\n"); ++g_fail; }
         if (gx == 48) {
-            const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0); });
+            const double ms = time_ms([&] { launch_qkv_epilogue(dg, dbq, tab, q, k, v, n, 0, n, 0); });
             std::printf("  bench qkv epilogue n=%d %9.1f us/call  %6.0f GB/s\n", n, ms * 1e3, (double) n * 3 * E * (4 + 2) / 1e9 / (ms * 1e-3));
         }
         cudaFree(dp); cudaFree(db); cudaFree(dx); cudaFree(tab); cudaFree(dg); cudaFree(dbq); cudaFree(q); cudaFree(k); cudaFree(v);

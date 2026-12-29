@@ -632,6 +632,36 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     return {};
 }
 
+Result Session::encode_images(const std::vector<std::vector<uint8_t>>& files,
+                              const std::function<bool(size_t, basalt::model::ImageEncoding&&)>& done) {
+    if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
+    // Pre-size the shared device arena to the largest valid picture in the batch so ascending sizes do not detach,
+    // refill evicted expert slots, and re-borrow mid-request. Ignore a pre-attach refusal so earlier pictures still
+    // run in order before an oversized one reports its own refusal.
+    const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
+    const int stride = geo.patch * geo.merge;
+    int64_t peak_tokens = 0;
+    for (const auto& file : files) {
+        basalt::vision::Size dims{};
+        std::string herr;
+        if (!basalt::vision::image_dimensions(file.data(), file.size(), dims, herr)) break;
+        const basalt::vision::Size sz = cache_image_size(dims.w, dims.h, geo, e_.vis_cache_limit);
+        const int64_t tok = std::max<int64_t>((int64_t) (sz.w / stride) * (sz.h / stride), 1);
+        peak_tokens = std::max(peak_tokens, tok);
+    }
+    if (files.size() > 1 && peak_tokens > e_.vis_attached_tokens) {
+        std::string ignore_err;
+        (void) e_.vis_attach(peak_tokens, ignore_err);
+    }
+    for (size_t i = 0; i < files.size(); ++i) {
+        basalt::model::ImageEncoding enc;
+        const Result r = encode_image(files[i].data(), files[i].size(), enc.rows, enc.n_rows, enc.grid);
+        if (!r.ok()) return r;
+        if (!done(i, std::move(enc))) return {};
+    }
+    return {};
+}
+
 Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
                                   size_t second_bytes, basalt::model::ImageEncoding& first_out,
                                   basalt::model::ImageEncoding& second_out) {

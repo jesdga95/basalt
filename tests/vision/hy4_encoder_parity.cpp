@@ -275,6 +275,7 @@ int main() {
     fr.path = path;
     check_encoder(fr, 8, 6);     // smaller than the 24 x 24 table
     check_encoder(fr, 40, 24);   // larger than it
+    check_encoder(fr, 48, 48);   // crosses kQwenChunkRows (2304 patches, 576 tokens, ow=24 splits mid-line at c0=512)
     std::remove(path.c_str());
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;

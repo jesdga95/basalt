@@ -101,11 +101,14 @@ The following limits apply to still images only.
   to encode and add more prompt tokens. If the largest image would not fit at startup, larger images are scaled
   down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
   `--max-context` to read them at full size. The limit is set once per start.
-- Otherwise the encoder borrows expert-cache slots on the main card. If the full cache holds only a smaller canvas,
-  a startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays
-  fixed across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode
-  windows. If the live slots still cannot hold the image, the request fails. On a layer split the encoder returns
-  the slots before a window reads, and the picture's rows go across both cards.
+- Otherwise the encoder borrows expert-cache slots on the main card. When the host weights are page-locked, it streams
+  two layers at a time over the copy stream and chunks temporary projection buffers across patch rows, keeping the
+  borrowed slots small. Multi-image requests pre-size the shared device region once to the largest image in the batch so
+  ascending sizes do not detach and refill between images. If the full cache still holds only a smaller canvas, a
+  startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays fixed
+  across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode windows. If
+  the live slots still cannot hold the image, the request fails. On a layer split the encoder returns the slots before
+  a window reads, and the picture's rows go across both cards.
 
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
