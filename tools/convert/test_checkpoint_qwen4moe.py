@@ -587,6 +587,36 @@ class StandalonePackTest(unittest.TestCase):
             self.assertIn("MTP layer cannot be copied", run.stderr + run.stdout)
             self.assertFalse((t / "tuned.basalt").exists())
 
+    def test_a_tuned_mtp_dense_is_not_listed_as_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            d, base, out = t / "ck", t / "base.basalt", t / "out.basalt"
+            d.mkdir()
+            spec, _ = build(d)
+            tokenizer_files(d, spec.vocab)
+            cmd = [sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d), "--workers", "2"]
+            run = subprocess.run([*cmd, "--no-checkpoint-mtp", "--out", str(base)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(base)).read("meta"))
+            meta.update(mtp={"draft_vocab": True})
+            sections = {"mtp/dense": b"\0" * 64, "mtp/dense.index": b"attn_hyper_connection.hc_norm.weight f32 1 8 0 32\n",
+                        "mtp/experts": b"\0" * 64, "mtp/experts.layout": b"# experts\n", "mtp/draft_vocab": b"\1" * 16}
+            for i, (name, data) in enumerate(sections.items()):
+                (t / "section.bin").write_bytes(data)
+                append_section(str(base), name, str(t / "section.bin"), json.dumps(meta).encode(), str(t / f"undo{i}"))
+            (t / "tuned.bin").write_bytes(bytes(range(64)))
+            b = ModelFile(str(base))
+            for tuned in ([], ["--mtp-dense", str(t / "tuned.bin")]):
+                run = subprocess.run([*cmd, "--sections-from", str(base), *tuned, "--force", "--out", str(out)],
+                                     capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+                m = ModelFile(str(out))
+                copied = json.loads(m.read("meta"))["checkpoint"]["sections_from"]["copied"]
+                self.assertEqual(set(copied), set(sections) - ({"mtp/dense"} if tuned else set()))
+                for name in copied:
+                    self.assertEqual(m.read(name), b.read(name), name)
+                self.assertEqual(m.read("mtp/dense"), bytes(range(64)) if tuned else b"\0" * 64)
+
     def test_pack_records_hyper_connection_side_file_in_sources(self):
         with tempfile.TemporaryDirectory() as tmp:
             d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"

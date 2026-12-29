@@ -146,6 +146,7 @@ def from_checkpoint(a) -> None:
               or (n == "dflash2" and not a.drafter)]
     if "dflash2" in copied and not base_meta.get("dflash2"):
         die(f"{src} has a dflash2 section but no dflash2 record in its metadata")
+    kept = [n for n in copied if not (n == "mtp/dense" and a.mtp_dense)]   # with BASE's bytes, not the tuned ones
     partial, w = S.stage_pack(out)
     job = Job(w)
     ok = False
@@ -229,8 +230,7 @@ def from_checkpoint(a) -> None:
                 dtmp.close()   # the job reads it by name
                 job.file("dflash2", Path(dtmp.name), 0, dflash2["bytes"])
             for name, _, _, digest in w.entries:
-                if name in copied and not (name == "mtp/dense" and a.mtp_dense) \
-                        and digest != base.sections[name][2]:
+                if name in kept and digest != base.sections[name][2]:
                     die(f"section {name}: the copy's SHA-256 differs from {src}'s")
             tens = {n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.ne],
                         "bytes": t.expected_bytes(), "offset": tensor_offsets[n]} for n, t in dense_src.tensors.items()
@@ -301,7 +301,7 @@ def from_checkpoint(a) -> None:
                 "sections_from": None if base is None else {
                     "path": src.name, "size": src.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
-                    "copied": copied}}
+                    "copied": kept}}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
