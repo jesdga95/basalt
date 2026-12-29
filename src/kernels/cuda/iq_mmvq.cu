@@ -137,6 +137,37 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
     check("iq_mmvq");
 }
 
+// The 16-column MMA types: launch_mmvq's if-constexpr set (MMVQ_FMTS minus 46, MXFP8's own path).
+static constexpr bool kMmaType(int t) {
+    switch (t) {
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23:  // IQ2_XXS, IQ2_XS, IQ3_XXS, IQ4_NL, Q3_K, IQ3_S, IQ2_S, IQ4_XS
+        case 29: case 42: case 10: case 11: case 12: case 13: case 14:             // IQ4_NL, Q4_1, Q5_1, Q4_K, Q5_K, Q6_K
+        case 7: case 6: case 8: case 39: case 40:                                 // Q5_0, Q4_0, Q8_0, Q6_0, Q8_K
+            return true;
+        default: return false;
+    }
+}
+
+// Every 16-column MMA type on tiles of at most 16 columns, output [ncols][ld]. False leaves y untouched for the
+// generic path. The gate matches launch_mmvq's MMA preconditions exactly (ncols >= 2, K % 512 == 0, N % 32 == 0,
+// ld >= N, no old kernels, the device runs the template), so true means the MMA kernel actually ran. Alignment is
+// not gated: launch_mmvq picks FAST_CP16 only when the rows allow it and uses the plain tile otherwise.
+bool iq_mmvq_aligned(int type, const void* weights, const void* x, float* y, int K, int N, int ncols, int64_t ld,
+                     void* stream) {
+    if (!kMmaType(type) || ncols < 2 || K <= 0 || K % 512 || N <= 0 || N % 32 || ld < N || ld > INT32_MAX ||
+        iq_old_kernels() || !mmvq_mma_sms())
+        return false;
+    for (int col = 0; col < ncols;) {
+        // Keep the last two columns together when a full tile would leave one.
+        const int left = ncols - col;
+        const int n = left == 17 ? 15 : std::min(left, 16);
+        const auto* q = (const block_q8_1*) x + (size_t) col * (K / 32);
+        iq_mmvq(type, weights, q, y + (size_t) col * ld, K, N, n, stream, true, (int) ld);
+        col += n;
+    }
+    return true;
+}
+
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
     if (n % 256 != 0 || !iq_supported(t)) { basalt::log::error("basalt", "iq_dequant_f16: bad arguments"); std::exit(1); }
     iq_files::load_modules();
