@@ -75,3 +75,23 @@ class OverHttp(unittest.TestCase):
             {"type": "search_result", "source": "s", "title": "t"}]}]})
         self.assertEqual(status, 400, reply)
         self.assertIn("search_result", reply["error"]["message"])
+
+    def test_parallel_search_results_have_the_same_prompt_and_count_in_either_order(self):
+        calls = [{"type": "tool_use", "name": "search", "id": k, "input": {}} for k in ("a", "b")]
+        first = {"type": "tool_result", "tool_use_id": "a", "content": [search_result("Café", title="First")]}
+        second = {"type": "tool_result", "tool_use_id": "b", "is_error": True,
+                  "content": [search_result("Partial answer", title="Second")]}
+        prompts = []
+        for results in ([first, second], [second, first]):
+            body = {"max_tokens": 16, "thinking": {"type": "disabled"}, "messages": [
+                {"role": "user", "content": "Compare."}, {"role": "assistant", "content": calls},
+                {"role": "user", "content": results}]}
+            status, reply, prompt = self.post("/v1/messages", body)
+            self.assertEqual(status, 200, reply)
+            status, counts, _ = self.post("/v1/messages/count_tokens", body)
+            self.assertEqual(status, 200, counts)
+            self.assertEqual(counts["input_tokens"], reply["usage"]["input_tokens"])
+            prompts.append(prompt)
+        self.assertEqual(prompts[0], prompts[1])
+        self.assertLess(prompts[0].index("Café"), prompts[0].index("[tool error]"))
+        self.assertLess(prompts[0].index("[tool error]"), prompts[0].index("Partial answer"))
