@@ -791,7 +791,9 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
     }
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
     const int sms = sm_count();
-    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
+    // For a conditional pair, spread the unconditional rows across the wave.
+    const int active = count ? (int) n0 : n_out;
+    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : active <= sms ? 1 : active <= 2 * sms ? 2 : 4;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
 #define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
