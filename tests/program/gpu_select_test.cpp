@@ -409,6 +409,17 @@ int main() {
         CHECK(with_off.find("\"offload\":[{\"role\":\"vision\",\"flag\":\"--vision-gpu\",\"card\":1,\"visible\":1,"
                             "\"device\":1,\"name\":\"Card 1\",\"label\":\"GPU 1 (Card 1)\"},") != std::string::npos);
         CHECK(gpu_plan_json(v, one).find("offload") == std::string::npos);
+        // A narrowed, reordered view: physical card 3 is visible first, but the model on card 2 takes CUDA ordinal 0.
+        // Both roles must survive in the plan while sharing a single entry in the applied device list.
+        const std::vector<GpuCard> reordered = {v[3], v[2]};
+        CHECK_STR(place_offload_cards(reordered, {1}, {{3, "--vision-gpu"}, {3, "--drafter-gpu"}}, applied, ord, &placed), "");
+        CHECK(applied == std::vector<int>({1, 0}) && ord == std::vector<int>({1, 1}));
+        CHECK(placed.size() == 2 && placed[0].role == "vision" && placed[1].role == "drafter");
+        for (const auto& p : placed)
+            CHECK(p.card == 3 && p.visible == 0 && p.device == 1 && p.info.name == "Card 3");
+        // A hidden physical card is not a valid target just because its number is a visible index.
+        CHECK_STR(place_offload_cards(reordered, {1}, {{0, "--vision-gpu"}}, applied, ord),
+                  "--vision-gpu 0: GPU 0 not visible in this process");
         // An offload card of an older architecture cannot run the encoder/drafter kernels built for this build.
         const std::vector<GpuCard> mixed = {card(0, "RTX 5090", 12, kOursMinor, 1792, 32),
                                             card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
