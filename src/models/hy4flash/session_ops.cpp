@@ -273,7 +273,7 @@ bool Session::make_wide(int card, std::string& err) {
     Scratch& sc = *sc_;
     const int64_t E = g_.n_embd;
     const int B = m_.batch_rows();
-    bool lent = false;
+    bool shrunk = false, lent = false;
     for (int attempt = 0;; ++attempt) {
         std::string e;
         bool ok = make_bufs(sc.wide, B, e);
@@ -298,19 +298,25 @@ bool Session::make_wide(int card, std::string& err) {
             cudaMemset(sc.wide.lat_out, 0, (size_t) B * g_.n_latent * 4);
             cudaMemset(sc.wide.olat, 0, (size_t) B * max_heads_ * g_.kv_lora * 4);
             cudaDeviceSynchronize();
-            if (lent && tier_) {
-                std::string r;
-                if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the batch window's buffers took expert slots: %s", r.c_str());
+            if ((lent || shrunk) && tier_) {
+                if (lent) {
+                    std::string r;
+                    if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the batch window's buffers took expert slots: %s", r.c_str());
+                }
+                if (!big_.rows) tier_->grow();
             }
             return true;
         }
         if (!tier_ || attempt == 2) {
-            if (lent && tier_) { std::string r; tier_->reclaim(r); }
+            if ((lent || shrunk) && tier_) {
+                if (lent) { std::string r; tier_->reclaim(r); }
+                if (!big_.rows) tier_->grow();
+            }
             err = e;
             return false;
         }
         cudaStreamSynchronize(stream_);
-        if (attempt == 0) tier_->shrink();
+        if (attempt == 0) { tier_->shrink(); shrunk = true; }
         else { tier_->lend_all(); lent = true; }
     }
 }

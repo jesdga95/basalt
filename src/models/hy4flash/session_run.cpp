@@ -398,7 +398,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             }
         }
     }
-    bool lent = false, lent_all = false;
+    bool shrunk = false, lent = false, lent_all = false;
     for (int attempt = 0; attempt < 4; ++attempt) {
         std::string e;
         bool ok = true;
@@ -418,21 +418,27 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
         }
         if (ok) {
             backed_ = positions;
-            if (lent && !big_.rows) {   // lent here, outside a prompt (which takes its slots back at its end)
+            if ((lent || shrunk) && !big_.rows) {   // lent or shrunk here, outside a prompt (which takes its slots back at its end)
                 for (int c = 0; c < cards; ++c) {
                     ToCard tc(*this, c);
-                    std::string r;
-                    if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the latent caches took expert slots on card %d at %lld positions: %s", c, (long long) positions, r.c_str());
+                    if (lent) {
+                        std::string r;
+                        if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "the latent caches took expert slots on card %d at %lld positions: %s", c, (long long) positions, r.c_str());
+                    }
+                    tier_->grow();
                 }
             }
             return true;
         }
         if (!tier_ || tier_->frozen() || attempt == 3 || lent_all) {
-            if (lent && !big_.rows) {
+            if ((lent || shrunk) && !big_.rows) {
                 for (int c = 0; c < cards; ++c) {
                     ToCard tc(*this, c);
-                    std::string r;
-                    tier_->reclaim(r);
+                    if (lent) {
+                        std::string r;
+                        tier_->reclaim(r);
+                    }
+                    tier_->grow();
                 }
             }
             err = "the latent caches cannot grow to " + std::to_string(positions) + " positions: " + e + "; a smaller --max-context leaves more for the expert tier";
@@ -445,6 +451,7 @@ bool Session::ensure_positions(int64_t positions, std::string& err) {
             if (attempt == 0) {
                 if (ring_) ring_close();
                 tier_->shrink();
+                shrunk = true;
             } else if (attempt == 1 && tier_->partial_lend() && tier_->lend(pk_[(size_t) c].growth(positions))) {
                 lent = true;
             } else {

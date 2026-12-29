@@ -302,23 +302,29 @@ bool Session::ensure_slot_active(std::string& err) {
     }
     if (m_.dfly()) {
         ToCard hc(*this, m_.head_card());   // the drafter runs where the head and the logits do, on its card
-        bool lent = false;
+        bool shrunk = false, lent = false;
         for (int attempt = 0;; ++attempt) {
             std::string e;
             if (drafter_init(e)) break;
             dfly_.release();
             if (!tier_ || attempt == 2) {
-                if (lent && tier_) { std::string r; tier_->reclaim(r); }
+                if ((lent || shrunk) && tier_) {
+                    if (lent) { std::string r; tier_->reclaim(r); }
+                    if (!big_.rows) tier_->grow();
+                }
                 err = e.empty() ? "out of device memory for the drafter" : e;
                 return false;
             }
             core::window_sync::host_sync(stream_);   // inside a decode window the wait is the window's gpu_wait; elsewhere (prefill, restore, init) it is side time
-            if (attempt == 0) tier_->shrink();
+            if (attempt == 0) { tier_->shrink(); shrunk = true; }
             else { tier_->lend_all(); lent = true; }
         }
-        if (lent && tier_) {
-            std::string r;
-            if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "a slot's drafter took expert slots: %s", r.c_str());
+        if ((lent || shrunk) && tier_) {
+            if (lent) {
+                std::string r;
+                if (!tier_->reclaim(r)) basalt::log::warn("basalt hy4flash", "a slot's drafter took expert slots: %s", r.c_str());
+            }
+            if (!big_.rows) tier_->grow();
         }
     }
     active_state_ = true;
