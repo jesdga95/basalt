@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -142,9 +143,15 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
+            // Complete blocks consume the budget and the unfinished tail is always included. If the last row
+            // fits, the whole window takes the identity selection. Keep all keys for later sparse windows.
+            QsaDecQPost qp = q_post_args();
+            qp.skip_identity = ID == 128 && n <= kVerifySegMaxT;   // qsa_block_scores' bounded decode grid
+            const int32_t* last = qp.skip_identity ? v_.step_ + (n - 1) * kStepCount + kStepNKv : nullptr;
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
-                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
-            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2],
+                                     last, (int) qsa_selection_capacity(s));
+            qsa_dec_idx_post(kv_post_args(), qp, n, s, rope_scaling(), v_.qs_[2]);
             qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
                              s, v_.scores_, v_.qs_[2], -1, true);
             qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
