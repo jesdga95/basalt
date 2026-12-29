@@ -65,8 +65,34 @@ reads the archive's `data/bench`.
 
 ## Container image
 
-Build from a clean checkout with Docker. The image includes the engine, server, Python environment, cuBLAS and FFmpeg
-runtime libraries. Building needs no GPU. To run it, install the NVIDIA container runtime and a compatible host driver.
+The image includes the engine, server, Python environment, cuBLAS and FFmpeg runtime libraries. To run it, install the NVIDIA
+container runtime and a compatible host driver.
+
+### Published image
+
+`ghcr.io/jesdga95/basalt` has an image per release for x64 and Arm64: `X.Y.Z` is that release, `latest` the newest stable one. With
+Compose, save this as `compose.yml` beside `appdata/basalt` and `models`, set up as [below](#build-and-run):
+
+```yaml
+services:
+  basalt:
+    image: ghcr.io/jesdga95/basalt:latest   # or a version, to update only when you change it
+    runtime: nvidia
+    environment:
+      NVIDIA_VISIBLE_DEVICES: all
+    volumes:
+      - ./appdata/basalt:/data
+      - ./models:/models:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: unless-stopped
+```
+
+`docker compose up -d` starts it, and `docker compose pull && docker compose up -d` updates it.
+
+### Build and run
+
+Build from a clean checkout with Docker. Building needs no GPU.
 The default target is sm_120 on x86-64 and sm_121 on Arm64.
 
 ```sh

@@ -54,8 +54,18 @@ Continue with [the native installation check](#check-a-native-installation).
 
 ### Docker
 
-Install Docker and the NVIDIA container runtime on the host. From a clean checkout, build the image before adding local
-configuration or secrets. It includes the Python environment, cuBLAS and FFmpeg runtime libraries.
+Install Docker and the NVIDIA container runtime on the host. The image includes the Python environment, cuBLAS and FFmpeg
+runtime libraries. Each release has one for x64 and Arm64:
+
+```sh
+docker pull ghcr.io/jesdga95/basalt:latest
+docker tag ghcr.io/jesdga95/basalt:latest basalt    # the name the commands below use
+mkdir -p appdata/basalt models
+```
+
+[Pinning a version, updating and Docker Compose](docs/platforms.md#published-image) are in the platform notes.
+
+To build the image instead, start from a clean checkout, before adding local configuration or secrets:
 
 ```sh
 git clone https://github.com/jesdga95/basalt
@@ -118,7 +128,7 @@ bin/basalt serve --config basalt_config.json
 ```
 
 For **Docker**, make sure UID 1000 can write to `appdata/basalt` (mounted at `/data`) and read the pack under `models/`.
-Run these commands from the checkout. See [container permissions](docs/platforms.md#container-image) and [hardened deployment](docs/platforms.md#hardened-deployment).
+Run these commands from the folder that holds both. See [container permissions](docs/platforms.md#container-image) and [hardened deployment](docs/platforms.md#hardened-deployment).
 
 ```sh
 docker run --rm -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" \

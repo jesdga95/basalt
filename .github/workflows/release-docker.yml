@@ -1,0 +1,126 @@
+name: release-docker
+
+# A published release gets a container image on GitHub's registry, ghcr.io/<owner>/<repository>: one image for x64 and Arm64, built from
+# the Dockerfile at the release's tag. release.yml starts this workflow once the release is public (workflow_dispatch: a publish by the
+# workflow's own token starts no workflow), so a failed image build never holds a release back and is retried here alone:
+# `gh workflow run release-docker.yml -f tag=vX.Y.Z`.
+# Each platform is pushed without a tag, by its digest. The last job names the pair X.Y.Z, so a tag appears only when both are there. It
+# moves `latest` only when the tag is the repository's latest release, so a prerelease or a rebuilt older release leaves it alone.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published release tag to build the image of (v0.12.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-docker-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.release.outputs.image }}
+    steps:
+      # the API finds no draft by its tag, so a draft stops here too
+      - name: Published release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then echo "::error::the tag is not vX.Y.Z"; exit 1; fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .html_url
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # the context is the checkout, whose .git gives the binaries their commit stamp
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.TAG }}
+            org.opencontainers.image.licenses=MIT
+          outputs: type=image,name=${{ needs.check.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+      - name: Digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tag the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.check.outputs.image }}
+        run: |
+          tags=(--tag "$IMAGE:${TAG#v}")
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$latest" = "$TAG" ]; then tags+=(--tag "$IMAGE:latest"); else echo "latest stays on $latest"; fi
+          refs=()
+          for f in digests/*; do refs+=("$IMAGE@sha256:${f##*/}"); done
+          if [ "${#refs[@]}" -ne 2 ]; then echo "::error::expected two platforms, got ${#refs[@]}"; exit 1; fi
+          docker buildx imagetools create "${tags[@]}" "${refs[@]}"
+          docker buildx imagetools inspect "$IMAGE:${TAG#v}"
