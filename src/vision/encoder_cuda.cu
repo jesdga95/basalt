@@ -83,7 +83,7 @@ constexpr size_t kBlasWorkspace = 32u << 20;
 constexpr size_t kNewlineRows = 1024;
 // rows of one product of the class-token tower: its work buffers hold a chunk of rows, not the whole sequence
 constexpr int kChunkRows = 8192;
-// rows of one product of the 1152-wide Qwen/Hy4 towers (multiple of 4 patches per merged token and 64-query attention tiles)
+// rows of one product of the 1152-wide Qwen/Hy4 towers (multiple of 4 patches per merged token)
 constexpr int kQwenChunkRows = 2048;
 
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
@@ -256,8 +256,9 @@ struct CudaEncoder::Impl {
         const size_t C = std::min<size_t>(N, kQwenChunkRows);
         const size_t gcols = std::max<size_t>({(size_t) 3 * E, (size_t) F, ((size_t) proj + 3) / 4});
         const size_t acols = std::max<size_t>((size_t) E, (size_t) F);
+        const size_t act_elems = std::max<size_t>(C * acols, N * (size_t) E);
         const bool reuse = !hy4 && F >= 1536 && proj <= 4 * E;
-        return {reuse ? 0 : up(C * 768 * 4), up(N * E * 4), up(C * gcols * 4), up(C * acols * 2), up(N * 36 * 2 * 4),
+        return {reuse ? 0 : up(C * 768 * 4), up(N * E * 4), up(C * gcols * 4), up(act_elems * 2), up(N * 36 * 2 * 4),
                 up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
                 reuse ? 0 : up((N / 4 + (hy4 ? kNewlineRows : 0)) * (size_t) proj * 4), kBlasWorkspace};
     }
@@ -504,12 +505,11 @@ struct CudaEncoder::Impl {
                 if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, r0, c, stream);
                 else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, r0, c, stream);
             }
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
             for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {
                 const int c = std::min(kQwenChunkRows, n - r0);
-                float* xr = x + (size_t) r0 * E;
-                launch_attention(qh, kh, vh, act, n, r0, r0 + c, D, scale_log2, stream);
-                if (!gemm_bf16(act, y.wo, g, c, E, E)) return false;
-                launch_bias_residual(xr, g, y.bo, c, E, stream);
+                if (!gemm_bf16(act + (size_t) r0 * E, y.wo, g, c, E, E)) return false;
+                launch_bias_residual(x + (size_t) r0 * E, g, y.bo, c, E, stream);
             }
             if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
             for (int r0 = 0; r0 < n; r0 += kQwenChunkRows) {

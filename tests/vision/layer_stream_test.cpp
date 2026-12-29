@@ -26,12 +26,13 @@ constexpr size_t kArenaAlign = 256, kBlasWorkspace = 32u << 20, kQwenChunkRows =
 
 constexpr size_t arena_up(size_t n) { return (n + kArenaAlign - 1) / kArenaAlign * kArenaAlign; }
 
-// The input and output fit in the feed-forward product and residual buffers, respectively, and the temporary
-// projection buffers hold at most one chunk of patch rows.
+// The input and output fit in the feed-forward product and residual buffers, respectively; temporary projection
+// buffers hold at most one chunk of patch rows while `act` also fits the full unchunked attention output [N][E].
 constexpr size_t compact_qwen_work(size_t tokens) {
     const size_t n = 4 * tokens;
     const size_t c = n < kQwenChunkRows ? n : kQwenChunkRows;
-    return arena_up(n * E * 4) + arena_up(c * F * 4) + arena_up(c * F * 2) +
+    const size_t act_elems = c * F > n * E ? c * F : n * E;
+    return arena_up(n * E * 4) + arena_up(c * F * 4) + arena_up(act_elems * 2) +
            arena_up(n * 36 * 2 * 4) + 3 * arena_up((size_t) H * n * DP * 2) + kBlasWorkspace;
 }
 
@@ -271,6 +272,7 @@ int run_case(int layers) {
         const size_t big_full = resident.arena_bytes(big_tokens);
         const size_t big_min = streamed.arena_bytes(big_tokens);
         failures += big_full != resident.weights_bytes() + compact_qwen_work(big_tokens);
+        failures += resident.arena_bytes(4096) != resident.weights_bytes() + compact_qwen_work(4096);
         failures += !(big_min < big_full);
         DeviceBuffer da, db;
         if (!da.allocate(big_full) || !db.allocate(big_min)) return 2;
