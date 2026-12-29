@@ -655,7 +655,9 @@ private:
     policy::EvictChooser evict_choice_{policy::EvictPolicy::Lru};  ///< the measured choice (cold start from the card's VRAM)
     policy::EvictPhaseWindows evict_windows_;  ///< the window being counted: decode (scored) and prompt (apart)
     policy::EvictCosts evict_costs_;        ///< the measured price per source and whether the cards reach each other
-    uint64_t cpu_bytes_ = 0;                ///< blob bytes the CPU's started batch serves (join_cpu_batch times it)
+    uint64_t cpu_bytes_ = 0;                ///< blob bytes the CPU's started batch serves (join_cpu_batch times it);
+                                            ///< file-fed blobs are included too: Lookup does not retain their origin,
+                                            ///< so separating them would need provenance plumbing (known PR limitation)
     /// Joins the CPU share's running batch and folds its measured span over cpu_bytes_ into the RAM source's cost.
     void join_cpu_batch();
     /// The eviction model in one clause for report(): the policy, the windows and each source's measured price
