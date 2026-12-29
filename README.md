@@ -1,4 +1,70 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt-T4" width="480"></picture></p>
+
+<h1 align="center">Basalt-T4</h1>
+
+<p align="center">
+  Fork of <a href="https://github.com/jesdga95/basalt"><strong>jesdga95/basalt</strong></a> (v0.11.0, MIT) ported for <strong>NVIDIA Tesla T4 (Turing, <code>sm_75</code>, 16 GB GDDR6)</strong>.
+</p>
+
+## Status (Honest Summary)
+
+| Check | Status | Details |
+| --- | --- | --- |
+| Full `sm_75` build (`BASALT_MODELS=all`) | **PASS** | `696/696` Ninja targets, `0` errors (`CUDA 13.0.88`, `GCC 13.3.0`, `-DCMAKE_CUDA_ARCHITECTURES=75`) |
+| `bin/basalt` PTX audit (`cuobjdump --dump-ptx`) | **PASS** | `158 .target sm_75`, `0` unsupported Hopper/Blackwell/Ampere PTX hits (`6,556,806` PTX lines) |
+| Turing Tensor Core instructions emitted | **Active** | `18,948` `mma.sync.aligned.m16n8k8` (FP16), `74,576` `mma.sync.aligned.m8n8k16` (INT8), `5,108` `ldmatrix` |
+| CPU unit test (`tests/cuda/turing_compat_test.cpp`) | **PASS** | Bit-exact E2M1 (16 codes), E4M3FN (256 codes), packed helpers, and arch dispatch |
+| Benchmark harness (`benchmarks/t4_bench.py --self-test`) | **PASS (mock)** | Local mock SSE test only — refuses to run without `nvidia-smi` for real runs |
+| Physical Tesla T4 inference & benchmarks | **Not yet run** | Built in a CPU-only Linux VM; no GPU inference or tok/s numbers are claimed yet |
+
+> **Important:** No model (especially no MoE model) is claimed as runtime-verified on Tesla T4 until real inference tests pass on physical hardware. Several Hopper/Blackwell-only kernels (TMA, `mbarrier`, thread-block clusters, `mxf8f6f4`, `bf16`/`tf32` MMA in `qwen4exp`/`mistral5`) are guarded with explicit `__trap()` stubs rather than silent no-ops or silent CPU fallbacks.
+
+## What Changed for Turing (`sm_75`)
+
+- **Turing backend & dispatch** (`include/basalt/backend/cuda/turing/`, `include/basalt/backend/cuda/dispatch/arch_dispatch.hpp`):
+  - `turing_arch.cuh`: Tesla T4 limits (16 GiB VRAM, 40 SMs, **64 KiB** max opt-in shared memory).
+  - `turing_fp_cvt.cuh`: bit-exact software E2M1 (FP4) and E4M3FN (FP8) → IEEE 754 FP16 conversions.
+  - `turing_mma.cuh`: native `mma.sync.aligned.m16n8k8` (FP16) & `m8n8k16` (INT8) wrappers + Ampere decomposition.
+  - `turing_copy.cuh`: synchronous global→shared copy fallbacks replacing `cp.async` (`sm_80+`).
+  - `turing_warp_reduce.cuh`: exact `__shfl_xor_sync` replacements for `redux.sync` / `__reduce_*_sync`.
+- **Core, prefill, vision & Gemma 4 active Turing paths**: `libmmq.a` (25/25 `.cu`, `m8n8k16`, smem ≤ 63,808 B), `gqa_attn`, `q8_mma`, `head_topk`, `q6k_vhead`, `q80_screen`, `moe_iq_*` (all 7 converted from zero-PTX stubs to `m8n8k16` ≤ 64 KiB), `fp8_gemm`, `window_gemm`, `vision_kernels`, `expert_tile` (FP16), and `gemma4/kernels/attn_mma.cu` (max **60.5 KiB** smem, `m16n8k8=2016`).
+- **Build & CI**: `-DCMAKE_CUDA_ARCHITECTURES=75` (`75-real`), optional `-DPEER_TURING=ON`, CMake preset `t4-sm75` (`cmake/presets/Linux.json`), `scripts/build_t4.sh`, and GitHub Actions workflow `.github/workflows/t4-sm75.yml` (includes `cuobjdump` PTX gate and opt-in self-hosted Tesla T4 smoke job).
+- **Docs & audits**:
+  - [Tesla T4 Setup Guide](docs/tesla-t4-setup.md)
+  - [Turing Compatibility Report](docs/turing-t4-compatibility.md)
+  - [Core Kernel Audit](docs/audit-core-kernels.md)
+  - [Model Kernel Audit](docs/audit-model-kernels.md) (recommended first real-inference target: **Gemma-4-12B**, `-DBASALT_MODELS=gemma4`)
+  - [Initial `nvcc` Error Inventory](docs/t4-nvcc-errors.md)
+  - [Static Scanner](tools/t4_compat_check.py) & [Benchmark Harness](benchmarks/t4_bench.py)
+
+## Quick Start (Linux + Tesla T4)
+
+```sh
+git clone -b basalt-t4 https://github.com/kfkhyustargazee/basalt-t4.git
+cd basalt-t4
+
+# Build (recommended first real-inference target for 16 GB VRAM: gemma4)
+./scripts/build_t4.sh build-t4 gemma4
+# Or build all 11 architectures:
+# ./scripts/build_t4.sh build-t4 all
+
+# Check driver, GPU, cuBLAS, Python env, and ports
+./bin/basalt doctor
+
+# Run static sm_75 compatibility scanner
+python3 tools/t4_compat_check.py --summary
+```
+
+Once the OpenAI-compatible server (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions` with SSE streaming) is running on a real Tesla T4 host:
+
+```sh
+./bin/basalt serve --config basalt_config.json
+python3 benchmarks/t4_bench.py --require-t4 --url http://127.0.0.1:8080
+```
+
+---
+
+## Upstream Basalt README
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B** (opt-in), **Hy4.1-flash**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4**, **GLM-5.3-Flash**, **Mistral 5 Nano** and **Muse Glimmer 1.5**. It runs
 on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integrated Blackwell of the DGX Spark and the RTX Spark
@@ -19,7 +85,7 @@ Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakY
 
 Installing a release for the first time? Follow the [step-by-step installation guide](docs/install.md).
 
-## Requirements
+## Requirements (Upstream Blackwell)
 
 - Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
 - Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
