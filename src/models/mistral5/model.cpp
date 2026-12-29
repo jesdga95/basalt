@@ -99,10 +99,11 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // primary with roomy RAM homes is copies-only (0 main-card homes; plan_homes homes places on
     // the main card only when RAM falls short, and those placements keep the tier's lend guards),
     // so the same lendable tail applies there; the temporary decode copies gated by
-    // automatic_copies stay single-card only. The VMM probe runs last, inside the slot/context
+    // automatic_copies stay single-card only. One card shares the tail across all slots.
+    // The peer VMM probe runs last, inside the slot/context
     // guards, so ineligible starts never touch the device.
     const bool peer_auto = req.gpus.mode == program::GpuMode::Peer && automatic_placement(req);
-    if (context > kDefaultContext && z.slots == 1 && (automatic_copies(req) || (peer_auto && vmm_lazy_ok(req))))
+    if (context > kDefaultContext && (automatic_copies(req) || (z.slots == 1 && peer_auto && vmm_lazy_ok(req))))
         z.lendable = vram_row * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
