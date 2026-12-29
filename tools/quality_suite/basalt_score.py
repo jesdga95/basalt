@@ -1,6 +1,6 @@
 """Score a Basalt pack against the reference through the engine's `score=N score_top=K` serve mode.
   basalt_score.py --pack FILE.basalt --ref ref.safetensors --out DIR [--smoke] [--top 256] [--engine BIN] [--gpu 0]
-  Multi-GPU runs: --gpu 1,2 --gpu-mode tensor --engine-args "--kv int8 --diag-tier-frozen ..." (tensor-mode row collection).
+  Multi-GPU runs: --gpu 1,2 --gpu-mode tensor --engine-args="--kv int8 --diag-tier-frozen --diag-tier-vram 512" (tensor-mode row collection).
 Starts `basalt --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_top=K <ids>` per conversation (the
 whole stream is teacher-forced, so every reference row exists), splits the rows file per conversation by byte offset
 and writes DIR/conv_NNNN.txt. Conversations longer than --max-context are skipped. Then: score.py REF --basalt
@@ -14,9 +14,25 @@ ap.add_argument("--pack", required=True); ap.add_argument("--ref", required=True
 ap.add_argument("--smoke", action="store_true"); ap.add_argument("--top", type=int, default=256)
 ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[2] / "bin" / "basalt"), help="the basalt binary (default: bin/basalt in the repo)"); ap.add_argument("--gpu", default="0")
 ap.add_argument("--gpu-mode", default="", help="engine --gpu-mode value (e.g. tensor; requires a multi-GPU --gpu list)")
-ap.add_argument("--engine-args", default="", help="extra engine argv, shlex-split (e.g. '--kv int8 --diag-tier-frozen --diag-tier-vram 512'); the collector's own --max-context/--prompt-cache/--ppl-out come last")
+ap.add_argument("--engine-args", default="", help="extra engine argv, shlex-split (pass with equals: --engine-args='--kv int8 --diag-tier-frozen'); must not set --model/--gpu/--gpu-mode/--serve/--max-context/--prompt-cache/--ppl-out (the collector owns those)")
 ap.add_argument("--max-context", type=int, default=5120); ap.add_argument("--ppl-t", type=int, default=16); ap.add_argument("--limit", type=int)
-a = ap.parse_args()
+# --gpu-mode/--engine-args made some formerly unique option prefixes ambiguous (--g, --eng, ...);
+# expand the legacy spellings so existing invocations keep working.
+_legacy = {"--e": "--engine", "--en": "--engine", "--eng": "--engine", "--engi": "--engine", "--engin": "--engine",
+          "--g": "--gpu", "--gp": "--gpu"}
+_argv = []
+for _t in sys.argv:
+    _h, sep, _v = _t.partition("=")
+    _argv.append(_legacy.get(_h, _h) + sep + _v if _h in _legacy else _t)
+a = ap.parse_args(_argv[1:])
+try:
+    extra = shlex.split(a.engine_args)
+except ValueError as e:
+    ap.error(f"--engine-args: {e}")
+_owned = {"--model", "--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
+_bad = sorted({t.partition("=")[0] for t in extra if t.partition("=")[0] in _owned})
+if _bad:
+    ap.error(f"--engine-args must not set collector-owned flags {', '.join(_bad)}; use the collector's --gpu/--gpu-mode/--max-context options")
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
     if not os.path.isfile(path): ap.error(f"{what} {path}: no such file")
 t = load_file(a.ref); off, ro, toks = t["conv_off"], t["row_off"], t["tokens"]
@@ -28,7 +44,7 @@ if os.path.exists(rows): os.remove(rows)
 log = open(os.path.join(a.out, "engine.log"), "w")
 cmd = [a.engine, "--serve", "--model", a.pack, "--gpu", a.gpu]
 if a.gpu_mode: cmd += ["--gpu-mode", a.gpu_mode]
-cmd += shlex.split(a.engine_args)
+cmd += extra
 cmd += ["--max-context", str(a.max_context), "--prompt-cache", "0", "--ppl-out", rows]
 eng = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
 for line in eng.stdout:
