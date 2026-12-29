@@ -210,6 +210,9 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
                 fork = j + 1;
                 fork_tokens[nt] = other;
             }
+            // Later alternatives have lower observed acceptance at the same joint score.
+            // Discount only the ranking of the next sibling, leaving the target draw alone.
+            cumulative *= .9f;
         }
         if (fork) {
             // Backing the requested rows may have evicted experts. Check the actual
