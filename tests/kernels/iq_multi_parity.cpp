@@ -27,6 +27,7 @@
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "iq_multi_reference.hpp"
 
 #include <cuda_runtime.h>
 
