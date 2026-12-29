@@ -17,13 +17,14 @@ from serve.api.structured import anthropic_format, check_format
 from serve.prompt import CTX_SLACK, PromptText, primed, replace_surrogates
 from serve.protocol import StreamingInput
 from serve.util.text import stop_strings
-from serve.handler_body import BodyInputStream, _checked_max_tokens
+from serve.handler_body import BodyInputStream, JSON_MAX_DEPTH, _checked_max_tokens, _json_depth
 
 
 def stream_request(handler):
     """POST /v1/completions/stream's first NDJSON line as the request object, and the generator of the lines
     after it: the session (Service's run_stream) reads them as it runs, so the body is not read whole. BadBody
-    for a body that cannot be read; ValueError for a first line that is not a JSON object."""
+    for a body that cannot be read; ValueError for a first line that is not a JSON object, or one the walkers
+    that read it could not survive."""
     lines = handler._body_lines()
     first = next(lines, None)
     if first is None:
@@ -32,8 +33,12 @@ def stream_request(handler):
         req = json.loads(first)
     except ValueError:
         raise ValueError("the request line is not valid JSON") from None
+    except RecursionError:
+        raise ValueError("the request line nests too deeply") from None
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
+    if _json_depth(req) > JSON_MAX_DEPTH:
+        raise ValueError(f"the request line nests more than {JSON_MAX_DEPTH} levels deep")
     return req, lines
 
 
@@ -50,8 +55,12 @@ def _chunks_of(lines):
             obj = json.loads(line)
         except ValueError:
             raise ValueError("an input line is not valid JSON") from None
+        except RecursionError:
+            raise ValueError("an input line nests too deeply") from None
         if not isinstance(obj, dict):
             raise ValueError("an input line is a JSON object")
+        if _json_depth(obj) > JSON_MAX_DEPTH:
+            raise ValueError(f"an input line nests more than {JSON_MAX_DEPTH} levels deep")
         has_text, has_ids = "prompt" in obj, "prompt_tokens" in obj
         if has_text == has_ids:
             raise ValueError('an input line carries "prompt" (text) or "prompt_tokens" (ids), exactly one')
