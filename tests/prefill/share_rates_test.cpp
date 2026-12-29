@@ -159,6 +159,11 @@ int main() {
         CHECK(cold.take == 0 && cold.best_seconds == 10 && cold.none_seconds == 14.5);
         CHECK(staged.take == 1 && staged.best_seconds == 6.5);
         CHECK(early.take == staged.take && early.best_seconds == staged.best_seconds);
+        // A 6 s head start pays for 6 of the 8 s: 2.5 + 2 + 4.
+        CHECK(plan(6).best_seconds == 8.5);
+        // On a 1 B/s main link the return lands at 8/1 = 8 s, after the 4 s on the peer link: 4/1 + 4/2 + 8 = 14.
+        const SharePlan slow_main = peer_plan({1, 2, 128, 128}, {4}, 0, 0, 0, 80, 1, 2, 0, 16, 4, 8, 8, true);
+        CHECK(slow_main.take == 1 && slow_main.best_seconds == 14);
     }
 
     if (g_fail == 0) std::printf("share_rates_test: ok\n");
