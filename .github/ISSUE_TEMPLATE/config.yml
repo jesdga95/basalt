@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Upstream Basalt (Blackwell sm_120)
+    url: https://github.com/jesdga95/basalt/issues
+    about: For general Basalt questions or issues not specific to the Ada (sm_89) port

@@ -1,0 +1,75 @@
+name: Benchmark Report
+description: Share Basalt-Ada performance measurements and observations on your hardware
+title: "[Benchmark] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing your results! A single run is welcome. Use **Bug Report** for a slowdown,
+        crash or incorrect output that needs investigation. Remove API keys, private prompts and other
+        sensitive information from commands and logs.
+
+  - type: input
+    id: revision
+    attributes:
+      label: Basalt-Ada release or commit
+      placeholder: v0.8.0-ada.1
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and quantization
+      description: Include the pack name and drafter if used.
+    validations:
+      required: true
+
+  - type: textarea
+    id: machine
+    attributes:
+      label: Hardware and software
+      description: Include the GPU power limit in watts if available. Mention laptop power mode and any peer GPUs.
+      placeholder: |
+        GPU, VRAM and power limit:
+        CPU and system RAM:
+        OS, driver and CUDA version:
+        Storage (if reading from disk):
+    validations:
+      required: true
+
+  - type: textarea
+    id: setup
+    attributes:
+      label: Command and settings
+      description: Paste your command or relevant config. Include context, KV format, speculation and expert placement.
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Workload and results
+      description: Paste basalt-bench output or describe your harness. Include units, run count and whether the model was warm.
+      placeholder: |
+        Prompt and generated token counts, workload and concurrency:
+        Prefill (tokens/s) and time to first token (s):
+        Decode (tokens/s, ms/window and passes/s when available):
+        Peak VRAM and RAM:
+    validations:
+      required: true
+
+  - type: textarea
+    id: comparison
+    attributes:
+      label: Comparisons and logs
+      description: |
+        For an A/B comparison, include both revisions, the exact commands, power limit and actual expert
+        placement. If you ran A-B-B-A in one session, include all four results in order and the raw logs.
+
+  - type: textarea
+    id: observations
+    attributes:
+      label: Observations
+      description: What worked well, what varied across runs, and what tradeoffs did you notice?

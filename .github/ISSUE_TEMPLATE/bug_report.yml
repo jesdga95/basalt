@@ -1,0 +1,61 @@
+name: Bug Report
+description: Report a crash, build failure, speed regression, or unexpected behavior in Basalt-Ada
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with Basalt-Ada! Please fill out the details below so we can reproduce it on Ada (`sm_89`) hardware.
+        If you just want to share performance measurements, choose **Benchmark Report** instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug or unexpected behavior.
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact command and flags
+      description: Paste the full `basalt` or `basalt-bench` command you ran.
+      render: shell
+    validations:
+      required: true
+
+  - type: input
+    id: model
+    attributes:
+      label: Model and quant
+      description: e.g. `Qwen4-35B-A3B-Q4_K_M.basalt`
+    validations:
+      required: true
+
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and OS
+      description: GPU model + VRAM, CPU, system RAM, OS, and CUDA/driver version if known.
+      placeholder: |
+        - GPU: e.g. RTX 4070 Laptop (8 GB, sm_89) / RTX 4070 SUPER (12 GB)
+        - CPU: e.g. i9-14900HX / Ryzen 9 7900X
+        - RAM: e.g. 32 GB
+        - OS: e.g. Windows 11 / NixOS / Ubuntu 24.04
+    validations:
+      required: true
+
+  - type: input
+    id: commit
+    attributes:
+      label: Commit hash or release
+      description: Output of `git rev-parse --short HEAD` or release tag.
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Paste any terminal output or `engine.log` lines around the failure.
+      render: text
