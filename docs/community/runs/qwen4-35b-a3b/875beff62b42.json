@@ -1,0 +1,38 @@
+{
+  "submitter": "jangul-powell",
+  "date": "2026-12-29",
+  "commit": "3f264bd2ce",
+  "engine_version": "Basalt-RTX40-v0.3.20",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 4080 Laptop GPU",
+      "vram_gib": 12,
+      "power_w": 118,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 12.9,
+      "sm_mhz": 2430,
+      "mem_mhz": 9001
+    }
+  ],
+  "ram_gib": 64,
+  "cpu": "13th Gen Intel Core i9-13900HX, 24 cores",
+  "ram_gbps": 76.0,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4752.4,
+  "prefill_64k_tps": 6360.8,
+  "decode_tps": 283.1,
+  "decode_conv_tps": 170.5,
+  "decode_struct_tps": 372.9,
+  "decode_prose_tps": 135.3,
+  "accept_conv_pct": 60.7,
+  "accept_struct_pct": 93.3,
+  "accept_prose_pct": 50.7,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
