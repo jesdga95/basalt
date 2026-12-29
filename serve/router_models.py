@@ -78,20 +78,26 @@ class RouterModels:
         """POST /models/load: load `svc` in the background the way a request would, taking a turn and then loading, so
         a swap waits for the running requests and no other swap ends the model mid-load. A model current but unloaded
         loads in place; a loaded one is left as it is. A second call while the first is pending does nothing. An adapter
-        entry loads its base model. The turn is taken here, since join() does not wait: a turn the queue refuses (the
-        server asleep, the queue full) raises its error for the caller to answer."""
+        entry loads its base model.
+
+        The duplicate check, the turn and the pending mark are all decided under one hold of the lock. join() does not
+        wait, so this is safe. A turn the queue refuses (the server asleep, the queue full) raises its error for the
+        caller to answer, and the model is never marked as pending: no other request can see a refused load as
+        loading. If the background thread cannot start, the turn is given back and the mark removed."""
         svc = base_of(svc)
         with self.cv:
             if self.stopping or id(svc) in self.pending:
                 return
-            self.pending.add(id(svc))
-        turn = self.join(svc)
-        with self.cv:
+            turn = self.join(svc)
             if turn.state == FAILED:
-                self.pending.discard(id(svc))
                 raise turn.error
+            self.pending.add(id(svc))
             self.load_turns[id(svc)] = turn
-        threading.Thread(target=self._load_soon, args=(svc, turn), daemon=True, name="load").start()
+        try:
+            threading.Thread(target=self._load_soon, args=(svc, turn), daemon=True, name="load").start()
+        except BaseException:
+            self._end_load(svc, turn)
+            raise
 
     def cancel_load(self, svc) -> bool:
         """POST /models/unload of a model whose background load still waits for its turn: the load leaves the queue,
@@ -115,6 +121,7 @@ class RouterModels:
         return True
 
     def _load_soon(self, svc, turn) -> None:
+        error = None
         try:
             if not self.wait(turn, None):               # cancelled while it waited
                 return
@@ -123,11 +130,18 @@ class RouterModels:
             # a failed swap recorded its own error; this is a load in place, the model being current
             if turn.state == GRANTED and not self.stopping:
                 print(f"[server] error: {svc.model} did not load: {e}", flush=True)
-                with self.cv:
-                    self.errors[id(svc)] = str(e)
+                error = str(e)
         finally:
+            self._end_load(svc, turn, error)
+
+    def _end_load(self, svc, turn, error: str | None = None) -> None:
+        """End a background load: record its failure, if any, remove its pending mark and give its turn back, all under
+        one hold of the lock, so no request sees the load as still running after it has ended. The mark is removed only
+        if it is still this load's, not a later load's started after a cancel."""
+        with self.cv:
+            if error is not None:
+                self.errors[id(svc)] = error
+            if self.load_turns.get(id(svc)) is turn:
+                del self.load_turns[id(svc)]
+                self.pending.discard(id(svc))
             self.leave(turn)
-            with self.cv:
-                if self.load_turns.get(id(svc)) is turn:    # not a later load's, started after a cancel
-                    del self.load_turns[id(svc)]
-                    self.pending.discard(id(svc))

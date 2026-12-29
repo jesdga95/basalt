@@ -36,6 +36,26 @@ class LlamaBase(Base):
         self.assertEqual(self.post("/models/load", {"model": "B"}), (200, '{"success": true}'))
         self.wait_until(lambda: self.queued() == ["B"])
 
+    def asleep_a(self):
+        """A loaded, then the server asleep after POST /sleep. The swap engine sleeps as test_pool_routing's does."""
+        a = self.engines["A"]
+        a.can_sleep = lambda: True
+        a.sleep = lambda **_: setattr(a, "asleep", True)
+        a.wake = lambda **_: setattr(a, "asleep", False)
+        a.discard = a.unload
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.post("/sleep", {}), (200, '{"status": "asleep"}'))
+
+    def post_with_headers(self, path, body):
+        """POST `body` to `path`: the status, the body text and the response headers."""
+        c = self.conn()
+        try:
+            c.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            r = c.getresponse()
+            return r.status, r.read().decode(), dict(r.getheaders())
+        finally:
+            c.close()
+
 
 class Props(LlamaBase):
     def test_plain_props_is_the_router_answer(self):
@@ -183,13 +203,7 @@ class ModelsLoad(LlamaBase):
 
     def test_models_load_while_asleep_answers_503(self):
         # the queue refuses the turn at once; the client gets that answer, not a success for a load that never starts
-        a = self.engines["A"]
-        a.can_sleep = lambda: True                              # the swap engine sleeps as test_pool_routing's does
-        a.sleep = lambda **_: setattr(a, "asleep", True)
-        a.wake = lambda **_: setattr(a, "asleep", False)
-        a.discard = a.unload
-        self.assertEqual(self.chat("A")[0], 200)
-        self.assertEqual(self.post("/sleep", {}), (200, '{"status": "asleep"}'))
+        self.asleep_a()
         status, body = self.post("/models/load", {"model": "B"})
         self.assertEqual(status, 503, body)
         self.assertIn("POST /wake", json.loads(body)["error"]["message"])
@@ -197,14 +211,17 @@ class ModelsLoad(LlamaBase):
         self.assertNotIn(("start", "B"), self.events)
         self.assertEqual(self.router.pending, set())
         self.assertEqual(self.status("B"), "unloaded")
+        self.assertEqual(self.post("/wake", {})[0], 200)       # the refusal leaves nothing behind: B loads after a wake
+        self.assertEqual(self.post("/models/load", {"model": "B"})[0], 200)
+        self.wait_until(lambda: self.status("B") == "loaded")
 
     def test_models_load_with_the_queue_full_answers_429(self):
         self.router.max_queue = 1
         running = self.hold_a()
         waiting = self.chat_later("A")
         self.wait_until(lambda: self.queued() == ["A"])        # the one place max-queue allows
-        status, body = self.post("/models/load", {"model": "B"})
-        self.assertEqual(status, 429, body)
+        status, body, headers = self.post_with_headers("/models/load", {"model": "B"})
+        self.assertEqual((status, headers.get("Retry-After")), (429, str(RETRY_AFTER_S)), body)
         self.assertIn("max-queue", json.loads(body)["error"]["message"])
         self.assertEqual(self.router.pending, set())
         self.assertEqual(self.status("B"), "unloaded")
@@ -213,6 +230,8 @@ class ModelsLoad(LlamaBase):
         waiting.join(10)
         time.sleep(0.1)
         self.assertNotIn(("start", "B"), self.events)
+        self.assertEqual(self.post("/models/load", {"model": "B"})[0], 200)     # the refusal leaves nothing behind
+        self.wait_until(lambda: self.status("B") == "loaded")
 
     def test_a_waiting_models_load_takes_a_max_queue_place(self):
         # a background load waits like a request, as /v1/load does: it holds one of max-queue's places
@@ -316,6 +335,77 @@ class ModelsUnloadOfALoad(LlamaBase):
         running.join(10)
         self.assertEqual(self.status("A"), "loaded")
 
+
+
+class LoadRaces(LlamaBase):
+    """POST /models/load at the moments when another load of the same model is half done. Each test holds the first
+    load at one step, so that the second request arrives at exactly that point."""
+
+    def test_two_overlapping_refused_loads_both_answer_503(self):
+        # a refused load must never show as loading, or a second load of the same model answers success for nothing
+        self.asleep_a()
+        joined, go, calls, join = threading.Event(), threading.Event(), [], self.router.join
+
+        def slow_join(svc, **kw):                               # the first join stops after the queue answered
+            turn = join(svc, **kw)
+            calls.append(turn)
+            if len(calls) == 1:
+                joined.set()
+                go.wait(5)
+            return turn
+        out = {}
+        with mock.patch.object(self.router, "join", slow_join):
+            first = threading.Thread(target=lambda: out.update(first=self.post("/models/load", {"model": "B"})))
+            first.start()
+            self.assertTrue(joined.wait(5))
+            second = threading.Thread(target=lambda: out.update(second=self.post("/models/load", {"model": "B"})))
+            second.start()
+            second.join(0.3)                                    # the second answers now, or waits for the first
+            go.set()
+            first.join(10)
+            second.join(10)
+        self.assertEqual((out["first"][0], out["second"][0]), (503, 503), out)
+        self.assertEqual(self.router.pending, set())
+        self.assertNotIn(("start", "B"), self.events)
+
+    def test_a_load_that_cannot_start_its_thread_gives_its_turn_back(self):
+        # A is loaded and idle, so the load's turn is granted at once and counts as a running request
+        self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: self.router.running == 0)       # the reply can arrive before the chat's turn ends
+        start = threading.Thread.start
+
+        def no_load_thread(thread):
+            if thread.name == "load":
+                raise RuntimeError("can't start new thread")
+            start(thread)
+        with mock.patch.object(threading.Thread, "start", no_load_thread):
+            with self.assertRaises(RuntimeError):
+                self.router.load_soon(self.svcs["A"])
+        self.assertEqual((self.router.running, self.router.busy[self.svcs["A"]]), (0, 0))
+        self.assertEqual((self.router.pending, self.router.load_turns, self.queued()), (set(), {}, []))
+        self.router.load_soon(self.svcs["A"])                   # the model is not left busy: a later load goes through
+        self.wait_until(lambda: self.router.pending == set())
+        self.assertEqual(self.router.running, 0)
+
+    def test_a_failed_load_never_shows_as_loading_once_its_turn_ends(self):
+        # the failure and the end of the load are recorded together: no moment shows a load still running
+        self.assertEqual(self.chat("A")[0], 200)
+        self.engines["A"].up = False                            # the process ended on its own: A stays current
+        self.engines["A"].fail = "boom"
+        left, go, leave = threading.Event(), threading.Event(), self.router.leave
+
+        def slow_leave(turn):                                   # the load's turn stops right after it is given back
+            leave(turn)
+            left.set()
+            go.wait(5)
+        seen = {}
+        with mock.patch.object(self.router, "leave", slow_leave):
+            self.assertEqual(self.post("/models/load", {"model": "A"})[0], 200)
+            self.assertTrue(left.wait(5))
+            seen["status"] = self.router.entry(self.svcs["A"])["status"]["value"]
+            go.set()
+        self.assertEqual(seen["status"], "failed")
+        self.wait_until(lambda: self.router.pending == set())
 
 
 class Paused(LlamaBase):
