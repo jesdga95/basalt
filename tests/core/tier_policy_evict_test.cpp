@@ -120,6 +120,20 @@ int main() {
         CHECK(ch.stats(EvictPolicy::Freq).n == 0 && ch.stats(EvictPolicy::Lru).n == 0);
         CHECK(ch.stats(EvictPolicy::Freq).fresh(0) == 0 && ch.stats(EvictPolicy::Lru).fresh(0) == 0);
 
+        // a phase change after a window switch keeps the running policy, not the original cold start
+        EvictChooser phase(EvictPolicy::Lru);
+        EvictPolicy running = phase.current();
+        for (int i = 0; i < 120; ++i)
+            running = phase.observe(window_of(running == EvictPolicy::Freq ? 0.5 : 3.0));
+        CHECK(running == EvictPolicy::Freq && phase.current() == running);
+        EvictPhaseWindows phase_windows;
+        EvictWindow ended;
+        phase_windows.active().main = 1;   // a thin decode window is dropped at the phase boundary
+        CHECK(!phase_windows.begin(kEvictPhaseRows + 1, ended) && phase_windows.prompt_phase);
+        phase.reset(running);   // the tier seeds the reset with evict_policy_ after close_evict_window
+        CHECK(phase.current() == running && phase.incumbent() == running);
+        CHECK(phase.windows() == 0 && phase.stats(EvictPolicy::Freq).n == 0 && phase.stats(EvictPolicy::Lru).n == 0);
+
         // hysteresis on noise: costs inside the band never switch, from either cold start
         for (EvictPolicy cold : {EvictPolicy::Freq, EvictPolicy::Lru}) {
             EvictChooser h(cold);

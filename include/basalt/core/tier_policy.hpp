@@ -448,6 +448,8 @@ public:
     uint64_t windows() const { return window_; }
     /// Discards every sample scored under the old costs and returns to the cold-start state.
     void reset() { *this = EvictChooser(cold_); }
+    /// Starts a fresh phase with the policy that is actually running, without a cold-start fall-back.
+    void reset(EvictPolicy policy) { *this = EvictChooser(policy); }
 
 private:
     enum class Mode { Run, Warmup, Probe, ProbeWarmup };

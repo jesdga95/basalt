@@ -197,7 +197,7 @@ void ExpertTier::begin_token(int n_tokens) {
             uint64_t bytes = 0, ns = 0;
             if (reads_.is_open()) (void) reads_.take_measured(bytes, ns);
             evict_costs_.reset();
-            evict_choice_.reset();
+            evict_choice_.reset(evict_policy_);
         }
     }
     cpu_bytes_ = 0;
