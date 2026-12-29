@@ -1,8 +1,10 @@
 // src/models/hy4flash/context_policy.hpp - how long a context the latent caches can hold, free of CUDA so a CPU test can drive
 // it. The sparse layers keep a latent row of every position and a pooled key per 4 positions; the window layers a ring. This sizes
-// the address range they may grow into and refuses a context whose first positions the card cannot back.
+// the address range they may grow into and refuses a context whose first positions the card cannot back. Also which prompt
+// chunks the card's free memory holds.
 #pragma once
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/models/hy4flash/kv_row.hpp"
 
@@ -18,6 +20,26 @@ constexpr int kRowWidth = 576;             ///< a latent row: 512 latent values 
 constexpr int kRowBytes = kRowWidth * 2;   ///< fp16
 constexpr int kPoolDim = 128, kPoolSize = 4;
 constexpr int kPoolRowBytes = kPoolDim * 2;   ///< a pooled key, fp16
+constexpr int kStqChunkRows = 2048;           ///< row sub-chunk for the STQ prompt's FP16 GEMMs (fits stq_gu_)
+constexpr int kStqDqSlots = 4;                ///< FP16 dequant ring depth (per-slot events overlap dequant with GEMMs)
+
+/// Device bytes the STQ prompt FP16 dequant ring maps on one card: each slot allocates gate/up (2*F*L*2) and down
+/// (L*F*2) separately, rounded to CUDA's allocation granule (core::cuda_malloc_bytes).
+constexpr uint64_t stq_dequant_ring_bytes(int64_t n_latent, int64_t n_ff_exp, int slots = kStqDqSlots) {
+    if (n_latent <= 0 || n_ff_exp <= 0 || slots <= 0) return 0;
+    const uint64_t gu = core::cuda_malloc_bytes(2ull * (uint64_t) n_latent * (uint64_t) n_ff_exp * 2ull);
+    const uint64_t dn = core::cuda_malloc_bytes((uint64_t) n_latent * (uint64_t) n_ff_exp * 2ull);
+    return (uint64_t) slots * (gu + dn);
+}
+
+/// Per-card STQ prompt scratch included in Hy4Model::split_spec: the FP16 dequant ring, the gate/up FP32
+/// intermediate, and the fused-path + staging allowance.
+constexpr uint64_t stq_split_room_bytes(int64_t n_latent, int64_t n_ff_exp) {
+    if (n_latent <= 0 || n_ff_exp <= 0) return 0;
+    return stq_dequant_ring_bytes(n_latent, n_ff_exp) +
+           core::cuda_malloc_bytes(2ull * (uint64_t) kStqChunkRows * (uint64_t) n_ff_exp * 4ull) +
+           (64ull << 20);
+}
 
 /// Device bytes of the sparse layers' caches for `positions` positions.
 inline uint64_t cache_bytes(int64_t positions, int sparse_layers, KvRow row = KvRow::Fp16) {
@@ -60,5 +82,15 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     p.context = requested;
     return p;
 }
+
+/// Whether a prompt may ask the driver for a chunk of `need` device bytes. A driver that fails an allocation past the end of
+/// the card answers that itself. One that pages device memory (`paging`: WDDM) grants it and runs the chunk from system RAM
+/// over the bus, so there the chunk must fit `avail`, unless no narrower one is left to try (`last_resort`).
+inline bool chunk_fits(bool paging, uint64_t need, uint64_t avail, bool last_resort) {
+    return !paging || last_resort || need <= avail;
+}
+/// Whether no chunk narrower than `rows` is left: a prompt halves down to `min_rows`. A split's second card takes the first's
+/// rows (`forced`) or refuses them, and the pair opens again at half, so there only `min_rows` itself is the last.
+inline bool last_chunk(int rows, int min_rows, bool forced) { return forced ? rows <= min_rows : rows / 2 < min_rows; }
 
 }  // namespace basalt::models::hy4flash::ctxp

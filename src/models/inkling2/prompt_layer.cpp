@@ -279,7 +279,9 @@ bool Prompt::local_experts(const LayerWeights& w, int n, int rows) {
     form.up_softcap = g_.up_softcap;
     form.row_expert = b().exp;
     form.tail_stride = w.expert_stride;
-    const bool nvfp4 = w.gu_type == kTypeNvfp4;
+    form.scale_gu = w.gu_type == kTypeNvfp4;
+    form.scale_down = w.d_type == kTypeNvfp4;
+    const bool nvfp4 = form.scale_gu || form.scale_down;
     mmq::swiglu(b().gu, b().h, pairs, F, false, strm(), nvfp4 ? (const float*) (w.experts + L.bytes - 16) : nullptr, nullptr, 0,
                 form);
     mmq::quantize(b().h, nullptr, b().xq, w.d_type, F, F, pairs, strm());

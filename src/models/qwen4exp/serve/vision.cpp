@@ -13,16 +13,22 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/vision_geometry.hpp"
+#include "basalt/platform/clock.hpp"
 #include "image_refusal.hpp"
 #include "session.hpp"
 
 #include <cmath>
 #include <cstring>
+#include <future>
+#include <utility>
 
 namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+
+constexpr size_t kTensorVisionSpare = (size_t) 128 << 20;
+constexpr size_t kPairVisionSpare = (size_t) 192 << 20;
 
 // ---- the table's rows
 
@@ -264,10 +270,29 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 
 // ---- the encoder
 
-// Tensor mode keeps both halves of every expert resident, so an image is read in the second card's free VRAM. The limit
-// is taken once, after the last startup allocation: an image keeps its size, and so its rows, between a conversation's turns.
-void Engine::size_tp_vision() {
-    if (!tp.active || !o.vision_in_engine) return;
+// Take the limit once so an image keeps its rows across turns, even as the cache lends slots to KV.
+void Engine::size_vision() {
+    if (!o.vision_in_engine) return;
+    const auto geo = vision_geometry();
+    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
+    if (!tp.active) {
+        if (pf_parts.empty()) return;
+        // Only the main card lends to the encoder. vis_attach still checks the live loan and can reclaim spare KV.
+        const size_t room = (size_t) pf_parts.front().cache->full_bytes();
+        const int fit = image_tokens_for_bytes(room, geo.min_tokens, geo.max_tokens, bytes);
+        if (fit == geo.max_tokens) return;
+        if (!fit) {
+            basalt::log::warn("basalt serve", "dynamic vision: CUDA0 expert cache holds %zu MiB, a %d-token "
+                              "image needs %zu MiB", room >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
+            return;
+        }
+        vis_cache_limit = fit;
+        basalt::log::warn("basalt serve", "dynamic vision: CUDA0 expert cache holds %zu MiB, %zu MiB needed for "
+                          "%d image tokens. Larger images fit within %d tokens",
+                          room >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit);
+        return;
+    }
+    // Tensor mode keeps both halves of every expert resident and uses the second card's free VRAM.
     const basalt::core::OnDevice on_vis(tp.dev);
     size_t free_b = 0, total_b = 0;
     if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
@@ -276,11 +301,8 @@ void Engine::size_tp_vision() {
                           cudaGetErrorString(status));
         return;
     }
-    constexpr size_t kSpare = (size_t) 128 << 20;   // left for what requests allocate on the card
-    const size_t room = free_b > kSpare ? free_b - kSpare : 0;
-    const auto geo = vision_geometry();
-    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
-    const int fit = tensor_image_tokens(room, geo.min_tokens, geo.max_tokens, bytes);
+    const size_t room = free_b > kTensorVisionSpare ? free_b - kTensorVisionSpare : 0;
+    const int fit = image_tokens_for_bytes(room, geo.min_tokens, geo.max_tokens, bytes);
     if (fit == geo.max_tokens) return;
     if (!fit) {
         basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, even a %d-token "
@@ -310,12 +332,27 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
             e = std::string("device: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
-        const size_t bytes = vis_enc.arena_bytes((int) tokens);
+        const size_t minimum = vis_enc.arena_bytes((int) tokens);
+        const size_t resident = vis_enc.resident_arena_bytes((int) tokens);
+        size_t bytes = minimum;
+        size_t free_b = 0, total_b = 0;
+        const cudaError_t memory = basalt::core::gpu_mem_info(&free_b, &total_b);
+        if (memory == cudaSuccess && free_b > kTensorVisionSpare && resident <= free_b - kTensorVisionSpare)
+            bytes = resident;
+        else if (memory != cudaSuccess)
+            (void) cudaGetLastError();
         void* buf = nullptr;
-        if (cudaMalloc(&buf, bytes) != cudaSuccess) {
+        cudaError_t allocated = cudaMalloc(&buf, bytes);
+        if (allocated == cudaErrorMemoryAllocation && bytes != minimum) {
+            (void) cudaGetLastError();
+            bytes = minimum;
+            allocated = cudaMalloc(&buf, bytes);
+        }
+        if (allocated != cudaSuccess) {
+            const std::string why = cudaGetErrorString(allocated);
             (void) cudaGetLastError();
             e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
-                std::to_string(tp.dev) + ". Lower --max-running or --max-context";
+                std::to_string(tp.dev) + " (" + why + "). Lower --max-running or --max-context";
             if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
             return false;
         }
@@ -340,9 +377,10 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (!prompt_loan_return(e) || !vis_loan_return(e)) return false;
     PfPart& p = pf_parts[0];
     for (const PfPart& q : pf_parts)
-        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; the next read returns it)"; return false; }
+        if (!q.lent.empty()) { e = "a prompt's loan is still out (transient; its read returns it)"; return false; }
     const uint64_t need = vis_enc.arena_bytes(tokens);
     // The room: prefer the main card's cache tail down to the first slot whose expert has no RAM copy (or the prompt
     // path's loan), and fall back to the mapped experts file when the live cache holds the encode. A layer split keeps
@@ -401,6 +439,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         return false;
     }
     const int32_t first = (int32_t) (p.cache->slots() - k);
+    p.lent_chunk = 0;   // the encoder's loan: a read that lent nothing may have left its chunk here
     for (int64_t l = p.lb; l < p.le; ++l)
         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
             const size_t i = (size_t) (l * g.n_expert + ex);
@@ -420,7 +459,9 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
     return true;
 }
 
-// the lent slots get their experts back from RAM or the mapped file, in the same slots, then the table goes up again
+// the encoder leaves the lent slots and their experts go back. A refill that fails leaves the slots lent and their experts
+// off the card: what next needs every loan home (an image, a KV move, VRAM) tries it again, and a prompt read may take
+// the slots over.
 void Engine::vis_detach() {
     if (tp.active) {
         const basalt::core::OnDevice on_vis(tp.dev);
@@ -433,21 +474,111 @@ void Engine::vis_detach() {
         return;
     }
     if (pf_parts.empty()) return;
-    // the refill targets the main card's cache: its own device must be current while the copies are queued
     const basalt::core::OnDevice on_main(0);
     PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
+    // a prompt read's loan refused the encoder: its slots, chunk and layout stay the read's
+    if (basalt::program::prompt_loan_out(p.lent.size(), p.lent_chunk)) return;
+    p.first_now = -1;   // the encoder wrote over the prompt path's buffers: its next loan lays them out again
     std::string e;
-    if (!p.lent.empty() && !(p.cache->refill_queued(*srcp, p.lent, e) && p.cache->sync_queued(e))) {
-        basalt::log::error("basalt serve", "image encoder: refilling the expert cache failed: %s", e.c_str());
+    if (!vis_loan_return(e)) basalt::log::error("basalt serve", "%s", e.c_str());
+}
+
+// the slots an encode left lent get their experts back from RAM or the mapped file, in the same slots, then the table
+// goes up again. True when nothing is owed; a prompt read's loan is left alone.
+bool Engine::vis_loan_return(std::string& e) {
+    if (tp.active || pf_parts.empty()) return true;
+    PfPart& p = pf_parts[0];
+    if (!basalt::program::image_loan_owed(vis_attached_tokens > 0, p.lent.size(), p.lent_chunk)) return true;
+    // the refill targets the main card's cache: its own device must be current while the copies are queued
+    const basalt::core::OnDevice on_main(0);
+    std::string why;
+    if (!basalt::program::return_loan(p.lent, host_res, [&] {
+            return p.cache->refill_queued(*srcp, p.lent, why) &&
+                   p.cache->sync_queued(why, /*drain_on_failure=*/true);
+        })) {
+        e = "image encoder: refilling the expert cache failed: " + why;
+        return false;
+    }
+    res_upload();
+    return true;
+}
+
+bool Engine::aux_vis_attach(int64_t tokens, std::string& e) {
+    if (aux_vis_enc == nullptr || tokens <= 0) { e = "the independent image encoder is unavailable"; return false; }
+    if (aux_vis_attached_tokens >= tokens) return true;
+    aux_vis_detach();
+    if (aux_vis_failed || aux_vis_buf != nullptr) {
+        e = "qwen4exp: independent image encoder cleanup failed";
+        return false;
+    }
+    const basalt::core::OnDevice on_aux(0);
+    if (!on_aux.ok()) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: cannot select CUDA0 for paired image setup";
+        return false;
+    }
+    if (!aux_vis_enc->create(e)) {
+        if (e.empty()) e = "qwen4exp: independent image encoder handle setup failed";
+        return false;
+    }
+    int selected = -1;
+    if (cudaGetDevice(&selected) != cudaSuccess || selected != 0) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: CUDA0 was lost after paired image handle setup";
+        return false;
+    }
+    const size_t bytes = aux_vis_enc->arena_bytes((int) tokens);
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+        !pair_arena_fits(free_b, 0, bytes, kPairVisionSpare)) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: insufficient CUDA0 room after paired image handle setup";
+        return false;
+    }
+    (void) total_b;
+    void* buffer = nullptr;
+    if (cudaMalloc(&buffer, bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        e = "qwen4exp: independent image encoder allocation failed";
+        return false;
+    }
+    // The command owns the buffer before attach, so even an exception unwinds through images_done().
+    aux_vis_buf = buffer;
+    aux_vis_bytes = bytes;
+    if (!aux_vis_enc->attach(buffer, bytes, (int) tokens, e)) {
+        aux_vis_detach();
+        if (e.empty()) e = "qwen4exp: independent image encoder attach failed";
+        return false;
+    }
+    aux_vis_attached_tokens = tokens;
+    return true;
+}
+
+void Engine::aux_vis_detach() {
+    if (aux_vis_buf == nullptr || aux_vis_failed) return;
+    const basalt::core::OnDevice on_aux(0);
+    if (!on_aux.ok()) {
+        (void) cudaGetLastError();
+        aux_vis_command = false;
+        basalt::log::error("basalt serve", "paired image encoder cleanup could not select CUDA0");
         return;
     }
-    for (const auto& [i, slot] : p.lent) host_res[(size_t) i] = slot;
-    p.lent.clear();
-    p.lent_chunk = 0;
-    p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
-    res_upload();
+    aux_vis_enc->detach();
+    const cudaError_t prior = cudaGetLastError();
+    const cudaError_t released = cudaFree(aux_vis_buf);
+    if (prior != cudaSuccess || released != cudaSuccess) {
+        // A free can surface an earlier asynchronous error. Never retry or credit uncertain room.
+        aux_vis_command = false;
+        aux_vis_failed = true;
+        basalt::log::error("basalt serve", "paired image encoder cleanup failed (stream: %s, release: %s)",
+                           cudaGetErrorString(prior), cudaGetErrorString(released));
+        (void) cudaGetLastError();
+    }
+    aux_vis_buf = nullptr;
+    aux_vis_bytes = 0;
+    aux_vis_attached_tokens = 0;
 }
 
 bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e) {
@@ -464,22 +595,211 @@ bool Engine::vis_encode(const std::vector<float>& patches, basalt::vision::Size 
 
 bool Session::reads_patches() const { return e_.o.vision_in_engine; }
 
-Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
-    if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
+namespace {
+
+struct PreparedImage {
+    std::vector<float> patches;
+    basalt::vision::Size size{};
+    basalt::model::ImageGrid grid{};
+};
+
+Result prepare_image(const uint8_t* data, size_t bytes, const basalt::vision::Geometry& geo, PreparedImage& out,
+                     int cache_limit = 0) {
     basalt::vision::Image img;
     std::vector<uint8_t> alpha;
     std::string err;
-    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha)) return {Status::Error, err};
+    if (!basalt::vision::decode_image(data, bytes, img, err, basalt::vision::kMaxImagePixels, &alpha))
+        return {Status::Error, err};
     basalt::vision::over_white(img, alpha);
-    const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
-    const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
-    std::vector<float> planar, patches;
-    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
-    basalt::vision::patchify(planar, sz, geo, patches);
-    if (Result r = encode_patches(patches, sz.w, sz.h, rows); !r.ok()) return r;
-    n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
-    grid = {sz.w / (geo.patch * geo.merge), sz.h / (geo.patch * geo.merge), sz.w, sz.h};
+    out.size = cache_image_size(img.w, img.h, geo, cache_limit);
+    std::vector<float> planar;
+    basalt::vision::normalize_planar(basalt::vision::to_canvas(img, out.size), planar);
+    basalt::vision::patchify(planar, out.size, geo, out.patches);
+    out.grid = {out.size.w / (geo.patch * geo.merge), out.size.h / (geo.patch * geo.merge), out.size.w, out.size.h};
     return {};
+}
+
+}  // namespace
+
+Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, basalt::model::ImageGrid& grid) {
+    if (!e_.o.vision_in_engine) return {Status::NotImplemented, "qwen4exp: started without --vision"};
+    PreparedImage image;
+    const auto geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
+    if (Result r = prepare_image(data, bytes, geo, image, e_.vis_cache_limit); !r.ok()) return r;
+    if (Result r = encode_patches(image.patches, image.size.w, image.size.h, rows); !r.ok()) return r;
+    n_rows = (int) (rows.size() / (size_t) e_.g.n_embd);
+    grid = image.grid;
+    return {};
+}
+
+Result Session::encode_image_pair(const uint8_t* first_data, size_t first_bytes, const uint8_t* second_data,
+                                  size_t second_bytes, basalt::model::ImageEncoding& first_out,
+                                  basalt::model::ImageEncoding& second_out) {
+    if (!e_.o.vision_in_engine || !e_.tp.active || e_.aux_vis_enc == nullptr || !e_.aux_vis_command)
+        return {Status::NotImplemented, "qwen4exp: no independent image encoder"};
+
+    // Reject an obviously impossible pair before either full image decode. The exact fitted arena is checked again below.
+    try {
+        const basalt::core::OnDevice on_aux(0);
+        if (!on_aux.ok()) {
+            (void) cudaGetLastError();
+            return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for paired image admission"};
+        }
+        size_t free_b = 0, total_b = 0;
+        const size_t minimum = e_.aux_vis_enc->arena_bytes(1);
+        if (e_.aux_vis_attached_tokens < 1 &&
+            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+             !pair_arena_fits(free_b, e_.aux_vis_bytes, minimum, kPairVisionSpare))) {
+            (void) cudaGetLastError();
+            return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the minimum paired image arena"};
+        }
+        (void) total_b;
+    } catch (...) {
+        return {Status::NotImplemented, "qwen4exp: independent image admission failed"};
+    }
+
+    const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
+    basalt::vision::Size first_dims, second_dims;
+    std::string header_err;
+    if (!basalt::vision::image_dimensions(first_data, first_bytes, first_dims, header_err) ||
+        !basalt::vision::image_dimensions(second_data, second_bytes, second_dims, header_err))
+        return {Status::NotImplemented, "qwen4exp: paired image header unavailable: " + header_err};
+    auto area = [](basalt::vision::Size s) -> int64_t { return (int64_t) s.w * s.h; };
+    if (!pair_decode_fits(first_dims, second_dims))
+        return {Status::NotImplemented, "qwen4exp: paired decode too large"};
+    auto main_size = basalt::vision::fit_size(first_dims.w, first_dims.h, geo);
+    auto aux_size = basalt::vision::fit_size(second_dims.w, second_dims.h, geo);
+    const int side = geo.patch * geo.merge;
+    int main_tokens = (int) (area(main_size) / (side * side));
+    int aux_tokens = (int) (area(aux_size) / (side * side));
+    if (!pair_worth_staging(main_tokens, aux_tokens, e_.vis_attached_tokens, e_.aux_vis_attached_tokens))
+        return {Status::NotImplemented, "qwen4exp: prefer serial image reuse"};
+
+    // Put the larger view on the primary, whose budget determined the fit. Bind outputs in input order, including
+    // per-image timings. CUDA0 only needs room for the smaller independent arena.
+    const bool reverse = aux_tokens > main_tokens;
+    auto& first = reverse ? second_out : first_out;
+    auto& second = reverse ? first_out : second_out;
+    if (reverse) {
+        std::swap(first_data, second_data);
+        std::swap(first_bytes, second_bytes);
+        std::swap(main_size, aux_size);
+        std::swap(main_tokens, aux_tokens);
+    }
+    const size_t arena_bytes = e_.aux_vis_enc->arena_bytes(aux_tokens);
+    try {
+        const basalt::core::OnDevice on_aux(0);
+        if (!on_aux.ok()) {
+            (void) cudaGetLastError();
+            return {Status::NotImplemented, "qwen4exp: cannot select CUDA0 for fitted pair admission"};
+        }
+        size_t free_b = 0, total_b = 0;
+        if (e_.aux_vis_attached_tokens < aux_tokens &&
+            (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess ||
+             !pair_arena_fits(free_b, e_.aux_vis_bytes, arena_bytes, kPairVisionSpare))) {
+            (void) cudaGetLastError();
+            return {Status::NotImplemented, "qwen4exp: insufficient CUDA0 room for the fitted paired image arena"};
+        }
+        (void) total_b;
+    } catch (...) {
+        return {Status::NotImplemented, "qwen4exp: fitted paired image admission failed"};
+    }
+
+    using Timer = std::chrono::steady_clock;
+    const auto ms = [](Timer::duration time) { return (int) std::chrono::duration_cast<std::chrono::milliseconds>(time).count(); };
+    Timer::duration first_prep{}, second_prep{};
+    Timer::time_point auxiliary_setup{};
+    Timer::duration second_upload{};
+    PreparedImage a, b;
+    // Join both host preparations before either GPU is dispatched. A decline still allows the ordered serial path.
+    try {
+        auto decoding = std::async(std::launch::async, [&]() {
+            const auto start = Timer::now();
+            Result r = prepare_image(first_data, first_bytes, geo, a);
+            first_prep = Timer::now() - start;
+            return r;
+        });
+        const auto start = Timer::now();
+        const Result secondary = prepare_image(second_data, second_bytes, geo, b);
+        second_prep = Timer::now() - start;
+        const Result primary = decoding.get();
+        if (!primary.ok() || !secondary.ok())
+            return {Status::NotImplemented, "qwen4exp: paired preprocessing unavailable"};
+        if (!(a.size == main_size) || !(b.size == aux_size))
+            return {Status::NotImplemented, "qwen4exp: paired image dimensions changed during decode"};
+        auxiliary_setup = Timer::now();
+    } catch (...) {
+        return {Status::NotImplemented, "qwen4exp: paired preprocessing failed"};
+    }
+
+    std::string upload_error;
+    std::future<bool> upload;
+    const bool reused_auxiliary = e_.aux_vis_attached_tokens >= aux_tokens;
+    if (!reused_auxiliary) {
+        try {
+            // Stage the same immutable weights on both devices concurrently. Neither encoder runs until both uploads join.
+            upload = std::async(std::launch::async, [&]() {
+                const bool attached = e_.aux_vis_attach(aux_tokens, upload_error);
+                second_upload = Timer::now() - auxiliary_setup;
+                return attached;
+            });
+        } catch (...) {
+            return {Status::NotImplemented, "qwen4exp: independent image encoder setup failed"};
+        }
+    }
+
+    // Attaching the primary may settle a deferred commit. Preserve its failure, including if the other upload throws.
+    // The upload future joins before the command can release its arena on every early return.
+    std::string primary_error;
+    const auto attach_start = Timer::now();
+    if (!e_.vis_attach(main_tokens, primary_error)) return {Status::Error, primary_error};
+    const auto first_upload = Timer::now() - attach_start;
+    if (upload.valid()) {
+        bool attached = false;
+        try { attached = upload.get(); }
+        catch (...) { return {Status::Error, "qwen4exp: independent image encoder setup failed"}; }
+        if (!attached)
+            return {Status::NotImplemented,
+                    upload_error.empty() ? "qwen4exp: independent image encoder attach failed" : upload_error};
+    }
+
+    std::future<Result> auxiliary;
+    try {
+        auxiliary = std::async(std::launch::async, [&]() -> Result {
+            const auto encode_start = Timer::now();
+            const basalt::core::OnDevice on_aux(0);
+            if (!on_aux.ok()) {
+                (void) cudaGetLastError();
+                return {Status::Error, "the independent vision worker cannot select CUDA0"};
+            }
+            const bool ok = e_.aux_vis_enc->encode(b.patches, b.size, second.rows);
+            const std::string err = ok ? std::string{} : e_.aux_vis_enc->last_error();
+            if (!ok) return {Status::Error, "the independent vision encoder failed: " + err};
+            second.n_rows = (int) (second.rows.size() / (size_t) e_.g.n_embd);
+            second.grid = b.grid;
+            second.encoder_ms = ms(second_prep + second_upload + (Timer::now() - encode_start));
+            return {};
+        });
+    } catch (...) {
+        return {Status::NotImplemented, "qwen4exp: independent image worker unavailable"};
+    }
+    try {
+        const auto first_start = Timer::now();
+        const Result primary = encode_patches(a.patches, a.size.w, a.size.h, first.rows);
+        first.encoder_ms = ms(first_prep + first_upload + (Timer::now() - first_start));
+        const Result secondary = auxiliary.get();
+        if (!primary.ok()) return primary;
+        if (!secondary.ok()) return secondary;
+        first.n_rows = (int) (first.rows.size() / (size_t) e_.g.n_embd);
+        first.grid = a.grid;
+        if (reused_auxiliary && basalt::core::diagnostics().decode_timing)
+            basalt::log::info("basalt serve", "paired image encoder: reused a %lld-token auxiliary arena for %d tokens",
+                              (long long) e_.aux_vis_attached_tokens, aux_tokens);
+        return {};
+    } catch (...) {
+        // Future destruction waits before the command-scoped auxiliary arena can be detached.
+        return {Status::Error, "qwen4exp: paired image worker failed"};
+    }
 }
 
 Result Session::encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) {
@@ -488,7 +808,15 @@ Result Session::encode_patches(const std::vector<float>& patches, int w, int h, 
     return {};
 }
 
+void Session::images_begin(const std::vector<ImageKvHold>& holds) {
+    e_.aux_vis_detach();
+    e_.aux_vis_command = !e_.aux_vis_failed && e_.aux_vis_buf == nullptr;
+    e_.vis_kv_holds = holds;
+}
+
 void Session::images_done() {
+    e_.aux_vis_command = false;
+    e_.aux_vis_detach();
     e_.vis_detach();
     e_.vis_kv_holds.clear();
 }

@@ -304,6 +304,18 @@ int main() {
     }
 
     const Planner planner;
+    // Tensor mode: each card holds a half of every expert, so the counts do not add up across the two.
+    {
+        MemoryPlan p;
+        p.experts_total = 64;
+        p.cards.resize(2);
+        for (CardMemory& c : p.cards) c.sessions = 2, c.experts_full = 64;
+        CHECK(p.fits_full());
+        p.cards[1].experts_full = 63;
+        CHECK(!p.fits_full());
+        p.cards.resize(1);
+        CHECK(!p.fits_full());
+    }
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
         const std::string j = memory_json(planner, ask("fp16", 32768));

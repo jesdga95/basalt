@@ -13,6 +13,7 @@
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/load/late_bytes.hpp"
 #include "models/qwen4exp/load/split.hpp"
+#include "models/qwen4exp/load/tensor_budget.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/serve/pool_floor_room.hpp"
 #include "models/qwen4exp/serve/runtime_figures.hpp"
@@ -167,6 +168,19 @@ int main() {
     la.peer_prompt = 5ull << 20;
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
           "the peer prompt's main-card allocation is reserved before the cache");
+    // ---- the GDN fold's pending rows: counted only where its rule holds
+    using V = core::Verifier;
+    check(V::fold_rule(g, true, 4, true, true, true, false, 8), "the fold's rule: two or more slots on one card, MTP alone, text");
+    check(!V::fold_rule(g, true, 4, true, true, true, false, 9) &&
+              !V::fold_rule(g, true, 1, true, true, true, false, 8) && !V::fold_rule(g, true, 4, false, true, true, false, 8) &&
+              !V::fold_rule(g, true, 4, true, false, true, false, 8) && !V::fold_rule(g, true, 4, true, true, false, false, 8) &&
+              !V::fold_rule(g, true, 4, true, true, true, true, 8) && !V::fold_rule(g, false, 4, true, true, true, false, 8),
+          "no fold with one slot, a layer split, slots taking turns, a block drafter, image input or no server");
+    la.gdn_fold = true;
+    const uint64_t fold_rows = V::slots_arena_bytes(g, la.k, 4, 32, true) - V::slots_arena_bytes(g, la.k, 4, 32, false);
+    check(fold_rows > 0 && generate::window_bytes(la, 32) == sized.windows + fold_rows,
+          "the fold's pending rows in the windows' bytes");
+    la.gdn_fold = false;
 
     // ---- what a batch start without the elastic KV's tail leaves out of its cache for the slots' first use
     const uint64_t counts = (uint64_t) core::Verifier::batch_graph_count(32), per = 8ull << 20;
@@ -177,6 +191,32 @@ int main() {
     check(generate::batch_first_bytes(false, 32, 0, 4, 0, gran) == 0, "no slot windows, no graphs");
     check(generate::batch_first_bytes(false, 32, 0, 4, (10ull << 20) + 1, gran) == 3 * (12ull << 20),
           "the other slots' block-drafter rings, in whole granules");
+
+    // A graph budget below the floor is topped up on first use. Above it only
+    // the excess can go back to the expert cache. The extra ring is charged once.
+    {
+        constexpr uint64_t mib = 1ull << 20;
+        auto tp = la;
+        tp.window_slots = 2;
+        const auto bare = generate::late_bytes(tp, 16, 0, false);
+        const uint64_t base = bare.held() + bare.first;
+        const auto runtime = [&](uint64_t graphs, int64_t room) {
+            return generate::tensor_runtime_bytes(tp, 16, graphs, 2, 10 * mib + 1, gran, room);
+        };
+        const uint64_t floor = base + (128 + 12) * mib;
+        check(runtime(0, 0) == floor && runtime(64 * mib, 0) == floor, "TP: top up graphs and round the ring once");
+        constexpr uint64_t raw = 884752ull * 10240, aligned = 884992ull * 10240;
+        const uint64_t room = floor + 30 * mib;
+        const uint64_t available = aligned + room;
+        const uint64_t capture = generate::batch_graph_budget(16, (int64_t) (available - raw - base + bare.pin_map), true);
+        check(runtime(capture, room) == room, "TP: refund only the cache shortfall");
+        check(runtime(capture, 0) == floor, "TP: keep the graph floor even when the cache does not fit");
+        check(runtime(capture, 1ll << 40) == base + capture + 12 * mib, "TP: retain the full capture budget with room");
+        check(generate::tensor_slots(available, 0, 0, floor, 884752, 10240) == 10240 &&
+              generate::tensor_slots(available, 0, 0, runtime(capture, room), 884752, 10240) == 10239,
+              "TP: the refunded graph budget leaves aligned slots but not the last cache page");
+        check(generate::tensor_runtime_bytes(tp, 16, 0, 1, 10 * mib, gran, 0) == base, "TP: no extra ring for one slot");
+    }
 
     // ---- KV streaming's page-locked copies and the drafter's stores: the bytes the start's allocators take
     core::qsa_set_kv_int8(true);
@@ -401,7 +441,39 @@ int main() {
                   "split streamed int8 keeps batch elastic floor (4096)");
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, false) == 0, "missing VMM forces eager KV");
             split_int8.kv_disk = "cache";
-            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "disk KV stays eager");
+            split_int8.batch = 0;
+            check(generate::elastic_kv_floor_cells(split_int8, 32768, false, true) == 0,
+                  "solo disk KV at 32768 fits solo floor (0)");
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBase,
+                  "solo disk KV past 32768 uses solo elastic floor (32768)");
+            split_int8.batch = 1;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == core::kElasticKvBaseBatch,
+                  "single-slot disk KV uses batch elastic floor (4096)");
+            {
+                core::qsa_set_kv_int8(true);
+                core::qsa_set_kv_resident(20480);
+                core::qsa_set_kv_disk_dir("cache");
+                model::CardMemory disk_card{};
+                const int64_t disk_ctx = 524288;
+                const uint64_t gran_disk = core::KvArena::map_granularity();
+                const int64_t disk_floor = generate::elastic_kv_floor_cells(split_int8, disk_ctx, false, true);
+                const uint64_t disk_fixed = core::session_bytes(g, disk_ctx, g.n_expert_used, 0, g.n_layers, true);
+                const uint64_t disk_floor_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_floor);
+                const uint64_t disk_full_b =
+                    core::session_kv_floor_bytes(g, disk_ctx, 0, g.n_layers, true, gran_disk, disk_ctx);
+                const uint64_t disk_tail =
+                    generate::size_sessions(disk_card, split_int8, g, nullptr, 8, disk_ctx, disk_floor, 0);
+                check(disk_floor == core::kElasticKvBaseBatch && disk_card.kv == disk_fixed + disk_floor_b &&
+                          disk_card.kv_full == disk_fixed + disk_full_b && disk_tail == disk_full_b - disk_floor_b &&
+                          disk_tail > 0,
+                      "512K disk KV elastic size_sessions matches elastic floor/full/tail bytes");
+                core::qsa_set_kv_disk_dir("");
+            }
+            split_int8.vram_elastic = true;
+            check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0,
+                  "disk KV with --vram-elastic forces eager KV");
+            split_int8.vram_elastic = false;
             split_int8.kv_disk.clear();
             split_int8.gpus.mode = program::GpuMode::Tensor;
             check(generate::elastic_kv_floor_cells(split_int8, 65536, false, true) == 0, "TP forces eager KV");

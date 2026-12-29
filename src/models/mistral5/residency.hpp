@@ -5,12 +5,30 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <initializer_list>
+#include <string>
 #include <vector>
 
 namespace basalt::models::mistral5 {
 
-// Single-slot Nano. Finish the drafter first, then the early layers most often
+// A posted job owns the peer's single mailbox even when all experts are resident.
+// Settle it before deciding whether this window needs the off-card choice log.
+template<class Window, class Stream>
+bool finish_peer_window(Window& w, Stream stream) {
+    if (w.direct_on) {
+        if (std::string err; !w.pd->settle(err)) w.fail(err);
+        try {
+            w.pd->end(stream);
+        } catch (const std::exception& ex) {
+            w.fail(ex.what());
+        }
+        w.direct_on = false;
+    }
+    return w.off;
+}
+
+// Sustained decode layer copies. Finish the drafter first, then the early layers most often
 // waiting for the CPU. A layer must fit in full, including its read-ahead pad.
 struct DecodePlan {
     static constexpr int kExperts = 512, kDraft = 28;
@@ -126,6 +144,13 @@ inline int64_t draft_graph_keys(uint64_t key) { return (int64_t) (key >> kDraftG
 inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
     key.push_back(any_head ? 1u : 0u);
     key.push_back(all_on_card ? 1u : 0u);
+}
+
+/// Whether VRAM expert placement is automatic (eligible to borrow the unbacked KV tail past kDefaultContext
+/// and enable single-card decode copies). `--resident-budget-gib` caps only the host RAM tier and leaves
+/// automatic VRAM placement enabled.
+inline bool automatic_vram_placement(int expert_cache, bool diag_tier_frozen, int diag_tier_vram, int diag_tier_ram) {
+    return expert_cache <= 0 && !diag_tier_frozen && diag_tier_vram < 0 && diag_tier_ram < 0;
 }
 
 }  // namespace basalt::models::mistral5

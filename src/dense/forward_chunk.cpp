@@ -160,8 +160,8 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
         constexpr int kSlice = 2;   // layers a slice launches
         for (int l0 = 0, i = 0; l0 < m.g.n_layers; l0 += kSlice, ++i) {
             if (i >= 2) cudaEventSynchronize(m.pace[i % 2]);   // the slice before the last has run
-            // the slice's share of the step budget: its rows times its part of the layers
-            const int64_t cost = ((int64_t) T * std::min(kSlice, m.g.n_layers - l0) + m.g.n_layers - 1) / m.g.n_layers;
+            // the slice's share of the step budget: its rows times its part of the layers, scaled by prefix depth
+            const int64_t cost = model::beside_slice_cost(T, std::min(kSlice, m.g.n_layers - l0), m.g.n_layers, pos);
             model::beside_take(cost);
             chunk_layers(m, st, T, pos, l0, std::min(m.g.n_layers, l0 + kSlice), taps);
             cudaEventRecord(m.pace[i % 2], st.stream);

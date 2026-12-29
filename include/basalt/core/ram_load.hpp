@@ -55,21 +55,26 @@ public:
     /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).  `host_devices`: the
     /// cards that may read the arena (the model's cards); null with `all_devices` = every visible host-mappable card.
     /// `card_slots`: what the caller's own expert slots hold of the current card.  WDDM's limit on host VMM follows the
-    /// VRAM that the rest of the model leaves, so it counts them as free.
+    /// VRAM that the rest of the model leaves, so it counts them as free.  `at`: where host VMM goes in a range the caller
+    /// reserved for several spans (vmm::reserve) and releases after them.
     bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
-                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
+                  const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0, uint8_t* at = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
-    bool vmm_capped() const { return vmm_capped_; }
+    bool needs_registration() const {
+        return data_ && !allocation_pinned_ && !(platform::kBoundHostRegistration && vmm_capped_);
+    }
 private:
+    friend struct RamAllocationFixture;
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
     bool vmm_capped_ = false;
     bool vmm_shared_ = false;
+    bool vmm_placed_ = false;   ///< in the caller's range
     int vmm_device_ = -1;
 };
 
@@ -114,11 +119,29 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
+/// What a small buffer pinned once the RAM tier is in may take: the least that budget and the limits the tier's host VMM keeps to (the
+/// cards' free memory sets one) still leave; none once the driver refused it an allocation. Beside a tier in one card's host VMM the
+/// reserve's cushion for delayed usage updates counts as left. False when neither is known.
+bool host_pin_left(uint64_t& left);
+/// The limit of a host VMM tier that is in: past `limit` by the reserve's cushion where the OS's budget (`os`) set it, never past what the
+/// card's memory (`card`) allows.
+inline uint64_t settled_pin_limit(uint64_t limit, uint64_t os, uint64_t card) {
+    return limit == os && os < card ? os + std::min(platform::kPinCushion, card - os) : limit;
+}
+/// What a limit of `limit` bytes with `pinned` of them taken leaves of `budget`.
+inline uint64_t pin_left(uint64_t budget, uint64_t limit, uint64_t pinned) {
+    return std::min(budget, limit > pinned ? limit - pinned : 0);
+}
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), after the mapping reserve.
 /// `all_devices` queries the shared multi-adapter allowance.
 /// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
 bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
                          const std::vector<int>* devices = nullptr);
+/// Remaining host VMM allocation budget in bytes for a single allocation with the same scope as
+/// `RamAllocation::allocate()`, bounded by both the adapter's non-local pin budget and mapped VRAM headroom.
+/// Returns false when host VMM is unavailable or unbounded.
+bool host_vmm_available_budget(uint64_t& limit, std::string& why, bool all_devices = true,
+                               const std::vector<int>* host_devices = nullptr, uint64_t card_slots = 0);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
@@ -133,6 +156,11 @@ inline uint64_t pin_tracking_bytes(uint64_t pinned) { return pinned / 36; }
 /// VRAM every card's context keeps for `pinned` bytes of registered host memory (its page tables: 8 bytes a 4 KiB page),
 /// whether the context was made before the registration or after it.
 inline uint64_t pin_mapping_bytes(uint64_t pinned) { return pinned / 512; }
+/// VRAM mapping reserved per card for a RAM tier pin: capped by an explicit resident budget and by the compact expert set.
+inline uint64_t pin_map_reserve_bytes(uint64_t ram_room, uint64_t resident_budget, uint64_t compact_total) {
+    const uint64_t room = resident_budget > 0 && resident_budget < ram_room ? resident_budget : ram_room;
+    return pin_mapping_bytes(room < compact_total ? room : compact_total);
+}
 
 /// Host memory an engine takes after its RAM tier has read the free RAM: the CUDA runtime's own host memory for the graphs it
 /// captures, the first request's buffers, the second card's context.  The tier's plan leaves it free beside the reserve; the
@@ -183,6 +211,29 @@ inline uint64_t ram_tier_pack_bytes(uint64_t budget_bytes, uint64_t room_bytes, 
     const uint64_t fits = room_bytes - spare_bytes;
     if (fits <= max_spare_blob) return budget_bytes;   // the places alone fill the room
     return budget_bytes < fits ? budget_bytes : fits;
+}
+
+/// Margin held below a known host-VMM budget when sizing a single auto-derived complement arena,
+/// absorbing small concurrent driver usage fluctuations and granule rounding between planning and allocation.
+inline constexpr uint64_t kPinnedArenaVmmMargin = 64ull << 20;
+
+/// Bounds an auto-derived page-locked complement roof `room` by a known host VMM allowance `vmm_limit`
+/// (0 = unknown/unbounded), reserving `margin` and rounding down to `granularity` (0 = no rounding).
+/// If the tightened roof cannot cover `margin` plus one granularity unit, or cannot pack at least one
+/// eligible expert (`min_expert_bytes`) beside `spare_bytes` (with largest spare `max_spare_blob`), keeps
+/// `room` unchanged so the caller preserves its pageable RAM fallback instead of failing with zero experts.
+inline uint64_t pinned_arena_vmm_bound(uint64_t room, uint64_t vmm_limit, uint64_t granularity,
+                                       uint64_t min_expert_bytes = 0, uint64_t spare_bytes = 0,
+                                       uint64_t max_spare_blob = 0,
+                                       uint64_t margin = kPinnedArenaVmmMargin) {
+    if (vmm_limit == 0 || vmm_limit <= margin) return room;
+    uint64_t avail = vmm_limit - margin;
+    if (granularity > 0) avail -= avail % granularity;
+    if (avail == 0 || avail >= room) return room;
+    if (min_expert_bytes > 0 &&
+        ram_tier_pack_bytes(avail, avail, spare_bytes, max_spare_blob) < min_expert_bytes)
+        return room;
+    return avail;
 }
 
 /// What the experts a RAM tier leaves in the file read through the OS file cache, which must keep them for as long as

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/mtp_scratch.hpp"
 
 #include <numeric>
+#include <tuple>
 
 namespace basalt::core {
 
@@ -34,7 +35,7 @@ struct DraftKvFormat {
     }
 };
 
-bool mapped(size_t bytes, void** h, void** d) {
+bool alloc_mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
@@ -149,7 +150,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     {
         if (!parse_index(files.index, tensors_, err)) return false;
         if (files.dense.empty() || !files.dense.exists()) { err = "mtp: cannot read " + files.dense.path; return false; }
-        const int dense_file = plan.file(files.dense.path);
+        const int dense_file = plan.file(files.dense);
         const uint64_t dense_in = files.dense.size();
         uint64_t dense_size = dense_in;
         std::vector<uint64_t> from;   // each tensor's offset in the file's dense section, before it is re-placed
@@ -216,7 +217,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         }
         if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
-        it.file = plan.file(files.experts.path);
+        it.file = plan.file(files.experts);
         it.off = files.experts.offset;
         it.bytes = bytes;
         it.dev = experts_;
@@ -377,12 +378,12 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head;
     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
-    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
-              mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
-              mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped(256, (void**) &h_row_, (void**) &m_row_) &&
-              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
+    bool ok = alloc_mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
+              alloc_mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
+              alloc_mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
+              alloc_mapped(256, (void**) &h_row_, (void**) &m_row_) &&
+              alloc_mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
+              alloc_mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     const uint64_t buffers = carve_buffers(nullptr, g, T, K);
     if (cudaMalloc(&arena_, buffers) != cudaSuccess) { err = "mtp: buffers do not fit"; return false; }

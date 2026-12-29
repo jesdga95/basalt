@@ -1,0 +1,39 @@
+{
+  "submitter": "olares",
+  "date": "2026-12-27",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 175,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.1,
+      "sm_mhz": 2295,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 91,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 82.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15369.6,
+  "prefill_64k_tps": 15434.9,
+  "decode_tps": 574.3,
+  "decode_conv_tps": 349.4,
+  "decode_struct_tps": 782.1,
+  "decode_prose_tps": 293.4,
+  "accept_conv_pct": 61.3,
+  "accept_struct_pct": 93.4,
+  "accept_prose_pct": 51.1,
+  "draft_len_conv": 3.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen4 35B A3B Unbound v2.0 NVFP4"
+}

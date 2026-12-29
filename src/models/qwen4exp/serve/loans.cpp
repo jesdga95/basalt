@@ -43,11 +43,6 @@ int64_t request_chunk(int64_t tokens, int64_t max_chunk) {
     return std::min(max_chunk, rounded);
 }
 
-std::pair<int64_t, int64_t> one_card_chunks(int64_t tokens, int64_t cap, bool head_ok, bool auto_fit) {
-    constexpr int64_t kHeadChunk = 16384;   // the first chunk of a prompt above the chunk cap
-    return basalt::prefill::one_card_chunks(tokens, cap, head_ok && auto_fit, kHeadChunk);
-}
-
 std::vector<int64_t> chunk_list(int64_t tokens, int64_t chunk, int64_t head) {
     return basalt::prefill::chunk_list(tokens, chunk, head);
 }

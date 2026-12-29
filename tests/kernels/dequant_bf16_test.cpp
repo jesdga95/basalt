@@ -8,6 +8,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
+#include "dequant_forms.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,6 +20,13 @@
 #include <vector>
 
 namespace {
+
+float bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
 
 bool cpu_block(int type, const uint8_t* b, float* out) {
     using namespace basalt;
@@ -33,16 +41,10 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 14: dequantize_q6_K(b, out); return true;
     case 20: dequantize_iq4_nl(b, out); return true;
     case 23: dequantize_iq4_xs(b, out); return true;
+    case 30: out[0] = bf16_to_f32((uint16_t) (b[0] | (b[1] << 8))); return true;
     case 42: dequantize_q2_0(b, out); return true;
     default: return false;
     }
-}
-
-float bf16_to_f32(uint16_t h) {
-    uint32_t u = (uint32_t) h << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 }  // namespace
@@ -62,6 +64,7 @@ int main(int argc, char** argv) {
             int be = 0, bb = 0;
             if (!basalt::block_geometry(t, be, bb)) continue;
             const int64_t cols = (int64_t) t.shape[0];
+            if (type == 30 && (cols % 32) != 0) continue;
             const int64_t rows = (std::min<int64_t>)(4, (int64_t) t.shape[1]);
             const int64_t row_bytes = cols / be * bb;
             const uint8_t* host = (const uint8_t*) gguf.tensor_data(t);

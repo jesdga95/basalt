@@ -22,5 +22,12 @@ __device__ __forceinline__ uint32_t order_key(float s) {
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
 
+// The unfinished block is mandatory. Reserve a key above any non-NaN float score.
+constexpr uint32_t kTailOrderKey = 0xffffffffu;
+
+__device__ __forceinline__ uint32_t block_order_key(float score, bool tail) {
+    return tail ? kTailOrderKey : order_key(score);
+}
+
 }  // namespace
 }  // namespace basalt::kernels

@@ -1,4 +1,5 @@
 // src/program/serve/request.cpp - ordered execution of one request.
+#include "err_line.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -15,6 +16,11 @@ Request::~Request() {
 void Request::return_incoming() {
     if (!incoming || !incoming_lent) return;
     incoming_lent = false;
+    put_incoming_back();
+    runtime_.store_spilled();
+}
+
+void Request::put_incoming_back() {
     if (incoming->from_slot) {
         const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
         // A sole untiered park belongs to the displaced conversation when one was captured.
@@ -47,8 +53,7 @@ Flow Request::execute() {
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
-                std::printf("ERR %s\n", runtime_.err.c_str());
-                std::fflush(stdout);
+                emit_err("%s", runtime_.err.c_str());
                 return Flow::error;
             }
             runtime_.release_unheld_slots();   // what the request's slot no longer keeps goes back to the KV pool

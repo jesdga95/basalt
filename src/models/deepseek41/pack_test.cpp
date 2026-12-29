@@ -1,9 +1,10 @@
 // src/models/deepseek41/pack_test.cpp - CPU unit tests for DeepSeek-V4.1 open_pack validation:
 // geometry bounds, tensor table bounds, experts.layout duplicate/zero/bounds checks, and Engram
-// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) and hash/section bounds. No GPU.
+// row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0, Q4_K) and hash/section bounds. No GPU.
 #include "models/deepseek41/pack.hpp"
 
 #include "basalt/core/model_format.hpp"
+#include "basalt/platform/file.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 
 #include <cstdint>
@@ -139,7 +140,7 @@ bool try_open(const Spec& sp, Pack& p, std::string& err) {
     return open_pack(tp.str(), p, err);
 }
 
-void expect_reject(const Spec& sp, const char* label, const char* needle) {
+void expect_reject(const Spec& sp, const char* label, const std::string& needle) {
     Pack p;
     std::string err;
     const bool ok = try_open(sp, p, err);
@@ -150,7 +151,7 @@ void expect_reject(const Spec& sp, const char* label, const char* needle) {
 }  // namespace
 
 int main() {
-    // 1. Valid packs across all five supported Engram row types (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8).
+    // 1. Valid packs across all seven supported Engram row types.
     struct RowTypeCase {
         int type;
         size_t row_bytes;
@@ -162,6 +163,8 @@ int main() {
         {kEngramQ6K, 210, "Q6_K"},
         {kEngramMxfp4, 136, "MXFP4"},
         {kEngramMxfp8, 264, "MXFP8"},
+        {kEngramQ2_0, 72, "Q2_0"},
+        {kEngramQ4K, 144, "Q4_K"},
     };
     for (const RowTypeCase& tc : types) {
         Spec sp;
@@ -288,10 +291,34 @@ int main() {
     {
         Spec sp;
         sp.engram_meta =
-            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":144,"type_id":12,)"
+            R"({"section":"engram","rows":5,"row_values":256,"row_bytes":272,"type_id":8,)"
             R"("ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
             R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
-        expect_reject(sp, "unsupported engram type Q4_K", "Q6_K, MXFP4 and MXFP8");
+        sp.engram_bytes = 5 * 272;
+        expect_reject(sp, "unsupported engram type Q8_0", "IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8, Q2_0 and Q4_K");
+    }
+    // wrong row_bytes for Q2_0 (4 * 18 = 72) and Q4_K (one 144-byte super-block)
+    for (const auto& [type, want_bytes, wrong_bytes, label] :
+         std::vector<std::tuple<int, size_t, size_t, const char*>>{{42, 72, 144, "Q2_0"},
+                                                                   {12, 144, 72, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":256,\"row_bytes\":" +
+                         std::to_string(wrong_bytes) + ",\"type_id\":" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * want_bytes;
+        expect_reject(sp, label, "the Engram rows are type " + std::to_string(type));
+    }
+    // row values that are not whole blocks of Q2_0 (64) or Q4_K (256)
+    for (const auto& [type, rv, label] : std::vector<std::tuple<int, int, const char*>>{{42, 63, "Q2_0"},
+                                                                                         {12, 128, "Q4_K"}}) {
+        Spec sp;
+        sp.engram_meta = "{\"section\":\"engram\",\"rows\":5,\"row_values\":" + std::to_string(rv) +
+                         R"(,"row_bytes":144,"type_id":)" + std::to_string(type) +
+                         R"(,"ple.layers":[1],"ple.ngram_size":3,"ple.heads_per_ngram":1,"engram.pad_token_id":2,)"
+                         R"("ple.layer_multipliers":[7,11,13],"ple.head_vocab_sizes":[2,3],"ple.head_offsets":[0,2]})";
+        sp.engram_bytes = 5 * 144;
+        expect_reject(sp, label, "rows of 256 values are read");
     }
     {
         Spec sp;
@@ -437,6 +464,39 @@ int main() {
         sp.tensors = std::string(R"({"token_embd.weight":{"type_id":14,"shape":[256,4],"offset":0,"bytes":32},")") +
                      tname + R"(":{"type_id":)" + std::to_string(tid) + R"(,"shape":[256,4],"offset":32,"bytes":32}})";
         expect_reject(sp, tname, want);
+    }
+
+    // is_router_weight and f32_range_is_bf16 validation
+    {
+        check(is_router_weight("blk.0.ffn_gate_inp.weight"), "is_router_weight matches layer router");
+        check(is_router_weight("blk.39.ffn_gate_inp.weight"), "is_router_weight matches last layer router");
+        check(!is_router_weight("ffn_gate_inp.weight"), "is_router_weight requires prefix");
+        check(!is_router_weight("blk.0.ffn_gate_inp.weight.bias"), "is_router_weight requires suffix");
+
+        const auto dir = std::filesystem::temp_directory_path();
+        TempPack tf{dir / ("ds41_bf16_check_" + std::to_string(++g_case_id) + ".bin")};
+        // > 256 KiB payload to cross the chunk boundary, with odd element count at tail and single non-BF16 at end
+        constexpr size_t kExact = 65539;
+        std::vector<uint32_t> vals(kExact + 1);
+        for (size_t i = 0; i < kExact; ++i) vals[i] = ((uint32_t) (0x3f80u + (i & 0x7fu))) << 16;
+        vals[kExact] = 0x3f800001u;
+        {
+            std::ofstream os(tf.path, std::ios::binary);
+            os.write(reinterpret_cast<const char*>(vals.data()), (std::streamsize) (vals.size() * sizeof(uint32_t)));
+        }
+        const int fd = basalt::platform::open_fd_utf8(utf8_path(tf.path));
+        check(fd >= 0, "open bf16 tmp");
+        if (fd >= 0) {
+            bool exact = false;
+            std::string err;
+            check(f32_range_is_bf16(fd, 0, kExact * 4, exact, err) && exact, "exact bf16 across chunk + odd tail");
+            check(f32_range_is_bf16(fd, 0, (kExact + 1) * 4, exact, err) && !exact, "non-zero low-16 rejected at tail");
+            check(f32_range_is_bf16(fd, kExact * 4, 4, exact, err) && !exact, "single non-bf16 float rejected");
+            check(f32_range_is_bf16(fd, 0, 0, exact, err) && !exact, "empty range returns exact=false");
+            check(f32_range_is_bf16(fd, 0, 6, exact, err) && !exact, "unaligned bytes returns exact=false");
+            check(f32_range_is_bf16(-1, 0, 16, exact, err) && !exact, "negative fd returns exact=false");
+            basalt::platform::close_fd(fd);
+        }
     }
 
     if (g_fail == 0) std::printf("ds41_pack_test: ok\n");

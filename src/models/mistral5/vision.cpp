@@ -18,12 +18,12 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <exception>
 
 namespace basalt::models::mistral5 {
 
 namespace {
 
-constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
 constexpr int kHeadDim = 128;             // the tower's head width (the flash attention's tile)
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
@@ -130,6 +130,13 @@ struct LayerSlices {
     uint64_t qkv = 0, out = 0, gate_up = 0, down = 0, attn_norm = 0, ffn_norm = 0, bytes = 0;
 };
 
+struct Want {
+    std::string name;
+    int type;
+    uint64_t bytes;
+    uint64_t* at;
+};
+
 struct ImageEncoder::Impl {
     int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
@@ -150,6 +157,54 @@ struct ImageEncoder::Impl {
     bool pinned_all = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
+
+    bool init(const Geometry& g, std::string& err) {
+        W = g.v_width;
+        F = g.v_ff;
+        heads = g.v_heads;
+        hd = g.v_width / g.v_heads;
+        patch = g.v_patch;
+        image = g.v_image;
+        layers = g.v_layers;
+        E = g.n_embd;
+        theta = g.v_theta;
+        text_eps = g.rms_eps;
+        if (patch * g.v_merge != kCell || hd != kHeadDim) {
+            err = "an image encoder of another patch or head size";
+            return false;
+        }
+        const int pp = 3 * patch * patch;
+        std::vector<Want> globals = {
+            {"v.patch_embd", kTypeBF16, (uint64_t) W * pp * 2, &g_patch},
+            {"v.ln_pre", kTypeF32, (uint64_t) W * 4, &g_ln_pre},
+            {"v.pre_proj_norm", kTypeF32, (uint64_t) W * 4, &g_pre_proj},
+            {"v.merger", kTypeBF16, (uint64_t) W * W * 4 * 2, &g_merger},
+            {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &g_ad_in},
+            {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &g_ad_out},
+        };
+        // the patch embedding widened to fp32 (the pixels stay fp32), the rest as stored
+        uint64_t o = 0;
+        for (Want& w : globals) {
+            *w.at = o;
+            o += align(w.name == "v.patch_embd" ? w.bytes * 2 : w.bytes);
+        }
+        g_bytes = o;
+        o = 0;
+        auto slice = [&](uint64_t b) {
+            const uint64_t at = o;
+            o += align(b);
+            return at;
+        };
+        ls.qkv = slice((uint64_t) 3 * W * W * 2);
+        ls.out = slice((uint64_t) W * W * 2);
+        ls.gate_up = slice((uint64_t) 2 * F * W * 2);
+        ls.down = slice((uint64_t) W * F * 2);
+        ls.attn_norm = slice((uint64_t) W * 4);
+        ls.ffn_norm = slice((uint64_t) W * 4);
+        ls.bytes = o;
+        host_bytes = g_bytes + (uint64_t) layers * ls.bytes;
+        return true;
+    }
 
     ~Impl() {
         if (device >= 0) {
@@ -222,43 +277,18 @@ bool ImageEncoder::offloaded() const { return impl_ && impl_->resident; }
 int ImageEncoder::device() const { return impl_ ? impl_->device : -1; }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
-uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
+uint64_t ImageEncoder::region_bytes(const Geometry& g, int cols, int rows) {
+    Impl m;
+    std::string err;
+    if (!m.init(g, err)) return 0;
+    return m.carve(nullptr, cols > 0 && rows > 0 ? 4 * cols * rows : m.max_patches()).bytes;
+}
 
 uint64_t ImageEncoder::resident_bytes(const Geometry& g) {
     Impl m;
-    m.W = g.v_width;
-    m.F = g.v_ff;
-    m.heads = g.v_heads;
-    m.hd = g.v_width / g.v_heads;
-    m.patch = g.v_patch;
-    m.image = g.v_image;
-    m.layers = g.v_layers;
-    m.E = g.n_embd;
-    const int W = m.W, F = m.F, E = m.E, pp = 3 * m.patch * m.patch;
-    uint64_t o = 0;
-    auto add = [&](uint64_t b) { o += align(b); };
-    add((uint64_t) W * pp * 2 * 2);
-    add((uint64_t) W * 4);
-    add((uint64_t) W * 4);
-    add((uint64_t) W * W * 4 * 2);
-    add((uint64_t) E * W * 2);
-    add((uint64_t) E * E * 2);
-    m.g_bytes = o;
-    LayerSlices& ls = m.ls;
-    o = 0;
-    auto slice = [&](uint64_t b) {
-        const uint64_t at = o;
-        o += align(b);
-        return at;
-    };
-    ls.qkv = slice((uint64_t) 3 * W * W * 2);
-    ls.out = slice((uint64_t) W * W * 2);
-    ls.gate_up = slice((uint64_t) 2 * F * W * 2);
-    ls.down = slice((uint64_t) W * F * 2);
-    ls.attn_norm = slice((uint64_t) W * 4);
-    ls.ffn_norm = slice((uint64_t) W * 4);
-    ls.bytes = o;
-    const uint64_t weights = m.g_bytes + (uint64_t) g.v_layers * ls.bytes;
+    std::string err;
+    if (!m.init(g, err)) return 0;
+    const uint64_t weights = m.host_bytes;
     const uint64_t region = m.carve(nullptr, m.max_patches()).bytes;
     const int rope_positions = 2 * ((g.v_image - 1) / kCell + 1), rope_half = m.hd / 2;
     const uint64_t rope = (uint64_t) rope_positions * (uint64_t) rope_half * 2 * 4;
@@ -271,20 +301,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device,
                          const platform::HostMemory* hm_override) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
-    m->W = g.v_width;
-    m->F = g.v_ff;
-    m->heads = g.v_heads;
-    m->hd = g.v_width / g.v_heads;
-    m->patch = g.v_patch;
-    m->image = g.v_image;
-    m->layers = g.v_layers;
-    m->E = g.n_embd;
-    m->theta = g.v_theta;
-    m->text_eps = g.rms_eps;
-    if (m->patch * g.v_merge != kCell || m->hd != kHeadDim) {
-        err = "an image encoder of another patch or head size";
-        return false;
-    }
+    if (!m->init(g, err)) return false;
     int current = 0;
     if (device < 0 && cudaGetDevice(&current) != cudaSuccess) {
         err = "the encoder's device: " + std::string(cudaGetErrorString(cudaGetLastError()));
@@ -293,12 +310,6 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device,
     m->device = device >= 0 ? device : current;
     m->resident = resident;
     const int W = m->W, F = m->F, E = m->E, pp = 3 * m->patch * m->patch;
-    struct Want {
-        std::string name;
-        int type;
-        uint64_t bytes;
-        uint64_t* at;
-    };
     std::vector<Want> globals = {
         {"v.patch_embd", kTypeBF16, (uint64_t) W * pp * 2, &m->g_patch},
         {"v.ln_pre", kTypeF32, (uint64_t) W * 4, &m->g_ln_pre},
@@ -307,30 +318,10 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device,
         {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &m->g_ad_in},
         {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &m->g_ad_out},
     };
-    // the patch embedding widened to fp32 (the pixels stay fp32), the rest as stored
-    uint64_t o = 0;
-    for (Want& w : globals) {
-        *w.at = o;
-        o += align(w.name == "v.patch_embd" ? w.bytes * 2 : w.bytes);
-    }
-    m->g_bytes = o;
     LayerSlices& ls = m->ls;
-    o = 0;
-    auto slice = [&](uint64_t b) {
-        const uint64_t at = o;
-        o += align(b);
-        return at;
-    };
-    ls.qkv = slice((uint64_t) 3 * W * W * 2);
-    ls.out = slice((uint64_t) W * W * 2);
-    ls.gate_up = slice((uint64_t) 2 * F * W * 2);
-    ls.down = slice((uint64_t) W * F * 2);
-    ls.attn_norm = slice((uint64_t) W * 4);
-    ls.ffn_norm = slice((uint64_t) W * 4);
-    ls.bytes = o;
     const uint64_t buffers = m->layers > 0 ? std::min<uint64_t>(2, (uint64_t) m->layers) * ls.bytes : 0;
     const uint64_t ring_bytes = m->g_bytes + buffers;
-    const uint64_t full_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    const uint64_t full_bytes = m->host_bytes;
     m->fd = fd;
     if (ring_bytes != staged_bytes_ring(g) || full_bytes != staged_bytes_full(g)) {
         err = "the encoder's staged size differs from its plan";
@@ -447,17 +438,23 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device,
                 return false;
         }
     }
-    if (resident) {
+    {
         const core::OnDevice on(m->device);
-        const uint64_t region = m->carve(nullptr, m->max_patches()).bytes;
-        if (!cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", err) ||
-            !cuda_ok(cudaMalloc((void**) &m->region_base, region), "the encoder's region", err) ||
-            !blas_ok(cublasCreate(&m->blas), "cublasCreate", err) ||
-            !blas_ok(cublasSetStream(m->blas, m->s), "cublasSetStream", err) ||
-            !blas_ok(cublasSetWorkspace(m->blas, m->region_base + (region - kCublasWorkspace), kCublasWorkspace),
-                     "cublasSetWorkspace", err) ||
-            !blas_ok(cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH), "cublasSetMathMode", err))
-            return false;
+        if (resident) {
+            const uint64_t region = m->carve(nullptr, m->max_patches()).bytes;
+            if (!cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", err) ||
+                !cuda_ok(cudaMalloc((void**) &m->region_base, region), "the encoder's region", err) ||
+                !blas_ok(cublasCreate(&m->blas), "cublasCreate", err) ||
+                !blas_ok(cublasSetStream(m->blas, m->s), "cublasSetStream", err) ||
+                !blas_ok(cublasSetWorkspace(m->blas, m->region_base + (region - kCublasWorkspace), kCublasWorkspace),
+                         "cublasSetWorkspace", err) ||
+                !blas_ok(cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH), "cublasSetMathMode", err))
+                return false;
+        } else {
+            if (!blas_ok(cublasCreate(&m->blas), "cublasCreate", err) ||
+                !blas_ok(cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH), "cublasSetMathMode", err))
+                return false;
+        }
     }
     // the 2D rotary table: positions along the patch grid (twice the widest cell grid) and head pairs, built once
     m->rope_positions = 2 * ((g.v_image - 1) / kCell + 1);
@@ -489,19 +486,27 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, int device,
     return true;
 }
 
-bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
-                          int& n_rows, int& w, int& h, std::string& err) {
+bool ImageEncoder::prepare(const uint8_t* data, size_t bytes, Picture& pic, std::string& err) {
     if (!impl_) {
         err = "no image encoder";
         return false;
     }
-    vision::Image img;
     std::vector<uint8_t> alpha;
-    if (!vision::decode_image(data, bytes, img, err, vision::kMaxImagePixels, &alpha)) return false;
-    vision::over_white(img, alpha);
-    const ImagePlan p = plan_image(img.w, img.h, impl_->image);
+    if (!vision::decode_image(data, bytes, pic.img, err, vision::kMaxImagePixels, &alpha)) return false;
+    vision::over_white(pic.img, alpha);
+    pic.plan = plan_image(pic.img.w, pic.img.h, impl_->image);
+    return true;
+}
+
+bool ImageEncoder::encode(const Picture& pic, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
+                          int& w, int& h, std::string& err) {
+    if (!impl_) {
+        err = "no image encoder";
+        return false;
+    }
+    const ImagePlan p = pic.plan;
     std::vector<float> planar;
-    preprocess(img, p, planar);
+    preprocess(pic.img, p, planar);
     std::vector<float> cells;
     if (!run(planar, p, cells, err)) return false;
     const int E = impl_->E;
@@ -537,20 +542,19 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     if (!m.resident) {
         base = nullptr;
         s = nullptr;
-        blas = nullptr;
         ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
              cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
              cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
         for (int i = 0; ok && i < 2; ++i)
             ok = cuda_ok(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming), "event", err) &&
                  cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
-        ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     }
     if (ok) {
         r = m.carve(base, n);
+        // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
+        // shrinks (ModelAdapter::blas_own_workspaces)
         cublasSetStream(blas, s);
         cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
     }
     const float one = 1.f, zero = 0.f;
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
@@ -674,7 +678,8 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     } else {
         if (s) cudaStreamSynchronize(s);
         if (cs) cudaStreamSynchronize(cs);
-        if (blas) cublasDestroy(blas);
+        // back on the default stream: the stream and the region are freed below
+        cublasSetStream(blas, nullptr);
         for (int i = 0; i < 2; ++i) {
             if (ready[i]) cudaEventDestroy(ready[i]);
             if (freed[i]) cudaEventDestroy(freed[i]);

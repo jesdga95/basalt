@@ -531,6 +531,7 @@ __global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __
     for (int c = warp; c < n; c += 16) {   // by token from here: the pick's tie goes to the lower token
         const int64_t tok = token_of(f.list[c], n_tiles);
         const float y = exact_logit(h, tok, xh, xl, lane);
+        __syncwarp();
         if (lane == 0) {
             f.ex[c] = y;
             f.list[c] = (int) tok;

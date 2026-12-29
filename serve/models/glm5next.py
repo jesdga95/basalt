@@ -261,14 +261,12 @@ class GlmParser:
                 return out
 
     def finish(self) -> list:
-        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported, so an
-        incomplete argument never reaches the client as a call."""
+        """End of generation: flush what is held. A call cut off mid-way is dropped rather than reported and the arguments
+        it streamed stay open, so an incomplete argument never reaches the client as a call."""
         out: list = []
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            if self.stream_tools and self._allowed() and not self.first:
-                out.append(Event("tool_args", "}", call=self.call))
             self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
             self.buf = ""
             self.state = "content"

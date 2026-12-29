@@ -5,6 +5,9 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/builtin.hpp"
 
+#include <exception>
+#include <limits>
+
 #ifndef GGUF_MAIN_DISABLED
 int main(int argc, char** argv) {
     basalt::models::register_builtin_models();
