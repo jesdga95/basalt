@@ -15,6 +15,7 @@ import pathlib
 import re
 import struct
 import sys
+import time
 import warnings
 from collections import deque
 from uuid import uuid4
@@ -54,9 +55,9 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
     a refused overwrite leaves the finished pack under its staging name."""
     try:
         if force:
-            os.replace(partial, out)
+            _move_when_free(os.replace, partial, out)
         elif os.name == "nt":
-            os.rename(partial, out)             # Windows refuses to replace an existing destination
+            _move_when_free(os.rename, partial, out)   # Windows refuses to replace an existing destination
         else:
             try:
                 os.link(partial, out)           # create the destination name only if it is still absent
@@ -71,6 +72,17 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
             raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
         raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
     partial.unlink(missing_ok=True)
+
+
+def _move_when_free(move, partial: pathlib.Path, out: pathlib.Path) -> None:
+    """Move the pack, waiting up to a minute while a Windows scanner keeps the finished file open (a sharing violation)."""
+    for attempt in range(121):
+        try:
+            return move(partial, out)
+        except OSError as e:
+            if getattr(e, "winerror", None) != 32 or attempt == 120:
+                raise
+            time.sleep(0.5)
 
 
 def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:

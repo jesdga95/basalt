@@ -158,6 +158,26 @@ class PublishPackTest(unittest.TestCase):
         self.publish(link=self.NO_LINKS[0], replace=raced)
         self.assertEqual(self.out.read_bytes(), b"pack")
 
+    def test_waits_while_a_windows_scanner_holds_the_pack(self):
+        held = OSError(errno.EACCES, "used by another process")
+        held.winerror = 32
+        for force, call in ((False, "rename"), (True, "replace")):
+            with self.subTest(force=force), mock.patch.object(S.time, "sleep") as sleep:
+                self.partial.write_bytes(b"pack")
+                moves = iter([held, held])
+
+                def move(partial, out, really=getattr(os, call)):
+                    if (e := next(moves, None)) is not None:
+                        raise e
+                    really(partial, out)
+                self.publish(force=force, name="nt", **{call: move})
+                self.assertEqual(self.out.read_bytes(), b"pack")
+                self.assertEqual(sleep.call_count, 2)
+                self.out.unlink()
+        self.partial.write_bytes(b"pack")
+        with mock.patch.object(S.time, "sleep"):
+            self.assert_kept("used by another process", name="nt", rename=held)
+
     def test_failed_move_keeps_the_pack_and_frees_the_name(self):
         for error in (OSError(errno.EIO, "disk error"), FileExistsError(errno.EEXIST, "no rename over a file")):
             with self.subTest(error=error):
@@ -179,8 +199,9 @@ class PublishPackTest(unittest.TestCase):
     def test_failed_rename_and_failed_overwrite_keep_the_pack(self):
         self.out.write_bytes(b"old")
         in_use = PermissionError(errno.EACCES, "in use", "a", 32, "b")
-        self.assert_kept(str(in_use), force=True, replace=in_use)
-        self.assert_kept(str(in_use), name="nt", rename=in_use)
+        with mock.patch.object(S.time, "sleep"):   # on Windows 32 is the error the move waits out
+            self.assert_kept(str(in_use), force=True, replace=in_use)
+            self.assert_kept(str(in_use), name="nt", rename=in_use)
         self.assert_kept("no rename over a file", force=True, replace=FileExistsError(errno.EEXIST, "no rename over a file"))
         self.assertEqual(self.out.read_bytes(), b"old")
 
