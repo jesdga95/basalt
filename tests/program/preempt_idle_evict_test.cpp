@@ -716,30 +716,33 @@ void test_sustained_pressure_drops_permanently_refused_slot() {
             h.opts.conversation_cache_disk_queue_mib = 64;
             std::string disk_err;
             CHECK(h.rt->disk.open(dir.string(), 0x5081ULL, 64ull << 20, disk_err));
-            h.sh->ripe_kv_want = 100 * M;
-            h.sh->ripe_kv_keep = 0;
-            h.make_idle(1, 20.0, 2000 * M, 8192);
-            const std::vector<int32_t> saved_ids = h.rt->bs[1].ids;
-            h.rt->guard_floor = uint64_t(1) << 60;
+            // ConversationStore refuses writes when the temp volume has less than its 4 GiB floor free (e.g. small tmpfs).
+            if (h.rt->disk.put_room(1ull << 20, 64ull << 20) == basalt::core::ConversationStore::PutRoom::Ok) {
+                h.sh->ripe_kv_want = 100 * M;
+                h.sh->ripe_kv_keep = 0;
+                h.make_idle(1, 20.0, 2000 * M, 8192);
+                const std::vector<int32_t> saved_ids = h.rt->bs[1].ids;
+                h.rt->guard_floor = uint64_t(1) << 60;
 
-            CHECK(h.rt->pool_admit(2, 4096, 0).ok());
-            CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
-            CHECK(h.sh->kv_room_take_calls == 0);
+                CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+                CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+                CHECK(h.sh->kv_room_take_calls == 0);
 
-            // Past drop grace while guard_floor stays high: transient refusal must NOT drop slot 1.
-            h.rt->busy_s = 100.0 + drop_grace + 5.0;
-            CHECK(h.rt->pool_admit(2, 6144, 0).ok());
-            CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
-            CHECK(h.sh->kv_room_take_calls == 0);
+                // Past drop grace while guard_floor stays high: transient refusal must NOT drop slot 1.
+                h.rt->busy_s = 100.0 + drop_grace + 5.0;
+                CHECK(h.rt->pool_admit(2, 6144, 0).ok());
+                CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+                CHECK(h.sh->kv_room_take_calls == 0);
 
-            // Once host RAM guard clears and retry cooldown expires, slot 1 parks losslessly to disk.
-            h.rt->guard_floor = 0;
-            h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
-            CHECK(h.rt->pool_admit(2, 8192, 0).ok());
-            CHECK(!h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::None);
-            CHECK(h.sh->kv_room_take_calls == 1);
-            h.rt->disk.flush();
-            CHECK(h.rt->disk.holds(saved_ids, {}, 0));
+                // Once host RAM guard clears and retry cooldown expires, slot 1 parks losslessly to disk.
+                h.rt->guard_floor = 0;
+                h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
+                CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+                CHECK(!h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::None);
+                CHECK(h.sh->kv_room_take_calls == 1);
+                h.rt->disk.flush();
+                CHECK(h.rt->disk.holds(saved_ids, {}, 0));
+            }
         }
         fs::remove_all(dir, ec);
     }
