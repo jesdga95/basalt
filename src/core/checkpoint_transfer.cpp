@@ -176,7 +176,7 @@ void CheckpointDeferral::release() {
     tail_.clear();
 }
 
-bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
+bool CheckpointDeferral::reserve(size_t bytes, std::string& error, size_t max_bounce) {
     if (bytes <= cap_ || !bytes) return true;
     if (dst_ && !finish(error)) return false;
     release();
@@ -201,7 +201,9 @@ bool CheckpointDeferral::reserve(size_t bytes, std::string& error) {
         const size_t pool_locked_bytes = CheckpointBytes::allocator_type::locked_bytes();
         const bool pool_has_pageable =
             platform::kBoundHostRegistration || (pool_reserved > 0 && pool_locked_bytes < pool_reserved);
-        const size_t want_bounce = bounce_bytes_for(bytes, !pool_has_pageable);
+        const size_t raw_bounce = bounce_bytes_for(bytes, !pool_has_pageable);
+        const size_t cap_bounce = max_bounce > kBounceBytes ? max_bounce : kBounceBytes;
+        const size_t want_bounce = raw_bounce < cap_bounce ? raw_bounce : cap_bounce;
         if (cudaHostAlloc((void**) &bounce_, want_bounce, cudaHostAllocPortable) == cudaSuccess) {
             bounce_cap_ = want_bounce;
         } else if (want_bounce > kBounceBytes) {

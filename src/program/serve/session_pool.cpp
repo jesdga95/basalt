@@ -67,8 +67,22 @@ bool SessionRuntime::reserve_checkpoints() {
     if (have_hm) known = true;
     const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, pin_pool) : reserve_ram;
     const uint64_t free_ram = have_hm ? (pin_pool ? hm.pinnable : hm.available) : (known ? budget + reserve_ram : 0);
+    basalt::core::RunningState rs;
+    const bool have_rs = session().running_state(0, false, rs).ok();
+    std::vector<size_t> card_bytes;
+    card_bytes.push_back(bytes);
+    if (have_rs && !rs.peer_regions.empty()) card_bytes.push_back(basalt::core::RunningState::sum(rs.peer_regions));
+    if (have_rs) {
+        int fi = 0;
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) break;
+            card_bytes.push_back(basalt::core::RunningState::sum(later.regions));
+            ++fi;
+        }
+    }
     const uint64_t headroom =
-        basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::bounce_bytes_for(bytes, pin_pool);
+        basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::aggregate_bounce_bytes(card_bytes, pin_pool);
     size_t pool = asked;
     if (known) {
         const uint64_t allowed = budget > headroom ? budget - headroom : 0;
@@ -104,23 +118,48 @@ bool SessionRuntime::reserve_checkpoints() {
                               "per slot can fill the pool and force later turns to reread context",
                               check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
-    if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
-    basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part
-    if (session().running_state(0, false, rs).ok() && !rs.peer_regions.empty()) {
+    const size_t final_reserved = basalt::core::CheckpointBytes::allocator_type::reserved_bytes();
+    const size_t final_locked = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
+    const bool pool_has_pageable = !pin_pool || (final_reserved > 0 && final_locked < final_reserved);
+    size_t bounce_budget = std::numeric_limits<size_t>::max();
+    if (pool_has_pageable) {
+        basalt::platform::HostMemory post_hm;
+        if (basalt::platform::host_available_memory(post_hm)) {
+            const uint64_t pin_usable = basalt::platform::ram_usable(post_hm, reserve_ram, true);
+            const uint64_t avail_after_floor =
+                pin_usable > basalt::platform::kRamHardFloor ? pin_usable - basalt::platform::kRamHardFloor : 0;
+            bounce_budget = (size_t) std::min<uint64_t>(avail_after_floor, std::numeric_limits<size_t>::max());
+        } else if (known) {
+            const uint64_t added = check_pool > 0 && check_pool + 1 > held ? (check_pool + 1 - held) * bytes : 0;
+            const uint64_t floor_plus = added + basalt::platform::kRamHardFloor;
+            const uint64_t rem = budget > floor_plus ? budget - floor_plus : 0;
+            bounce_budget = (size_t) std::min<uint64_t>(rem, std::numeric_limits<size_t>::max());
+        }
+    }
+    const std::vector<size_t> bounce_caps =
+        basalt::core::CheckpointDeferral::plan_bounce_caps(card_bytes, !pool_has_pageable, bounce_budget);
+    size_t cap_idx = 0;
+    if (std::string e; !ckd.reserve(bytes, e, bounce_caps[cap_idx++]))
+        basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
+    if (have_rs && !rs.peer_regions.empty()) {
         const basalt::core::OnDevice on(rs.peer_device);
         ckd_peer_dev = rs.peer_device;
-        if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e))
+        const size_t peer_cap = cap_idx < bounce_caps.size() ? bounce_caps[cap_idx++] : basalt::core::CheckpointDeferral::kBounceBytes;
+        if (std::string e; !ckd_peer.reserve(basalt::core::RunningState::sum(rs.peer_regions), e, peer_cap))
             basalt::log::warn("basalt serve", "deferred checkpoint copy off on the second card: %s", e.c_str());
     }
     int fi = 0;
-    for (const basalt::core::RunningState::LaterCard& later : rs.further) {
-        if (later.regions.empty()) continue;
-        if (fi >= kFurtherCkpt) break;
-        const basalt::core::OnDevice on(later.device);
-        ckd_further_dev[fi] = later.device;
-        if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e))
-            basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
-        ++fi;
+    if (have_rs) {
+        for (const basalt::core::RunningState::LaterCard& later : rs.further) {
+            if (later.regions.empty()) continue;
+            if (fi >= kFurtherCkpt) break;
+            const basalt::core::OnDevice on(later.device);
+            ckd_further_dev[fi] = later.device;
+            const size_t later_cap = cap_idx < bounce_caps.size() ? bounce_caps[cap_idx++] : basalt::core::CheckpointDeferral::kBounceBytes;
+            if (std::string e; !ckd_further[fi].reserve(basalt::core::RunningState::sum(later.regions), e, later_cap))
+                basalt::log::warn("basalt serve", "deferred checkpoint copy off on CUDA%d: %s", later.device, e.c_str());
+            ++fi;
+        }
     }
     ckd_further_n = fi;
     // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.

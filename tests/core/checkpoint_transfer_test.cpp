@@ -135,6 +135,31 @@ int main() {
     check(CheckpointDeferral::bounce_bytes_for(CheckpointDeferral::kMaxBounceBytes * 2, false) ==
               CheckpointDeferral::kMaxBounceBytes,
           "oversized pageable checkpoint caps bounce size");
+    {   // aggregate multi-card bounce budgeting and RAM-floor capping (mixed pool and split near the RAM floor)
+        constexpr size_t mib = size_t(1) << 20;
+        const std::vector<size_t> split3 = {40 * mib, 30 * mib, 20 * mib};
+        check(CheckpointDeferral::aggregate_bounce_bytes(split3, true) == 3 * CheckpointDeferral::kBounceBytes,
+              "locked split aggregates one floor bounce per card");
+        check(CheckpointDeferral::aggregate_bounce_bytes(split3, false) == 90 * mib,
+              "pageable split aggregates per-card bounce sizes");
+        const auto capped_split = CheckpointDeferral::plan_bounce_caps(split3, false, 20 * mib);
+        check(capped_split.size() == 3 && capped_split[0] == 18 * mib && capped_split[1] == 1 * mib &&
+                  capped_split[2] == 1 * mib &&
+                  capped_split[0] + capped_split[1] + capped_split[2] == 20 * mib,
+              "split close to RAM floor caps aggregate bounce to remaining budget");
+        const auto tight_mixed = CheckpointDeferral::plan_bounce_caps({30 * mib}, false, 4 * mib);
+        check(tight_mixed.size() == 1 && tight_mixed[0] == 4 * mib,
+              "mixed pool close to RAM floor caps bounce to post-pool budget");
+        const auto zero_room = CheckpointDeferral::plan_bounce_caps(split3, false, 0);
+        check(zero_room.size() == 3 && zero_room[0] == CheckpointDeferral::kBounceBytes &&
+                  zero_room[1] == CheckpointDeferral::kBounceBytes &&
+                  zero_room[2] == CheckpointDeferral::kBounceBytes,
+              "zero extra room keeps floor bounce per card");
+        CheckpointDeferral capped_def;
+        check(capped_def.reserve(total, err, 2 * mib) && capped_def.bounce_capacity() <= 2 * mib &&
+                  capped_def.bounce_capacity() >= CheckpointDeferral::kBounceBytes,
+              "reserve enforces explicit bounce cap");
+    }
 
     cudaStream_t work = nullptr;
     cuda_check(cudaStreamCreate(&work));
