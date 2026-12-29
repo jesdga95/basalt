@@ -30,24 +30,42 @@ try:
 except ValueError as e:
     ap.error(f"--engine-args: {e}")
 # Reject flags the collector owns, so passthrough cannot silently override the pack/GPU selection.
-# --model is rejected in any position: the engine's startup pre-scan reads every bare --model token.
-# Other owned flags are rejected only in option position: a bare --flag consumes the next token as its
-# value, so e.g. --diag-logits --gpu=1 names a file. (A bare Switch flag followed by an owned token is
-# the accepted residual: the token is read as that flag's value.)
+# Bare --model is rejected in any position: the engine's startup pre-scan reads every such token;
+# --model=... is rejected only in option position. Other owned flags likewise: option position only,
+# following the engine's own consumption (src/model/flag_table.cpp read_flag): value kinds consume the
+# next token, Switch/Custom do not. _noconsume mirrors the Switch/Custom names in
+# include/basalt/model/flag_table.inc at this commit (unknown flags error out in the engine anyway).
 _owned = {"--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
+_noconsume = {
+    "--decode-timing", "--diag-batch-check", "--diag-fixed-experts", "--diag-gpu-check",
+    "--diag-gpu-same", "--diag-main-card-bits", "--diag-serial-prompt", "--diag-sleep-refuse",
+    "--diag-teacher", "--diag-tier-frozen", "--diag-tree-verify", "--eos-ids",
+    "--exp", "--expert-cache", "--force-zero-doorbell", "--gap-warnings",
+    "--gpu-only-full", "--gpu-plan", "--gpu-stages", "--graph-only",
+    "--greedy", "--help", "--kv-pool", "--kv-resident",
+    "--late-edit-checkpoint", "--mmap-experts", "--no-capture", "--no-pool",
+    "--no-prompt-skip", "--no-prompt-split", "--peer-exclusive", "--peer-reserve-mib",
+    "--plan-reclaim-mib", "--prefill", "--profile", "--relaxed-drafting",
+    "--reproducible", "--resident-budget-gib", "--resident-cpu-experts", "--resident-experts",
+    "--route-prior", "--route-tail-skip", "--seed", "--serve",
+    "--stage-timing", "--stats", "--stop-eos", "--temperature",
+    "--tokens", "--tokens-file", "--top-p", "--trace-gap-ms",
+    "--trace-ring", "--vision", "--vision-external", "--vram-elastic",
+    "--wait-stats",
+}
 _bad = set()
 _expect_val = False
 for _t in extra:
     _name = _t.partition("=")[0]
-    if _name == "--model":
+    if _t == "--model":
         _bad.add("--model")
         _expect_val = False
     elif _expect_val:
         _expect_val = False
-    elif _name in _owned:
+    elif _name in _owned or _name == "--model":
         _bad.add(_name)
     else:
-        _expect_val = _t.startswith("--") and "=" not in _t
+        _expect_val = _t.startswith("--") and "=" not in _t and _name not in _noconsume
 if _bad:
     ap.error(f"--engine-args must not set collector-owned flags {', '.join(sorted(_bad))}; use the collector's --gpu/--gpu-mode/--max-context options")
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
