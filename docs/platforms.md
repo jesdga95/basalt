@@ -70,8 +70,8 @@ container runtime and a compatible host driver.
 
 ### Published image
 
-`ghcr.io/jesdga95/basalt` has an image per release for x64 and Arm64: `X.Y.Z` is that release, `latest` the newest stable one. With
-Compose, save this as `compose.yml` beside `appdata/basalt` and `models`, set up as [below](#build-and-run):
+`ghcr.io/jesdga95/basalt` has an image for x64 and Arm64 per release after v0.11.0: `X.Y.Z` is that release, `latest` the newest stable
+one. With Compose, run `mkdir -p appdata/basalt models`, add the [pack and configuration](../README.md#load-qwen4) and save this as `compose.yml` beside them:
 
 ```yaml
 services:
@@ -88,7 +88,7 @@ services:
     restart: unless-stopped
 ```
 
-`docker compose up -d` starts it, and `docker compose pull && docker compose up -d` updates it.
+`docker compose up -d` starts it, and `docker compose pull && docker compose up -d` updates it. The commands below name the image `basalt`: use the full name instead.
 
 ### Build and run
 

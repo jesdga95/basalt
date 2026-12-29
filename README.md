@@ -55,7 +55,7 @@ Continue with [the native installation check](#check-a-native-installation).
 ### Docker
 
 Install Docker and the NVIDIA container runtime on the host. The image includes the Python environment, cuBLAS and FFmpeg
-runtime libraries. Each release has one for x64 and Arm64:
+runtime libraries. Each release after v0.11.0 has one for x64 and Arm64:
 
 ```sh
 docker pull ghcr.io/jesdga95/basalt:latest
@@ -63,7 +63,8 @@ docker tag ghcr.io/jesdga95/basalt:latest basalt    # the name the commands belo
 mkdir -p appdata/basalt models
 ```
 
-[Pinning a version, updating and Docker Compose](docs/platforms.md#published-image) are in the platform notes.
+To update, or to pin a version such as `:0.12.0`, pull that tag and run `docker tag` on it again: `basalt` stays on the old image until then.
+For Docker Compose, see the [platform notes](docs/platforms.md#published-image).
 
 To build the image instead, start from a clean checkout, before adding local configuration or secrets:
 
@@ -97,7 +98,7 @@ It checks the driver, GPU, cuBLAS and Python packages and warns if FFmpeg is mis
 
 ### Load Qwen4
 
-This example uses one Blackwell card. From the Basalt folder on the host, use [uv](https://docs.astral.sh/uv/getting-started/installation/) to download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
+This example uses one Blackwell card. From the Basalt folder on the host (for Docker, the one that holds `models/`), use [uv](https://docs.astral.sh/uv/getting-started/installation/) to download the [Qwen4 NVFP4 pack](docs/models/qwen4-35b-a3b.md):
 
 ```sh
 uv tool run --from huggingface-hub hf download jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt --local-dir models
