@@ -35,6 +35,7 @@ struct Session final : basalt::model::ModelSession {
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
+    int64_t admitted_read = -1;   // the prompt tokens the last admission beside an idle conversation expected to read
     std::function<void()> on_restore, on_read, on_save;
     std::vector<int32_t> cells;
     static constexpr int64_t kWindow = 128;   // window width including the current row
@@ -194,6 +195,10 @@ struct Session final : basalt::model::ModelSession {
         if ((size_t) n > cells.size() || !std::equal(tokens, tokens + n, cells.begin()))
             return {Status::Error, "history differs from copied cells"};
         return {};
+    }
+    uint64_t prompt_preempt_wanted(int64_t, int64_t prompt_tokens, const basalt::model::ModelSession* const*, int) override {
+        admitted_read = prompt_tokens;
+        return 0;
     }
     Result kv_back(int64_t) override {
         if (refuse_backs > 0) { --refuse_backs; return {Status::Refused, "injected pool pressure"}; }

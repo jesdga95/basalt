@@ -115,7 +115,7 @@ int64_t SessionRequest::held_tokens(int* source) {
         runtime_.disk.each_live(adapter, offer_parked);
     }
     if (runtime_.conversations) runtime_.conversations->each_checkpoint(adapter, offer_parked);
-    if (runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
+    if (!req_no_disk && runtime_.disk.enabled()) runtime_.disk.each_checkpoint(adapter, offer_parked);
     // The held ids replace the prompt's: what matched it by ids past them no longer does.
     if (spelled.respelled()) {
         if (source != nullptr) *source = spelled_from;
