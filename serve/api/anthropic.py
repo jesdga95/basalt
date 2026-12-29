@@ -5,6 +5,7 @@ import json
 import uuid
 from contextlib import closing
 
+from serve.api import safeguards
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
 from serve.frontend import Event
 from serve.prompt import tokens_known
@@ -52,6 +53,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return "content_block_delta", e
 
     streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
+    announced: dict = {}                           # every tool_use block the reply opens, in wire order, for the review
+    cur_call = None                                # the call whose input_json_delta pieces are arriving now
     with closing(svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
                          pin_session=pin_session, on_taken=on_taken,
                          stream_tools=bool(req.get("stream")))) as inference:
@@ -63,15 +66,23 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 ev: Event = x
                 ev_kind = ev.kind
                 if ev_kind == "tool_args":
+                    cid = ev.call.id if ev.call is not None else cur_call
+                    if cid is not None and cid in announced:
+                        announced[cid]["args"] += ev.text or ""
                     d = {"type": "input_json_delta", "partial_json": ev.text}
                     if want_lp:
                         yield delta(d, "tool")
                     else:
                         yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
                     continue
-                if ev_kind == "tool_call" and ev.call.id in streamed:
-                    finished.add(ev.call.id)
-                    continue
+                if ev_kind == "tool_call" and ev.call is not None:
+                    info = announced.setdefault(ev.call.id, {"name": ev.call.name, "args": "", "arguments": None})
+                    info["done"] = True
+                    if isinstance(ev.call.arguments, dict):
+                        info["arguments"] = ev.call.arguments
+                    if ev.call.id in streamed:
+                        finished.add(ev.call.id)
+                        continue
                 want = _EVENT_BLOCK_KIND[ev_kind]
                 if want != "tool_use":
                     text = ev.text
@@ -102,6 +113,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     continue
                 if ev_kind == "tool_start":
                     streamed.add(ev.call.id)
+                    cur_call = ev.call.id
+                    announced.setdefault(ev.call.id, {"name": ev.call.name, "args": "", "arguments": None})
                     used_tool = True
                 if open_kind is not None:
                     yield close()
@@ -141,6 +154,16 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
                 if want_lp:                             # entries no delta took (a call's closing markup)
                     last["logprobs"] = logprobs_part(lps["content"], lps["reasoning"], lps["tool"])
+                types = safeguards.requested_types(req)
+                if types and x["finish"] in ("stop", "length"):
+                    # auto mode's review: message_delta waits for the judge, and the stream stays alive on its beats
+                    results = []
+                    for beat, payload in safeguards.verdict_stream(svc, req, announced, cancel):
+                        if beat == "beat":
+                            yield ("ping", {"type": "ping"}) if started and req.get("stream") else None
+                        else:
+                            results = payload
+                    last["delta"]["safeguard_results"] = results
                 yield "message_delta", last
                 yield "message_stop", {"type": "message_stop"}
 
@@ -247,6 +270,9 @@ def anthropic_collect(events) -> dict:
                        "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 0, "output_tokens": 0}}
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")
+            reviewed = e["delta"].get("safeguard_results")
+            if reviewed is not None:
+                msg["safeguard_results"] = reviewed
             msg["usage"].update(e["usage"])
             if e.get("timings"):
                 msg["timings"] = e["timings"]
