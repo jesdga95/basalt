@@ -28,6 +28,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
+#include "models/deepseek41/dense_exl3_prompt.hpp"
 #include "models/deepseek41/dspark.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
 #include "models/deepseek41/prefill.hpp"
@@ -440,6 +441,17 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
+    // dense EXL3 prompt Q8 scratch (ledger 3592): the batched attention's and the dense shared experts' scratch;
+    // 0 for packs without dense EXL3 prompt tensors
+    d.dense_q8_bytes = attn_batch_dense_q8_bytes(*this);
+    for (int il = 0; il < g.n_layers; ++il) {
+        const DevTensor* gt = tensor(il, "ffn_gate_shexp.weight");
+        if (gt && basalt::kernels::dense_exl3_k2(gt->type) != 0) {
+            d.dense_q8_bytes += dense_exl3_shared_bytes(g.n_embd, (int64_t) g.n_ff_exp * std::max(g.n_shared, 1),
+                                                        prefillp::kSharedRows);
+            break;
+        }
+    }
     return d;
 }
 

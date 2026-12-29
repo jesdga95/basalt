@@ -12,6 +12,7 @@
 #include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -31,6 +32,19 @@ inline void exl3_prompt_gemm(const void* blob, int64_t K, int64_t rows, int k2, 
     basalt::prefill::q8::quantize(x, rows_count, K, ld_x, act, stream);
     basalt::prefill::q8::gemm(codes, scales, rows, K, act, rows_count, dst, ld_dst, basalt::prefill::q8::Epilogue::Store,
                               stream);
+}
+
+/// Device bytes of the dense EXL3 shared-expert prompt scratch PrefillFfnImpl::init allocates for a pack whose
+/// shared experts are dense EXL3 (ffn_gate_shexp / ffn_up_shexp [n_ff x n_embd] and ffn_down_shexp [n_embd x n_ff]):
+/// the Q8-plane weight scratch of the larger projection (prefill_ffn.cpp q8w_bytes_ / q8w_), the activation planes
+/// of `shared_rows` rows over the wider side (q8_act_) and the FP32 hidden rows between the up and down products
+/// (h_, shared_rows x n_ff floats). Counted by DsModel::prompt_dims in Dims::dense_q8_bytes.
+inline uint64_t dense_exl3_shared_bytes(int64_t n_embd, int64_t n_ff, int shared_rows) {
+    if (n_embd <= 0 || n_ff <= 0 || shared_rows <= 0) return 0;
+    const int64_t cols = std::max(n_embd, n_ff);
+    const size_t w = std::max(kernels::dense_q8_scratch_bytes(n_ff, n_embd), kernels::dense_q8_scratch_bytes(n_embd, n_ff));
+    return (uint64_t) w + (uint64_t) basalt::prefill::q8::act_bytes(shared_rows, cols) +
+           (uint64_t) shared_rows * (uint64_t) n_ff * sizeof(float);
 }
 
 }  // namespace basalt::models::deepseek41
