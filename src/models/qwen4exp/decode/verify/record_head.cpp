@@ -8,6 +8,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -38,7 +39,7 @@ bool Verifier::WindowRecorder::head() {
         int tap = -1;
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) tap = (int) k;
-        const bool tap_read = tap >= 0 && fuse_head_gr && dec_hc && N == 2048 && hc_fp8_mix_has(hd->data);
+        const bool tap_read = false;   // Ada hc_fused_read does not write h.tap_bf16; use the explicit tap copy below
         if (fuse_head_gr) {
             std::vector<FusedGrArgs> fa((size_t) std::max(T, 1));   // a window may be wider than one read's tile
             for (int t = 0; t < T; ++t) {
@@ -82,7 +83,10 @@ bool Verifier::WindowRecorder::head() {
                 }
             }
         }
-        if (tap >= 0 && !tap_read) copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+        if (tap >= 0 && !tap_read) {
+            if (v_.df_hc_mean_) dflash2_tap(Rt(0), T, (int) HC, (int) N, v_.df_taps_ + tap * N, v_.df_ld_, cs);
+            else copy_2d_f32_to_bf16(v_.df_taps_ + tap * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+        }
         if (tap >= 0 && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
