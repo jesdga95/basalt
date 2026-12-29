@@ -229,6 +229,7 @@ private:
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
     void stamp_entry_locked(Entry& e);
+    void inherit_prefix_hits_locked(Entry& fresh) const noexcept;
     void drop_previous_locked(Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);

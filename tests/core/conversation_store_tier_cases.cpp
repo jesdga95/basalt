@@ -634,6 +634,118 @@ void value_eviction_keeps_reused_conversation(const std::string& dir, uint64_t i
         CHECK(st.holds(third_ids, {}, 0));
         remove_dir(d);
     }
+
+    // 3. Growing conversation via write() inherits prefix hits so newer turns do not reset to 0 and lose to older turns.
+    {
+        const std::string d = dir + "-grow-write";
+        remove_dir(d);
+        Store st;
+        std::string err;
+        CHECK(st.open(d, id, two_budget, err, true));
+        CHECK(st.write(source(a), err));
+        const auto ma = st.best(pa.data(), pa.size(), {}, 0);
+        SavedConversation got;
+        for (uint32_t r = 1; r <= 4; ++r) CHECK(st.load(ma, got, err) && got.hits == r);
+
+        std::vector<int32_t> grow_ids = a.live.ids;
+        for (int i = 0; i < 16; ++i) grow_ids.push_back(9000 + i);
+        const SavedConversation a_grow = image(grow_ids, {});
+        CHECK(st.write(source(a_grow), err));
+        const auto pa_grow = prompt_at(a_grow.live.ids, a_grow.live.ids.size());
+        const auto mg = st.best(pa_grow.data(), pa_grow.size(), {}, 0);
+        CHECK(mg.tokens == (int64_t) a_grow.live.ids.size());
+        CHECK(st.load(mg, got, err) && got.hits == 5);   // inherited 4 from prefix + 1 from this load
+
+        // Write B (1 hit) and then C (0 hits) under 2-snapshot budget -> B is evicted, grown A stays.
+        CHECK(st.write(source(b), err));
+        const auto mb = st.best(pb.data(), pb.size(), {}, 0);
+        CHECK(st.load(mb, got, err) && got.hits == 1);
+        CHECK(st.write(source(c), err));
+        CHECK(st.holds(a_grow.live.ids, {}, 0));
+        CHECK(!st.holds(b.live.ids, {}, 0));
+        CHECK(st.holds(c.live.ids, {}, 0));
+        remove_dir(d);
+    }
+
+    // 4. Tight 1.5-snapshot put() budget: evict_locked() evicts the shorter prefix BEFORE drop_previous_locked(),
+    // so prefix hit inheritance must run prior to trimming in put().
+    {
+        const std::string d = dir + "-grow-put-tight";
+        remove_dir(d);
+        Store st;
+        std::string err;
+        const uint64_t one_half_budget = one_bytes + one_bytes / 2;
+        CHECK(st.open(d, id, one_half_budget, err, true));
+        SavedConversation base = make_conv(21);
+        base.hits = 5;
+        std::vector<int32_t> ext_ids = base.live.ids;
+        for (int i = 0; i < 16; ++i) ext_ids.push_back(21000 + i);
+        SavedConversation ext = image(ext_ids, {});   // ext.hits == 0
+        CHECK(st.put(std::move(base), 1ull << 30));
+        st.flush();
+        CHECK(st.put(std::move(ext), 1ull << 30));
+        st.flush();
+        CHECK(st.stats().evicted >= 1);
+        const auto pe = prompt_at(ext_ids, ext_ids.size());
+        const auto me = st.best(pe.data(), pe.size(), {}, 0);
+        SavedConversation got;
+        CHECK(me.tokens == (int64_t) ext_ids.size() && st.load(me, got, err));
+        CHECK(got.hits == 6);   // inherited 5 before base was evicted + 1 from load
+        remove_dir(d);
+    }
+
+    // 5. Image prefix rules & same-snapshot rewrite: adding an image at the new turn inherits prefix hits,
+    // changing an earlier image does not, and rewriting the same snapshot preserves max(old.hits, fresh.hits).
+    {
+        const std::string d = dir + "-imgs-rewrite";
+        remove_dir(d);
+        Store st;
+        std::string err;
+        CHECK(st.open(d, id, 1ull << 30, err, true));
+        SavedConversation base = make_conv(31);
+        const ConversationImageKey img_early{10, 0xAAAULL};
+        const ConversationImageKey img_early_alt{10, 0xBBBULL};
+        const ConversationImageKey img_late{52, 0xCCCULL};
+        base.live.imgs = {img_early};
+        base.hits = 5;
+        const std::vector<int32_t> base_ids = base.live.ids;
+        CHECK(st.put(SavedConversation(base), 1ull << 30));
+        st.flush();
+
+        // Same-snapshot rewrite with lower fresh.hits keeps old.hits (5), then higher fresh.hits (8) wins.
+        SavedConversation same_low = base;
+        same_low.hits = 1;
+        CHECK(st.put(std::move(same_low), 1ull << 30));
+        st.flush();
+        const auto pb_img = prompt_at(base_ids, base_ids.size());
+        SavedConversation got;
+        auto m = st.best(pb_img.data(), pb_img.size(), {img_early}, 0);
+        CHECK(m.tokens == (int64_t) base_ids.size() && st.load(m, got, err) && got.hits == 6);
+        SavedConversation same_high = base;
+        same_high.hits = 8;
+        CHECK(st.put(std::move(same_high), 1ull << 30));
+        st.flush();
+
+        // Adding a new image at the new turn inherits the 8 hits.
+        std::vector<int32_t> ext_ids = base_ids;
+        for (int i = 0; i < 16; ++i) ext_ids.push_back(31000 + i);
+        SavedConversation added_img = image(ext_ids, {});
+        added_img.live.imgs = {img_early, img_late};
+        CHECK(st.put(std::move(added_img), 1ull << 30));
+        st.flush();
+        const auto pe = prompt_at(ext_ids, ext_ids.size());
+        m = st.best(pe.data(), pe.size(), {img_early, img_late}, 0);
+        CHECK(m.tokens == (int64_t) ext_ids.size() && st.load(m, got, err) && got.hits == 9);
+
+        // Changing an earlier image does NOT inherit the prefix's hits.
+        SavedConversation changed_img = image(ext_ids, {});
+        changed_img.live.imgs = {img_early_alt, img_late};
+        CHECK(st.put(std::move(changed_img), 1ull << 30));
+        st.flush();
+        m = st.best(pe.data(), pe.size(), {img_early_alt, img_late}, 0);
+        CHECK(m.tokens == (int64_t) ext_ids.size() && st.load(m, got, err) && got.hits == 1);
+        remove_dir(d);
+    }
 }
 
 }  // namespace conversation_store_test
