@@ -254,7 +254,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
                     watch = ThinkWatch()
-                    reasoning_parts = []                # reasoning text for the repeated-passage guard
+                    reasoning_parts = []            # reasoning text for the repeated-passage guard
                     next_reasoning_check = LOOP_CHECK_EVERY
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
@@ -519,6 +519,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 for ev in _coalesce(evs, not more_now):
                                     if ev.kind == "reasoning":
                                         reasoning_parts.append(ev.text or "")
+                                for ev in _coalesce(evs, not more_now):
                                     yield "event", ev
                                 if evs:
                                     last_out = time.monotonic()
@@ -533,8 +534,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                                                       self.thinking_max_codeblocks)
                                 repeated_passage = ""
                                 if (self.thinking_loop_coverage > 0 and parser.state == "reasoning"
-                                        and thinking_n >= next_reasoning_check and not parser.buf
-                                        and not detok.pending()):
+                                        and thinking_n >= next_reasoning_check and at_text_boundary(parser, detok)):
                                     next_reasoning_check = thinking_n + LOOP_CHECK_EVERY
                                     coverage = reasoning_repeat_coverage("".join(reasoning_parts))
                                     if coverage >= self.thinking_loop_coverage:

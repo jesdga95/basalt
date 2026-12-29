@@ -5,6 +5,160 @@ on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the integra
 (Arm64, sm_121), with what does not fit in VRAM
 (the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basaltllm.com](https://basaltllm.com).
 
+## Local addition: Turing (sm_75) TP2 for Muse-Glimmer 1.5 30B
+
+This checkout also adds an opt-in **two-card tensor-parallel (TP2)** engine for **Muse-Glimmer 1.5 30B** (NVFP4
+`.basalt` pack, 52 layers, DFlash2 drafter, optional vision sidecar) on NVIDIA Turing (`sm_75`, NVLink/CUDA P2P). It is
+a standalone executable, `bin/basalt-tp2-museglimmer`, with its own vision sidecar
+`bin/basalt-vision-tp2-museglimmer`; the Qwen4 TP2 target and the Blackwell `bin/basalt` engine are unchanged.
+Enable it with `-DBASALT_MUSEGLIMMER_TP2=ON` (which requires `-DBASALT_TP2=ON` for the shared `tp2_grammar` library).
+
+### Model download
+
+Download the `.basalt` pack from [jesdga/Muse-Glimmer-1.5-Basalt](https://huggingface.co/jesdga/Muse-Glimmer-1.5-Basalt):
+
+```sh
+hf download jesdga/Muse-Glimmer-1.5-Basalt --local-dir /path/to/Muse-Glimmer-1.5
+```
+
+The downloaded pack is self-contained: it holds the NVFP4 weights, the tokenizer files under `tokenizer/`, the sampling
+defaults, and the vision tensors (`v.*`) read by the vision sidecar.
+
+### Metadata pack
+
+The engine reads the model pack directly, while Basalt's Python server mounts it through a metadata/tokenizer `.basalt`
+pack built by `tools/tp2_meta_pack.py`. Extract the tokenizer directory from the model pack and generate the metadata
+pack (run from the repository root):
+
+```sh
+PACK=/path/to/Muse-Glimmer-1.5/<downloaded>.basalt
+TOK_DIR=/tmp/glimmer-tokenizer
+META=/path/to/glimmer-meta.basalt
+mkdir -p "$TOK_DIR"
+python3 - "$PACK" "$TOK_DIR" <<'PYEOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, "tools")
+from model_file import ModelFile
+pack, out = sys.argv[1], Path(sys.argv[2])
+m = ModelFile(pack)
+for name in ("vocab.json", "merges.txt", "token_type.json", "tokenizer.json", "chat_template.jinja"):
+    (out / name).write_bytes(m.read("tokenizer/" + name))
+PYEOF
+
+python3 tools/tp2_meta_pack.py \
+  --tokenizer "$TOK_DIR" \
+  --name muse-glimmer-1.5-30b-nvfp4-tp2 \
+  --arch museglimmer \
+  --chat-protocol museglimmer \
+  --sampling-from "$PACK" \
+  --vision-source "$PACK" \
+  --out "$META"
+```
+
+`--sampling-from` copies the pack's sampling defaults (temperature 1.0, top-p 0.95, top-k 64) into the metadata pack;
+`--vision-source` records a reference to the model pack's vision tensors (no projector copy). Omit `--vision-source`
+for a text-only deployment (and start with `VISION=off`). The example launcher below extracts the tokenizer and
+generates this metadata pack automatically under `$CACHE` on its first start, so the manual steps are only needed for a
+pre-built pack or custom paths.
+
+### Build
+
+Use a dedicated build directory so the Qwen4 TP2 build (`build/` and its `release` preset) is left unchanged:
+
+```sh
+cmake -S . -B build-museglimmer -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBASALT_MODELS=qwen4exp -DBASALT_TP2=ON -DBASALT_MUSEGLIMMER_TP2=ON \
+  -DBASALT_PYTHON_ENV=OFF
+cmake --build build-museglimmer --target basalt-tp2-museglimmer basalt-vision-tp2-museglimmer -j 16
+```
+
+`BASALT_TP2=ON` is required because `BASALT_MUSEGLIMMER_TP2` links the shared `tp2_grammar` library;
+`BASALT_MODELS=qwen4exp` is the model set that provides it. Both targets build for `sm_75` (CUDA architecture
+`75-real`) and install to `bin/basalt-tp2-museglimmer` and `bin/basalt-vision-tp2-museglimmer`. `-DBASALT_PYTHON_ENV=OFF`
+assumes an existing Python server environment; omit it to let CMake create `.venv` with `uv`.
+
+### Run
+
+[basalt_museglimmer-tp2-nvlink-example.sh](basalt_museglimmer-tp2-nvlink-example.sh) wraps the server mount: it
+extracts the tokenizer, builds the metadata pack and runs Basalt's `serve.server` through `tools/tp2_engine.py`. Set
+`PACK` to the downloaded model pack:
+
+```sh
+PACK=/path/to/Muse-Glimmer-1.5/<downloaded>.basalt \
+  ./basalt_museglimmer-tp2-nvlink-example.sh start
+
+# Override the cards and API port as needed (for example GPUs 0,1):
+PACK=/path/to/Muse-Glimmer-1.5/<downloaded>.basalt GPUS=0,1 PORT=8096 VISION=1 \
+  ./basalt_museglimmer-tp2-nvlink-example.sh start
+```
+
+`start` and `restart` wait for `/v1/status` to report `loaded=true` and run the warm-up; `up` stays in the foreground,
+prints the ready URL and tails the logs (Ctrl-C stops); `status`, `stop` and `log` are also supported. Defaults are
+GPUs 0,1, port 8096, `MAX_CONTEXT=1048576`, `SPEC=7`, `DRAFT=dflash2`, `LOOKUP=7`, `LOOKUP_NGRAM=8`,
+`DRAFT_MIN_JOINT_P=0.25`, `VISION=1` (vision sidecar on GPU 1), a 2048 MiB conversation cache with 4 slots and 6 prompt
+checkpoints. Set `VISION=off` for text-only serving; other overrides are listed in the script header. The server
+exposes the OpenAI and Anthropic compatible APIs at `http://127.0.0.1:8096/v1`.
+
+To run the engine directly without the Python server (sFNX line protocol over stdin/stdout):
+
+```sh
+CUDA_VISIBLE_DEVICES=0,1 bin/basalt-tp2-museglimmer --serve \
+  --native "$PACK" \
+  --draft dflash2 --draft-model "$PACK" \
+  --max-context 1048576 --spec 7 --lookup 7 --lookup-ngram 8 \
+  --conversation-cache-mib 2048
+```
+
+### Benchmark
+
+Measured on two RTX 2080 Ti cards in TP2 (GPUs 0,1, `--spec 7 --lookup 7`, 1M-token context, temperature 0, 256
+generated tokens). Prefill is prompt throughput; decode is predicted throughput. The warm 200k row reused 9,391 prefix
+tokens; the cold row reused none.
+
+| Context | Prefill | Decode (256 tokens) |
+| --- | ---: | ---: |
+| 10k (9,405 tokens, cold) | **2,788 ms / 3,373 tok/s** | **119.6 tok/s** |
+| 200k (188,112 tokens, 9,391 prefix reused) | **81,845 ms / 2,184 tok/s** | **95.5 tok/s** |
+| 200k (188,113 tokens, cold) | **84,044 ms / 2,238 tok/s** | **92.5 tok/s** |
+
+GPUs 0,1 are symmetric (about 146-151 TOPS each in INT8 GEMM). On GPUs 2,3, where GPU 3 also drives the desktop, the
+same build measured about 4-5.6% lower prefill/decode throughput.
+
+### Optimizations
+
+**Prefill:**
+
+- INT8 prefill path: block-256 Walsh-Hadamard transform and per-row INT8 weights/activations through cuBLAS INT8 GEMM,
+  a direct NVFP4 to INT8 dequant kernel, 8,192-token chunks with FFN gate/up token tiling, and a side-stream asynchronous
+  weight-dequant pipeline using double-buffered per-layer slabs with gate/up deduplication.
+- FA2 sm_75 prompt attention: vendored FlashAttention-2/CUTLASS kernel with `128x128` tiles, Q kept in registers, a
+  shared Q/K memory tile and a head-inner grid; sliding-window layers use FA2 `Is_local` over a staged sliding-window ring.
+- Fused epilogues: bit-exact SwiGLU + WHT256 INT8 quantization and attention-gate + quantization kernels; bidirectional
+  NVLink P2P reduce + norm + next-layer norm; TP2-parallel INT8 tap projections for the drafter.
+
+**Decode:**
+
+- Weight/embedding placement fix, fast E2M1 NVFP4 decode, in-place 1-byte UE4M3 scale reads, 4-warp/`rpw=4` GEMV
+  scheduling, and fused multi-segment QKV / gate-up GEMV projections.
+- Tensor-core FlashDecoding (`tc_64`, 64-key `RPC=4/8` and 32-key 2-CTA/SM full-attention splits), single-pass
+  shared-memory merge with fused attention gating/quantization, verification-row KV sharing, and event-free peer-flag
+  TP2 synchronization with per-draft-width CUDA graphs.
+- DFlash2 drafter: TP2 gate/up and down splits, BF16-to-Q8S convolution projections, tensor-core sliding-window
+  attention, multi-block top-k, dual-card head with pinned transfers, fused dynamic-conv pre/quantization,
+  stream-integrated commit, adaptive SPEC 3/5/7 with joint-confidence early exit, 8-gram context lookup, and startup
+  graph warm-up.
+- Multi-block sampling (24-way float4 splits) and pinned candidate/argmax staging; asynchronous dual-card NVFP4 token
+  embedding.
+
+**Cache and stability:**
+
+- Token and image-fingerprint prefix KV reuse plus a multi-session conversation cache (RAM LRU and optional `.glc` disk
+  tier, sliding-ring checkpoints, drafter window rebuild).
+- Fixed a prefill P2P race where rank 0 could overwrite `pf_o_[0]` before rank 1 finished reading it, which had
+  corrupted the first generated token after a chunked prefill and leaked reasoning into content.
+
 ## Local addition: Turing (sm_75) TP2 for Qwen4-35B-A3B
 
 This checkout adds an opt-in **two-card tensor-parallel (TP2)** engine for **Qwen4-35B-A3B** on NVIDIA Turing (`sm_75`,

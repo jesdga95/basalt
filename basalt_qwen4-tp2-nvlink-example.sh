@@ -165,7 +165,7 @@ check() {
 
 write_config() {
     mkdir -p "$CACHE"
-    meta_args=(--tokenizer "$TOKENIZER" --name "$MODEL_NAME" --out "$META_PACK")
+    meta_args=(--tokenizer "$TOKENIZER" --name "$MODEL_NAME" --sampling-from "$NATIVE" --out "$META_PACK")
     if [ -n "$VISION_MODE" ]; then
         meta_args+=(--mmproj "$VISION_MMPROJ")
     fi

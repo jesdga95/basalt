@@ -20,13 +20,22 @@ ROOT = Path(__file__).resolve().parents[1]
 GRAMMAR_ENABLED = os.environ.get("BASALT_TP2_GRAMMAR", "1").strip().lower() not in ("0", "off", "false", "no")
 
 # Engine flags this adapter accepts; the server's flag checks only pass config words listed here.
-FLAGS = ("--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec", "--lookup", "--conversation-cache-mib",
-         "--batch", "--max-running") + (("--grammar",) if GRAMMAR_ENABLED else ()) + (
+FLAGS = ("--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec",
+         "--lookup", "--lookup-ngram", "--lookup-draft-tokens", "--draft-min-joint-p",
+         "--conversation-cache-mib", "--conversation-cache-slots", "--conversation-cache-disk-mib",
+         "--conversation-cache-dir", "--conversation-cache-min-tokens", "--conversation-cache-disk-min-tokens",
+         "--conversation-cache-eviction", "--prompt-cache", "--prompt-cache-every", "--prompt-cache-root",
+         "--checkpoint-pool-mib", "--batch", "--max-running") + (("--grammar",) if GRAMMAR_ENABLED else ()) + (
          "--model", "--gpu", "--gpu-mode", "--gpu-share", "--vision-external")
 # Server-side settings the TP2 engine does not take: their value is consumed and left out.
 DROP_VALUE = frozenset({"--model", "--gpu", "--gpu-mode", "--gpu-share"})
-PASS_VALUE = frozenset({"--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec", "--lookup",
-                        "--conversation-cache-mib", "--batch", "--grammar"})
+PASS_VALUE = frozenset({"--native", "--mtp", "--draft", "--draft-model", "--draft-vocab", "--max-context", "--spec",
+                        "--lookup", "--lookup-ngram", "--lookup-draft-tokens", "--draft-min-joint-p",
+                        "--conversation-cache-mib", "--conversation-cache-slots",
+                        "--conversation-cache-disk-mib", "--conversation-cache-dir",
+                        "--conversation-cache-min-tokens", "--conversation-cache-disk-min-tokens",
+                        "--conversation-cache-eviction", "--prompt-cache", "--prompt-cache-every",
+                        "--prompt-cache-root", "--checkpoint-pool-mib", "--batch", "--grammar"})
 
 
 def gpu_plan(args: list[str]) -> dict:

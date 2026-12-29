@@ -47,6 +47,15 @@ def reasoning_repeat_coverage(text: str) -> float:
     return len(covered) / LOOP_TEXT_WINDOW
 
 
+def at_text_boundary(parser, detok) -> bool:
+    """A pass can end between complete characters and tags. A parser must keep trimmable gaps out of buf."""
+    return not parser.buf and not detok.pending()
+
+
+def can_close_thinking(parser, detok) -> bool:
+    return parser.state == "reasoning" and at_text_boundary(parser, detok)
+
+
 def phase_sampling(sampling, thinking: bool, in_thinking: bool):
     """A pass's sampling and whether it runs at the thinking temperature. A request may run its thinking block at
     `thinking_temperature` and its answer at `temperature`. A pass that starts inside the block samples at the
