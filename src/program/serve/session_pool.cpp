@@ -184,11 +184,13 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
     const bool can_stream = disk_wants && session().streams_cells();
     const bool stream_first = basalt::program::serve::idle_slot_prefers_stream(park_mode_route(), can_stream, integrated_gpu);
     const auto guard = guard_park_floor();
-    bool written = false, beside_failed = false, refused_before = false;
+    bool written = false, beside_failed = false, refused_before = false, disk_later = false;
     auto stream = [&] {
         std::string se;
+        basalt::core::Admission stream_why;
         written = write_streamed(ids, imgs, cks, adapter, guard, "disk write", se, true,
-                                 in_window_ ? nullptr : &beside_failed, &refused_before);
+                                 in_window_ ? nullptr : &beside_failed, &refused_before, &stream_why);
+        if (!written && park_refusal_retryable(true, stream_why.check)) disk_later = true;
     };
     bool stored = stream_first && disk_has(ids, imgs, cks, adapter);
     if (stream_first && !stored) stream();
@@ -247,14 +249,21 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
         // the single way Basalt had before --conversation-cache-park-mode
         if (!written && (!can_stream || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
-            disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
-            basalt::core::SavedConversation image;
-            std::string e;
-            if (capture(image, ids, imgs, {}, adapter, e)) {
-                image.checkpoints = cks;
-                to_disk = disk.put(std::move(image), disk_queue_cap());
+            disk.fits(est, disk_queue_cap())) {
+            basalt::core::Admission disk_why;
+            if (!disk.takes(est, disk_queue_cap())) {
+                disk_later = true;
+            } else if (!capture_admit(est, guard, &disk_why)) {
+                if (park_refusal_retryable(true, disk_why.check)) disk_later = true;
             } else {
-                basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+                basalt::core::SavedConversation image;
+                std::string e;
+                if (capture(image, ids, imgs, {}, adapter, e)) {
+                    image.checkpoints = cks;
+                    to_disk = disk.put(std::move(image), disk_queue_cap());
+                } else {
+                    basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+                }
             }
         }
     }
@@ -264,7 +273,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
         set_active(active);
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
         const ParkRefusal kind =
-            park_refusal_retryable(try_ram, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+            disk_later || park_refusal_retryable(try_ram, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
         if (note_park_refusal(b, since, kind)) {
             std::string reason;
             if (!try_ram) reason = "RAM not attempted";
