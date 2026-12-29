@@ -602,7 +602,33 @@ bool Runtime::batch_round() {
     int spec_cap = 0, per_slot_cap = 0;
     bool confident = false;
     const bool pipe_ready = n_act >= 2 && !any_reading && all_act_pipe_ok();
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    const auto& first = slot_session(act[0]);
+    const int pack_limit = spec && !any_reading && !dcost_on ? first.packed_draft_rows(n_act) : 0;
+    const bool packed = pack_limit > 0 && pack_limit <= cap / n_act &&
+                        std::none_of(act.begin(), act.end(), [&](int b) { return bs[(size_t) b].gate != nullptr; });
+    if (packed) {
+        // Only committed history can widen the group. Neither neural IDs nor later draft chances enter this choice.
+        const int width = first.max_window();
+        const bool copies = width <= cap / n_act && std::all_of(act.begin(), act.end(), [&](int b) {
+            const BSlot& sl = bs[(size_t) b];
+            int32_t next;
+            return sl.sfx && !(sl.guard && sl.guard->on()) && sl.max_new - sl.produced >= width &&
+                   slot_context(b) - sl.p >= width && sl.sfx->propose(1, &next) == 1 &&
+                   sl.sfx->last_match() >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER;
+        });
+        per_slot_cap = copies ? width : pack_limit;
+        spec_cap = per_slot_cap * n_act;
+        wins.resize(act.size());
+        rows.resize(act.size());
+        for (size_t i = 0; i < act.size(); ++i) {
+            const BSlot& sl = bs[(size_t) act[i]];
+            if (!copies) wins[i].packed_rows = packed_neural_rows(sl.dprob, sl.n_dr, pack_limit);
+            slot_window_begin(act[i], wins[i], per_slot_cap);
+            rows[i] = wins[i].T;
+        }
+    } else {
+        plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident, n_act, dcost_on);
+    }
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     int total_rows = 0;
@@ -681,7 +707,7 @@ bool Runtime::batch_round() {
     if (dcost_on && n_act > 1 && ++dc_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
     int round_tokens = 0, round_fin = 0;
-    const bool full_windows = slot_session(act[0]).full_draft_windows(n_act);
+    const bool full_windows = packed || first.full_draft_windows(n_act);
     double round_win_ms = 0.0, round_draft_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
@@ -756,8 +782,8 @@ bool Runtime::batch_round() {
         // full draft windows: a slot that drafts asks for the drafts the next round's window can take, its share at the
         // slots that did not finish (a ceiling: admissions and the round's split can leave it less)
         const int n_next = std::max(1, n_act - round_fin);
-        const int next_most = std::min(full_window_rows(slot_session(act[0]).round_rows(n_next), n_next),
-                                       slot_session(act[0]).max_window()) - 1;
+        const int next_cap = packed && n_next == n_act ? spec_cap : first.round_rows(n_next);
+        const int next_most = std::min(full_window_rows(next_cap, n_next), first.max_window()) - 1;
         for (const size_t i : group) {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share

@@ -319,6 +319,9 @@ public:
     /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
     /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows(int slots) const;
+    /// Per-slot cap for packed drafts. A round of established copies can use the full backed windows instead.
+    /// Zero keeps the normal planner.
+    virtual int packed_draft_rows(int) const { return 0; }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const;
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the

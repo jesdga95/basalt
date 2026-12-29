@@ -164,6 +164,12 @@ public:
         return total_rows > n_slots || total_rows > batch_rows() / 2;
     }
     static constexpr int kFullWindowSlots = 3;
+    int packed_draft_rows(int slots) const override {
+        if (slots != 4 || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
+            g_.draft.block != kRows || batch_rows() < slots * kRows) return 0;
+        return kRows / 2;
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
