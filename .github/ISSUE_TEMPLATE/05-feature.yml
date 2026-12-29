@@ -5,8 +5,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        Describe the requested capability in the title.
+        Remove credentials and private data.
+        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
   - type: textarea
     id: problem
     attributes:

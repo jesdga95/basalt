@@ -5,8 +5,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        Name the model, hardware and main finding in the title.
+        Remove credentials and private data.
+        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
   - type: dropdown
     id: kind
     attributes:
@@ -27,25 +29,115 @@ body:
     id: summary
     attributes:
       label: Finding
-      description: What did you observe? For regressions, include the last known good release or commit if available.
+      description: >-
+        Describe the observed behavior, including measurements or a concrete example. Mention any
+        run-to-run variation.
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: Basalt version
-      description: Give the release or commit and installation method (archive, source, container or other).
+      description: Release tag or commit SHA. For a failed install, give the version you tried.
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
     validations:
       required: true
   - type: textarea
-    id: environment
+    id: method
     attributes:
-      label: Environment
+      label: Measurement conditions
       description: >-
-        Include OS, architecture, native or WSL/VM/container, GPU models in device order, VRAM per GPU, RAM
-        and driver version. Mention shared memory on integrated systems.
+        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
+        other GPU workloads. For comparisons, identify both revisions and any changed settings.
     validations:
       required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark comparison
+      description: Edit the rows you measured. For a single run use Current. Clear the table if it does not apply.
+      value: |
+        | Metric | Baseline | Current |
+        | --- | --- | --- |
+        | Basalt version | | |
+        | Prefill (tok/s) | | |
+        | Decode (tok/s) | | |
+        | Time to first token (ms) | | |
+        | Peak VRAM (GiB) | | |
+        | Peak RAM (GiB) | | |
+        | Context (tokens) | | |
+        | Runs | | |
+  - type: dropdown
+    id: arch
+    attributes:
+      label: CPU architecture
+      description: Select the build target if cross-compiling.
+      options:
+        - x86_64
+        - Arm64
+        - Other or unknown
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      description: How did you get Basalt?
+      options:
+        - Release archive
+        - Source build
+        - Container image
+        - Desktop
+        - Other or unknown
+  - type: dropdown
+    id: mode
+    attributes:
+      label: GPU configuration
+      description: Choose the mode used for this run.
+      options:
+        - Single discrete GPU
+        - Integrated GPU
+        - Peer
+        - Split
+        - Tensor
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        If available, run
+        [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy just the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software details
+      description: >-
+        Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
+        per device, RAM, driver and toolkit if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: origin
+    attributes:
+      label: Model source
+      description: Where did the pack come from?
+      options:
+        - Official pack
+        - Community pack
+        - Self-converted
+        - Custom or modified
+        - Other or unknown
   - type: textarea
     id: model
     attributes:
@@ -60,37 +152,21 @@ body:
       description: >-
         Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
         decoding. Remove secrets.
-  - type: textarea
-    id: method
-    attributes:
-      label: Measurement conditions
-      description: >-
-        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
-        other GPU workloads. For comparisons, identify both revisions and any changed settings.
-    validations:
-      required: true
-  - type: textarea
-    id: results
-    attributes:
-      label: Results
-      description: >-
-        Share measurements with units and run-to-run variation. Adapt the table or replace it with your own
-        results. A single run is welcome.
-      placeholder: |
-        | Metric | Baseline | Current |
-        | --- | --- | --- |
-        | Prefill (tok/s) | | |
-        | Decode (tok/s) | | |
-        | Time to first token (ms) | | |
-        | Peak VRAM (GiB) | | |
-        | Peak RAM (GiB) | | |
-    validations:
-      required: true
+      render: text
   - type: textarea
     id: evidence
     attributes:
       label: Supporting evidence
-      description: Attach sanitized raw logs, traces or quality examples if available.
+      description: Paste a short excerpt from a sanitized benchmark log or trace.
+      render: text
+  - type: upload
+    id: attachments
+    attributes:
+      label: Diagnostic files
+      description: Check logs and screenshots for keys, user names, private paths and prompts before uploading.
+    validations:
+      required: false
+      accept: ".log,.txt,.png,.jpg,.zip"
   - type: checkboxes
     id: checks
     attributes:

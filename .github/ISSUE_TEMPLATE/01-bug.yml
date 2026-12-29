@@ -5,8 +5,10 @@ body:
   - type: markdown
     attributes:
       value: |
-        [Search open and closed issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        This report is public. Remove keys, tokens and private data from logs, requests and screenshots.
+        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
+        Name the affected component and symptom in the title.
+        Remove credentials and private data.
+        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
   - type: dropdown
     id: area
     attributes:
@@ -30,48 +32,27 @@ body:
       description: What did you expect? What happened instead? Include the exact error if available.
     validations:
       required: true
-  - type: textarea
-    id: steps
-    attributes:
-      label: Steps to reproduce
-      description: Include the shortest sequence of commands or UI actions that shows the problem.
-    validations:
-      required: true
   - type: input
     id: version
     attributes:
       label: Basalt version
-      description: Give the release or commit and installation method (archive, source, container or other).
+      description: Release tag or commit SHA. For a failed install, give the version you tried.
     validations:
       required: true
-  - type: textarea
-    id: environment
+  - type: dropdown
+    id: platform
     attributes:
-      label: Environment
-      description: >-
-        Include OS, architecture, native or WSL/VM/container, GPU models in device order, VRAM per GPU, RAM
-        and driver version. Mention shared memory on integrated systems.
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
     validations:
       required: true
-  - type: textarea
-    id: model
-    attributes:
-      label: Model and pack
-      description: >-
-        Give the model, quantization and pack link or revision. Mention community or custom conversions,
-        adapters and any drafter.
-  - type: textarea
-    id: config
-    attributes:
-      label: Launch command or configuration
-      description: >-
-        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
-        decoding. Remove secrets.
-  - type: input
-    id: client
-    attributes:
-      label: Client or frontend
-      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
   - type: dropdown
     id: frequency
     attributes:
@@ -85,6 +66,99 @@ body:
         - Unknown
     validations:
       required: true
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Regression status
+      description: Has this worked with the same setup before?
+      options:
+        - Previously worked
+        - Never worked
+        - First attempt or unknown
+  - type: input
+    id: history
+    attributes:
+      label: Version comparison
+      description: >-
+        Give the last working and first failing versions if known. Mention any changes to the pack, driver
+        or flags.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the shortest sequence of commands or UI actions that shows the problem.
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: CPU architecture
+      description: Select the build target if cross-compiling.
+      options:
+        - x86_64
+        - Arm64
+        - Other or unknown
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      description: How did you get Basalt?
+      options:
+        - Release archive
+        - Source build
+        - Container image
+        - Desktop
+        - Other or unknown
+  - type: dropdown
+    id: mode
+    attributes:
+      label: GPU configuration
+      description: Choose the mode used for this run.
+      options:
+        - Single discrete GPU
+        - Integrated GPU
+        - Peer
+        - Split
+        - Tensor
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        If available, run
+        [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy just the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software details
+      description: >-
+        Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
+        per device, RAM, driver and toolkit if known.
+    validations:
+      required: true
+  - type: dropdown
+    id: origin
+    attributes:
+      label: Model source
+      description: Where did the pack come from?
+      options:
+        - Official pack
+        - Community pack
+        - Self-converted
+        - Custom or modified
+        - Other or unknown
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and pack
+      description: >-
+        Give the model, quantization and pack link or revision. Mention community or custom conversions,
+        adapters and any drafter.
+  - type: input
+    id: client
+    attributes:
+      label: Client or frontend
+      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
   - type: textarea
     id: recovery
     attributes:
@@ -92,18 +166,30 @@ body:
       description: >-
         For intermittent failures, include uptime, concurrent requests and whether retrying, starting a new
         session or restarting helps.
-  - type: input
-    id: history
+  - type: textarea
+    id: config
     attributes:
-      label: Version history
-      description: Did this ever work? Give the last working version and whether you tried the latest release.
+      label: Launch command or configuration
+      description: >-
+        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
+        decoding. Remove secrets.
+      render: text
   - type: textarea
     id: logs
     attributes:
       label: Relevant logs
       description: >-
-        Include the startup summary and lines around the failure. Redact private paths, prompts and
-        credentials.
+        Paste a short redacted startup summary and the first error with surrounding lines. Attach longer
+        logs below.
+      render: text
+  - type: upload
+    id: attachments
+    attributes:
+      label: Diagnostic files
+      description: Check logs and screenshots for keys, user names, private paths and prompts before uploading.
+    validations:
+      required: false
+      accept: ".log,.txt,.png,.jpg,.zip"
   - type: checkboxes
     id: checks
     attributes:

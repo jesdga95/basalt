@@ -9,3 +9,6 @@ contact_links:
   - name: Submit a community benchmark
     url: https://github.com/jesdga95/basalt/blob/main/docs/community.md
     about: Follow the standard preset to add a run to the community results table.
+  - name: Report a security vulnerability privately
+    url: https://github.com/jesdga95/basalt/security/advisories/new
+    about: Send sensitive security reports directly to the maintainers.
