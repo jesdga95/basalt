@@ -208,6 +208,7 @@ bool streaming_case(bool bench = false) {
         ok = streaming_depth_case(32768, 320, 131074, 1280, 16ull << 20, false) && ok;
         ok = streaming_depth_case(65536, 256, 65538, 128, 16ull << 20, false) && ok;
         ok = streaming_depth_case(65536, 256, 65538, 1536, 16ull << 20, false) && ok;
+        ok = streaming_depth_case(65536, 257, 65538, 128, 2ull << 20, false) && ok;
     }
     ok = streaming_depth_case(65536, 256, 65538, 1280, 16ull << 20, bench) && ok;
     ok = streaming_depth_case(131072, 256, 131074, 1280, 16ull << 20, bench) && ok;
