@@ -372,7 +372,8 @@ void test_w18_prompt(const sk::StqPromptScratch& sc, cudaStream_t st) {
 
 // Untied mixed-rate gate/up (gate.rate_n != up.rate_n): the two dequantizations fill the two halves of one
 // n_mat = 2 strip and a single fused GEMM follows across strips at both GEMM tile paths: M <= kTmMinRows takes
-// the 128x128 tiles, M > kTmMinRows the TMA 128x256 tiles.
+// the 128x128 tiles, M > kTmMinRows the TMA 128x256 tiles. The strip's height follows M and the card's SM count, so the
+// largest M reads its first rows in strips of another height than the split's short part does.
 void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const char* tag, double tol) {
     sk::stq_set_prompt_mode(sk::StqPromptMode::Mxfp8All);
     constexpr int E = 512, F = 4608;   // F > kStripRows: exercises multiple strips across both GEMM paths
@@ -398,7 +399,7 @@ void test_mixed_rate_mlp(const sk::StqPromptScratch& sc, cudaStream_t st, const 
         const int tid_u = c.up_window == 18 ? cpu::kStqPairW18TypeBase + (c.up_n - 44) / 2
                                            : cpu::kStqPairTypeBase + (c.up_n - 24) / 2;
         const int tid_d = cpu::kStqPairTypeBase + (c.down_n - 24) / 2;
-        for (int M : {128, 256, 640}) {
+        for (int M : {128, 256, 640, 2048}) {
             const std::vector<float> x = make_inputs(M, E, (uint32_t) (8500 + M));
             float *d_x = nullptr, *d_y = nullptr;
             need_cuda(cudaMalloc(&d_x, x.size() * 4), "malloc x");
