@@ -124,7 +124,6 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
         const size_t d = differ(down(y, (size_t) T * n), ref);
         exact_d += d;
         if (d != 0) fail("i8p_head vs int8 rows", T, -1, (long) d);
-        if (T > TM) continue;
         CK(cudaMemset(y, 0xff, (size_t) T * ids.size() * 4));
         i8p_head_rows(h.planes, K, n, idd, (int) ids.size(), key, T, y, s);
         CK(cudaStreamSynchronize(s));
@@ -135,6 +134,7 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
                 dr += std::memcmp(&got[(size_t) t * ids.size() + i], &ref[(size_t) t * n + std::max(ids[i], 0)], 4) != 0;
         rows_d += dr;
         if (dr != 0) fail("i8p_head_rows vs int8 rows", T, -1, (long) dr);
+        if (T > TM) continue;
         for (int keep : {1, 2, 5, 20, 64, 0})
             for (int rep = 0; rep < 2; ++rep) {
                 CK(cudaMemcpyAsync(kd, &keep, 4, cudaMemcpyHostToDevice, s));
@@ -210,7 +210,7 @@ void check_head(const Head& h, const float* x, const void* key, float* y, float*
     }
     std::printf("n_out %d: i8p_head T 1..%d,65,144 (+Add/StoreBF16) values that differ from the int8 rows: %zu; i8p_head_rows (%zu rows, T 1..%d): "
                 "%zu; i8p_vhead: exact entries a column %.1f (mean over k 1..64)\n",
-                n, TW, exact_d, ids.size(), TM, rows_d, columns ? (double) listed / (double) columns : 0.0);
+                n, TW, exact_d, ids.size(), TW, rows_d, columns ? (double) listed / (double) columns : 0.0);
     CK(cudaFree(idd));
 }
 
