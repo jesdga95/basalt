@@ -1,6 +1,8 @@
 // src/program/grammar/schema_convert_rules.cpp - GBNF rule builders: repetition, integer ranges, builtin rules, literals.
 #include "schema_convert_internal.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 namespace schema_convert_detail {

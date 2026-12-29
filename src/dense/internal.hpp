@@ -28,7 +28,7 @@ constexpr int kDraftQ = 20;       // candidates a block drafter's position keeps
 constexpr int64_t kDraftVocab = 262144;   // vocabulary rows the block drafter's head scores (a multiple of 128)
 constexpr int64_t kMtpVocab = 65536;      // and the MTP drafter's: its picks are proposals the full head verifies
 constexpr int kChunk = 4096;      // tokens a prompt chunk reads at once (at most: see Model::chunk)
-constexpr int kMinChunk = 512;    // the fewest a chunk is cut down to on a card short of memory
+constexpr int kMinChunk = 512;    // the smallest memory fallback when the context can hold it
 constexpr size_t kChunkHeadroom = 256ull << 20;   // device memory a cut-down chunk leaves for the windows' graphs
 constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: the most its plan picks for a full chunk
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
@@ -227,7 +227,7 @@ public:
     int dev = 0;                                 // the CUDA device this card's weights live on
     int home = 0;                                // the device of the card that holds layer 0; later cards' products plan as it
     ~Model();
-    bool ensure_chunk(std::string& err);
+    bool ensure_chunk(std::string& err, bool is_stage = false);
     /// llama.cpp's MMQ readied for every product of the model (its kernels loaded for each format and height).
     bool ready_products(std::string& err);
     /// The image encoder placed in device memory for pictures of up to `tokens` merged tokens.

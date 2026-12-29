@@ -15,12 +15,20 @@ check that both pages still render.
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
 - When the engine reports timings, `/v1/responses` includes `timings` next to `usage` in a plain reply.
   In a stream, `timings` sits next to `response` on the `response.completed` or `response.incomplete` event.
+- On `/v1/responses`, replay a `custom_tool_call` with its text `input` and return a `custom_tool_call_output`
+  with the same `call_id`. For client-side tool search, replay the `tool_search_call` and a `tool_search_output`
+  listing the tools or namespaces found. Keep `tool_search` in `tools` to make discovered functions available
+  to the model. Replay advertises only entries with `type: "function"` or no `type`, including namespace
+  members. To make a `custom` tool available, declare it directly in `tools` or in a namespace there.
+  An `additional_tools` item supplies tool definitions only when the top-level `tools` field is absent.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
 - A `system` or `developer` message after the first keeps its role and its place on Muse Glimmer and Mistral 5 Nano,
   whose prompt formats take a system turn anywhere. On the other models it is sent as a user message in its place, and so
   is one that holds a picture.
+- On `/v1/messages`, set `"is_error": true` on a failed `tool_result`. The model sees `[tool error]`
+  before the result, including any pictures. Omitting the flag or setting it to `false` leaves the result unchanged.
 - On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
   prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
   `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can

@@ -12,6 +12,7 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -69,7 +70,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), tier->partial_lend(), tier->mapped_ext());
+        const uint64_t shrinkable_ext = kv_ensure_shrinkable_ext(tier->frozen(), !has_homes && tier->partial_lend(), tier->mapped_ext());
         const uint64_t keep_free =
             kv_ensure_keep_free(tier->free_floor(), prompt_room, st, m_.experts()->copy_bytes(), shrinkable_ext);
         if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
@@ -88,6 +89,12 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (m_.reclaim_idle_kv(this, 0, pk_.growth(positions), keep_free, true)) continue;
         if (m_.experts()->copy_bytes()) {
             if (!m_.experts()->release_copies(stream_, err)) return false;
+            continue;
+        }
+        // When elastic ext_ holds part of the prompt reserve, try dropping only the leftover soft prompt slack before
+        // shrinking and reloading the whole ext_ arena (still shrinking if free_floor itself is short).
+        if (has_homes && shrinkable_ext > 0 && st.keep_prompt && prompt_room > shrinkable_ext) {
+            st.keep_prompt = false;
             continue;
         }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
@@ -518,6 +525,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         k.head_dim = stride;
         k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
         if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                core::map_copy_target(p, n);
                 return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             }))
             return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};

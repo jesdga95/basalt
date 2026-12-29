@@ -5,9 +5,9 @@
 // cache on the machine, which is not something a test should do while other work is running.
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

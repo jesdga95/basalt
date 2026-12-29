@@ -16,8 +16,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -91,6 +91,12 @@ bool Verifier::gs_decide(const WeightTable& wt, const ModelGeometry& g, int dev0
         const LayerView v(wt, l);
         const WeightRef *q = v.get("attn_qkv.weight"), *z = v.get("attn_gate.weight"), *o = v.get("ssm_out.weight");
         if (!q || !z || !o) return false;
+        // a dense STQ-Trellis layer (meta.dense_stq) keeps the mixer whole on CUDA0: the split's packed head
+        // slices are native-weight layouts, and an STQ projection reads its whole matrix from its own block
+        if (q->has_stq() || z->has_stq() || o->has_stq()) {
+            g_gs_off = true;
+            return false;
+        }
         bm += (double) basalt::kernels::native_mmvq_weight_bytes(q->native_type, (int) N, (int) C1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(z->native_type, (int) N, (int) Z1) +
               (double) basalt::kernels::native_mmvq_weight_bytes(o->native_type, (int) Z1, (int) N);

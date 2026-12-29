@@ -458,6 +458,19 @@ class OverHttp(Server):
                     self.assertEqual(chunks[-1]["choices"], [])          # the usage-only chunk
                 self.assertEqual(u["completion_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
 
+    def test_stream_escapes_lone_surrogates_in_echoed_fields(self):
+        value = "high \ud83d, low \udfff, intact café 🚀, literal \\ud83d"
+        echoed = {"instructions": value, "metadata": {"label": value},
+                  "tools": [{**TOOLS[0], "description": value}]}
+        code, events = self.post({"model": "basalt", "input": "hi", "stream": True, **echoed})
+        self.assertEqual(code, 200)
+        snapshots = [e for e in events if "response" in e]
+        self.assertEqual([e["type"] for e in snapshots],
+                         ["response.created", "response.in_progress", "response.completed"])
+        for event in snapshots:
+            for key, expected in echoed.items():
+                self.assertEqual(event["response"][key], expected)
+
     def test_stream_event_order(self):
         code, events = self.post({"model": "basalt", "input": "hi", "stream": True,
                                   "include": ["reasoning.encrypted_content"]})

@@ -1,38 +1,64 @@
 // src/core/expert_tier_places.cpp - the places of a layer's RAM experts: where each one is, and the free ones that the homes
 // leaving a card go to.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/ram_classes.hpp"
+#include "basalt/log.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace basalt::core {
 
 uint8_t* ExpertTier::place_ptr(int layer, int place) const {
-    const uint64_t off = exact_places(layer) ? place_off_[(size_t) layer][(size_t) place]
-                                             : (uint64_t) place * s_.layers[(size_t) layer].blob_bytes;
+    const uint64_t off = has_place_off(layer) ? place_off_[(size_t) layer][(size_t) place]
+                                              : (uint64_t) place * s_.layers[(size_t) layer].blob_bytes;
     return ram_[(size_t) layer] + (size_t) off;
 }
 
+uint64_t ExpertTier::place_cap(int layer, int place) const {
+    if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes;
+    const std::vector<uint64_t>& off = place_off_[(size_t) layer];
+    return off[(size_t) place + 1] - off[(size_t) place];
+}
+
+const uint8_t* ExpertTier::host_blob(int layer, int e) const {
+    if (pinned(layer, e) || homes_.file > 0) return blob_of(layer, e);
+    return nullptr;
+}
+
+const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
+}
+
+const uint8_t* ExpertTier::ram_blob(int layer, int e) const {
+    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+}
+
 uint64_t ExpertTier::held_bytes(int layer) const {
-    if (!exact_places(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
+    if (!has_place_off(layer)) return s_.layers[(size_t) layer].blob_bytes * (uint64_t) cover_;
+    const bool exact = exact_places(layer);
     uint64_t n = 0;
     for (int e = 0; e < n_expert_; ++e)
-        if (pinned(layer, e)) n += blob_bytes_at(layer, e);
+        if (pinned(layer, e)) n += exact ? blob_bytes_at(layer, e) : place_cap(layer, ram_idx_[(size_t) layer * n_expert_ + e]);
     return n;
 }
 
 uint64_t ExpertTier::ram_span(int layer) const {
-    return exact_places(layer) ? place_off_[(size_t) layer].back()
-                               : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
+    return has_place_off(layer) ? place_off_[(size_t) layer].back()
+                                : s_.layers[(size_t) layer].blob_bytes * (uint64_t) (cover_ + (ram_moves() ? 1 : 0));
 }
 
 int32_t ExpertTier::free_place(int layer, uint64_t bytes) const {
-    for (const int32_t p : free_places_[(size_t) layer]) {
-        if (!exact_places(layer)) return p;
-        const std::vector<uint64_t>& off = place_off_[(size_t) layer];
-        if (off[(size_t) p + 1] - off[(size_t) p] == bytes) return p;
+    const std::vector<int32_t>& free = free_places_[(size_t) layer];
+    if (tiered_ram(layer)) {
+        const size_t i = core::policy::pick_tightest_place(free, bytes, [&](int32_t p) { return place_cap(layer, p); });
+        return i < free.size() ? free[i] : -1;
     }
+    for (const int32_t p : free)
+        if (!exact_places(layer) || place_cap(layer, p) == bytes) return p;
     return -1;
 }
 
@@ -42,15 +68,183 @@ int32_t ExpertTier::take_place(int layer, uint64_t bytes) {
     return p;
 }
 
-std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
-    std::vector<uint64_t> homes, both;
-    for (int r = 0; r < homes_.main; ++r) homes.push_back(blob_bytes_at(layer, ranked(layer, r)));
-    for (int r = homes_.main; r < homes_.main + homes_.ram; ++r) {
-        const uint64_t b = blob_bytes_at(layer, ranked(layer, r));
-        if (std::find(homes.begin(), homes.end(), b) != homes.end() && std::find(both.begin(), both.end(), b) == both.end())
-            both.push_back(b);
+void ExpertTier::init_ram_classes() {
+    ram_class_caps_.assign((size_t) n_layers_, {});
+    bool any = false;
+    for (int l = 0; l < n_layers_; ++l) {
+        const uint64_t blob = s_.layers[(size_t) l].blob_bytes;
+        if (!has_per_expert(l) || blob == 0) continue;
+        std::vector<std::pair<uint64_t, uint64_t>> sizes{{blob, 0}};   // the widest class takes any expert
+        for (int e = 0; e < n_expert_; ++e) sizes.push_back({blob_bytes_at(l, e), 1});
+        std::vector<uint64_t> caps = core::policy::least_waste_classes(std::move(sizes), core::policy::kSpillRamClasses);
+        if (caps.size() < 2) continue;
+        ram_class_caps_[(size_t) l] = std::move(caps);
+        any = true;
     }
-    return both;
+    if (!any) ram_class_caps_.clear();
+}
+
+uint64_t ExpertTier::tiered_ram_bytes_for(const core::policy::Homes& h, const std::vector<int64_t>& base_counts) const {
+    if (h.ram <= 0) return 0;
+    const bool want_spare = h.file > 0 || h.main > 0 || h.peer > 0;
+    uint64_t sum = 0;
+    std::vector<uint64_t> all, off_gpu, held;
+    for (int l = 0; l < n_layers_; ++l) {
+        if ((size_t) l >= ram_class_caps_.size() || ram_class_caps_[(size_t) l].empty()) {
+            sum += s_.layers[(size_t) l].blob_bytes * (uint64_t) (h.ram + (want_spare ? 1 : 0));
+            continue;
+        }
+        const int copies = h.main > 0 || (size_t) l >= base_counts.size() ? 0 : (int) base_counts[(size_t) l];
+        all.clear();
+        off_gpu.clear();
+        held.clear();
+        for (int r = 0; r < n_expert_; ++r) {
+            const uint64_t b = blob_bytes_at(l, ranked(l, r));
+            const core::policy::Place at = core::policy::place_of_rank(h, copies, r);
+            all.push_back(b);
+            if (at == core::policy::Place::Ram || at == core::policy::Place::File) off_gpu.push_back(b);
+            if (at == core::policy::Place::Ram) held.push_back(b);
+        }
+        sum += core::policy::tiered_class_span_bytes(ram_class_caps_[(size_t) l], all, off_gpu, held, want_spare);
+    }
+    return sum;
+}
+
+uint64_t ExpertTier::tiered_ram_bytes(int dev_homes, int ram_slots) const {
+    return tiered_ram_bytes_for({dev_homes, 0, ram_slots, std::max(0, n_expert_ - dev_homes - ram_slots)}, {});
+}
+
+int ExpertTier::tiered_ram_places(uint64_t room, int dev_homes) const {
+    int lo = 0, hi = std::max(0, n_expert_ - dev_homes - 1);
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (tiered_ram_bytes(dev_homes, mid) <= room) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+bool ExpertTier::ram_in_flight(int layer, int e) const {
+    for (const Pending& p : pending_)
+        if (p.layer == layer && p.expert == e) return true;
+    for (const Queued& q : queue_)
+        if (q.p.layer == layer && q.p.expert == e) return true;
+    for (const PeerMove& m : peer_moves_)
+        if (m.layer == layer && m.in == e) return true;
+    return false;
+}
+
+bool ExpertTier::ram_evictable(int layer, int v) const {
+    const size_t idx = (size_t) layer * n_expert_ + (size_t) v;
+    return ram_idx_[idx] >= 0 && stamp_[idx] != tick_ && !(visit_reads_ && visited_[idx] == visits_) && !ram_in_flight(layer, v);
+}
+
+uint64_t ExpertTier::max_home_place_cap(int layer) const {
+    if (!tiered_ram(layer)) return 0;
+    uint64_t best = 0;
+    for (const int32_t p : free_places_[(size_t) layer]) best = std::max(best, place_cap(layer, p));
+    if ((size_t) layer < vacant_ram_.size())
+        for (const int32_t p : vacant_ram_[(size_t) layer]) best = std::max(best, place_cap(layer, p));
+    const uint64_t widest = ram_class_caps_[(size_t) layer].back();
+    for (int v = 0; v < n_expert_ && best < widest; ++v) {
+        const int32_t p = ram_idx_[(size_t) layer * n_expert_ + v];
+        if (p >= 0 && place_cap(layer, p) > best && ram_evictable(layer, v)) best = place_cap(layer, p);
+    }
+    return best;
+}
+
+int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_bytes) {
+    if (!tiered_ram(layer)) return take_place(layer, need_bytes);
+    const auto cap_of = [&](int32_t p) { return place_cap(layer, p); };
+    const auto take = [&](std::vector<int32_t>& places) -> int32_t {
+        const size_t i = core::policy::pick_tightest_place(places, need_bytes, cap_of);
+        if (i == places.size()) return -1;
+        const int32_t p = places[i];
+        places.erase(places.begin() + (ptrdiff_t) i);
+        return p;
+    };
+    if (const int32_t p = take(free_places_[(size_t) layer]); p >= 0) return p;
+    if ((size_t) layer < vacant_ram_.size())
+        if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
+    // The file still holds the victim. Protect the incoming copy and any other active readers.
+    const size_t base = (size_t) layer * n_expert_;
+    const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
+    const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
+    const int best = core::policy::pick_fitting_victim_by_use(
+        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
+        need_bytes, cap_of, evictable);
+    return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
+}
+
+std::vector<uint64_t> ExpertTier::swap_sizes(int layer) const {
+    return core::policy::swap_sizes_of_ranks(
+        homes_, n_expert_, [&](int r) { return blob_bytes_at(layer, ranked(layer, r)); });
+}
+
+uint64_t ExpertTier::plan_home_swaps(bool any_per_expert, uint64_t base_ram_bytes, uint64_t swap_ram_room) {
+    home_swaps_ = false;
+    const bool may_swap =
+        any_per_expert && homes_.ram > 0 && homes_.file == 0 && homes_.main > 0 && !split_stage() && !s_.diag_tier_frozen;
+    if (!may_swap) return base_ram_bytes;
+    uint64_t swap_ram_bytes = base_ram_bytes;
+    for (int l = 0; l < n_layers_; ++l)
+        if (has_per_expert(l))
+            for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
+    home_swaps_ = swap_ram_bytes > base_ram_bytes && swap_ram_bytes <= swap_ram_room;
+    if (home_swaps_)
+        basalt::log::info(s_.area.c_str(), "the main card's homes follow use");
+    else if (swap_ram_bytes == base_ram_bytes)
+        basalt::log::warn(s_.area.c_str(),
+                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "none has the size of an expert in RAM");
+    else
+        basalt::log::warn(s_.area.c_str(),
+                          "the main card's homes in layers with per-expert sizes stay fixed, which slows decode: "
+                          "to follow use they need %.1f GiB of RAM for the other experts, %llu MiB more than there is",
+                          (double) swap_ram_bytes / 1073741824.0,
+                          (unsigned long long) ((swap_ram_bytes - swap_ram_room + 1048575) / 1048576));
+    return home_swaps_ ? swap_ram_bytes : base_ram_bytes;
+}
+
+bool ExpertTier::has_per_expert(int layer) const {
+    if (s_.layers[(size_t) layer].has_per_expert()) return true;
+    const auto& lay = kernels::cpu::expert_layout();
+    return !lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer);
+}
+
+uint64_t ExpertTier::layer_bytes(int layer) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) {
+        uint64_t n = 0;
+        for (uint64_t b : el.expert_bytes) n += b;
+        return n;
+    }
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.layer_total_bytes(layer);
+    return el.blob_bytes * (uint64_t) n_expert_;
+}
+
+uint64_t ExpertTier::blob_bytes_at(int layer, int e) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) return el.expert_bytes[(size_t) e];
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.blob_size(layer, e);
+    return el.blob_bytes;
+}
+
+uint64_t ExpertTier::blob_rel_off_at(int layer, int e) const {
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    if (el.has_per_expert()) return el.expert_offset[(size_t) e];
+    const auto& lay = kernels::cpu::expert_layout();
+    if (!lay.expert_bytes.empty() && lay.n_layers == n_layers_ && lay.has_per_expert(layer))
+        return lay.expert_off[(size_t) layer][(size_t) e];
+    return (uint64_t) e * el.blob_bytes;
+}
+
+uint64_t ExpertTier::blob_off_at(int layer, int e) const {
+    return s_.range.offset + s_.layers[(size_t) layer].offset + blob_rel_off_at(layer, e);
 }
 
 }  // namespace basalt::core

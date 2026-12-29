@@ -8,7 +8,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "basalt/platform/system.hpp"
 #include "session.hpp"
 
 #include <utility>
@@ -19,12 +18,16 @@ using basalt::model::Result;
 using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
-    (void) pos;
     if (!solo_allowed() || (adapter_of(b) >= 0 && peer.valid())) return false;   // (a peer's share of a solo window has no adapter)
     std::string e;
-    if (solo_bound_ != nullptr && solo_b_ == b && solo_bound_->adapter == adapter_of(b)) return true;
+    if (solo_bound_ != nullptr && solo_b_ == b && solo_bound_->adapter == adapter_of(b) && ver.fold_current(b)) return true;
     clear_solo_proposal();
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+    // the solo windows read the state unfused: an error, not a routing decision (at position 0 the window zeroes it first)
+    if (pos > 0 && !gdn_current(b, "solo", true, e)) {
+        solo_err_ = e;
+        return false;
+    }
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);
@@ -188,6 +191,40 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
             sp.q_n = dflash2.config().top_k;
         }
     }
+    // Spend at most one unused row on a second choice. The target draws each
+    // logical position once, with the usual seed. Never branch a rejection draw.
+    const int nt = r.n_tokens;
+    int fork = 0;
+    int32_t fork_tokens[8] = {};
+    if (df_on && !multi_gpu && !tp.active && !peer.valid() && shape_index() == kA3bShape &&
+        nt >= 2 && nt < 8 && r.drawn_drafts && r.row_tokens && r.tree_accepted && !r.logits && !r.next_token &&
+        !r.history_len && !sp.n_drawn && !sp.draw_drafts && !sp.row_offsets && dflash2.has_alternates() &&
+        solo_n_ >= nt - 1 && std::equal(r.tokens + 1, r.tokens + nt, solo_draft_) && ver.can_fork(nt + 1, r.pos)) {
+        float cumulative = 1.f, best = .14f;
+        for (int j = 0; j < nt - 1; ++j) {
+            float odds = 0.f;
+            const int32_t other = dflash2.second(j, odds);
+            cumulative *= solo_conf_[j];
+            if (other >= 0 && other < n_vocab && other != r.tokens[j + 1] && cumulative * odds >= best) {
+                best = cumulative * odds;
+                fork = j + 1;
+                fork_tokens[nt] = other;
+            }
+            // Later alternatives have lower observed acceptance at the same joint score.
+            // Discount only the ranking of the next sibling, leaving the target draw alone.
+            cumulative *= .9f;
+        }
+        if (fork) {
+            // Backing the requested rows may have evicted experts. Check the actual
+            // slot, since a verifier view borrows its pools but not its arena list.
+            const auto& state = slot_state(b);
+            const int64_t cells = basalt::core::session_kv_cells(state);
+            if ((cells >= 0 && cells < cells_needed(state, r.pos + nt + 1)) || !slot.experts_all_resident())
+                fork = 0;
+            else
+                std::copy_n(r.tokens, nt, fork_tokens);
+        }
+    }
     ver.set_sampling(sp);
     // a list longer than the top_k kernels keep is sampled through sorted rows: their buffers before the window
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
@@ -240,7 +277,17 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         drive.d.usage_weight = (float) ver.solo_max_t() / (float) r.n_tokens;
     const bool prioritize = loan_return_.state.active() && shape_index() == kA3bShape;
     if (prioritize) loan_return_.state.begin_window(drive.d.usage);
-    const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    const bool ran = ver.run(nt + (fork != 0), fork ? fork_tokens : r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e, fork);
+    solo_repair_ = 0;
+    if (fork && ran) {
+        const bool won = std::equal(solo_out, solo_out + fork - 1, fork_tokens + 1) && solo_out[fork - 1] == fork_tokens[nt];
+        if (won) {
+            ver.keep_fork(nt, fork);
+            solo_out[fork] = solo_out[nt];
+            *r.tree_accepted = fork;
+            if (solo_early_) solo_repair_ = fork;
+        }
+    }
     drive.d.usage_weight = 1.0f;
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
@@ -271,6 +318,9 @@ Result Engine::solo_kept(int keep) {
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
+    if (df_on && solo_repair_ && keep > solo_repair_ &&
+        !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, solo_repair_, 1, solo_pos_ + solo_repair_, ver.stream(), e))
+        return {Status::Error, e};
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e,
                                                  multi_gpu ? df_tap_dev[0] : nullptr))
         return {Status::Error, e};
@@ -358,19 +408,8 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    // A sampled solo window verifies against the dedicated solo proposal bank.
-    // Only draft() writes that bank. The batch graph writes the session's proposal instead.
-    // Restrict the default to native WDDM (StayAwake::supported() is false on Linux and WSL2).
-    // A solo miss can still reuse the session-independent graphs between attention calls.
-    const bool use_batch_graph = !draw_ptr && basalt::platform::StayAwake::supported() && dflash2.solo_batch_ready(sess, pos);
-    uint64_t batch_gen = 0;
-    if (use_batch_graph) {
-        if (!dflash2.draft_batch(&sess, &anchor, &pos, 1, s, e, draw_ptr))
-            return {Status::Error, e};
-        batch_gen = dflash2.launch_gen();
-    } else if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) {
-        return {Status::Error, e};
-    }
+    // A sampled solo window verifies against the solo proposal bank, which only draft() writes.
+    if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr)) return {Status::Error, e};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
@@ -384,10 +423,7 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
         state->ple.table->prefetch_batch(rows, 1);
     }
-    const bool took = use_batch_graph
-                          ? dflash2.take_batch(batch_gen, 0, s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)
-                          : dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e);
-    if (!took) {
+    if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
     }

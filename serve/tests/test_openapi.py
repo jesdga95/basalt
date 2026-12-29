@@ -6,11 +6,15 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
+from jsonschema import Draft202012Validator, ValidationError
+
 from serve.api import openapi
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import POST_ONLY_PATHS, serve
 from serve.service import Service
+from serve.tests.test_loading import GatedEngine
+from serve.tests.test_startup import Up
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,6 +54,11 @@ class Spec(unittest.TestCase):
         self.assertTrue(seen)
         for ref in seen:
             self.assertIn(ref.rsplit("/", 1)[1], s["components"]["schemas"], ref)
+
+    def test_messages_tool_result_error_flag(self):
+        blocks = openapi.spec()["components"]["schemas"]["MessagesBlock"]["oneOf"]
+        result, = [b["properties"] for b in blocks if b["properties"]["type"]["const"] == "tool_result"]
+        self.assertEqual(result["is_error"]["type"], "boolean")
 
     def test_the_spec_covers_the_routes(self):
         s = openapi.spec()
@@ -137,6 +146,76 @@ class Spec(unittest.TestCase):
         self.assertEqual(tok_ok["$ref"], "#/components/schemas/Tokens")
 
 
+class ModelDiscovery(Up):
+    def setUp(self):
+        super().setUp()
+        self.spec = self.call("GET", "/openapi.json")[1]
+
+    def response(self, path, code=200):
+        status, body, _ = self.call("GET", path)
+        self.assertEqual(status, code, body)
+        route = "/v1/models/{model}" if path.startswith("/v1/models/") else path
+        response = self.spec["paths"][route]["get"]["responses"][str(code)]
+        schema = response["content"]["application/json"]["schema"]
+        Draft202012Validator(
+            {**schema, "components": self.spec["components"]}
+        ).validate(body)
+        return body
+
+    def test_discovery_before_and_after_the_checks(self):
+        self.assertEqual(
+            self.response("/v1/models")["data"][0]["status"]["value"], "starting"
+        )
+        tok = ByteTokenizer()
+        engine = GatedEngine(tok)
+        svc = Service(engine, tok, ChatTemplate.from_file(TEMPLATE), model_name="Alpha")
+        self.router.add_service(svc, 0)
+        self.registry.failed(1, "bad pack")
+        self.registry.finish()
+        self.assertEqual(
+            self.response("/v1/models/Beta")["status"],
+            {"value": "failed", "error": "bad pack"},
+        )
+        self.assertEqual(
+            self.response("/v1/models/Alpha")["status"]["value"], "unloaded"
+        )
+        svc.loading = True
+        self.assertEqual(
+            self.response("/v1/models/Alpha")["status"]["value"], "loading"
+        )
+        svc.loading, engine.up = False, True
+        row = self.response("/v1/models")["models"][0]
+        self.assertEqual(row["status"]["value"], "loaded")
+        self.assertEqual(row["architecture"]["input_modalities"], ["text"])
+
+        model = Draft202012Validator(self.spec["components"]["schemas"]["Model"])
+        for bad in (
+            {"status": {"value": "unknown"}},
+            {"status": {"value": "failed", "error": 42}},
+            {"meta": {"n_ctx": "unknown"}},
+            {"architecture": {**row["architecture"], "input_modalities": "text"}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                model.validate({**row, **bad})
+
+    def test_multi_model_rows_for_clients_that_reject_unknown_fields(self):
+        self.router.max_loaded = 2
+        self.register(0, "Alpha")
+        self.router.front.card = {"gpus": 2, "gpu_ids": [0, 1], "slots": 4, "kv": "int8", "video": True}
+        listing = self.response("/v1/models")
+        model = self.spec["components"]["schemas"]["Model"]
+        strict = Draft202012Validator({**model, "additionalProperties": False})
+        for row in listing["data"]:
+            strict.validate(row)
+        with self.assertRaises(ValidationError):
+            Draft202012Validator(self.spec["components"]["schemas"]["ModelList"]).validate({})
+
+    def test_the_unknown_id_error_matches_the_documented_404(self):
+        error = self.response("/v1/models/missing", 404)["error"]
+        self.assertEqual(error["code"], "model_not_found")
+        self.assertIsNone(error["param"])
+
+
 class OverHttp(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
@@ -187,6 +266,62 @@ class OverHttp(unittest.TestCase):
         except urllib.error.HTTPError as e:
             e.close()
             self.assertEqual(e.code, 401)
+
+    def test_responses_tool_declarations_and_replay_match_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["requestBody"]["content"]["application/json"]["schema"]
+        check = Draft202012Validator({**schema, "components": spec["components"]})
+        user = {"role": "user", "content": "Read the file."}
+        namespace = {"type": "namespace", "name": "files", "tools": [{"name": "read"}]}
+        search = {"type": "tool_search", "execution": "client"}
+        call = {"type": "tool_search_call", "call_id": "s", "execution": "client", "arguments": {"query": "read"}}
+        found = {"type": "tool_search_output", "call_id": "s", "execution": "client", "tools": [namespace]}
+        read = {"type": "function_call", "namespace": "files", "name": "read", "call_id": "r", "arguments": {}}
+        result = {"type": "function_call_output", "call_id": "r", "output": "done"}
+        for request in (
+                {"tools": [namespace], "input": [user, read, result]},
+                {"tools": [{"type": "custom", "name": "read_label"}], "input": [user]},
+                {"tools": [search], "input": [user, call, found]},
+                {"input": [{"type": "additional_tools", "tools": [namespace]}, user]}):
+            with self.subTest(request=request):
+                body = {"model": "mock", **request}
+                check.validate(body)
+                self.assertEqual(self.post(path, body)[0], 200)
+
+        def reject_name(body, param):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.post(path, body)
+            with caught.exception as error:
+                self.assertEqual(error.code, 400)
+                self.assertEqual(json.load(error)["error"]["param"], param)
+            self.assertFalse(check.is_valid(body))
+
+        empty = {"model": "mock", "input": "hi", "tools": [{**namespace, "tools": [{"name": ""}]}]}
+        reject_name(empty, "tools[0].tools[0].name")
+        for kind, args in (("function_call", {"arguments": "{}"}), ("custom_tool_call", {"input": "x"})):
+            output = {"type": kind + "_output", "call_id": "c", "output": "done"}
+            for fields in ({"name": "read"}, {"name": ""}, {}):
+                with self.subTest(kind=kind, fields=fields):
+                    item = {"type": kind, "call_id": "c", **args, **fields}
+                    body = {"model": "mock", "input": [user, item, output]}
+                    if fields.get("name"):
+                        check.validate(body)
+                        self.assertEqual(self.post(path, body)[0], 200)
+                    else:
+                        reject_name(body, "input[1].name")
+        for tool in ({"type": "function"}, {"type": "custom"}, {**namespace, "tools": [search]},
+                     {**search, "name": "other"}):
+            with self.subTest(tool=tool):
+                self.assertFalse(check.is_valid({"input": "hi", "tools": [tool]}))
+
+    def test_incomplete_response_matches_the_served_schema(self):
+        spec = json.loads(self.get("/openapi.json")[1])
+        path = "/v1/responses"
+        schema = spec["paths"][path]["post"]["responses"]["200"]["content"]["application/json"]["schema"]
+        status, reply = self.post(path, {"model": "mock", "input": "Hi", "max_output_tokens": 1})
+        self.assertEqual((status, reply["status"]), (200, "incomplete"))
+        Draft202012Validator({**schema, "components": spec["components"]}).validate(reply)
 
     def test_documented_payloads_succeed_against_server(self):
         status, body = self.post("/v1/chat/completions", {

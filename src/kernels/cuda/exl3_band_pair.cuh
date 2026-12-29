@@ -6,7 +6,7 @@
 // block-uniform bucket window per group.
 #pragma once
 
-#include "exl3_rows.cuh"
+#include "exl3_pair_rows.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 
