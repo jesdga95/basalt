@@ -239,6 +239,21 @@ class Split(unittest.TestCase):
         m.tick()
         self.assertEqual((a["energy_j"], b["energy_j"]), (20.0, 110.0))
 
+    def test_one_counter_reset_does_not_lose_the_other_cards_sample(self):
+        svc = self.service()
+        svc.gpu_indices = [0, 1]
+        sampler = FakeSampler(100.0, (0, 1))
+        meter = EnergyMeter(FakeRouter(svc, sampler))
+        a, b = self.start(svc), self.start(svc)
+        meter.tick()
+        # Card 0 restarts while card 1 keeps reporting. The order of the readings also changes.
+        sampler.now["gpus"] = [{"index": 1, "energy_j": 140.0}, {"index": 0, "energy_j": 5.0}]
+        meter.tick()
+        self.assertEqual((a["energy_j"], b["energy_j"]), (20.0, 20.0))
+        sampler.now["gpus"] = [{"index": 0, "energy_j": 15.0}, {"index": 1, "energy_j": 160.0}]
+        meter.tick()
+        self.assertEqual((a["energy_j"], b["energy_j"]), (35.0, 35.0))
+
     def test_a_model_holding_two_cards_pays_for_both(self):
         """A model spanning cards (a peer expert tier) is charged every one of them, since any of its requests may
         have drawn from any."""
