@@ -576,7 +576,10 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         if (shared_out && nhits) {
             cudaGraphExec_t& exec = sc_->share_g[(size_t) il * (kMaxK + 1) + (size_t) nhits];
-            if (!exec) {
+            if (!exec && sc_->graph_pause > 0) {
+                --sc_->graph_pause;
+                gpu_share();
+            } else if (!exec) {
                 cudaGraph_t g = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                     err = "deepseek41: cannot capture a layer's experts";
@@ -589,6 +592,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
                 if (ce == cudaSuccess && ci == cudaErrorMemoryAllocation) {   // only retry a successfully captured body
                     (void) cudaGetLastError();
                     exec = nullptr;
+                    sc_->graph_pause = kGraphPause;
                     gpu_share();
                 } else if (ci != cudaSuccess) {
                     err = std::string("deepseek41: capturing a layer's experts: ") + cudaGetErrorString(ci);

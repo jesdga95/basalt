@@ -354,7 +354,6 @@ private:
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
     }
-    static constexpr int kGraphPause = 4096;   ///< launches without a graph before a full card is asked for one again
     int graph_pause_ = 0;
 
     int graph_row(int T) const { return T - 1; }
