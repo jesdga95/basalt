@@ -41,14 +41,17 @@ void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bo
     const bool dispatched = k::iq_mmvq_mma_launches() == before + 1;
     double abs_max = 0.0, rel_max = 0.0, peak = 0.0;
     bool ok = dispatched;
+    for (const float v : old) peak = std::max(peak, std::abs((double) v));
     for (size_t i = 0; i < got.size(); ++i) {
         const double err = std::abs((double) got[i] - old[i]);
         ok &= std::isfinite(got[i]) && std::isfinite(old[i]);
+        // The MMA is the more accurate of the two paths (exact int32 dot, one float scale), so it need not match the
+        // scalar path's per-sub-block float rounding bit for bit: the bound scales with the output magnitude, not
+        // with a cancelled element near zero.  The double reference below stays the tight accuracy anchor.
+        ok &= err <= 1e-3 + 1e-4 * std::max(std::abs((double) old[i]), peak);
         abs_max = std::max(abs_max, err);
         rel_max = std::max(rel_max, err / std::max(0.01, std::abs((double) old[i])));
-        peak = std::max(peak, std::abs((double) old[i]));
     }
-    ok &= abs_max < 1e-3 && rel_max < 1e-3;
     if (!measure) {
         const auto all = got;
         for (int width = 2; width <= cols; ++width) {

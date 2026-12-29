@@ -63,14 +63,20 @@ T* dalloc(size_t n) {
 
 const char* name_of(int t) {
     switch (t) {
+        case 5: return "Q4_0";
+        case 6: return "Q5_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 16: return "IQ2_XXS";
         case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS";
         case 20: return "IQ4_NL";
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
+        case 19: return "IQ1_S";
         case 23: return "IQ4_XS";
         case 29: return "IQ1_M";
+        case 30: return "Q2_K";
         case 42: return "Q2_0";
         case 40: return "NVFP4";
         case 39: return "MXFP4";
@@ -82,7 +88,7 @@ const char* name_of(int t) {
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return t == 5 || t == 6 || t == 20 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -132,6 +138,16 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 10) {
+            // Q2_K: the fp16 {d, dmin} pair is the LAST four bytes of the 84-byte block
+            for (int j = 0; j < 2; ++j) {
+                const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+                std::memcpy(&w[o + bs - 4 + 2 * j], &h, 2);
+            }
+        } else if (t == 11) {
+            // Q3_K: the fp16 d is the LAST two bytes of the 110-byte block
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | ((2 + byte(rng) % 4) << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else if (t == 12 || t == 13 || t == 7) {
             // K-quants and Q5_1: two fp16 scales {d, dmin} / {d, m}, small so SwiGLU keeps a finite fp16 q8_1 scale
             for (int j = 0; j < 2; ++j) {
@@ -618,7 +634,7 @@ int main(int argc, char** argv) {
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
     if (argc > 1 && std::string(argv[1]) == "--muse") {
-        for (int t : {12, 13, 18, 21, 23, 14, 17, 22}) {
+        for (int t : {12, 13, 18, 21, 23, 14, 17, 22, 8, 6, 7, 20, 39, 42, 16, 19, 29, 10, 11, 40}) {
             check_muse_mma(t, 6656, 19968, s, rng, true);
             check_muse_mma(t, 19968, 6656, s, rng, true);
             check_muse_mma(t, 4096, 6656, s, rng, true);
@@ -628,13 +644,13 @@ int main(int argc, char** argv) {
         cudaStreamDestroy(s);
         return g_fail ? 1 : 0;
     }
-    for (int t : {12, 13, 18, 21, 23, 14, 17, 22}) {
+    for (int t : {12, 13, 18, 21, 23, 14, 17, 22, 16, 19, 29, 10, 11, 40, 6, 7, 8, 20, 39, 42}) {
         check_muse_mma(t, 67, 1024, s, rng, false);        // (67+31)/32 = 3 < sms: MT=1, NT=2
         check_muse_mma(t, 2560, 1024, s, rng, false);      // aligned tile 32: MT=2, NT=2, FAST_CP16=true
         check_muse_mma(t, 2565, 1024, s, rng, false);      // n_out tail: MT=2, NT=2, FAST_CP16=false fallback
         check_muse_mma(t, 2560, 1024, s, rng, false, 4);   // unaligned W: MT=2, NT=2, FAST_CP16=false fallback
     }
-    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
+    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8, 6, 19, 10, 11}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
     }

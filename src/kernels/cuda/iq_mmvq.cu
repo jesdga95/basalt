@@ -54,7 +54,9 @@ int mmvq_mma_sms() {
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
                  cudaStream_t s, bool prefer_mma = false, int ld_y = 0) {
-    if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21 || TY == 23 || TY == 14 || TY == 17 || TY == 22) {
+    if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21 || TY == 23 || TY == 14 || TY == 17 || TY == 22 ||
+                  TY == 8 || TY == 6 || TY == 7 || TY == 20 || TY == 39 || TY == 42 || TY == 16 || TY == 19 ||
+                  TY == 29 || TY == 10 || TY == 11 || TY == 40) {
         const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
         if ((prefer_mma || (TY == 21 && g_mmvq_mma)) && !iq_old_kernels() && ncols >= min_cols &&
             ncols <= (prefer_mma ? 16 : kGmCols) && n_in % 512 == 0) {
@@ -67,9 +69,15 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
                     // 9..16 columns: two row tiles (32 rows) when the matrix has a block per SM or more, else the
                     // 16-row tile for narrow outputs (N=256, 67) where a 32-row grid would leave SMs idle.  The wide
                     // tile stages weights with aligned 16-byte cp.async when the rows and output tile allow it.
-                    if ((n_out + 31) / 32 >= sms) {
+                    // qk=32 blocks stage 16 blocks per row, so the 32-row tile would exceed the 48 KiB cap: MT=1 only.
+                    if constexpr (TY == 8 || TY == 6 || TY == 7 || TY == 20 || TY == 39 || TY == 42 || TY == 40)
+                        launch(mmvq_mma_kernel<TY, 1, 2, false>, 16);
+                    else if ((n_out + 31) / 32 >= sms) {
+                        // FAST_CP16 needs SEG (hence PITCH) a multiple of 16: only the types whose block size
+                        // is (TY 12/13/23) or whose PITCH is padded (18/21/17/22) qualify
                         if ((n_out & 31) == 0 && (((size_t) W & 15) == 0) &&
-                            ((rb & ((TY == 12 || TY == 13 || TY == 23) ? 15 : 3)) == 0) && TY != 14)
+                            ((rb & ((TY == 12 || TY == 13 || TY == 23) ? 15 : 3)) == 0) &&
+                            (TY == 12 || TY == 13 || TY == 23 || TY == 18 || TY == 21 || TY == 17 || TY == 22))
                             launch(mmvq_mma_kernel<TY, 2, 2, true>, 32);
                         else launch(mmvq_mma_kernel<TY, 2, 2, false>, 32);
                     } else launch(mmvq_mma_kernel<TY, 1, 2, false>, 16);
