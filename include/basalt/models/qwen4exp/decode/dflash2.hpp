@@ -288,7 +288,7 @@ private:
     bool retire_scratch(std::string& err);
     static bool draft_ok(cudaError_t rc, std::string& err);
     static GraphRoom graph_room(bool solo = false);
-    void emit_solo(int sess, cudaStream_t s);
+    cudaError_t emit_solo(int sess, cudaStream_t s);
     bool solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err);
     bool draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in, bool& launched,
                      std::string& err);
@@ -304,9 +304,12 @@ private:
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
-    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
+    uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed and context rows
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
-    const int32_t* col_of_ = nullptr;
+    int32_t* col_of_ = nullptr;
+    int32_t* ctx_ids_ = nullptr;
+    int listed_rows_ = 0;
+    bool send_vocab(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1

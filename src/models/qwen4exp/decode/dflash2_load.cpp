@@ -191,12 +191,17 @@ bool Dflash2Drafter::release_selector_pins() {
 bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                                         std::string& err) {
     const size_t rank = (size_t) c_.rank, n = listed.size();
-    // the listed tokens' rows on the device, and each token's row there (-1: not listed)
+    // Append one selector slot per context row. The draft list leaves at least that many tokens
+    // out of the base, so both tables still fit within the full codebooks used for planning.
     std::vector<int32_t> col((size_t) sel_rows_, -1);
     std::vector<uint16_t> rows(n * rank);
     bool ok = true;
-    uint16_t* dp = (uint16_t*) dev(n * rank * 2, ok);
-    uint16_t* ds = (uint16_t*) dev(n * rank * 2, ok);
+    const size_t count = n + Dflash2CtxRows::kRows;
+    uint16_t* dp = (uint16_t*) dev(count * rank * 2, ok);
+    uint16_t* ds = (uint16_t*) dev(count * rank * 2, ok);
+    listed_rows_ = (int) n;
+    ctx_ids_ = (int32_t*) dev(Dflash2CtxRows::kRows * sizeof(int32_t), ok);
+    ok = ok && cudaMemset(ctx_ids_, 0xff, Dflash2CtxRows::kRows * sizeof(int32_t)) == cudaSuccess;
     int32_t* dc = (int32_t*) dev(col.size() * 4, ok);
     for (size_t i = 0; i < n; ++i) col[(size_t) listed[i]] = (int32_t) i;
     for (auto [src, dst] : {std::pair{pred, dp}, std::pair{succ, ds}}) {
@@ -248,7 +253,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         return true;
     };
     // the selector's codebooks, [vocab][rank] each (the vocabulary checked at bind).  With a draft vocabulary the device
-    // holds the listed tokens' rows only (kernels::SelectorRows): the whole tables stay in mapped host memory for the
+    // holds the listed and context rows (kernels::SelectorRows): the whole tables stay in mapped host memory for the
     // other tokens, and the section goes to the device without them.
     const std::string pred_name = "candidate_selector.predecessor_codebook";
     const std::string succ_name = "candidate_selector.successor_codebook";
@@ -361,8 +366,8 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     norm_ = f32("norm.weight", N);
     sel_h_ = mat("candidate_selector.hidden_projection.weight", c_.rank, N);
     if (!shortlist) {
-        pred_ = (const uint16_t*) (w_ + pred_off);
-        succ_ = (const uint16_t*) (w_ + succ_off);
+        pred_ = (uint16_t*) (w_ + pred_off);
+        succ_ = (uint16_t*) (w_ + succ_off);
     } else if (!shortlist_selector(pred_data, succ_data, listed, err)) {
         return false;
     }
