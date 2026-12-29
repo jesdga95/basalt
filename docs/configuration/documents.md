@@ -53,6 +53,12 @@ pages 40-55 of a long manual without parsing it.
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps
 its cached prefix and parses it once.
 
+## Search results
+
+An Anthropic `search_result` block (`{"type": "search_result", "source": "...", "title": "...", "content": [...]}`), in a user turn or in
+a tool result, is its text blocks, one per line, inside `<search_result source="..." title="...">`. A block without a string `source` and
+`title`, or whose `content` is not a list of text blocks, is a 400.
+
 ## Refusals
 
 Each is a 400 that names the document: a password-protected or unreadable PDF, more than 600 pages read, a page past the end, `pages`
