@@ -167,13 +167,6 @@ inline void sort_peer_offers(std::vector<int>& ram, const std::vector<std::vecto
     });
 }
 
-/// Puts `ram`, ids ascending, in the order the other card is offered it. With `peer` that card is a second card's tier;
-/// without it, a layer split's helper, which takes from the top while the main card walks ids upward.
-inline void order_offers(std::vector<int>& ram, const std::vector<std::vector<int32_t>>& by, const std::vector<uint8_t>& early, bool peer) {
-    if (peer) sort_peer_offers(ram, by, early);
-    else std::reverse(ram.begin(), ram.end());
-}
-
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;

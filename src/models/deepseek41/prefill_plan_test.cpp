@@ -102,14 +102,6 @@ static void peer_offers() {
     CHECK((ram == std::vector<int>{4, 1, 3, 0, 5, 2}));   // equal rows keep their order
     sort_peer_offers(ram, by, {0, 1, 0, 0, 1, 0});
     CHECK((ram == std::vector<int>{3, 0, 5, 2, 4, 1}));   // copies under way last, however few their rows
-    // the same experts: a second card's tier gets the fewest rows first, a layer split the top id first
-    const std::vector<uint8_t> early = {0, 1, 0, 0, 1, 0};
-    ram = {0, 1, 2, 3, 4, 5};
-    order_offers(ram, by, early, true);
-    CHECK((ram == std::vector<int>{3, 0, 5, 2, 4, 1}));
-    ram = {0, 1, 2, 3, 4, 5};
-    order_offers(ram, by, early, false);
-    CHECK((ram == std::vector<int>{5, 4, 3, 2, 1, 0}));
 }
 
 int main() {

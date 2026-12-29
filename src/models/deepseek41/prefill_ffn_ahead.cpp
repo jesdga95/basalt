@@ -323,12 +323,15 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }
-        const bool peer_tier = tier_->share_for(tl) != nullptr;
-        std::vector<uint8_t> early(peer_tier ? (size_t) g_.n_expert : 0, 0);
-        if (peer_tier && il == early_layer_)
-            for (size_t i = 0, end = early_window(); i < end; ++i)
-                early[(size_t) used[i]] = early_.staged(used[i], tier_->locate(tl, used[i]).pinned);
-        prefillp::order_offers(ram, by, early, peer_tier);
+        if (tier_->share_for(tl)) {
+            std::vector<uint8_t> early((size_t) g_.n_expert, 0);
+            if (il == early_layer_)
+                for (size_t i = 0, end = early_window(); i < end; ++i)
+                    early[(size_t) used[i]] = early_.staged(used[i], tier_->locate(tl, used[i]).pinned);
+            prefillp::sort_peer_offers(ram, by, early);
+        } else {
+            std::reverse(ram.begin(), ram.end());   // a layer split: its main card walks ids upward, the other takes from the top
+        }
         std::vector<int64_t> ram_rows;
         for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
         const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows, T, /*use_lead=*/false);
