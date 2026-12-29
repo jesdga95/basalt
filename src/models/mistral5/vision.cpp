@@ -149,6 +149,7 @@ struct ImageEncoder::Impl {
     uint64_t host_bytes = 0;
     bool pinned_all = false;
     bool weights_pinned = false;
+    bool full_pin_refused = false;
     int fd = -1;
     std::vector<std::array<uint64_t, 6>> layer_off;   // pack file offsets of each layer's 6 slices (when !pinned_all)
     // Opened at staging, before the expert tier fills the card: cublasCreate takes device memory outside the encode's
@@ -287,6 +288,7 @@ ImageEncoder::ImageEncoder() = default;
 ImageEncoder::~ImageEncoder() = default;
 
 bool ImageEncoder::weights_pinned() const { return impl_ && impl_->weights_pinned; }
+bool ImageEncoder::full_pin_refused() const { return impl_ && impl_->full_pin_refused; }
 void ImageEncoder::set_fail_pinned_weights(bool fail) { fail_pinned_weights_ = fail; }
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
@@ -334,6 +336,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err, uint64_t ra
             m->host_bytes = full_bytes;
         } else {
             if (!is_pin_refusal(status)) return cuda_ok(status, "pinning the encoder's staging", err);
+            m->full_pin_refused = true;
             (void) cudaGetLastError();   // clear failed full-pin attempt before ring fallback
         }
     }

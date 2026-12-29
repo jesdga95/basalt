@@ -58,6 +58,7 @@ public:
                const platform::HostMemory* hm_override = nullptr);
     bool staged() const { return impl_ != nullptr; }
     bool weights_pinned() const;
+    bool full_pin_refused() const;
     void set_fail_pinned_weights(bool fail);
     uint64_t weights_bytes() const;
     /// Full pinned size (all layers) and minimum 2-layer streaming ring size.
