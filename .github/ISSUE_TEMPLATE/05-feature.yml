@@ -17,7 +17,10 @@ body:
         <details>
         <summary>How to describe a proposal</summary>
 
-        Search for related requests first. Describe one concrete task, the current workaround and what should change for the user. [Current configuration options](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)
+        > [!TIP]
+        > Search for related requests first. Describe one concrete task, the current workaround and what should change for the user.
+
+        [Current configuration options](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)
 
         </details>
   - type: markdown

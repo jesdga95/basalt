@@ -17,7 +17,10 @@ body:
         <details>
         <summary>How to compare two runs</summary>
 
-        Keep the pack, device placement, power limit, context and token counts fixed. Note other GPU workloads and separate cold and warm runs. Report repeated measurements when available. [Community benchmark guide](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run)
+        > [!IMPORTANT]
+        > Keep the pack, device placement, power limit, context and token counts fixed. Note other GPU workloads and separate cold and warm runs. Report repeated measurements when available.
+
+        [Community benchmark guide](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run)
 
         </details>
   - type: markdown
@@ -127,9 +130,25 @@ body:
   - type: markdown
     attributes:
       value: |
-        If available, run
-        [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
-        Copy just the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+        <details>
+        <summary>Collect system details or copy a Markdown table</summary>
+
+        If available, run [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy only the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+
+        Alternatively, fill in the rows you know.
+
+        ```markdown
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | GPU(s) and VRAM | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit | |
+        ```
+
+        </details>
   - type: textarea
     id: environment
     attributes:
@@ -137,14 +156,7 @@ body:
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
         per device, RAM, driver and toolkit if known.
-      placeholder: |
-        | Component | Details |
-        | --- | --- |
-        | OS and version | |
-        | GPU(s) and VRAM | |
-        | RAM | |
-        | NVIDIA driver | |
-        | CUDA toolkit (if known) | |
+      placeholder: OS version, GPU(s), VRAM, RAM, driver and CUDA toolkit
     validations:
       required: true
   - type: markdown
