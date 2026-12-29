@@ -213,12 +213,8 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 
 On two 16 GiB cards at 360 W each, the peer-mode planner's cost estimates can move RAM experts between `moe_iq` on the main
 card and MMQ on the second, which changes their rounding. Scored with `--kld 100` against `dsv41-bf16-base.kld` (UD-IQ1_M,
-`--gpu-mode peer --kv fp8 --diag-tier-frozen`), all 25,500 rows match those of the previous estimates bit for bit. Those
-chunks prefill 257 tokens, so the test does not cover the plans of longer prompts.
-
-Offering the second card the experts with the fewest rows first, instead of the highest ids first, raised mean KLD on the
-same test by 0.002683 (95% +0.000420 to +0.004996). Two seeded random offer orders moved it by +0.000570 and +0.003092, so this paired interval does not cover the
-spread that a change of placement alone causes.
+`--gpu-mode peer --kv fp8 --diag-tier-frozen`), all 25,500 rows match those of main at `98c3009b7` bit for bit. Those
+chunks prefill 257 tokens, so this is a short-prompt check: it does not test longer prompts, where the estimates change the plan.
 
 ### 1214 STQ packs
 
