@@ -11,6 +11,7 @@
 // rounded once to fp16, so nothing downstream of it transforms an activation.
 #pragma once
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 
 #include <cstddef>
@@ -118,5 +119,46 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
 /// One expert blob's gate/up and down matrices as fp16 in a single launch when gu_type == d_type.
 void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn,
                              void* stream);
+
+// ---- dense EXL3 (mul1) projections of a hybrid pack ---------------------------------------------------------
+// A dense matrix W [n_in, n_out] stored as one blob: trellis output-major (tile (kt, nt) at nt * (n_in/16) + kt, 4 k2
+// uint32 words a tile = 8 k2 uint16), then suh fp16 [n_in] and svh fp16 [n_out]. Type id = 224 + k2 (k2 = 2 K).
+constexpr int kDenseExl3TypeBase = 224;
+constexpr int kDenseMul1Rows = 256;   ///< rows one dense_mul1_gemm call handles at most (its scratch is sized for it)
+inline bool dense_exl3_type(int t) noexcept {
+    return t >= kDenseExl3TypeBase + 2 && t <= kDenseExl3TypeBase + 16 &&
+           cpu::exl3_supported(t - kDenseExl3TypeBase + cpu::kExl3TypeBase);
+}
+inline int dense_exl3_k2(int t) noexcept { return dense_exl3_type(t) ? t - kDenseExl3TypeBase : 0; }
+inline size_t dense_exl3_blob_bytes(int64_t n_in, int64_t n_out, int k2) noexcept {
+    return (size_t) (n_in * n_out * k2 / 16) + 2 * ((size_t) n_in + (size_t) n_out);
+}
+/// Output rows of a dense EXL3 blob as the quantizer stores them: whole 128-row Hadamard blocks (a 64-row tail matrix
+/// such as attn_kv_a_mqa's 576 rows is stored at 640 rows, its padded columns zero).
+inline int64_t dense_exl3_rows_padded(int64_t rows) noexcept { return (rows + 127) / 128 * 128; }
+/// Bytes `dense_mul1_gemm` needs for `rows` rows (<= kDenseMul1Rows) of an n_in x n_out (true) matrix.
+size_t dense_mul1_scratch_bytes(int rows, int64_t n_in, int64_t n_out);
+/// y[R, n_out] = x[R, n_in] W for a dense EXL3 blob (type 224 + k2), in blocks of at most kDenseMul1Rows rows; n_out
+/// is the true row count (a multiple of 64); the blob holds round_up(n_out, 128) rows. ld_x / ld_y are the row strides
+/// of x / y (0: packed n_in / n_out).
+void dense_mul1_gemm(const void* blob, const float* x, float* y, int n_in, int n_out, int R, int k2,
+                     void* scratch, size_t scratch_bytes, void* stream, int ld_x = 0, int ld_y = 0);
+
+// ---- dense EXL3 prompt path: the matrix dequantized once to Q8 planes for prefill::q8::gemm -----------------------
+/// Byte offset of the fp16 scales inside the scratch `dense_mul1_to_q8` writes (codes first, 256-byte aligned).
+inline size_t dense_q8_scales_offset(int64_t rows, int64_t n_in) noexcept {
+    return ((size_t) (dense_exl3_rows_padded(rows) * n_in) + 255u) & ~size_t(255);
+}
+/// Bytes of the Q8-plane scratch for an n_in x rows matrix: int8 codes [rows_p][n_in] then fp16 scales
+/// [n_in/32][rows_p] (rows_p = round_up(rows, 128)), the layout prefill::q8::gemm reads.
+inline size_t dense_q8_scratch_bytes(int64_t rows, int64_t n_in) noexcept {
+    if (rows <= 0 || n_in <= 0) return 0;
+    const int64_t rp = dense_exl3_rows_padded(rows);
+    return dense_q8_scales_offset(rows, n_in) + (((size_t) (n_in / 32) * (size_t) rp * 2 + 255u) & ~size_t(255));
+}
+/// Dequantize a dense EXL3 blob to Q8 planes in `scratch`: codes int8 [rows_p][n_in] at scratch, scales fp16
+/// [n_in/32][rows_p] at dense_q8_scales_offset (rows beyond n_out padded zero). n_in a multiple of 128, n_out of 64.
+void dense_mul1_to_q8(const void* blob, void* scratch, size_t scratch_bytes, int n_in, int rows, int k2,
+                      void* stream);
 
 }  // namespace basalt::kernels
