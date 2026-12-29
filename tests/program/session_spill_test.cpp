@@ -592,15 +592,16 @@ void test_idle_image_short_ram(const std::string& dir, bool pool, int queue_mib)
 }
 
 // The outgoing conversation's park with the RAM tier off: the writer's queue cap alone decides, and
-// in auto mode a streamable model must reach the disk by streaming - the queue would drop its image.
-void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
+// in auto mode a streamable model must reach the disk by streaming - the queue would drop its image.  A positive
+// cap below the image's size refuses it exactly as a zero cap does.
+void test_park_queue_refuses_streams(const std::string& dir, bool can_stream, int64_t queue_mib) {
     remove_dir(dir);
     {
         EngineCfg cfg;
         cfg.cache_dir = dir;
         cfg.disk_mib = 64;
         cfg.mode = ParkMode::Auto;
-        cfg.queue_mib = 0;
+        cfg.queue_mib = queue_mib;
         cfg.can_stream = can_stream;
         EngineInstance e(cfg);
         e.run_gen(32, make_tokens(1024, 11));
@@ -619,16 +620,17 @@ void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
     remove_dir(dir);
 }
 
-// The same park with a RAM tier that admits the whole image: the writer's queue cap is not this park's route, so the
-// RAM hit stands - nothing is captured for the queue and nothing is written from the session.
-void test_park_ram_admits_keeps_ram(const std::string& dir) {
+// The same park with a RAM tier that admits the whole image: the queue cap - zero or merely smaller than the image -
+// is not this park's route, so the RAM hit stands: nothing is captured for the queue and nothing is written from
+// the session.
+void test_park_ram_admits_keeps_ram(const std::string& dir, int64_t queue_mib) {
     remove_dir(dir);
     {
         EngineCfg cfg;
         cfg.cache_dir = dir;
         cfg.disk_mib = 64;
         cfg.mode = ParkMode::Auto;
-        cfg.queue_mib = 0;
+        cfg.queue_mib = queue_mib;
         cfg.can_stream = true;
         EngineInstance e(cfg);
         e.run_gen(32, make_tokens(1024, 11));
@@ -932,9 +934,13 @@ int main() {
     test_pre_capture_queue_cap_spill_and_restart(base_dir);
     test_post_capture_vector_capacity_fallback_and_restart(base_dir);
     test_streamed_repark_skips_prefix_blocks(base_dir);
-    test_park_queue_refuses_streams(base_dir + "-parkq", true);
-    test_park_queue_refuses_streams(base_dir + "-parkq", false);
-    test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram");
+    // both a zero and a positive-but-undersized queue cap: the image is ~1.5 MiB, so both refuse it
+    test_park_queue_refuses_streams(base_dir + "-parkq", true, 0);
+    test_park_queue_refuses_streams(base_dir + "-parkq", true, 1);
+    test_park_queue_refuses_streams(base_dir + "-parkq", false, 0);
+    test_park_queue_refuses_streams(base_dir + "-parkq", false, 1);
+    test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram", 0);
+    test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram", 1);
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
