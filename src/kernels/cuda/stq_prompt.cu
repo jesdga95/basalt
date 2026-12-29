@@ -479,8 +479,8 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
     if (m.n_parts > 1) {
         for (int i = 0; i < m.n_parts; ++i) {
             if (!m.suh_parts[i]) basalt::throw_invalid("stq_prompt: null suh part pointer");
-            if (i + 1 < m.n_parts && (m.part_end[i] % kHad != 0 || m.part_end[i] <= (i ? m.part_end[i - 1] : 0)))
-                basalt::throw_invalid("stq_prompt: part_end not increasing multiples of 128");
+            if (i + 1 < m.n_parts && (m.part_end[i] % 256 != 0 || m.part_end[i] <= (i ? m.part_end[i - 1] : 0)))
+                basalt::throw_invalid("stq_prompt: part_end not increasing multiples of 256 (TMA tile rows)");
         }
         if (m.part_end[m.n_parts - 1] != m.rows) basalt::throw_invalid("stq_prompt: last part_end != rows");
     } else if (m.part_end[0] != 0 && m.part_end[0] != m.rows) {

@@ -42,7 +42,7 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         const uint64_t delta = pp_stq > pp_nv ? pp_stq - pp_nv : 0;
         // The 4-slot STQ prompt scratch (hi_in[4] for dense EXL3 attn_qgkv n_parts=4 + inv_in[4] + u_gu) takes the
-        // fallback STQ carve: a permanent cost of the dense-EXL3 prompt path (see the 2026-12-26 port change note).
+        // fallback STQ carve: a permanent cost of the dense-EXL3 prompt path.
         const uint64_t kCap = 448 * (1ull << 20);
         const std::string msg = "PromptPath::bytes counts the 4-slot STQ prompt scratch (< 448 MiB delta vs NVFP4; got " +
                                 std::to_string(delta) + " bytes = " + std::to_string(delta / (1024 * 1024)) +

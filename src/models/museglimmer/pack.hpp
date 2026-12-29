@@ -161,8 +161,13 @@ inline bool dense_exl3_is_qgkv(const std::string& name) {
     const size_t n = sizeof(kSuffix) - 1;
     return name.size() > n && name.compare(name.size() - n, n, kSuffix) == 0;
 }
-/// Dense EXL3 per-part rule: n_parts in {1, 4}; an attn_qgkv tensor must be n_parts == 4 with rows == 2*qd + 2*kd and
-/// K == E; every other dense EXL3 tensor must be n_parts == 1. Returns "" when valid, else the reason.
+/// Dense EXL3 part boundaries must be multiples of 256 rows: the MXFP8 prompt path's TMA tile is 256 rows and picks one
+/// activation slot per tile from its first row (mx_slot_of), so a part boundary at 128 mod 256 could not be served by a
+/// 256-row tile. qd and kd are multiples of 128 (head dim), so this excludes odd n_head / n_kv geometries for attn_qgkv.
+inline constexpr int kDenseExl3PartAlign = 256;
+/// Dense EXL3 per-part rule: n_parts in {1, 4}; an attn_qgkv tensor must be n_parts == 4 with rows == 2*qd + 2*kd,
+/// K == E and qd, kd multiples of kDenseExl3PartAlign; every other dense EXL3 tensor must be n_parts == 1. Returns ""
+/// when valid, else the reason.
 inline std::string dense_exl3_parts_error(const std::string& name, int n_parts, int64_t rows, int64_t K, int64_t E,
                                           int64_t qd, int64_t kd) {
     if (n_parts != 1 && n_parts != 4) return name + ": dense EXL3 n_parts must be 1 or 4";
@@ -170,6 +175,9 @@ inline std::string dense_exl3_parts_error(const std::string& name, int n_parts, 
         if (n_parts != 4) return name + ": attn_qgkv requires n_parts == 4";
         if (rows != 2 * qd + 2 * kd) return name + ": attn_qgkv rows " + std::to_string(rows) + " != 2*qd+2*kd";
         if (K != E) return name + ": attn_qgkv K " + std::to_string(K) + " != n_embd";
+        if (qd % kDenseExl3PartAlign != 0 || kd % kDenseExl3PartAlign != 0)
+            return name + ": attn_qgkv part boundaries qd " + std::to_string(qd) + " / kd " + std::to_string(kd) +
+                   " are not multiples of " + std::to_string(kDenseExl3PartAlign) + " rows";
     } else if (n_parts != 1) {
         return name + ": only attn_qgkv may carry n_parts == 4";
     }
@@ -188,6 +196,15 @@ inline void dense_exl3_part_ends(const std::string& name, int n_parts, int64_t r
         part_end[0] = (int) rows;
     }
 }
+/// Checks a dense EXL3 tensor (`t`, k2 > 0) of shape [rows][K] against the geometry, the part rule and a `dst_cap`-byte
+/// destination; the reason when malformed, else "".
+std::string dense_exl3_tensor_error(const Geometry& g, const std::string& name, const TensorRef* t, int k2, int64_t rows,
+                                    int64_t K, uint64_t dst_cap);
+/// Adds a placeholder dense lm-head tensor to `p` so scratch sizing covers vocab_rows for a dense head (EXL3 or PAIR1).
+void add_dense_head(Pack& p);
+/// Fills a StqMat's dense EXL3 fields for a blob staged at `dev` (suh parts in order q, attn-gate, k, v).
+void dense_exl3_stq_mat(const Geometry& g, const std::string& name, const TensorRef* t, int k2, int64_t rows, int64_t K,
+                        const void* dev, StqMat& stq);
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 

@@ -65,8 +65,8 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
-    // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
-    // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
+    // qp_ is dead and holds STQ's hi_in[0..1]; during the MLP all three (qp_ + qg_ + att_) are dead and hold hi_in[0..3]
+    // and hi_down when the four dense EXL3 activation slots fit there, else the layout takes the standalone STQ carve.
     const size_t qp_at = (c.at + 255) & ~(size_t) 255;
     qp_ = c.take<float>(C * qd);
     const size_t qp_bytes = c.at - qp_at;

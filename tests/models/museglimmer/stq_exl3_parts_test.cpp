@@ -49,6 +49,10 @@ int main() {
           "qgkv rows != 2*qd+2*kd rejected");
     check(!mg::dense_exl3_parts_error("blk.3.attn_qgkv.weight", 4, rows, K + 128, E, qd, kd).empty(),
           "qgkv K != E rejected");
+    check(!mg::dense_exl3_parts_error("blk.3.attn_qgkv.weight", 4, 2 * qd + 2 * 128, K, E, qd, 128).empty(),
+          "qgkv odd n_kv (kd=128, part boundary 128 mod 256) rejected: the 256-row TMA prompt tile is one slot");
+    check(mg::dense_exl3_parts_error("blk.3.attn_qgkv.weight", 4, rows, K, E, qd, kd).empty() && kd % 256 == 0,
+          "qgkv kd=256 (boundaries 4096/8192/8448/8704, all multiples of 256) accepted");
     check(mg::dense_exl3_parts_error("blk.3.attn_output.weight", 1, E, qd, E, qd, kd).empty(),
           "attn_output n_parts=1 accepted");
     check(!mg::dense_exl3_parts_error("blk.3.attn_output.weight", 4, E, qd, E, qd, kd).empty(),

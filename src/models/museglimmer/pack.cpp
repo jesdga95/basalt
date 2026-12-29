@@ -73,7 +73,86 @@ bool stq_layout_header(const std::string& text, std::string& codebook, bool& cod
     return true;
 }
 
+/// The key=value tokens of an exl3.layout header: line 0 "# exl3 dense mul1 v1" (its suffix may carry tokens) and the
+/// '#' comment lines that follow it; the first non-# non-empty line ends the header, so a data row cannot spoof one.
+/// False with `err` when line 0 is not the header or a required token is missing or carries another value.
+bool exl3_layout_header(const std::string& text, std::string& err) {
+    std::vector<std::string> lines;
+    size_t b = 0;
+    for (;;) {
+        const size_t nl = text.find('\n', b);
+        std::string ln = nl == std::string::npos ? text.substr(b) : text.substr(b, nl - b);
+        if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+        lines.push_back(std::move(ln));
+        if (nl == std::string::npos) break;
+        b = nl + 1;
+    }
+    const std::string kHeader = "# exl3 dense mul1 v1";
+    if (lines[0] != kHeader && !lines[0].starts_with(kHeader + " ")) {
+        err = "exl3.layout line 0 is not \"" + kHeader + "\"";
+        return false;
+    }
+    std::string codebook, tile_order, hadamard, mult;
+    const auto scan = [&](const std::string& s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
+            const size_t j = i;
+            while (i < s.size() && s[i] != ' ' && s[i] != '\t') ++i;
+            if (i == j) continue;
+            const std::string tok = s.substr(j, i - j);
+            const size_t eq = tok.find('=');
+            if (eq == std::string::npos) continue;
+            const std::string key = tok.substr(0, eq), val = tok.substr(eq + 1);
+            if (key == "codebook") codebook = val;
+            else if (key == "tile_order") tile_order = val;
+            else if (key == "hadamard") hadamard = val;
+            else if (key == "mult") mult = val;
+        }
+    };
+    if (lines[0].size() > kHeader.size()) scan(lines[0].substr(kHeader.size() + 1));
+    for (size_t li = 1; li < lines.size(); ++li) {
+        if (lines[li].empty()) continue;
+        if (lines[li].front() != '#') break;
+        scan(lines[li].substr(1));
+    }
+    if (codebook != "mul1" || tile_order != "pair_major" || hadamard != "128" || mult != "83dcd12d") {
+        err = "exl3.layout header does not carry codebook=mul1 tile_order=pair_major hadamard=128 mult=83dcd12d";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
+
+std::string dense_exl3_tensor_error(const Geometry& g, const std::string& name, const TensorRef* t, int k2, int64_t rows,
+                                    int64_t K, uint64_t dst_cap) {
+    const std::string full = name + ".weight";
+    const int n_parts = t->n_parts;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    const std::string perr = dense_exl3_parts_error(full, n_parts, rows, K, g.n_embd, qd, kd);
+    if (!perr.empty()) return perr;
+    if (t->section != "exl3" || t->shape.size() != 2 || (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows ||
+        t->bytes != dense_exl3_blob_bytes(rows, K, k2, n_parts) || t->bytes > dst_cap)
+        return full + ": malformed dense EXL3 mul1 tensor";
+    return {};
+}
+
+void dense_exl3_stq_mat(const Geometry& g, const std::string& name, const TensorRef* t, int k2, int64_t rows, int64_t K,
+                        const void* dev, StqMat& stq) {
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    stq.blob = static_cast<const uint8_t*>(dev);
+    stq.rows = rows, stq.K = K, stq.rate_n = 0, stq.window = 16, stq.k2 = k2, stq.n_parts = t->n_parts;
+    dense_exl3_part_ends(name + ".weight", t->n_parts, rows, qd, kd, stq.part_end);
+    stq.bytes = t->bytes;
+}
+
+void add_dense_head(Pack& p) {
+    TensorRef t;
+    t.name = "output.weight";
+    t.type = basalt::kernels::cpu::kDenseExl3TypeBase + 12;   // a dense EXL3 type within the admitted set
+    p.tensors.emplace(t.name, std::move(t));
+}
 
 bool text_table(Pack& p, std::string& err) {
     const Geometry& g = p.geo;
@@ -477,11 +556,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::vector<uint8_t> layout;
         if (!p.file.read(layout_sec, layout, err)) return false;
         const std::string text((const char*) layout.data(), layout.size());
-        if (text.rfind("# exl3 dense mul1 v1", 0) != 0 || text.find("codebook=mul1") == std::string::npos ||
-            text.find("tile_order=pair_major") == std::string::npos ||
-            text.find("hadamard=128") == std::string::npos ||
-            text.find("mult=83dcd12d") == std::string::npos) {
-            err = path + ": " + layout_sec + " does not carry the dense mul1 v1 header";
+        if (!exl3_layout_header(text, err)) {
+            err = path + ": " + err;
             return false;
         }
     }
