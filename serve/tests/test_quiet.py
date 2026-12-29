@@ -7,6 +7,7 @@ import sys
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -15,6 +16,8 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.tests.test_image_sources import DATA, ImageServer  # noqa: E402
+from serve.util.logbuf import LogBuffer, TeeStream  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,6 +64,27 @@ class InfoLineRouting(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             service_core.info_line("[server] a line")
         self.assertEqual(out.getvalue(), "")
+
+
+class QuietRequestLines(ImageServer):
+    def test_progress_budget_and_media_reach_the_console_once(self):
+        logs, terminal = LogBuffer(), io.StringIO()
+        with mock.patch.multiple(service_core, QUIET=True, QUIET_SINK=lambda line: logs.add("srv", line)), \
+                contextlib.redirect_stdout(TeeStream(terminal, logs, "srv")):
+            self.svc.answer_room = 16
+            self.svc.answer_budget({}, 128, None)
+            self.svc.prepare([{"role": "user", "content": [{"type": "image", "source": DATA}]}], None, {})
+            self.svc.status.update(busy=True, prompt_tokens=32)
+            self.svc._progress(0)
+            self.svc.status.update(first_token=1, generated=3, max_tokens=16)
+            self.svc._progress(0)
+
+        self.assertEqual(terminal.getvalue(), "")
+        lines, _ = logs.since()
+        self.assertEqual(len(lines), 4)
+        for line, marker in zip(lines, ("thinking budget ", "images=1 ", " read ", "live |")):
+            self.assertEqual(line["src"], "srv")
+            self.assertIn(marker, line["msg"])
 
 
 class QuietDoneLine(unittest.TestCase):
