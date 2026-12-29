@@ -488,6 +488,24 @@ int main() {
         const basalt::core::ModelGeometry g;
         CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
         CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
+        // Eight 256-column groups: two to the peer are enough, one is not.
+        CHECK(gdn_keep_heads(g, 3, 1) == 12);
+        CHECK(gdn_keep_heads(g, 4, 1) == 0);
+        CHECK(gdn_keep_heads(g, 1, 1) == 8);
+        CHECK(gdn_keep_heads(g, 0, 1) == 0 && gdn_keep_heads(g, 1, 0) == 0);
+        auto split = g;
+        split.ssm_state_size = 64;
+        split.ssm_value_dim = 3072;
+        split.ssm_conv_channels = 5120;
+        CHECK(gdn_keep_heads(split, 3, 2) == 12);   // four heads per block, one whole block to the peer
+        --split.ssm_conv_channels;
+        CHECK(gdn_keep_heads(split, 3, 2) == 0);
+        split = g;
+        --split.ssm_value_dim;
+        CHECK(gdn_keep_heads(split, 1, 1) == 0);
+        split = g;
+        --split.n_embd;
+        CHECK(gdn_keep_heads(split, 1, 1) == 0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
         // the GDN split only on a peer of this build's compute capability

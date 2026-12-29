@@ -51,6 +51,14 @@ int main() {
     // Already fits in free room without chunk degradation => no eviction.
     CHECK(!prompt_preempt_needed(380000, kShort, kLong, 200 * kMiB, 500 * kMiB, 4231, 4231, 4231, kFloor, 31744, 31744));
 
+    // Exactly half the cache survives. Only losing the next slot justifies taking idle KV back.
+    CHECK(!prompt_preempt_needed(kLong, kShort, kLong, 2, 1, 1000, 500, 501, kFloor, 0, 0));
+    CHECK(prompt_preempt_needed(kLong, kShort, kLong, 2, 1, 1000, 499, 500, kFloor, 0, 0));
+    CHECK(!prompt_preempt_needed(kLong - 1, kShort, kLong, 2, 1, 1000, 499, 500, kFloor, 0, 0));
+    // A chunk reduction alone leaves a short read alone, including the last token that fits.
+    CHECK(!prompt_preempt_needed(kShort, kShort, kLong, 1, 1, 1000, 1000, 1000, kFloor, 512, 256));
+    CHECK(prompt_preempt_needed(kShort + 1, kShort, kLong, 1, 1, 1000, 1000, 1000, kFloor, 512, 256));
+
     if (g_fail == 0) std::printf("admission_floor_test ok\n");
     return g_fail == 0 ? 0 : 1;
 }

@@ -56,6 +56,34 @@ int run_controller_test() {
         check(ch.k > k0 && c.mtp_accept(0) > 0.99, "full acceptance learned and the window widens");
         std::printf("after full acceptance: %s k=%d (was %d), p0 %.3f\n", name(ch.source), ch.k, k0, c.mtp_accept(0));
     }
+    {
+        Controller c({}, 0.05, 1.0);
+        const double third = c.mtp_accept(2);
+        c.observe({Source::Mtp, 3}, 1, 0);
+        check(c.mtp_accept(0) == 1 && c.mtp_accept(1) == 0 && c.mtp_accept(2) == third,
+              "a rejected draft leaves the unverified suffix alone");
+        const double shorter = c.lookup_accept(7), longer = c.lookup_accept(16);
+        c.observe({Source::Lookup, 2}, 2, 8);
+        check(c.lookup_accept(15) == 1 && c.lookup_accept(7) == shorter && c.lookup_accept(16) == longer,
+              "a lookup updates only its match-length bucket");
+        check(c.mtp_accept(1) == 0, "lookup observations leave the MTP estimates alone");
+    }
+    {
+        CostModel m;
+        m.dense_ms = 2;
+        m.dense_ratio[2] = 2;
+        m.cpu_all_miss_ms = 8;
+        m.hit_rate = 0.5;
+        m.distinct_ratio[2] = 2;
+        m.extra_use_cost = 0.25;
+        m.sync_ms = 1;
+        m.mtp_draft_ms = 1;
+        m.lookup_draft_ms = 0.5;
+        // Two distinct reads at 4 ms each and one repeat at 1 ms, plus 4 dense and 1 sync.
+        check(m.step_ms(2, true) == 16 && m.step_ms(2, false) == 15, "only the draft cost changes with the source");
+        m.hit_rate = 1;
+        check(m.step_ms(2, false) == 6, "fully resident experts incur no CPU cost");
+    }
     std::printf("\nMTP acceptance -> choice (default cost model):\n");
     for (double p : {0.5, 0.6, 0.7, 0.8, 0.86, 0.9, 0.95}) {
         Controller c;

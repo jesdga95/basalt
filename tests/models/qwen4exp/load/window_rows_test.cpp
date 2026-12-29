@@ -30,6 +30,15 @@ int main() {
         check(prefix % 8 == 0 && kept - prefix >= 1 && kept - prefix <= 8,
               "the final MTP chunk holds the anchor after any partial acceptance");
     }
+    // 65 offers need 59 acceptances. The warm-up also needs an offer for every window.
+    check(!series::ready(64, 65, 58) && series::ready(64, 65, 59) && !series::ready(66, 65, 65),
+          "fractional acceptance thresholds round up and idle windows count");
+    check(!series::cache_ready(3, 25, 8) && series::cache_ready(4, 25, 8),
+          "one more expert adds a swap round");
+    check(series::rows(23, 16) == 0 && series::rows(24, 16) == 24 && series::rows(31, 24) == 0,
+          "a wider ordinary graph still needs one more whole tile");
+    check(series::prefix(15, 16) == 0 && series::prefix(16, 16) == 16 && series::prefix(31, 16) == 16,
+          "the anchor begins a fresh chunk at the exact boundary");
     constexpr int64_t GiB = 1ll << 30;
     constexpr int64_t MiB = 1ll << 20;
     const auto wb = [](int rows) -> int64_t {
@@ -101,6 +110,15 @@ int main() {
           "non-zero base arena subtracted before applying tiny-VRAM budget");
     check(auto_window_rows(4, 8, 8, true, false, 1024 * MiB, 18 * GiB, wb_full) == 16,
           "partial-resident steps down to highest affordable row count");
+
+    // From 16 to 32 rows costs 96 MiB. At the floor 100 MiB is already in use.
+    constexpr int64_t threshold = (100 + 16 * 96) * MiB;
+    check(auto_window_rows(4, 8, 8, true, false, threshold, 18 * GiB, wb_full) == 32 &&
+          auto_window_rows(4, 8, 8, true, false, threshold - 1, 18 * GiB, wb_full) == 16,
+          "the exact sixteenth of free cache room buys the next segment");
+    check(auto_window_rows(1, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 7 * GiB + 96 * MiB) == 32 &&
+          auto_window_rows(1, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 7 * GiB + 96 * MiB - 1) == 24,
+          "one byte short of full residency costs a solo tile");
 
     // Per-window packing cap (Session::batch_rows) and the partial-resident round budget (Session::round_rows)
     using basalt::models::qwen4exp::generate::round_draft_rows;

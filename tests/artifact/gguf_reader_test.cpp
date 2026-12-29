@@ -101,6 +101,9 @@ int main() {
         mx.type = 39;
         mx.offset = 0;
         check(basalt::tensor_payload_bytes(mx) == 8 * 17, "tensor_payload_bytes computes MXFP4 byte size");
+        mx.shape = {32, 3, 5};
+        mx.offset = 4096;
+        check(basalt::tensor_payload_bytes(mx) == 15 * 17, "expert planes count towards payload, file offset does not");
     }
     {
         // Signed MetaValue::num() and large string array (>64 entries skipped without allocating)

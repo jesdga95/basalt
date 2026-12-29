@@ -14,6 +14,26 @@ static int g_fail = 0;
     } while (0)
 
 int main() {
+    // Without a head, the fewest chunks also need the smallest possible grid width.
+    CHECK(grid_chunk(0, 512) == 0 && grid_chunk(1, 0) == 0);
+    CHECK(grid_chunk(1, 512) == 256 && grid_chunk(256, 512) == 256 && grid_chunk(257, 512) == 512);
+    CHECK(grid_chunk(257, 300) == 300);
+    CHECK(chunk_list(0, 256, 0).empty() && chunk_list(20, 0, 0).empty());
+    CHECK(chunk_list(20, 256, 1) == std::vector<int64_t>({20}));
+    CHECK(chunk_list(601, 300, 512) == std::vector<int64_t>({300, 300, 1}));
+    for (int64_t cap : {127, 256, 300, 512, 1024}) {
+        for (int64_t n = 1; n <= 3 * cap + 1; ++n) {
+            const auto [chunk, head] = one_card_chunks(n, cap, false, 256);
+            const auto sizes = chunk_list(n, chunk, head);
+            CHECK(head == 0 && chunk > 0 && chunk <= cap && (chunk == cap || chunk % 256 == 0));
+            CHECK((int64_t) sizes.size() == (n + cap - 1) / cap);
+            int64_t total = 0;
+            for (int64_t length : sizes) total += length;
+            CHECK(total == n);
+            for (int64_t smaller = 256; smaller < chunk; smaller += 256)
+                CHECK(smaller * (int64_t) sizes.size() < n);
+        }
+    }
     // the draft layer's rows a split read holds back: two chunks in place, more past the chunk in both buffers
     {
         auto room = [](size_t n, int64_t chunk, int64_t hand) {

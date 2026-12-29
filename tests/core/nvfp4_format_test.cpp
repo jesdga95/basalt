@@ -10,6 +10,7 @@
 // 4. With an experts.bin (48 layers x 512 experts of [gate | up | down | {s_gate, s_up, s_down, 0}]): a few real
 //    experts decode to finite values, no scale byte is NaN, and the tail's scales are finite and positive.
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/ggml/ggml.h"
 
 #include <cmath>
@@ -80,6 +81,28 @@ void exhaustive() {
         if (basalt::kvalues_fp4[c] != spec_e2m1(c) * 2.0) ++bad;
     check(bad == 0, "kvalues_fp4 differs from E2M1 doubled");
     std::printf("exhaustive: 256 scale bytes, 16 codes ok\n");
+}
+
+// Walk the scale plane in physical order, including both tile boundaries.
+void plane_layout() {
+    namespace p = basalt::kernels::nvfp4p;
+    check(p::fits(128, 64) && !p::fits(127, 64) && !p::fits(128, 63) &&
+          !p::fits(0, 64) && !p::fits(128, 0), "only complete nonempty tiles fit");
+    constexpr int rows = 256, cols = 192;
+    int64_t offset = 0;
+    bool ordered = true;
+    for (int r = 0; r < rows; r += 128)
+        for (int g = 0; g < cols / 16; g += 4)
+            for (int lane = 0; lane < 32; ++lane)
+                for (int warp = 0; warp < 4; ++warp)
+                    for (int j = 0; j < 4; ++j) {
+                        if (p::scale_index(r + 32 * warp + lane, g + j, cols) != offset) ordered = false;
+                        ++offset;
+                    }
+    check(ordered && offset == rows * cols / 16, "every scale byte follows tile order");
+    check(p::scale_offset(rows, cols) == rows * cols / 2 &&
+          p::bytes(rows, cols) == p::scale_offset(rows, cols) + (size_t)offset,
+          "the last scale ends at the end of the packed matrix");
 }
 
 void random_blocks(std::mt19937& rng) {
@@ -185,6 +208,7 @@ int real_pack(const char* path) {
 int main(int argc, char** argv) {
     std::mt19937 rng(40);
     exhaustive();
+    plane_layout();
     random_blocks(rng);
     roundtrip(rng);
     if (argc > 1 && real_pack(argv[1]) != 0) return 1;

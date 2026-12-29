@@ -173,6 +173,37 @@ int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited 
     return bad;
 }
 
+// Each Q8_0 row selects one value of the same NVFP4 block, without using either quantizer.
+int check_one_hot(Mode mode) {
+    constexpr int T = 8;
+    // Scales 1, 2, 4 and 8. In each group the high nibble is eight columns after the low one.
+    uint8_t weights[36] = {0x38, 0x40, 0x48, 0x50};
+    weights[4] = 0xf2;
+    weights[4 + 8 + 7] = 0x5b;
+    weights[4 + 16] = 0xa7;
+    weights[4 + 24 + 7] = 0x1e;
+    const int column[T] = {0, 8, 23, 31, 32, 40, 55, 63};
+    const float want[T] = {1, -6, -3, 6, 24, -4, -32, 4};
+    uint8_t packed[T][68] = {};
+    const void* act[T];
+    float got[T] = {};
+    float* out[T];
+    for (int t = 0; t < T; ++t) {
+        packed[t][1] = packed[t][35] = 0x3c;   // both fp16 scales are 1
+        packed[t][2 + 34 * (column[t] / 32) + column[t] % 32] = 1;
+        act[t] = packed[t];
+        out[t] = &got[t];
+    }
+    run_mode(mode, false, weights, sizeof(weights), 0, 64, act, T, out, 0, 1);
+    int bad = 0;
+    for (int t = 0; t < T; ++t)
+        if (got[t] != 0.1f * want[t]) {
+            std::printf("NVFP4 %s column %d: got %g, expected %g\n", mode_name(mode), column[t], got[t], 0.1f * want[t]);
+            ++bad;
+        }
+    return bad;
+}
+
 // Zero inputs and quantizer-produced activation extremes (-127..+127) against extreme NVFP4 nibbles (0x7 = +6, 0xF = -6).
 int check_extremes(Mode mode) {
     constexpr int n = 128, rows = 9, T = 8;
@@ -311,6 +342,7 @@ int main() {
         // Qwen4-35B-A3B's gate/up is 512 rows of 2048 values; its down rows take 512 values.
         bad += check(2048, 512, true, false, m);
         bad += check(512, 130, false, false, m);
+        bad += check_one_hot(m);
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);

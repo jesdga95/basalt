@@ -213,6 +213,41 @@ void test_errors() {
     for (uint8_t b : zout) CHECK(b == 0, "zero-row: an out-of-range row must read as zeros");
 }
 
+void test_reverse_collect() {
+    const uint8_t table[] = {11, 12, 21, 22, 31, 32};
+    ng::PleReader rd;
+    std::string err;
+    if (!rd.open_ram(table, 3, err, 2)) {
+        CHECK(false, "open tiny RAM table: %s", err.c_str());
+        return;
+    }
+    const uint32_t a[] = {2, 0, 2}, b[] = {3, 1};
+    uint8_t x[6] = {}, y[4] = {9, 9, 9, 9};
+    const auto first = rd.issue(a, 3, x), second = rd.issue(b, 2, y);
+    CHECK(first.id != second.id && rd.ready(first) && rd.ready(second), "both RAM tickets are independently ready");
+    CHECK(rd.collect(second, err, false) && rd.collect(first, err), "reverse collection: %s", err.c_str());
+    const uint8_t want_x[] = {31, 32, 11, 12, 31, 32}, want_y[] = {0, 0, 21, 22};
+    CHECK(std::memcmp(x, want_x, sizeof(x)) == 0 && std::memcmp(y, want_y, sizeof(y)) == 0,
+          "each ticket keeps its row order and output");
+    const auto before = rd.snapshot();
+    rd.reset_stats();
+    CHECK(before.requests == 5 && rd.stats().requests == 0 && rd.ram_bytes() == sizeof(table),
+          "reset clears counters but leaves the snapshot and table intact");
+    const auto retry = rd.issue(b + 1, 1, x);
+    CHECK(rd.collect(retry, err) && x[0] == 21 && x[1] == 22 && rd.stats().requests == 1,
+          "a fresh request after reset starts its own count");
+}
+
+void test_percentiles() {
+    ng::ReaderStats st;
+    CHECK(st.percentile(0.5) == 0, "no reads have zero latency");
+    st.read_us = {8, 3, 1, 3, 20};
+    const auto original = st.read_us;
+    CHECK(st.percentile(0) == 1 && st.percentile(0.25) == 3 && st.percentile(0.5) == 3 &&
+          st.percentile(0.75) == 8 && st.percentile(1) == 20, "quartiles preserve duplicate samples");
+    CHECK(st.read_us == original, "percentiles leave samples in arrival order");
+}
+
 void test_cache_index_bytes() {
     CHECK(ng::PleReader::cache_index_bytes(0) == 0 && ng::PleReader::cache_index_bytes(7) == 0, "zero rounded cache");
     const uint64_t block = ng::PleReader::cache_index_bytes(4096);
@@ -235,6 +270,8 @@ int main() {
 
     for (uint32_t rb : {ng::ROW_BYTES, 96u, 176u}) test_row_size(dir, rb);
     test_errors();
+    test_reverse_collect();
+    test_percentiles();
     test_cache_index_bytes();
 
     std::filesystem::remove_all(dir, ec);

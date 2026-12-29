@@ -44,6 +44,40 @@ int main() {
     r[1].n_tokens = 0;
     check(!w.build(r, 3, 8, 4096, err), "an empty window refused");
 
+    // The first session ends at the context limit. Exercise both segment lookups on uneven runs.
+    std::vector<DecodeRequest> requests(bk::kWindowSegsMax + 1);
+    for (int i = 0; i <= bk::kWindowSegsMax; ++i) {
+        auto& req = requests[(size_t) i];
+        req.tokens = a;
+        req.n_tokens = 1 + i % 3;
+        req.pos = i == 0 ? 255 : i;
+    }
+    for (int count : {1, 8, 9, bk::kWindowSegsMax}) {
+        if (!w.build(requests.data(), count, 3 * count, 256, err)) {
+            check(false, "uneven windows within the context build");
+            continue;
+        }
+        const auto table = w.device_segs();
+        int row = 0;
+        bool mapped = true;
+        for (int i = 0; i < count; ++i) {
+            const int start = row;
+            for (int j = 0; j < requests[(size_t) i].n_tokens; ++j, ++row)
+                mapped = mapped && bk::seg_of(table, row) == i && bk::seg_first(table, row) == start;
+        }
+        check(mapped && table.n == count && table.row0[count] == row && w.max_pos == 255,
+              "all rows map to their own session, including the final segment");
+    }
+    check(!w.build(requests.data(), bk::kWindowSegsMax + 1, 512, 256, err), "one segment over capacity refused");
+    check(!w.build(requests.data(), 0, 512, 256, err), "no sessions refused");
+    requests[0].pos = -1;
+    check(!w.build(requests.data(), 1, 1, 256, err), "negative start refused");
+    requests[0].pos = 0;
+    requests[0].tokens = nullptr;
+    check(!w.build(requests.data(), 1, 1, 256, err), "missing token storage refused");
+    check(w.build(r, 1, 3, 103, err) && w.rows == 3 && w.max_pos == 102 && w.tokens.size() == 3,
+          "a fresh window after refusal has no stale rows");
+
     basalt::model::GraphLru<std::unique_ptr<int>> lru(2);
     lru.insert({1}, std::make_unique<int>(1));
     lru.insert({2}, std::make_unique<int>(2));
@@ -57,5 +91,14 @@ int main() {
     basalt::model::GraphLru<int, std::pair<uint64_t, uint64_t>> pairs(1);
     pairs.insert({1, 2}, 12);
     check(pairs.find({1, 2}) && *pairs.find({1, 2}) == 12 && !pairs.find({2, 1}), "a fixed key compared whole");
+    pairs.set_cap(3);
+    pairs.insert({2, 1}, 21);
+    pairs.insert({3, 1}, 31);
+    pairs.find({1, 2});
+    pairs.set_cap(1);
+    check(pairs.size() == 1 && pairs.find({1, 2}) && !pairs.find({3, 1}) && !pairs.find({2, 1}),
+          "shrinking evicts by use across multiple entries");
+    pairs.clear();
+    check(!pairs.find({1, 2}) && pairs.size() == 0, "a cleared session retains no graph");
     return failures ? 1 : 0;
 }

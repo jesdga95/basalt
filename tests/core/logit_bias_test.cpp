@@ -15,6 +15,15 @@ int main() {
         check(!basalt::core::parse_logit_bias(text, 4, b, err));
         check(b.empty());
     }
+    check(basalt::core::parse_logit_bias("2:-100,0:-100,1:-99.5", 3, b, err));
+    check(b.size() == 3 && std::isinf(b[0]) && b[0] < 0 && b[1] == -99.5f && b[2] == b[0]);
+    check(basalt::core::parse_logit_bias("0:100", 1, b, err) && b.size() == 1 && b[0] == 100);
+    for (const char* text : {"0:-100", "0:0,00:2", "0:1e100", "0:100.5"}) {
+        b.assign(1, 7.0f);
+        err.clear();
+        check(!basalt::core::parse_logit_bias(text, 1, b, err) && b.empty() && !err.empty());
+    }
+    check(!basalt::core::parse_logit_bias("0:0", 0, b, err) && b.empty());
     std::string large;
     for (int i = 0; i < 103215; ++i) { if (i) large += ','; large += std::to_string(i) + ":-100"; }
     check(basalt::core::parse_logit_bias(large, 248320, b, err));

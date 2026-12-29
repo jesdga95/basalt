@@ -58,6 +58,11 @@ int main() {
         expect("shipped header form; ids dealt over the chunks, short last chunk",
                r.err.empty() && r.note.empty() && r.ids == dealt);
     }
+    {
+        const Run r = run("full", ids_line(0, 8), true, 8);
+        expect("two full chunks take alternate ranks including the last vocabulary id",
+               r.err.empty() && r.ids == std::vector<int32_t>({0, 2, 4, 6, 1, 3, 5, 7}));
+    }
     expect("no header: accepted", run("noheader", ten, true).err.empty());
     expect("header with junk after the count: refused",
            !run("junk", "# n_vocab=1000bogus\n" + ten, true).err.empty());
