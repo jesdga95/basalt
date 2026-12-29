@@ -300,7 +300,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             running_view(st);
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
-        if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && progress_due(t0, n, r.n_tokens, kRows, 64 * kRows)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
