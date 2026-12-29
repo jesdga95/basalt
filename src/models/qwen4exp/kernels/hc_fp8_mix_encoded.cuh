@@ -77,7 +77,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
             if (lane == 0) warp_dots[j][warp] = a;
         }
     }
-    maximum = warp_max(maximum);
+    maximum = warp_magnitude_max(maximum);
     if (lane == 0) warp_maxima[warp] = maximum;
     __syncthreads();
     const int part = warp / WarpsPerPart, idx = t * Parts + s * LocalParts + part;
@@ -283,6 +283,22 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
                                                                   const float* control, std::uint8_t* codes,
                                                                   float* scales, float* injection, int columns) {
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
+    // The injection depends only on the controls. Sum it alongside the projection, in partition order.
+    if constexpr (Injection) {
+        if (group == Sg::kRank / Sg::kUpGroup) {
+            if (tid == 0) trigger_dependents();
+            wait_for_dependencies();
+            if (tid < Sg::kStreams) {
+                float dot = 0;
+                const float* dots = control + columns * Sg::kSegmentPartitions;
+#pragma unroll
+                for (int part = 0; part < Sg::kSegmentPartitions; ++part)
+                    dot += dots[(token * Sg::kSegmentPartitions + part) * Sg::kStreams + tid];
+                injection[token * Sg::kStreams + tid] = dot;
+            }
+            return;
+        }
+    }
     const int row = group * Sg::kUpGroup + tid;
     const float factor = __bfloat162float(weights[row]);
     if (tid == 0) trigger_dependents();
@@ -310,23 +326,16 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
     const float value = silu(sum * factor * .25F);
     constexpr int warps = Sg::kUpGroup / 32;
     __shared__ float maxima[warps];
-    const float local = warp_max(fabsf(value));
+    // Ignore NaNs as fmaxf does. An all-NaN row still gets a zero scale.
+    const float local = warp_magnitude_max(fmaxf(0.F, fabsf(value)));
     if (tid % 32 == 0) maxima[tid / 32] = local;
     __syncthreads();
-    const float maximum = warp_max<warps>(maxima[tid % warps]);
+    static_assert(32 % warps == 0);
+    const float maximum = warp_magnitude_max(maxima[tid % warps]);
     const float scale = maximum > 0 ? maximum / 448.F : 0.F;
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
     codes[token * Sg::kRank + row] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
     if (tid == 0) scales[token * (Sg::kRank / Sg::kUpGroup) + group] = scale;
-    if constexpr (Injection) {
-        if (group == 0 && tid < Sg::kStreams) {
-            float dot = 0;
-#pragma unroll
-            for (int part = 0; part < Sg::kSegmentPartitions; ++part)
-                dot += control[columns * Sg::kSegmentPartitions + (token * Sg::kSegmentPartitions + part) * Sg::kStreams + tid];
-            injection[token * Sg::kStreams + tid] = dot;
-        }
-    }
 }
 
 }  // namespace

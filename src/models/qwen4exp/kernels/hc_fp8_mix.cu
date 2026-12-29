@@ -234,7 +234,8 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
-    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},
+    const int blocks = G::kRank / Sg::kUpGroup + (Inject ? 1 : 0);
+    FP8_TMA_CUDA_CHECK(launch_dependent({dim3(blocks, m), dim3(Sg::kUpGroup), 0, stream},
                                         finish_small_down<Sg, Inject, T>, (const float*) s.partials,
                                         reinterpret_cast<const Bf*>(r.down.scales), (const float*) s.controls, s.codes,
                                         s.controls + controls, r.inject_out, m));
