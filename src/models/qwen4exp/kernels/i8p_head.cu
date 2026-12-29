@@ -208,12 +208,13 @@ __global__ void __launch_bounds__(NT) i8p_rows_kernel(const uint8_t* __restrict_
         if (tid < NC) sa[tid] = xs[tid];
         __syncthreads();
         for (int i = row0; i < n_rows; i += stride) {
-            const int r = ids != nullptr ? max(ids[i], 0) : i;
             if (i + stride < n_rows) {
                 const int rn = ids != nullptr ? max(ids[i + stride], 0) : i + stride;
                 if (ids != nullptr) load_row<true, false>(w, rn, lane, nxt);
                 else load_row<true, true>(w, rn, lane, nxt);
             }
+            // Start the next weight load before looking up the current scale row to shorten its live range.
+            const int r = ids != nullptr ? max(ids[i], 0) : i;
             int s[NC];
             row_sums<NC>(cur, sx, lane, s);
             const float swr = __ldg(sw + r);
