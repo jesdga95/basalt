@@ -166,6 +166,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 }
             }
             stamp<DBG>(dbg, b, 3, tid);
+#ifndef HC_FUSED_VARIANT   // another width's read has no router part
         } else if (item >= it.t10) {
             // the top-10 once every router row has stored its logits: warp k takes token k
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
@@ -235,6 +236,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
                 for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
                     hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq_sh), q,
                                          tid & 31);
+#endif
         }
         staged = false;
         __syncthreads();
