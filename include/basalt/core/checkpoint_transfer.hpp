@@ -16,6 +16,8 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -60,13 +62,47 @@ public:
         const size_t capped = checkpoint_bytes < kMaxBounceBytes ? checkpoint_bytes : kMaxBounceBytes;
         return capped > kBounceBytes ? capped : kBounceBytes;
     }
+    /// Aggregate bounce bytes across every card's deferral buffer for a single-card or split checkpoint.
+    static size_t aggregate_bounce_bytes(const std::vector<size_t>& card_bytes, bool pool_locked) {
+        size_t total = 0;
+        for (const size_t n : card_bytes) {
+            if (n == 0) continue;
+            const size_t b = bounce_bytes_for(n, pool_locked);
+            total = b > std::numeric_limits<size_t>::max() - total ? std::numeric_limits<size_t>::max() : total + b;
+        }
+        return total;
+    }
+    /// Plans per-card bounce caps so every active card keeps at least `kBounceBytes` and the aggregate stays within
+    /// `budget` (unlimited when `budget == std::numeric_limits<size_t>::max()`).
+    static std::vector<size_t> plan_bounce_caps(const std::vector<size_t>& card_bytes, bool pool_locked, size_t budget) {
+        std::vector<size_t> caps(card_bytes.size(), 0);
+        size_t floor_total = 0;
+        for (size_t i = 0; i < card_bytes.size(); ++i) {
+            if (card_bytes[i] == 0) continue;
+            caps[i] = kBounceBytes;
+            floor_total = kBounceBytes > std::numeric_limits<size_t>::max() - floor_total
+                              ? std::numeric_limits<size_t>::max()
+                              : floor_total + kBounceBytes;
+        }
+        if (pool_locked || budget <= floor_total) return caps;
+        size_t extra_room = budget - floor_total;
+        for (size_t i = 0; i < card_bytes.size() && extra_room > 0; ++i) {
+            if (card_bytes[i] == 0) continue;
+            const size_t want = bounce_bytes_for(card_bytes[i], false);
+            const size_t extra = want > kBounceBytes ? std::min(want - kBounceBytes, extra_room) : 0;
+            caps[i] += extra;
+            extra_room -= extra;
+        }
+        return caps;
+    }
     CheckpointDeferral() = default;
     ~CheckpointDeferral();
     CheckpointDeferral(const CheckpointDeferral&) = delete;
     CheckpointDeferral& operator=(const CheckpointDeferral&) = delete;
     /// Allocates the spare buffer on the current device (a larger one replaces it); without one save() copies out at
-    /// once.  Regions saved afterwards must lie on this device.
-    bool reserve(size_t bytes, std::string& error);
+    /// once.  Regions saved afterwards must lie on this device.  `max_bounce` caps the pinned bounce buffer when pooled
+    /// blocks are pageable (clamped to at least `kBounceBytes`).
+    bool reserve(size_t bytes, std::string& error, size_t max_bounce = kMaxBounceBytes);
     size_t capacity() const { return cap_; }
     size_t bounce_capacity() const { return bounce_cap_; }
     /// `key` names the save in flight (pending()): the address of the checkpoint's bytes.
