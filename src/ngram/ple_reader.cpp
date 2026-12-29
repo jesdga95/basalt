@@ -429,13 +429,16 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, int backing_fd) {
+                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, int backing_fd, bool mapped_elsewhere) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
     if (cache_rows > UINT32_MAX) { err = "PleReader: too many cache slots"; return false; }
-    // the table is a section of the model file, which the expert source maps and the loaders read
-    if (!impl_->file.open(path, err, 0, platform::FileCache::BypassOnLinux, backing_fd)) return false;
+    // When reading from the shared model pack, `mapped_elsewhere` is true so Windows avoids synchronizing against
+    // mapped views; an isolated `--ple-path` sidecar passes false for unbuffered overlapped reads.
+    const platform::FileCache cache =
+        mapped_elsewhere ? platform::FileCache::BypassOnLinux : platform::FileCache::Bypass;
+    if (!impl_->file.open(path, err, 0, cache, backing_fd)) return false;
     impl_->row_bytes = row_bytes;
     const uint64_t fsize = impl_->file.size();
     if (table_offset > fsize || n_rows > (fsize - table_offset) / (uint64_t) row_bytes) {
