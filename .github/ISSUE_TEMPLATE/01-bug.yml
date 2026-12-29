@@ -5,6 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
+        ![Basalt Bug report](https://raw.githubusercontent.com/jesdga95/basalt/aaede87212eb7cac39933d05b639ed391eba6f1e/assets/issue-forms/header-bug.png)
+
         [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
         Name the affected component and symptom in the title.
         Remove credentials and private data.
