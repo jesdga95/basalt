@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 3af4b296c7e84c7e8cee7a130a3ba9d0da622695bbe910552443cf66b14aa7a3
+// table sha256 387ba1bf27523e40b0228cb9b3b9465f518f392109bbb45d14652615f6f08541
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -129,6 +129,7 @@ BASALT_FLAG(route_prior, "--route-prior", Custom, false, false, 0x53, 0x0, 0, ""
 BASALT_FLAG(route_tail_skip, "--route-tail-skip", Custom, false, false, 0x53, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(script_filter, "--script-filter", Choice, true, false, 0x0, 0x0, 0, "auto|ban-cjk|ban-latin|off", "--script-filter: auto, ban-cjk, ban-latin or off", "basalt")
 BASALT_FLAG(seed, "--seed", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(send_stats, "--send-stats", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(serve, "--serve", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(shared_expert_arena, "--shared-expert-arena", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(short_read, "--short-read", I64, false, false, 0x1, 0x7ff, 0, "", "", "basalt")

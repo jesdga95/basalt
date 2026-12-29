@@ -57,6 +57,7 @@ credentials and prompt data. Review any backtraces for sensitive values before s
 | `--gpu-stages` | CLI | Time each layer's three graphs, print, exit. Not with `gpu-mode split`. |
 | `--profile` | serve | GPU stage times per request. Not for A/B timing. |
 | `--wait-stats` | serve | Host wait times in the decode loop. |
+| `--send-stats` | serve | Send-side window timings: doorbell-feed latency, the window's GPU stream-span time (event-timed between the window's launch and its last queued work; it can include GPU idle and spin-wait periods, so it is not exclusive GPU compute time), and expert-send volume.  Feed and volume are recorded for host-planned windows only; device-planned (ar_on) windows contribute their stream span and window count. |
 | `--gap-warnings [N\|all]` (or `=N\|all`) | serve | A warning line per decode gap over N ms (default 50), naming its cause; `all` drops the per-slot limit; at most 1000 lines an hour, then one capped line. `basalt serve --debug` turns it on. |
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |

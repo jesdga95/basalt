@@ -213,6 +213,8 @@
 "  --stats              print the per-stage breakdown\n"
 "  --profile            GPU stage times of the decode windows (serve path)\n"
 "  --wait-stats         the host's wait times in the decode loop (serve path)\n"
+"  --send-stats         send-side window timings: doorbell-feed latency, GPU stream-span time\n"
+"                       and expert-send volume (serve path)\n"
 "  --gap-warnings [N|all] a warning line per decode gap over N ms (50), with its cause;\n"
 "                       all: no per-slot limit; at most 1000 lines an hour (serve path)\n"
 "  --trace-ring SECONDS flight recorder: the last SECONDS (at most 60) of trace events,\n"

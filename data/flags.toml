@@ -310,6 +310,9 @@ profile.doc = {binary = "serve", text = "GPU stage times per request. Not for A/
 wait-stats.flag = {models = ["qwen4exp"], by_hand = true}
 wait-stats.help = "the host's wait times in the decode loop (serve path)"
 wait-stats.doc = {binary = "serve", text = "Host wait times in the decode loop."}
+send-stats.flag = {models = ["qwen4exp"], by_hand = true}
+send-stats.help = "send-side window timings: doorbell-feed latency, GPU stream-span time\nand expert-send volume (serve path)"
+send-stats.doc = {binary = "serve", text = "Send-side window timings: doorbell-feed latency, the window's GPU stream-span time (event-timed between the window's launch and its last queued work; it can include GPU idle and spin-wait periods, so it is not exclusive GPU compute time), and expert-send volume.  Feed and volume are recorded for host-planned windows only; device-planned (ar_on) windows contribute their stream span and window count."}
 gap-warnings.flag = {value = "[N|all]", form = "optional", eq = true, type = "custom", by_hand = true}
 gap-warnings.help = [
   {usage = "--gap-warnings [N|all]", text = "a warning line per decode gap over N ms (50), with its cause;\nall: no per-slot limit; at most 1000 lines an hour (serve path)", pad = 1},
