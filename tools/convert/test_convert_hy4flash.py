@@ -84,6 +84,7 @@ class Hy4FlashTest(unittest.TestCase):
                     raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 512 * N_EXPERT)
                 else:
                     raw(f"blk.{l}.ffn_{role}_exps.weight", [256, 2, N_EXPERT], ty, 2 * N_EXPERT)
+        self.metadata = g.metadata.copy()
         self.gguf = g.write(self.t / "hy-00001-of-00001.gguf")
         self.hf = self.t / "hf"
         self.hf.mkdir()
@@ -118,6 +119,33 @@ class Hy4FlashTest(unittest.TestCase):
     def build(self):
         convert.convert(self.args())
         return ModelFile(str(self.t / "out.basalt"))
+
+    def test_gsq_rco_companion_and_sections_from(self):
+        import hy4flash_gguf as gsq
+
+        g = GGUFWriter()
+        g.metadata.update(self.metadata)
+        g.add(P + "nextn_predict_layers", 0, "u32")
+        g.add(P + "block_count", 2, "u32")
+        g.add_f32("output_norm.weight", np.ones(256))
+        g.add_raw("output.weight", [256, 4], "Q8_0", bytes(32 * 34))
+        g.add_raw("blk.0.ffn_gate.weight", [256, 2], "BF16", bytes(1024))
+        for i, role in enumerate(("gate", "up", "down")):
+            g.add_raw(f"blk.1.ffn_{role}_exps.weight", [256, 2, N_EXPERT], "Q1_0", bytes([i]) * (4 * N_EXPERT * 18))
+        body = g.write(self.t / "hy-gsq.gguf")
+        companion = GGUFWriter()
+        companion.add_raw("per_layer_token_embd.weight", [WIDTH, ROWS], "BF16", bytes(2 * WIDTH * ROWS))
+        engram = companion.write(self.t / "engram.gguf")
+        args = self.args(gguf=[str(body)], engram=str(engram), dfly=None, dry_run=False, workers=1)
+        gsq.build(args, convert.Job, convert.source_record, convert.die)
+        self.assertTrue(gsq.verify(args.out, args.gguf, args.engram, 1))
+        base = ModelFile(args.out)
+        self.assertEqual(base.read("experts"), b"".join(bytes([i]) * 72 for i in range(3)) * N_EXPERT)
+        self.assertEqual(base.read("engram"), bytes(WIDTH * ROWS))
+        args.sections_from, args.engram, args.out = args.out, None, str(self.t / "copy.basalt")
+        gsq.build(args, convert.Job, convert.source_record, convert.die)
+        self.assertTrue(gsq.verify(args.out, args.gguf, None, 1))
+        self.assertEqual(ModelFile(args.out).read("engram"), base.read("engram"))
 
     def test_hy41_pack_name(self):
         from gguf_reader import GGUFFile

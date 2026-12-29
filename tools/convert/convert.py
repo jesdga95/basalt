@@ -612,6 +612,9 @@ def warn_unofficial():
 def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
+    if a.engram and (not a.gguf or a.checkpoint or a.into or not Path(a.gguf[0]).is_file()
+                     or source_architecture(Path(a.gguf[0])) != "hy_v4_flash"):
+        ap.error("--engram requires a Hy4.1-flash GSQ-RCO --gguf")
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
@@ -694,7 +697,12 @@ def main():
             ap.error("--verify takes --gguf and nothing else")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
+            meta = json.loads(ModelFile(a.verify).read("meta"))
+            if (meta.get("quantized_from") or {}).get("source") == "GSQ-RCO GGUF" and meta.get("arch") == "hy4flash":
+                import hy4flash_gguf
+                ok = hy4flash_gguf.verify(a.verify, a.gguf, a.engram, min(a.workers, 4))
+            else:
+                ok = verify_pack.verify(a.verify, a.gguf, a.workers, hf_dir=a.hf_dir)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -829,6 +837,13 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "hy_v4_flash":
+        import hy4flash_gguf
+        if hy4flash_gguf.is_hy4flash_quant_gguf([Path(p) for p in a.gguf], a.engram):
+            if a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark or a.experts_q5k is not None:
+                ap.error("Hy4.1-flash GSQ-RCO uses the source experts and an optional DFly drafter")
+            hy4flash_gguf.build(a, Job, source_record, die)
+            return
     if src_arch == "nemochonk":
         if (a.dry_run or a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark
                 or a.dfly or a.head or a.compat_bf16 or (a.no_vision and a.mmproj)
