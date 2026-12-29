@@ -12,9 +12,15 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
+            if (!s.stage_images.empty() || disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
-            if (disk.put(std::move(s), disk_queue_cap())) ++written;
+            const uint64_t cap = disk_queue_cap();
+            if (s.bytes() > cap && park_mode_route() != ParkModeRoute::Image) {
+                // The session has released its cells. Read the park's buffers directly without queueing the image.
+                std::string se;
+                if (disk.write(basalt::core::conversation_image_source(s), se)) ++written;
+                else basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+            } else if (disk.put(std::move(s), cap)) ++written;
         }
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);

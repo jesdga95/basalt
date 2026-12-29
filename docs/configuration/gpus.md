@@ -103,7 +103,7 @@ The dry run covers:
   slots of the largest size would fit.
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
-- Gemma 4: one card.
+- Gemma 4: one card. On paged drivers, when the runtime budget is below physical free memory, the dry run stays conservative because it still subtracts the full reserve from the capped reading.
 - Muse Glimmer 1.5: one card, split over any number of cards at the start's cut (the main card filled first), each card's
   layers, weights and cells; and tensor on two cards, each card's half of every layer's sharded weights and cells.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);

@@ -28,6 +28,8 @@ def _err():
 
 
 def _schemas() -> dict:
+    effort = ("The model's effort tiers are listed highest first in `reasoning.supported_efforts` at `/v1/models`. "
+              "Depending on the model, `none` or `minimal` may still produce reasoning tokens.")
     text_part = {"type": "object", "properties": {"type": {"type": "string"}, "text": {"type": "string"}},
                  "required": ["type"]}
     image_part = {"type": "object", "properties": {"type": {"type": "string"},
@@ -182,7 +184,7 @@ def _schemas() -> dict:
                 "type": {"type": "string", "enum": ["text", "json_object", "json_schema"]},
                 "json_schema": {"type": "object"}},
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
-            "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
+            "reasoning_effort": {"type": "string", "description": effort},
             "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
@@ -249,7 +251,7 @@ def _schemas() -> dict:
             "tools": response_tools,
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
-                "effort": {"description": "the model's effort tiers; `none` leaves thinking off"},
+                "effort": {"description": effort},
                 "summary": {"type": ["string", "null"], "enum": ["auto", "concise", "detailed", "none", None], "description": "`auto`, `concise` or `detailed` sends the thinking only on the summary channel (the item's `summary`, the `response.reasoning_summary_*` events), the raw thinking whatever the level; omitted, `null` or `none` sends it only as `reasoning_text` (the item's `content`, the `response.reasoning_text.*` events)"}}},
             "text": {"type": "object", "properties": {"format": {"type": "object"}}},
             "max_output_tokens": {"type": "integer"},

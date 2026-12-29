@@ -307,6 +307,12 @@ if(BUILD_TESTING)
   set_tests_properties(arena_opening_layout_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
   endif()
 
+  add_executable(peer_mapped_input_test tests/core/peer_mapped_input_test.cpp)
+  target_link_libraries(peer_mapped_input_test PRIVATE tiers)
+  basalt_embed_manifest(peer_mapped_input_test)
+  basalt_gpu_test(NAME peer_mapped_input_test COMMAND peer_mapped_input_test)
+  set_tests_properties(peer_mapped_input_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
   add_executable(peer_adapters_test tests/core/peer_adapters_test.cpp)
   target_link_libraries(peer_adapters_test PRIVATE tiers)
   basalt_embed_manifest(peer_adapters_test)

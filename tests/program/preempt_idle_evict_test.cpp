@@ -7,6 +7,7 @@
 #include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -56,6 +57,9 @@ struct PreemptSession final : basalt::model::ModelSession {
     int slot = 0;
     struct Head { uint64_t hash = 0; int64_t position = 0; } state{};
     std::vector<int32_t> cells;
+    bool needs_backing = false;
+    bool variable = false;
+    int mounts = 0;
 
     PreemptSession(Shared* s, int b) : sh(s), slot(b) {}
 
@@ -93,11 +97,14 @@ struct PreemptSession final : basalt::model::ModelSession {
     }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
-    size_t running_bytes() const override { return sizeof(Head); }
+    size_t running_bytes() const override { return sizeof(Head) + (variable ? 2 : 0); }
+    size_t fixed_running_bytes() const override { return needs_backing ? running_bytes() : 0; }
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& out) override {
         if (save && pos != state.position) return {basalt::model::Status::Error, "bad checkpoint pos"};
+        if (!save && needs_backing && sh->slot_kv_bytes[slot] < (uint64_t) pos * sh->bytes_per_token)
+            return {basalt::model::Status::Error, "slot not backed through position"};
         out = {};
-        out.head.resize(sizeof(Head));
+        out.head.resize(sizeof(Head) + (variable && pos > 30000 ? 1 : 0));
         if (save) std::memcpy(out.head.data(), &state, sizeof state);
         return {};
     }
@@ -129,6 +136,8 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        ++mounts;
+        if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
         cells.resize((size_t) positions);
         if (positions > 0 && !kv[0].k.read(cells.data(), 0, cells.size() * sizeof(int32_t)))
@@ -255,6 +264,51 @@ struct Harness {
         sh->slot_kv_bytes[(size_t) b] = kv_bytes;
     }
 };
+
+// The next turn forks at 30k. Admission backs the 40k prompt, while mounting the old branch needs 60k.
+void test_parked_branch_longer_than_prompt() {
+    enum Case { fixed, short_live, short_checkpoint, variable, padded_checkpoint };
+    for (auto mode : {fixed, short_live, short_checkpoint, variable, padded_checkpoint}) {
+        Harness h(4);
+        h.sh->copies = true;
+        auto& src = *h.sessions[2];
+        auto& dst = *h.sessions[3];
+        src.variable = dst.variable = mode == variable || mode == padded_checkpoint;
+        dst.needs_backing = !dst.variable;
+        std::vector<int32_t> prompt(60000, 23);
+        basalt::core::SavedConversation image;
+        auto capture = [&](ConvCheckpoint& c, int start) {
+            CHECK(src.feed(prompt.data() + start, 30000, start).ok());
+            c.ids = src.cells;
+            basalt::core::RunningState state;
+            CHECK(src.running_state(src.state.position, true, state).ok());
+            c.state_a.resize(state.head.size());
+            std::memcpy(c.state_a.data(), state.head.data(), state.head.size());
+        };
+        capture(image.checkpoints.emplace_back(), 0);
+        capture(image.live, 30000);
+        CHECK(src.save_cells(image.kv, 60000).ok());
+        if (mode == short_live) image.live.state_a.resize(sizeof(src.state) - 1);
+        if (mode == short_checkpoint) image.checkpoints.front().state_a.resize(sizeof(src.state) - 1);
+        if (mode == padded_checkpoint) image.checkpoints.front().state_a.resize(dst.running_bytes());
+        h.rt->conversations->put_slot(std::move(image), 4);
+
+        prompt.resize(40000);
+        prompt[30000] = 25;
+        auto handle = h.rt->hold_prompt({prompt, false});
+        h.rt->in_lines.push_back("BGEN 3 2 #" + std::to_string(handle));
+        CHECK(h.rt->dispatch() == Flow::next);
+        const bool valid = mode == fixed || mode == variable;
+        CHECK(dst.mounts == (valid ? 1 : 0));
+        uint64_t hash = 0;
+        // BGEN leaves the final prompt token for decode.
+        for (size_t i = 0; i + 1 < prompt.size(); ++i) hash = PreemptSession::step(hash, prompt[i]);
+        CHECK(dst.state.position == (int64_t) prompt.size() - 1);
+        CHECK(dst.state.hash == hash);
+        const auto& events = h.sh->events;
+        CHECK(std::find(events.begin(), events.end(), valid ? "prefill:3:9999" : "prefill:3:39999") != events.end());
+    }
+}
 
 void test_short_warm_turn_preserves_grace() {
     Harness h(4);
@@ -769,6 +823,7 @@ void test_sustained_pressure_drops_permanently_refused_slot() {
 }  // namespace
 
 int main() {
+    test_parked_branch_longer_than_prompt();
     test_short_warm_turn_preserves_grace();
     test_decode_window_preserves_grace();
     test_cold_prefill_preempts_largest_before_kv_back();
