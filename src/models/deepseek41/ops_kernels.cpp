@@ -112,6 +112,10 @@ bool KernelOps::shared_scratch() {
             const size_t exl3 = kernels::dense_mul1_scratch_bytes(kAttnMaxRows, kAttnEmbd, (int64_t) g_.n_vocab);
             if (!c->alloc(&c->exl3, exl3)) return false;
             c->exl3_bytes = exl3;
+            // the priority branch stream's wkv decode product must not share exl3 with the main stream's qa/qb products
+            const size_t exl3_br = kernels::dense_mul1_scratch_bytes(kAttnMaxRows, kAttnEmbd, kLatent);
+            if (!c->alloc(&c->exl3_br, exl3_br)) return false;
+            c->exl3_br_bytes = exl3_br;
         }
         if (const int rank = g_.adapter_rank; rank > 0) {
             namespace ka = kernels::adapter;
@@ -143,6 +147,8 @@ bool KernelOps::shared_scratch() {
     sh_q2_ = sc_->sh_q2;
     exl3_ = sc_->exl3;
     exl3_bytes_ = sc_->exl3_bytes;
+    exl3_br_ = sc_->exl3_br;
+    exl3_br_bytes_ = sc_->exl3_br_bytes;
     return true;
 }
 

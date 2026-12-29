@@ -117,6 +117,8 @@ struct CardScratch {
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
     void *exl3 = nullptr;          // dense EXL3 (mul1) gemm scratch, only when the pack carries dense EXL3 tensors
     size_t exl3_bytes = 0;
+    void *exl3_br = nullptr;       // the branch stream's (br_[0]) dense EXL3 scratch, beside the main stream's exl3
+    size_t exl3_br_bytes = 0;
     int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
     float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
@@ -392,6 +394,8 @@ private:
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
     void* exl3_ = nullptr;              // the card's dense EXL3 (mul1) gemm scratch (CardScratch::exl3)
     size_t exl3_bytes_ = 0;
+    void* exl3_br_ = nullptr;           // the branch stream's dense EXL3 scratch (CardScratch::exl3_br)
+    size_t exl3_br_bytes_ = 0;
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;

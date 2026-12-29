@@ -158,8 +158,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     {
         const kernels::PdlScope pdl_off(false);
         if (wkv_dense) {
-            kernels::dense_mul1_gemm(wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, R, kernels::dense_exl3_k2(wkv->type), exl3_,
-                                     exl3_bytes_, br_[0]);
+            // br_[0] must not share CardScratch::exl3 with the main stream's qa/qb products (no event between here and :250)
+            kernels::dense_mul1_gemm(wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, R, kernels::dense_exl3_k2(wkv->type), exl3_br_,
+                                     exl3_br_bytes_, br_[0]);
         } else {
             kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
         }
