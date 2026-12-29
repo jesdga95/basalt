@@ -73,8 +73,12 @@ struct MissDrift {
     void observe(int misses, int lookups) {
         if (lookups <= 0) return;
         const float rate = (float) misses / (float) lookups;
-        now += (rate - now) / 16.0f;
-        usual += (rate - usual) / 256.0f;
+        if (windows == 0) {
+            now = usual = rate;
+        } else {
+            now += (rate - now) / 16.0f;
+            usual += (rate - usual) / 256.0f;
+        }
         if (windows < kSettle) ++windows;
     }
     bool drifting() const { return windows >= kSettle && now > usual * 1.1f; }

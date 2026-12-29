@@ -473,17 +473,20 @@ int main() {
     // A layer's misses against its usual rate, including empty windows and a downward shift.
     {
         MissDrift d;
+        d.observe(0, 0);
+        CHECK(d.windows == 0 && d.now == 0.0f && d.usual == 0.0f);
         for (int i = 0; i < MissDrift::kSettle - 1; ++i) {
             d.observe(5, 20);
             CHECK(!d.drifting());
         }
+        CHECK(d.now == 0.25f && d.usual == 0.25f);
         const MissDrift before = d;
         d.observe(0, 0);
         CHECK(d.windows == before.windows && d.now == before.now && d.usual == before.usual);
         d.observe(5, 20);
         CHECK(d.windows == MissDrift::kSettle);
-        for (int i = 0; i < 1500; ++i) d.observe(5, 20);
-        for (int i = 0; i < 100; ++i) {
+        CHECK(!d.drifting());
+        for (int i = 0; i < 1500; ++i) {
             d.observe(5, 20);
             CHECK(!d.drifting());
         }
