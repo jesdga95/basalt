@@ -272,7 +272,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed, int requester) {
                     });
             }
             bytes = image.bytes();
-            const auto lock = conversations->put_slot(std::move(image), bs.size());
+            const auto lock = conversations->put_slot(std::move(image), park_slots());
             if (lock.skipped)
                 basalt::log::warn("basalt serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
                                   who.c_str(), (unsigned long long) (lock.locked >> 20),
