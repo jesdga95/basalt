@@ -7,10 +7,19 @@ body:
       value: |
         ![Basalt Bug report](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-bug.png)
 
-        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        Name the affected component and symptom in the title.
-        Remove credentials and private data.
-        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the affected component and symptom in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to isolate a failure</summary>
+
+        Try the smallest input that still fails. Record the first error and whether a fresh session changes the result. For a crash, note which process exited. [Crash diagnostics](https://github.com/jesdga95/basalt/blob/main/docs/configuration/diagnostics.md)
+
+        </details>
   - type: markdown
     attributes:
       value: |
@@ -83,6 +92,10 @@ body:
     attributes:
       label: Steps to reproduce
       description: Include the shortest sequence of commands or UI actions that shows the problem.
+      placeholder: |
+        1. Start Basalt with …
+        2. Send …
+        3. Observe …
     validations:
       required: true
   - type: markdown
@@ -148,6 +161,14 @@ body:
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
         per device, RAM, driver and toolkit if known.
+      placeholder: |
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | GPU(s) and VRAM | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit (if known) | |
     validations:
       required: true
   - type: markdown

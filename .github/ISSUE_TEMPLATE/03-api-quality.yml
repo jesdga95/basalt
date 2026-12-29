@@ -7,10 +7,19 @@ body:
       value: |
         ![Basalt API, tools & generation quality](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-api.png)
 
-        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        Name the client or model and the unexpected behavior in the title.
-        Remove credentials and private data.
-        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the client or model and the unexpected behavior in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to share a minimal request</summary>
+
+        Use a synthetic prompt and remove authentication headers. Include the endpoint, streaming mode and expected output. For tool calls, include the schema and returned arguments. [API reference](https://github.com/jesdga95/basalt/blob/main/docs/api.md)
+
+        </details>
   - type: markdown
     attributes:
       value: |
@@ -82,6 +91,10 @@ body:
       description: >-
         Share sanitized steps or a synthetic prompt. Include the client endpoint and streaming mode for API
         calls.
+      placeholder: |
+        1. Send a synthetic prompt to …
+        2. Use these settings …
+        3. Observe …
     validations:
       required: true
   - type: markdown
@@ -147,6 +160,14 @@ body:
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
         per device, RAM, driver and toolkit if known.
+      placeholder: |
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | GPU(s) and VRAM | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit (if known) | |
     validations:
       required: true
   - type: markdown

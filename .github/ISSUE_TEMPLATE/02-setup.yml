@@ -7,10 +7,19 @@ body:
       value: |
         ![Basalt Build, installation & conversion](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-setup.png)
 
-        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        Name the failing step and platform in the title.
-        Remove credentials and private data.
-        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the failing step and platform in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to narrow down a setup failure</summary>
+
+        Identify the first failing step. For a build, include the compiler and toolkit versions. For conversion, include the source revision, format and target quantization. [Build guide](https://github.com/jesdga95/basalt/blob/main/docs/building.md)
+
+        </details>
   - type: markdown
     attributes:
       value: |
@@ -68,6 +77,10 @@ body:
     attributes:
       label: Steps to reproduce
       description: Include the shortest sequence of commands or UI actions that shows the problem.
+      placeholder: |
+        1. Install or configure …
+        2. Run …
+        3. The first error is …
     validations:
       required: true
   - type: markdown
@@ -121,6 +134,14 @@ body:
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
         per device, RAM, driver and toolkit if known.
+      placeholder: |
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | GPU(s) and VRAM | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit (if known) | |
     validations:
       required: true
   - type: markdown

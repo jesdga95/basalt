@@ -7,10 +7,19 @@ body:
       value: |
         ![Basalt Feature request](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-feature.png)
 
-        [Search existing issues](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) first.
-        Describe the requested capability in the title.
-        Remove credentials and private data.
-        [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Describe the requested capability in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to describe a proposal</summary>
+
+        Search for related requests first. Describe one concrete task, the current workaround and what should change for the user. [Current configuration options](https://github.com/jesdga95/basalt/blob/main/docs/configuration/index.md)
+
+        </details>
   - type: markdown
     attributes:
       value: |
@@ -27,6 +36,10 @@ body:
     attributes:
       label: Proposed behavior
       description: Describe the outcome you want and how you would use it.
+      placeholder: |
+        1. When I …
+        2. I want Basalt to …
+        3. This would let me …
     validations:
       required: true
   - type: markdown
