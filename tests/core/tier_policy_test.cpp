@@ -282,6 +282,18 @@ int main() {
     CHECK(bus_regime(kBusSmallMaxTokens + 1) == 1);
     CHECK(bus_regime(8) == 1);
 
+    // A learned high share survives the last short window. Only the first wide window
+    // under a shared power budget should fall back to the minimum, with one copy left to probe.
+    for (bool shared : {false, true}) {
+        const float narrow = bus_share_cap(bus_regime(kBusSmallMaxTokens), shared);
+        const float wide = bus_share_cap(bus_regime(kBusSmallMaxTokens + 1), shared);
+        CHECK(narrow == kBusShareMax);
+        CHECK(wide == (shared ? kBusShareMin : kBusShareMax));
+        CHECK(adaptive_bus_count(6, 0, narrow) == 6);
+        CHECK(adaptive_bus_count(6, 0, wide) == (shared ? 1 : 6));
+        CHECK(adaptive_bus_count(0, 6, wide) == 0);
+    }
+
     // slots by layer weight: the uniform total, within the bounds, deterministic; no weights or equal ones: uniform
     {
         CHECK(layer_slots(141, {}, 16, 512).empty());
