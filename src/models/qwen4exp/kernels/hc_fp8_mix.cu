@@ -71,12 +71,25 @@ std::unordered_map<int, char*> g_scratch;   // by device
 int g_slot = 0;
 
 // the current device's scratch, allocated with its first copy (the reads may run inside a graph capture)
-char* scratch_base(bool allocate) {
+char* try_scratch_base(bool allocate, int* dev_out = nullptr) {
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (dev_out != nullptr) *dev_out = dev;
     std::lock_guard<std::mutex> lock(g_mu);
     char*& base = g_scratch[dev];
-    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) base = nullptr;
+    if (base == nullptr && allocate && cudaMalloc(&base, kSlots * kSlotBytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        base = nullptr;
+    }
+    return base;
+}
+
+char* scratch_base() {
+    int dev = 0;
+    char* base = try_scratch_base(false, &dev);
     if (base == nullptr) {
         basalt::log::error("basalt", "hc read: no VRAM for the reads' scratch on CUDA%d", dev);
         std::abort();
@@ -85,7 +98,7 @@ char* scratch_base(bool allocate) {
 }
 
 Scratch scratch_at(int slot) {
-    char* p = scratch_base(false) + (std::size_t) slot * kSlotBytes;
+    char* p = scratch_base() + (std::size_t) slot * kSlotBytes;
     Scratch s;
     s.codes = reinterpret_cast<std::uint8_t*>(p);
     s.controls = reinterpret_cast<float*>(p + kCodesBytes);
@@ -286,7 +299,7 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
 }  // namespace
 
 bool hc_fp8_mix_register(const void* w, const std::uint8_t* codes, const std::uint16_t* scales) {
-    if (!scratch_base(true)) return false;
+    if (try_scratch_base(true) == nullptr) return false;
     std::lock_guard<std::mutex> lock(g_mu);
     g_copies[w] = Fp8Copy{codes, scales};
     return true;
