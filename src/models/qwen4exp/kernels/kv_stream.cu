@@ -530,6 +530,7 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
         return;
     }
 
+    bool wrote_disk = false;
     for (int i = (int) threadIdx.x; i < s_placed; i += (int) blockDim.x) {
         const int32_t blk = m.miss_block[i];
         const int32_t slot = m.miss_slot[i];
@@ -541,12 +542,15 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
             const int idx = atomicAdd(&s_disk_n, 1);
             d.miss_blocks[idx] = blk;
             d.miss_slots[idx] = slot;
+            wrote_disk = true;
         } else {
             const int idx = atomicAdd(&s_ring_n, 1);
             d.ring_blocks[idx] = blk;
             d.ring_slots[idx] = slot;
         }
     }
+    // Every thread that wrote mapped host miss buffers flushes its PCIe stores before thread 0 rings req_seq.
+    if (wrote_disk) __threadfence_system();
     __syncthreads();
 
     if (threadIdx.x == 0) {
