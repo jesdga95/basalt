@@ -367,13 +367,12 @@ class ConfigReloader:
         deferred_live: dict[str, tuple[dict, dict]] = {}
         for name, (cand_m, changed_live, changed_adapted) in diff.live_models.items():
             svc = self._services[name]
-            if name in diff.engine_models and (
-                "sampling_defaults" in changed_live or any("sampling_defaults" in d for d in changed_adapted.values())
-            ):
+            if "sampling_defaults" in changed_live or any("sampling_defaults" in d for d in changed_adapted.values()):
                 cur_more = bool(getattr(svc, "more_samplers", False))
                 cand_more = bool(cand_m.replicas[0].more_samplers) if cand_m.replicas else cur_more
                 if cand_more != cur_more:
-                    deferred_live[name] = (changed_live, changed_adapted)
+                    if name in diff.engine_models:
+                        deferred_live[name] = (changed_live, changed_adapted)
                     continue
             if "sampling_defaults" in changed_live and unfiltered_penalty(changed_live["sampling_defaults"]):
                 print(tagged("warning", f"{name} repetition penalty without a tail filter can degrade "

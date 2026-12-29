@@ -277,7 +277,9 @@ def classify_changes(current: ConfigSnapshot, candidate: ConfigSnapshot) -> Clas
         cand = cand_by_name.get(name)
         if cand is None or cur.model_path != cand.model_path or cur.replica_count != cand.replica_count:
             continue
-        engine_changed = cur.engine_fingerprint != cand.engine_fingerprint
+        # the router's adapted names change only at a server restart, so the engine keeps its adapters until then
+        engine_changed = (cur.adapter_aliases == cand.adapter_aliases
+                          and cur.engine_fingerprint != cand.engine_fingerprint)
         if engine_changed and cur.replicas is not None and cand.replicas is not None:
             engine_changed = [r.engine_key for r in cur.replicas] != [r.engine_key for r in cand.replicas]
         if engine_changed:

@@ -209,7 +209,7 @@ class _Harness:
                 if svc.loaded():
                     self.router.active[svc] = None
         self.reloader = ConfigReloader(
-            str(self.path), self.cli, self.router, engine_bin=None, known={"--grammar", "--more-samplers", "--kv", "--max-context", "--spec", "--conversation-cache-dir", "--conversation-cache-disk-mib"},
+            str(self.path), self.cli, self.router, engine_bin=None, known={"--adapter", "--grammar", "--more-samplers", "--kv", "--max-context", "--spec", "--conversation-cache-dir", "--conversation-cache-disk-mib"},
             initial_text=self.initial_text, initial_bytes=self.initial_bytes, initial_checked=self.checked, initial_cfgs=self.cfgs,
             initial_replica_cfgs=self.replica_cfgs, poll_s=0.02, debounce_s=debounce_s, shared=self.shared,
         )
@@ -891,6 +891,39 @@ class TestKind2IdleAndRollback(unittest.TestCase):
         self.assertTrue(svc.gbnf_grammar)
         self.assertIn("8192", eng.spawn[1])
         self.assertIn("simulated OOM", h.reloader.pending_config()["error"])
+
+    def test_adapter_entry_change_waits_for_restart_without_restarting_engine(self):
+        pack, ada = self.tmp / "a.basalt", self.tmp / "a.gguf"
+        pack.write_bytes(b"a")
+        ada.write_bytes(b"b")
+        base = {"model": str(pack), "alias": "base", "temperature": 0.7}
+        steered = {"base": "base", "alias": "steered", "adapter": str(ada), "temperature": 0.2}
+        eng = _FakeProcessEngine(["--model", str(pack), "--adapter", f"{ada},name=steered"], loaded=True)
+        h = _Harness(self.tmp, {"version": 2, "models": [base, steered]},
+                     cli_extra=["--engine-bin", "fake-basalt"], engines={"base": eng}, use_mock_engine=False)
+        p1, p2, p3, p4 = self._patch_non_mock_reload()
+        with p1, p2, p3, p4:
+            # Removing the adapter entry reports restart_required, keeps the engine running, and still applies live edits.
+            h.write({"version": 2, "models": [{**base, "temperature": 0.5}]})
+            h.tick()
+            self.assertEqual(eng.unloads, 0)
+            self.assertEqual(eng.restarts, [])
+            self.assertTrue(any("name=steered" in w for w in eng.spawn[1]))
+            self.assertEqual(h.services[0].sampling_defaults["temperature"], 0.5)
+            self.assertIn("models", h.reloader.pending_config()["restart_fields"])
+            # Renaming (even alongside more-samplers + tfs) keeps the engine untouched and does not leak tfs live.
+            h.write({"version": 2, "server": {"more-samplers": "on", "tfs": 0.9},
+                     "models": [{**base, "temperature": 0.5}, {**steered, "alias": "other"}]})
+            h.tick()
+            self.assertEqual(eng.unloads, 0)
+            self.assertEqual(eng.restarts, [])
+            self.assertNotIn("tfs", h.services[0].sampling_defaults)
+            self.assertIn("models", h.reloader.pending_config()["restart_fields"])
+            # Reverting back to the original adapter set clears restart_required with zero restarts.
+            h.write({"version": 2, "models": [{**base, "temperature": 0.5}, steered]})
+            h.tick()
+            self.assertEqual(eng.unloads, 0)
+            self.assertIsNone(h.reloader.pending_config())
 
 
 class TestKind3AndReporting(unittest.TestCase):
