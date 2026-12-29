@@ -79,13 +79,22 @@ int main() {
 
     // pooled blocks: page-locked on unbounded hosts when the driver allows it; pageable on bounded-registration hosts
     check(CheckpointBytes::allocator_type::reserve(total, 3, &kCheckpointPin), "three blocks reserved");
-    const bool locked = CheckpointBytes::allocator_type::locked_bytes() >= 3 * total;
+    const size_t pool_reserved = CheckpointBytes::allocator_type::reserved_bytes();
+    const size_t pool_locked_bytes = CheckpointBytes::allocator_type::locked_bytes();
+    const bool all_locked = pool_reserved > 0 && pool_locked_bytes >= pool_reserved;
     if constexpr (basalt::platform::kBoundHostRegistration)
-        check(CheckpointBytes::allocator_type::locked_bytes() == 0, "bounded-registration hosts keep pooled blocks pageable");
-    std::printf("pinned pool: %s\n", locked ? "locked" : "pageable");
+        check(pool_locked_bytes == 0, "bounded-registration hosts keep pooled blocks pageable");
+    const char* pool_kind = pool_locked_bytes == 0 ? "pageable"
+                          : all_locked             ? "locked"
+                                                   : "partially locked";
+    std::printf("pinned pool: %s\n", pool_kind);
     CheckpointBytes a, b, c;
     a.resize(total); b.resize(total); c.resize(total);
-    check(!locked || (host_range_pinned(a.data()) && host_range_pinned(c.data())), "a pooled block is page-locked");
+    const bool a_pinned = host_range_pinned(a.data());
+    const bool b_pinned = host_range_pinned(b.data());
+    const bool c_pinned = host_range_pinned(c.data());
+    check(!all_locked || (a_pinned && b_pinned && c_pinned), "all pooled blocks are page-locked when pool is fully locked");
+    check(pool_locked_bytes != 0 || (!a_pinned && !b_pinned && !c_pinned), "pooled blocks are pageable when pool is unlocked");
     check(!host_range_pinned(std::vector<uint8_t>(16).data()), "an ordinary vector is not");
 
     {   // copy out: bitwise equal to the device bytes; copy in: the device state returns bitwise after being destroyed
@@ -102,7 +111,7 @@ int main() {
         const auto kept = [](const uint8_t* p, size_t n) { return std::all_of(p, p + n, [](uint8_t v) { return v == 7; }); };
         check((loose[0] == 0) == any_integrated_device() && kept(loose.data(), loose.size()) != any_integrated_device(),
               "ordinary memory is mapped exactly when a GPU is integrated");
-        if (locked) {
+        if (b_pinned) {
             std::fill(b.begin(), b.end(), (uint8_t) 7);
             map_copy_target(b.data(), total);
             check(kept(b.data(), total), "page-locked memory is not written");
@@ -117,18 +126,33 @@ int main() {
         check(!checkpoint_copy_out({{a.data(), {{nullptr, 8}}}}, nullptr, err) && !err.empty(), "a region without a buffer is refused");
     }
 
+    check(CheckpointDeferral::bounce_bytes_for(total, true) == CheckpointDeferral::kBounceBytes,
+          "fully locked pool keeps floor bounce size");
+    check(CheckpointDeferral::bounce_bytes_for(CheckpointDeferral::kBounceBytes / 2, false) == CheckpointDeferral::kBounceBytes,
+          "small pageable checkpoint clamps bounce size to floor");
+    check(CheckpointDeferral::bounce_bytes_for(total, false) == std::min(total, CheckpointDeferral::kMaxBounceBytes),
+          "pageable or mixed pool sizes bounce up to checkpoint size");
+    check(CheckpointDeferral::bounce_bytes_for(CheckpointDeferral::kMaxBounceBytes * 2, false) ==
+              CheckpointDeferral::kMaxBounceBytes,
+          "oversized pageable checkpoint caps bounce size");
+
     cudaStream_t work = nullptr;
     cuda_check(cudaStreamCreate(&work));
     CheckpointDeferral deferral;
     check(deferral.reserve(total, err), "reserve the spare");
-    check(deferral.bounce_capacity() >= CheckpointDeferral::kBounceBytes, "bounce buffer meets floor");
-    if (!locked)
-        check(deferral.bounce_capacity() >= std::min(total, CheckpointDeferral::kMaxBounceBytes),
-              "pageable pool sizes bounce buffer up to checkpoint size");
+    const bool pool_has_pageable =
+        basalt::platform::kBoundHostRegistration || (pool_reserved > 0 && pool_locked_bytes < pool_reserved);
+    const size_t expected_bounce = CheckpointDeferral::bounce_bytes_for(total, !pool_has_pageable);
+    check(deferral.bounce_capacity() >= CheckpointDeferral::kBounceBytes &&
+              deferral.bounce_capacity() <= expected_bounce,
+          "bounce buffer stays between floor and planned target (covering 1 MiB retry fallback)");
     {   // a deferred save is a snapshot: the stream's later work changes the live state, the bytes are the earlier ones
         d.fill(1);
+        const size_t b_loose = b_pinned ? 0 : total;
+        const bool b_fits = b_loose <= deferral.bounce_capacity();
         check(deferral.save({{b.data(), d.regions()}}, work, b.data(), err), "deferred save");
-        check(deferral.pending() == b.data(), "the save is in flight");
+        check(b_fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,
+              "save to b defers iff its loose bytes fit the bounce buffer");
         for (void* p : d.bufs) cuda_check(cudaMemsetAsync(p, 0x5a, 1, work));   // later work on the same stream
         cuda_check(cudaStreamSynchronize(work));
         check(deferral.finish(err) && deferral.pending() == nullptr, "finish the save");
@@ -157,7 +181,7 @@ int main() {
         size_t head_bytes = 0;
         for (const DeviceRegion& x : head) head_bytes += x.bytes;
         std::vector<uint8_t> loose(total - head_bytes);   // not page-locked
-        const size_t total_loose = (locked ? 0 : head_bytes) + loose.size();
+        const size_t total_loose = (b_pinned ? 0 : head_bytes) + loose.size();
         const bool fits = total_loose <= deferral.bounce_capacity();
         check(deferral.save({{b.data(), head}, {loose.data(), tail}}, work, b.data(), err), "save to a pooled and an ordinary segment");
         check(fits ? deferral.pending() == b.data() : deferral.pending() == nullptr,

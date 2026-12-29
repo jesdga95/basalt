@@ -76,7 +76,7 @@ bool SessionRuntime::reserve_checkpoints() {
         pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
     }
     size_t pool_bytes = 0;
-    bool pool_locked = false;
+    const char* pool_kind = "pageable";
     if (pool < 2) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
@@ -92,10 +92,13 @@ bool SessionRuntime::reserve_checkpoints() {
     } else {
         check_pool = pool;
         pool_bytes = bytes * (pool + 1);
-        pool_locked = basalt::core::CheckpointBytes::allocator_type::locked_bytes() > 0;
+        const size_t reserved_b = basalt::core::CheckpointBytes::allocator_type::reserved_bytes();
+        const size_t locked_b = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
+        pool_kind = locked_b == 0 ? "pageable"
+                  : (reserved_b > 0 && locked_b >= reserved_b) ? "page-locked"
+                                                               : "partially page-locked";
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB %s",
-                          check_pool, (double) bytes / 1048576.0, (double) pool_bytes / 1048576.0,
-                          pool_locked ? "page-locked" : "pageable");
+                          check_pool, (double) bytes / 1048576.0, (double) pool_bytes / 1048576.0, pool_kind);
         if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
             basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
                               "per slot can fill the pool and force later turns to reread context",
@@ -124,8 +127,7 @@ bool SessionRuntime::reserve_checkpoints() {
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
         basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
                            "(%llu MiB %s, %llu MiB of host RAM free)",
-                           cudaGetErrorString(e), (unsigned long long) (pool_bytes >> 20),
-                           pool_locked ? "page-locked" : "pageable",
+                           cudaGetErrorString(e), (unsigned long long) (pool_bytes >> 20), pool_kind,
                            (unsigned long long) (free_ram >> 20));
         return false;
     }
