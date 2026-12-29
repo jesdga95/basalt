@@ -17,7 +17,7 @@ void SessionRequest::decode_state_begin() {
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_lookup_window(), 0);
+    sbuf_.assign((size_t) std::max(max_lookup_window(), max_greedy_lookup_window()), 0);
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
@@ -56,9 +56,13 @@ int64_t SessionRequest::most_rows() const {
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
-    const int neural = (int) std::min<int64_t>(max_window(), room), widest = max_lookup_window();
-    const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     const bool constrained = ppl != nullptr || (gguard && gguard->on());
+    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
+    const int neural = (int) std::min<int64_t>(max_window(), room);
+    // a greedy, unconstrained lookup may span the wider greedy ceiling; sampled and constrained
+    // requests keep the ordinary lookup ceiling and its adaptive caps
+    const int widest = greedy && !constrained && !script_guard.on ? max_greedy_lookup_window() : max_lookup_window();
+    const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     // sampled or constrained: as wide as this request's own copies have earned (a replay keeps its verifier's width)
     int copy_cap = 0, series_cap = 0;
     if ((!req_sp.greedy || constrained) && ppl == nullptr && widest > neural && available > neural) {
@@ -71,7 +75,6 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
-    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
     const bool sampled_req = !greedy;
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
