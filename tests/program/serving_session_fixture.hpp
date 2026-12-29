@@ -196,8 +196,8 @@ struct Session final : basalt::model::ModelSession {
             return {Status::Error, "history differs from copied cells"};
         return {};
     }
-    uint64_t prompt_preempt_wanted(int64_t, int64_t prompt_tokens, const basalt::model::ModelSession* const*, int) override {
-        admitted_read = prompt_tokens;
+    uint64_t prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens, const basalt::model::ModelSession* const*, int) override {
+        if (positions > 0) admitted_read = prompt_tokens;   // 0: right before a read, no admission
         return 0;
     }
     Result kv_back(int64_t) override {

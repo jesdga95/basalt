@@ -97,20 +97,21 @@ void serving_session_nodisk() {
         check(rt.bs[1].no_disk == no_disk, "a branch of the solo session takes that conversation's flag");
         fixture.finish();
     }
-    // A stored conversation whose checkpoint starts the prompt: a nodisk request neither reads it nor counts on it at
+    // A stored conversation whose earlier checkpoint starts the prompt: a nodisk request neither reads it nor counts on it at
     // admission, where it sets the room the read gets.
     for (const bool no_disk : {true, false}) {
         constexpr int64_t kShared = 4096;
-        Fixture fixture(true, 0, 2);
+        Fixture fixture(false, 0, 2);   // no direct cell copy: the room is backed before the restore looks for a source
         auto& rt = *fixture.runtime;
         const std::string stored = dir + (no_disk ? "-stored-nodisk" : "-stored");
         check(rt.disk.open(stored, 17, 16 << 20, fixture.error), "the stored conversation's disk tier opens");
         std::vector<int32_t> ids(8192, 29);
         auto saved = fixture.image(ids);
-        saved.checkpoints.front() = fixture.image({ids.begin(), ids.begin() + kShared}).live;
+        // an earlier turn's, before the one at the end: the end is offered as the stored conversation itself
+        saved.checkpoints.insert(saved.checkpoints.begin(), fixture.image({ids.begin(), ids.begin() + kShared}).live);
         check(rt.disk.put(std::move(saved), 16 << 20), "the stored conversation queues for the disk");
         rt.disk.flush();
-        check(rt.disk.stats().written == 1, "the conversation and its checkpoint are on disk");
+        check(rt.disk.stats().written == 1, "the conversation and its checkpoints are on disk");
         request(fixture, "BGEN", 0, 4, true, fixture.hold(other));
         fixture.finish();
         std::vector<int32_t> fork(ids.begin(), ids.begin() + kShared);
