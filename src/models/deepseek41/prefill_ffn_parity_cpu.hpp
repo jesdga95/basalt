@@ -135,7 +135,9 @@ inline void test_cpu_rows_exl3(Verdict& v, cudaStream_t st, int n, int ff, float
     check(cudaHostAlloc(&host.hrows, ((size_t) host.share_rows * n + 1) * sizeof(float),
                         cudaHostAllocPortable | cudaHostAllocMapped),
           "EXL3 CPU rows");
-    host.act = (uint8_t*) basalt::platform::alloc_aligned(host.share_rows * cpu::kNativeActBytes, 64);
+    host.act_stride = (size_t) n * sizeof(float);
+    v.expect(host.act_stride % 64 == 0, "EXL3 CPU activation stride is whole 64-byte units");
+    host.act = (uint8_t*) basalt::platform::alloc_aligned((size_t) host.share_rows * host.act_stride, 64);
     v.expect(host.act != nullptr, "EXL3 CPU activation buffer");
     if (!host.act) return;
     Geometry g;
@@ -187,6 +189,14 @@ inline void test_cpu_rows_exl3(Verdict& v, cudaStream_t st, int n, int ff, float
         const bool loaded = host.read_cpu_inputs(dx.p, n, cpu_rows.act_tokens, st);
         v.expect(loaded, "EXL3 CPU inputs staged");
         if (!loaded) return;
+        // Host-side positive control: the parallel quantize writes every distinct input's EXL3 F32 row at act_stride
+        // with the same bytes a serial native_quant_act produces.
+        std::vector<uint8_t> tmp(fmt.act_bytes);
+        for (size_t i = 0; i < cpu_rows.act_tokens.size(); ++i) {
+            cpu::native_quant_act(fmt, host.hrows + i * (size_t) n, tmp.data());
+            v.expect(std::memcmp(tmp.data(), host.act + i * host.act_stride, fmt.act_bytes) == 0,
+                     "parallel EXL3 CPU input matches serial quantization");
+        }
         cpu_rows.run(host, fmt, pool, /*parallel_quant=*/true);
         for (int k = 0; k < kExperts; ++k) {
             const bool fused = rows <= prefill_ffn_detail::kStqFusedRows;

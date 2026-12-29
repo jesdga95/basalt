@@ -22,7 +22,7 @@ void quant_cpu_inputs(const PromptHost& host, const kernels::cpu::NativeFmt& fmt
         const int end = std::min(q.count, (block + 1) * chunk);
         for (int i = block * chunk; i < end; ++i)
             kernels::cpu::native_quant_act(q.fmt, q.host.hrows + (size_t) i * q.fmt.n_embd,
-                                           q.host.act + (size_t) i * kernels::cpu::kNativeActBytes);
+                                           q.host.act + (size_t) i * q.host.act_stride);
     };
     const int blocks = (count + chunk - 1) / chunk;
     if (parallel && count >= 128)
@@ -156,7 +156,7 @@ static bool calibrate_cpu_rates(const DsModel& m, core::ExpertTier& tier, int de
             j.blob = blobs[(size_t) i];
             j.nt = nt;
             for (int r = 0; r < nt; ++r) {
-                j.nact[r] = host.act + (size_t) (r % n_q) * kernels::cpu::kNativeActBytes;
+                j.nact[r] = host.act + (size_t) (r % n_q) * host.act_stride;
                 j.out[r] = host.hrows + (size_t) (i * nt + r) * n;
             }
         }
