@@ -207,7 +207,7 @@ inline bool peer_windows(const Dims& d, int cap) {
            d.n_used == 6 && d.n_expert == 384 && d.n_embd == 5120 && d.n_ff_exp == 2304 && !d.stq_dq_bytes;
 }
 
-inline constexpr bool kStqCpuShare = false;   // the STQ/EXL3 routed path computes small pinned-RAM experts on the CPU
+inline constexpr bool kStqCpuShare = true;   // the STQ/EXL3 routed path computes small pinned-RAM experts on the CPU
                                               // pool beside its Phase 2 copies (ledger 3692 #1, 3709); off until benched
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
