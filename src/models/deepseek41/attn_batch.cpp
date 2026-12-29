@@ -15,6 +15,7 @@
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/deepseek41/attn_dense.hpp"
+#include "models/deepseek41/dense_exl3_prompt.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/model.hpp"
 
@@ -83,18 +84,52 @@ public:
         cudaGetDevice(&dev_);
         namespace mmq = basalt::prefill::mmq;
         // Unlike the norm and compressor tensors, these five projections go
-        // straight to MMQ. Check before quantize selects its activation layout.
+        // straight to MMQ (or the dense EXL3 prompt path). Check before
+        // quantize selects its activation layout.
         for (int il = 0; il < g_.n_layers; ++il) {
             const auto fits = [&](const char* name, int rows) {
                 const DevTensor* w = m_.tensor(il, name);
-                if (!w || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
+                if (!w || kernels::dense_exl3_k2(w->type) != 0 || mmq::fits(w->type, rows)) return true;  // missing weights are reported by dense_in/out
                 err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + "." + name +
                       " (ggml type " + std::to_string(w->type) + ", " + std::to_string(rows) + " MMQ rows)";
                 return false;
             };
             if (!fits("attn_kv.weight", kLatent) || !fits("attn_q_a.weight", kAttnQRank) ||
-                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_a.weight", kAttnOutRank) ||
-                !fits("attn_output_b.weight", kAttnEmbd)) return false;
+                !fits("attn_q_b.weight", kAttnHeads * kAttnHeadDim) || !fits("attn_output_b.weight", kAttnEmbd)) return false;
+            // attn_output_a: the legacy single weight (MMQ grouped product) or the eight dense EXL3 slices
+            const DevTensor* oa = m_.tensor(il, "attn_output_a.weight");
+            if (oa) {
+                if (kernels::dense_exl3_k2(oa->type) != 0) {
+                    err = "deepseek41: batched attention cannot use the single dense EXL3 blk." + std::to_string(il) +
+                          ".attn_output_a.weight: the prompt path takes the eight dense EXL3 attn_output_a.slice.<g>.weight "
+                          "tensors (a single block-diagonal blob cannot be multiplied as one [K, 8192] matrix)";
+                    return false;
+                }
+                if (!fits("attn_output_a.weight", kAttnOutRank)) return false;
+            } else {
+                for (int g = 0; g < kAttnGroups; ++g) {
+                    const DevTensor* s = m_.attn_out_a_slice(il, g);
+                    if (!s || kernels::dense_exl3_k2(s->type) == 0) {
+                        err = "deepseek41: batched attention cannot use blk." + std::to_string(il) + ".attn_output_a.slice." +
+                              std::to_string(g) + ".weight (" +
+                              (s ? "ggml type " + std::to_string(s->type) : std::string("missing")) +
+                              "); the dense EXL3 pack needs the eight dense EXL3 slices";
+                        return false;
+                    }
+                }
+            }
+        }
+        // dense EXL3 prompt path (a hybrid pack): Q8-plane weight scratch for the largest dense projection, and the
+        // activation planes of up to kSub rows of the widest projection (K = kAttnGroups * kAttnOutRank)
+        const auto need_q8 = [&](const DevTensor* w, int rows, int cols) {
+            if (w && kernels::dense_exl3_k2(w->type) != 0) q8_w_bytes_ = std::max(q8_w_bytes_, kernels::dense_q8_scratch_bytes(rows, cols));
+        };
+        for (int il = 0; il < g_.n_layers; ++il) {
+            need_q8(m_.tensor(il, "attn_kv.weight"), kLatent, kAttnEmbd);
+            need_q8(m_.tensor(il, "attn_q_a.weight"), kAttnQRank, kAttnEmbd);
+            need_q8(m_.tensor(il, "attn_q_b.weight"), kAttnHeads * kAttnHeadDim, kAttnQRank);
+            need_q8(m_.tensor(il, "attn_output_b.weight"), kAttnEmbd, kAttnGroups * kAttnOutRank);
+            for (int g = 0; g < kAttnGroups; ++g) need_q8(m_.attn_out_a_slice(il, g), kAttnOutRank, kAttnGroupIn);
         }
         const size_t C = (size_t) cap_, S = kSub;
         const Sizes z = sizes(c_.format, g_.adapter_rank);
@@ -113,6 +148,8 @@ public:
                   alloc(&mws_, z.mws) && alloc(&cws_, z.cws) && (iws_ || alloc(&iws_, z.iws)) &&
                   alloc(&cand_, C * kMaxCandBlocks * 4) && alloc(&cand_n_, C * 4) &&
                   alloc_slot(slots_[0], C);
+        if (ok && q8_w_bytes_ > 0)
+            ok = alloc(&q8_w_, q8_w_bytes_) && alloc(&q8_act_, basalt::prefill::q8::act_bytes((int64_t) S, kAttnGroups * kAttnOutRank));
         if (ok && z.ad_z > 0) ok = alloc(&ad_z_, z.ad_z);
         // layer-independent index arrays of the full and the tail sub-chunk, uploaded once from pinned memory
         for (Fixed& f : fixed_) {
@@ -336,14 +373,35 @@ private:
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
-        mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
-        if (qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
-        gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        const int k2kv = kernels::dense_exl3_k2(wkv->type), k2qa = kernels::dense_exl3_k2(qa->type),
+                  k2qb = kernels::dense_exl3_k2(qb->type);
+        if ((k2kv || k2qa || k2qb) && (!q8_w_ || !q8_act_)) {
+            err = "deepseek41: the dense EXL3 attention scratch was not allocated";
+            return false;
+        }
+        if (k2kv) {
+            exl3_prompt_gemm(wkv->ptr, kAttnEmbd, kLatent, k2kv, x, kAttnEmbd, S, kvraw_, kLatent, q8_w_, q8_w_bytes_,
+                             q8_act_, stream);
+        } else {
+            mmq::quantize(x, nullptr, xq_, wkv->type, kAttnEmbd, kAttnEmbd, S, stream);
+            gemm(wkv, kLatent, kAttnEmbd, xq_, S, kvraw_, stream);
+        }
+        if (k2qa) {
+            exl3_prompt_gemm(qa->ptr, kAttnEmbd, kAttnQRank, k2qa, x, kAttnEmbd, S, qr_, kAttnQRank, q8_w_, q8_w_bytes_,
+                             q8_act_, stream);
+        } else {
+            if (k2kv || qa->type != wkv->type) mmq::quantize(x, nullptr, xq_, qa->type, kAttnEmbd, kAttnEmbd, S, stream);
+            gemm(qa, kAttnQRank, kAttnEmbd, xq_, S, qr_, stream);
+        }
         adapt(il, {{At::Kv, kvraw_}, {At::Qa, qr_}}, x, S, stream);
         rms_norm_rows(qr_, (const float*) qan->ptr, kAttnQRank, g_.rms_eps, S, stream);
-        mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
-        gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        if (k2qb) {
+            exl3_prompt_gemm(qb->ptr, kAttnQRank, kAttnHeads * kAttnHeadDim, k2qb, qr_, kAttnQRank, S, q_,
+                             kAttnHeads * kAttnHeadDim, q8_w_, q8_w_bytes_, q8_act_, stream);
+        } else {
+            mmq::quantize(qr_, nullptr, xq_, qb->type, kAttnQRank, kAttnQRank, S, stream);
+            gemm(qb, kAttnHeads * kAttnHeadDim, kAttnQRank, xq_, S, q_, stream);
+        }
         adapt(il, {{At::Qb, q_}}, qr_, S, stream);
         rope_rows(q_, S * kAttnHeads, kAttnHeadDim, kAttnHeads, slots_[slot_].d_pos + s0, c_.rope[g_.compress_ratio[(size_t) il] ? 1 : 0],
                   false, stream);
@@ -353,29 +411,62 @@ private:
     bool dense_out(int il, int S, float* out, void* stream, std::string& err) {
         namespace mmq = basalt::prefill::mmq;
         const DevTensor *oa = m_.tensor(il, "attn_output_a.weight"), *ob = m_.tensor(il, "attn_output_b.weight");
-        if (!oa || !ob) {
+        if (!ob) {
             err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
             return false;
         }
+        const int k2ob = kernels::dense_exl3_k2(ob->type);
+        if ((k2ob != 0 || !oa) && (!q8_w_ || !q8_act_)) {
+            err = "deepseek41: the dense EXL3 attention scratch was not allocated";
+            return false;
+        }
         // wo_a is block-diagonal: group g multiplies column g of every token's [8][4096] attention row
-        mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
-        mmq::Product p;
-        p.w = oa->ptr;
-        p.type = oa->type;
-        p.w_rows = kAttnOutRank;
-        p.w_cols = kAttnGroupIn;
-        p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
-        p.n = kAttnGroups;
-        p.xq = xq_;
-        p.bounds = bounds_ + 2;
-        p.ids = wo_ids_;
-        p.total_rows = (int64_t) kAttnGroups * S;
-        p.max_rows = S;
-        p.dst = oa_;
-        p.ld_dst = kAttnOutRank;
-        ctx_.run(p, stream);
-        mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
-        gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        if (oa) {
+            if (kernels::dense_exl3_k2(oa->type) != 0) {
+                err = "deepseek41: batched attention cannot use the single dense EXL3 blk." + std::to_string(il) +
+                      ".attn_output_a.weight: the prompt path takes the eight dense EXL3 attn_output_a.slice.<g>.weight tensors";
+                return false;
+            }
+            mmq::quantize(attn_, wo_ids_, xq_, oa->type, kAttnGroupIn, kAttnGroupIn, (int64_t) kAttnGroups * S, stream);
+            mmq::Product p;
+            p.w = oa->ptr;
+            p.type = oa->type;
+            p.w_rows = kAttnOutRank;
+            p.w_cols = kAttnGroupIn;
+            p.expert_bytes = mmq::matrix_bytes(oa->type, kAttnOutRank, kAttnGroupIn);
+            p.n = kAttnGroups;
+            p.xq = xq_;
+            p.bounds = bounds_ + 2;
+            p.ids = wo_ids_;
+            p.total_rows = (int64_t) kAttnGroups * S;
+            p.max_rows = S;
+            p.dst = oa_;
+            p.ld_dst = kAttnOutRank;
+            ctx_.run(p, stream);
+        } else {
+            // dense EXL3 slices: group g reads attention columns [g*4096, (g+1)*4096) and writes oa columns
+            // [g*1024, (g+1)*1024); eight dequantizations per sub-chunk and layer (follow-up: batch the slices)
+            const int ld_a = kAttnHeads * kAttnHeadDim;
+            for (int g = 0; g < kAttnGroups; ++g) {
+                const DevTensor* sl = m_.attn_out_a_slice(il, g);
+                const int k2 = sl ? kernels::dense_exl3_k2(sl->type) : 0;
+                if (!k2) {
+                    err = "deepseek41: layer " + std::to_string(il) + " lacks dense EXL3 attn_output_a.slice." +
+                          std::to_string(g) + ".weight";
+                    return false;
+                }
+                exl3_prompt_gemm(sl->ptr, kAttnGroupIn, kAttnOutRank, k2, attn_ + (size_t) g * kAttnGroupIn, ld_a, S,
+                                 oa_ + (size_t) g * kAttnOutRank, kAttnGroups * kAttnOutRank, q8_w_, q8_w_bytes_, q8_act_,
+                                 stream);
+            }
+        }
+        if (k2ob) {
+            exl3_prompt_gemm(ob->ptr, kAttnGroups * kAttnOutRank, kAttnEmbd, k2ob, oa_, kAttnGroups * kAttnOutRank, S, out,
+                             kAttnEmbd, q8_w_, q8_w_bytes_, q8_act_, stream);
+        } else {
+            mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
+            gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        }
         adapt(il, {{At::Out, out}}, oa_, S, stream);
         adapt(il, {{At::OutAfter, out}}, out, S, stream);
         return true;
@@ -518,6 +609,10 @@ private:
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
+    // dense EXL3 prompt path only (a hybrid pack): the Q8-plane weight scratch of one projection and the activation
+    // planes of up to kSub rows; null for every other pack
+    void *q8_w_ = nullptr, *q8_act_ = nullptr;
+    size_t q8_w_bytes_ = 0;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr, *ad_z_ = nullptr;
     int32_t *cand_ = nullptr, *cand_n_ = nullptr, *ident_ = nullptr, *wo_ids_ = nullptr, *bounds_ = nullptr;
     basalt::prefill::mmq::Context ctx_;

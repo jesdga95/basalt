@@ -321,6 +321,12 @@ private:
     int32_t* iq_src_ = nullptr;
     const void** iq_blobs_d_ = nullptr;
     const void** iq_blobs_h_[2] = {nullptr, nullptr};
+    // Dense EXL3 shared-expert prompt path (prefill::q8; a dense-mul1 hybrid pack): the Q8-plane weight scratch of one
+    // projection (the larger of gate/up and down), the activation planes of kSharedRows rows and the FP32 hidden rows
+    // between the up product and the down product. Null for every other pack.
+    void *q8w_ = nullptr, *q8_act_ = nullptr;
+    float* h_ = nullptr;
+    size_t q8w_bytes_ = 0;
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;
