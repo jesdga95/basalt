@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -159,6 +160,255 @@ void unit_tests() {
         const int n = d.propose_series(d.size(), 15, out, bytes, piece);
         check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
               "series carries across adjacent digit tokens and stops within the budget");
+    }
+    {   // Rows as text, one token per digit and per other character: what a tokenizer that splits numbers sees.
+        const auto piece = [](std::string_view t) { return t.size() == 1 ? (int32_t) (unsigned char) t[0] : -1; };
+        char all_bytes[256];
+        for (int i = 0; i < 256; ++i) all_bytes[i] = (char) i;
+        // '<' stands for a control token, which has no text
+        const auto bytes = [&](int32_t id) { return id == '<' ? std::string_view() : std::string_view(all_bytes + id, 1); };
+        const auto after = [&](const std::string& reply, int cap, size_t skipped = 0) {
+            SuffixDrafter d;
+            for (const char c : reply) d.append((int32_t) (unsigned char) c);
+            std::vector<int32_t> out((size_t) cap + 1, 0);
+            const int n = d.propose_rows(reply.size() - skipped, cap, out.data(), bytes, piece);
+            check(n <= cap && out[(size_t) cap] == 0 && d.size() == reply.size(), "rows stay within the budget and leave the history intact");
+            return std::string(out.begin(), out.begin() + n);
+        };
+        const char* const day[] = {"Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"};
+        const auto list = [&](int from, int to, const std::function<std::string(int)>& row) {
+            std::string t;
+            for (int i = from; i <= to; ++i) t += row(i);
+            return t;
+        };
+        const auto counted = [](int i) { return "id=" + std::to_string(i) + ", port=" + std::to_string(985 + 5 * i) + ";\n"; };
+        const std::string all = list(1, 40, counted);
+        for (size_t at = list(1, 5, counted).size(); at + 40 < all.size(); ++at)
+            if (after(all.substr(0, at), 40) != all.substr(at, 40)) {
+                check(false, "counters go on across a new digit from every position in a row");
+                break;
+            }
+        const auto padded = [](int i) { return "sensor_" + std::string(i < 10 ? "00" : i < 100 ? "0" : "") + std::to_string(i) + " on\n"; };
+        check(after(list(6, 9, padded), 31) == list(10, 13, padded).substr(0, 31), "leading zeros are kept");
+        check(after(list(96, 98, padded), 31) == list(99, 102, padded).substr(0, 31), "and used up");
+        const auto weekly = [&](int i) { return std::to_string(i) + "," + day[i % 7] + ",open\n"; };
+        check(after(list(1, 16, weekly), 31) == list(17, 20, weekly).substr(0, 31), "a word repeats every seven rows");
+        const auto uneven = [](int i) { return std::string(i % 2 ? "beta-" : "alphabet-") + std::to_string(3 * i) + "\n"; };
+        check(after(list(1, 6, uneven), 31) == list(7, 10, uneven).substr(0, 31), "rows of different lengths repeat as a pair");
+        const auto odd = [](int i) { return "key " + std::to_string(i) + " value " + std::to_string(i * i * 7 % 101) + " end\n"; };
+        check(after(list(1, 6, odd), 31) == "key 7 value ", "an irregular number ends the proposal");
+        check(after(list(1, 6, odd) + "key 7 value 4", 31).empty(), "nothing is known inside it");
+        check(after(list(1, 6, counted) + "id=9", 31).empty(), "nor behind a digit the counter does not begin with");
+        const auto quarter = [](int i) { return "Q" + std::to_string(i % 4 + 1) + " is open\n"; };
+        check(after(list(0, 7, quarter), 31) == list(8, 11, quarter).substr(0, 31), "numbers that start again are a cycle, not a counter");
+        const auto week = [](int i) { return "day " + std::to_string(i % 8 + 1) + " rest\n"; };
+        check(after(list(0, 15, week), 31) == list(16, 19, week).substr(0, 31), "up to eight rows long");
+        const auto tenth = [](int i) { return "- x = 0." + std::to_string(i) + " ok\n"; };
+        check(after(list(3, 7, tenth), 31) == list(8, 10, tenth).substr(0, 31), "digits behind a point count on");
+        check(after(list(5, 9, tenth), 31) == "- x = 0.", "until they would need another place");
+        const auto thousand = [](int i) { return "total 1," + std::to_string(100 * i) + " units\n"; };
+        check(after(list(5, 9, thousand), 31) == "total 1,", "as a group of thousands would");
+        const auto marked = [](int i) { return "line " + std::to_string(i) + " done<\n"; };
+        check(after(list(1, 6, marked), 31) == "line 7 done", "a control token ends the proposal");
+        const auto stamped = [](int i) { return "at " + std::to_string(170000000000 + 60 * i) + " ok\n"; };
+        check(after(list(1, 4, stamped), 31) == list(5, 6, stamped).substr(0, 31), "long numbers count too");
+        std::string words;
+        for (int i = 0; i < 180; ++i) words += (char) ('a' + i * i % 23 + i / 60);
+        const auto broad = [&](int i) { return words + std::to_string(i) + "\n"; };
+        check(after(list(1, 4, broad), 63) == words.substr(0, 63), "and rows of many tokens");
+        check(after(words + words, 31) == words.substr(0, 31), "a long passage written twice goes on a third time");
+        check(after("ab cd ef\nab cd ef\n", 31).empty(), "a short one does not");
+        std::string rated;
+        uint32_t seed = 1;
+        int past = 0;
+        for (int i = 1; i <= 300; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            rated += "- item " + std::to_string(i) + " rated " + std::to_string((seed >> 16) % 10) + " of 9\n";
+            const std::string open = "- item " + std::to_string(i + 1) + " rated ";
+            if (i >= 6) past += after(rated, 31).size() > open.size();
+        }
+        check(past <= 10, "digits in no order are seldom taken for a counter");
+        const auto chairs = [](int i) { return std::string(i % 2 ? "2" : "x") + " chairs in it\n"; };
+        const auto three = [](int i) { return std::string(i % 3 == 1 ? "x" : i % 3 ? "7" : "15") + " found\n"; };
+        const auto point = [](int i) {
+            return "x=" + std::to_string(i) + ", y=" + std::to_string(i + 1) + ", z=" + std::to_string(i + 2) + ";\n";
+        };
+        const struct { const char* what; std::function<std::string(int)> row; int from, rows; size_t least; } mixed[] = {
+            {"a column of numbers and words goes on whole", chairs, 1, 9, 31},
+            {"also over three rows", three, 1, 9, 31},
+            {"several counters within a row are not one", point, 10, 9, 31}};
+        for (const auto& m : mixed) {
+            const std::string text = list(m.from, m.from + 24, m.row);
+            const size_t rows = (size_t) (list(m.from, m.from + m.rows, m.row).size() - list(m.from, m.from + 3, m.row).size());
+            for (size_t at = text.size() - 40 - rows; at + 40 < text.size(); ++at) {
+                const std::string got = after(text.substr(0, at), 31);
+                if (got == text.substr(at, got.size()) && got.size() >= m.least) continue;
+                std::printf("  after %s: %s\n", text.substr(at > 40 ? at - 40 : 0, at > 40 ? 40 : at).c_str(), got.c_str());
+                check(false, m.what);
+                break;
+            }
+        }
+        std::string bits;
+        int guessed = 0;
+        for (int i = 1; i <= 300; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            const std::string value = (seed >> 16) % 2 ? "yes" : "no", open = std::to_string(i) + ". is it open: ";
+            if (i > 6) guessed += after(bits, 31).size() > open.size() && after(bits, 31).compare(open.size(), value.size(), value) != 0;
+            bits += open + value + "\n";
+        }
+        check(guessed <= 45, "two words in no order are seldom taken for a cycle");
+        const auto column = [&](const std::vector<std::string>& values) {
+            return list(1, (int) values.size(), [&](int i) { return "- part has " + values[(size_t) i - 1] + "\n"; });
+        };
+        const std::string open_cell = "- part has ";
+        check(after(column({"7", "3", "9", "1", "4", "8", "2", "3", "4"}), 31) == open_cell, "two equal steps after unequal ones are no counter");
+        check(after(column({"n", "n", "y", "n", "y", "y", "y"}), 31) == open_cell, "nor is a word a constant that changed shortly before");
+        check(after(column({"n", "n", "n", "y", "y", "y", "n", "n", "n", "n", "n", "n", "n", "n", "n", "n", "n", "n"}), 63) ==
+              column({"n", "n", "n", "n", "n"}).substr(0, 63), "it is one again after a run longer than the one before");
+        check(after(column({"n", "y", "y", "n", "n", "y", "n", "y", "n"}), 31) == open_cell, "nor a cycle that did not show itself in six rows");
+        check(after(column({"3", "4", "5", "6", "7", "8", "9", "1", "2", "3", "4", "5", "6", "7", "8", "9", "2", "3", "4", "5", "6", "7"}), 63) ==
+              column({"8", "9"}) + open_cell, "a counter that began again at different numbers ends where it did");
+        check(after(column({"3", "4", "5", "1", "2", "3", "4", "5", "6", "7", "8", "9", "1", "2", "3", "4", "5", "6", "7"}), 63) == column({"8", "9"}) + open_cell,
+              "and so does one that ran to different numbers");
+        const auto cells = [](int i) { return std::to_string(i) + (i % 8 == 7 ? "\n" : ","); };
+        for (int i = 40; i < 48; ++i)
+            check(after(list(16, i, cells), 31) == list(i + 1, i + 12, cells).substr(0, 31), "numbers that count along the line break it where it ends");
+        const auto coded = [](int i) {
+            std::string t = "- colour: ";
+            for (int p = 0; p < 7; ++p) t += (char) ('a' + (i * (5 + p) + 3 * p) % 26);
+            return t + "\n";
+        };
+        check(after(list(1, 9, coded), 31).empty(), "rows that differ in more than a third are no list");
+        const auto grid = [](int i) { return "x=" + std::to_string(i / 10) + " y=" + std::to_string(i % 10) + "\n"; };
+        check(after(list(0, 38, grid), 63) == "x=3 y=9\nx=" && after(list(0, 39, grid), 63) == "x=4 y=0\nx=",
+              "a value that stood for as many rows as the one before ends with them");
+        check(after(list(1, 6, counted), 31, list(1, 5, counted).size()).empty(), "rows of the prompt are no evidence");
+        check(after(list(1, 2, counted), 31).empty(), "two short rows are not a list");
+        check(after(list(1, 6, counted), 7).empty(), "short tails keep ordinary proposals");
+        int32_t none[31];
+        check(SuffixDrafter().propose_rows(64, 31, none, bytes, piece) == 0, "a count beyond the history reads nothing");
+        const auto grouped = [](std::string_view t) { return t.size() == 1 ? (int32_t) t[0] : 200; };
+        SuffixDrafter d;
+        for (const char c : all) d.append((int32_t) (unsigned char) c);
+        int32_t out[31];
+        check(d.propose_rows(all.size(), 31, out, bytes, grouped) == 0, "a tokenizer that groups digits keeps the other proposal");
+        const auto either = [&](const std::string& reply, int32_t draft, const std::function<int32_t(std::string_view)>& ids) {
+            SuffixDrafter h;
+            for (const char c : reply) h.append((int32_t) (unsigned char) c);
+            const int n = h.propose_list(reply.size(), 31, out, &draft, draft >= 0, 0, bytes, ids);
+            return std::string(out, out + n);
+        };
+        const std::string next = list(10, 13, counted).substr(0, 31);
+        check(either(list(1, 9, counted), -1, piece) == next, "the longer proposal is taken");
+        check(either(list(1, 9, counted), 'i', piece) == next, "also where another drafter begins alike");
+        check(either(list(1, 9, counted), 'x', piece).empty(), "and none where it does not");
+        check(either(list(1, 6, counted), -1, grouped) == list(7, 9, counted).substr(0, 31), "the series stands in for the rows");
+        const auto version = [](int i) { return "v1." + std::to_string(i / 10) + "." + std::to_string(i % 10) + " released\n"; };
+        const std::string patch = list(4, 11, version), minor = patch.substr(0, patch.size() - std::strlen(" released\n"));
+        check(after(minor, 31).empty() && either(minor, -1, piece) == " released\nv1.", "also in rows whose counter began again shortly before");
+        // `held`: the lookup followed the reply from its beginning, or it searches the history now
+        const auto behind = [&](bool held, const auto& ids, const std::string& prompt, const std::string& reply, int cap,
+                                const std::string& drafts = "", int window = 0) {
+            SuffixDrafter h;
+            int32_t one = 0;
+            for (const char c : prompt + reply) { h.append((int32_t) (unsigned char) c); if (held) h.propose(1, &one); }
+            std::vector<int32_t> to((size_t) cap), ready(drafts.begin(), drafts.end());
+            const int n = h.propose_list(reply.size(), cap, to.data(), ready.data(), (int) ready.size(), window, bytes, ids);
+            return std::string(to.begin(), to.begin() + n);
+        };
+        const auto follow = [&](const std::string& prompt, const std::string& reply, int cap, const std::string& drafts = "", int window = 0) {
+            return behind(true, piece, prompt, reply, cap, drafts, window);
+        };
+        const auto open_port = [](int i) { return "- port " + std::to_string(i) + " is open\n"; };
+        const std::string ports = "copy:\n" + list(5, 11, open_port) + list(40, 49, open_port) + "reply:\n";
+        check(follow(ports, list(5, 11, open_port), 31).empty(), "a reply that copies its prompt is left to the lookup where they differ");
+        const std::string few = "copy:\n" + list(5, 7, open_port) + list(40, 43, open_port) + "reply:\n";
+        check(behind(false, piece, few, list(5, 7, open_port), 31).empty(), "also where the lookup has to search for the place");
+        const auto of = [](int i) { return "- " + std::to_string(i) + " of " + std::to_string(i) + " is open\n"; };
+        check(follow("copy:\n" + list(9, 10, of) + list(40, 49, of) + "reply:\n", list(5, 10, of), 31).empty() &&
+              !follow("", list(5, 10, of), 31).empty(), "two rows are a copy where the last is the longer one");
+        const std::string gap = "copy:\n" + list(20, 28, open_port) + list(40, 49, open_port) + "reply:\n";
+        check(behind(true, grouped, gap, list(20, 28, open_port), 31).empty() && !behind(true, grouped, "", list(20, 28, open_port), 31).empty(),
+              "the series is held to the same");
+        check(follow(ports, list(5, 10, open_port), 15) == open_port(11).substr(0, 15), "and fills the window where they do not");
+        const auto shift = [](int i) { return std::string(i % 3 == 0 ? "- early" : i % 3 == 1 ? "- late" : "- night") + "\n"; };
+        const std::string plan = list(0, 44, shift);
+        for (size_t at = 48; at + 31 < plan.size(); ++at)
+            if (behind(false, piece, "copy:\n" + plan + "end\nreply:\n", plan.substr(0, at), 31, plan.substr(at, 1)) != plan.substr(at, 31)) {
+                check(false, "rows that the prompt holds many times prove no place in it");
+                break;
+            }
+        const std::string both = "copy:\n" + list(5, 20, open_port) + "or\n" + list(5, 8, open_port) + list(40, 49, open_port) + "reply:\n";
+        check(follow(both, list(5, 8, open_port), 31) == list(9, 10, open_port).substr(0, 31),
+              "nor does one of two places where the other goes on like the proposal");
+        const std::string later = "copy:\n" + list(4, 7, open_port) + list(47, 49, open_port) + list(6, 9, open_port) + "reply:\n";
+        check(follow(later, list(4, 7, open_port), 31) == list(8, 9, open_port).substr(0, 31), "wherever that one stands");
+        check(follow("copy:\n" + list(101, 105, open_port) + "or\n" + list(102, 105, open_port), list(102, 104, open_port), 31).empty(),
+              "the end of the prompt and the reply itself are no such place");
+        const auto some = [&](int a, int b) { return list(a, b, [&](int i) { return i % 7 ? open_port(i) : std::string(); }); };
+        check(follow("files:\n" + some(1, 40) + "end\n" + some(1, 40) + "end\nreply:\n", some(1, 20), 31).empty(),
+              "a list that the prompt holds twice is a copy where both go on alike");
+        check(follow("copy:\n" + list(0, 60, grid) + "reply:\n", list(0, 38, grid), 31).empty(), "and where the lookup only goes on for longer");
+        const auto spot = [](int i) { return "- item in the store at place " + std::to_string(i) + " ok\n"; };
+        check(follow("1 ok\n#", spot(7) + spot(71111111), 31) == "- item in the store at place ", "a prompt shorter than two rows holds no copy of them");
+        check(follow(ports, list(5, 11, open_port) + "- port ", 31, "1") == list(12, 14, open_port).substr(7, 31),
+              "nor does a place prove itself that the drafts contradict");
+        const std::string two = "x chairs in it\n2 chairs in it\n", four = two + two;
+        check(follow("copy:\n" + four + "reply:\n", four, 31, "x ch") == (two + two).substr(0, 31), "nor where its rows recur and the drafts go on with them");
+        check(follow("sort:\n" + list(20, 40, counted) + "reply:\n", list(1, 9, counted), 31) == next, "a list of its own is none of its business");
+        const auto every = [&](int n) { return list(100, 159, [&](int i) { return i % n ? std::string() : open_port(i); }); };
+        const std::string all_ports = "pick some:\n" + every(1) + "reply:\n";
+        for (int n : {2, 5}) {
+            const std::string text = every(n);
+            for (size_t at = text.size() / 2; at + 63 < text.size(); ++at)
+                if (follow(all_ports, text.substr(0, at), 63) != text.substr(at, 63)) {
+                    check(false, "a reply that leaves out rows of its prompt counts on by itself");
+                    break;
+                }
+        }
+        const auto closed = [](int i) { return "- port " + std::to_string(i) + " is shut\n"; };
+        check(follow(all_ports, list(100, 105, closed), 63) == list(106, 112, closed).substr(0, 63), "as does one that edits every row");
+        const std::string said = "key 12 value ";
+        check(follow("", list(6, 11, odd), 31) == said && follow("", list(6, 11, odd), 31, said + "3 en", 13) == said &&
+              follow("", list(6, 11, odd), 31, "key 12 will be 3", 16) == said, "a short row counts beside a shorter window of drafts, or another one");
+        check(follow("", list(6, 11, odd), 31, said + "3 en", 14).empty(), "and not where that window says the same and more");
+        const auto month = [](int i) { return "month " + std::to_string(i % 12 + 1) + ";\n"; };
+        const std::string year = list(0, 11, month);
+        check(after(list(0, 22, month), 31) == "month 12;\nmonth ", "a counter that began again once ends where it did");
+        for (size_t at = list(0, 26, month).size(); at < list(0, 35, month).size(); ++at) {
+            const std::string got = after(list(0, 35, month).substr(0, at), 31);
+            if (got.size() < 31 || got != (year + year).substr(at - 2 * year.size(), 31)) {
+                check(false, "one that did twice goes round");
+                break;
+            }
+        }
+        const auto hour = [](int i) { return "at " + std::string(i % 24 < 10 ? "0" : "") + std::to_string(i % 24) + " h\n"; };
+        check(after(list(0, 70, hour), 31) == list(71, 75, hour).substr(0, 31), "with the zeros it had");
+        const auto down = [](int i) { return "t minus " + std::to_string(19 - i % 20) + "\n"; };
+        check(after(list(0, 57, down), 31) == list(58, 62, down).substr(0, 31), "downwards too");
+        const auto wide = [](int i) {   // one number of each round has more digits than a value holds
+            return "no " + (i % 12 == 5 ? std::string(17, '0') + "5" + std::string(60, '0') : std::to_string(i % 12)) + "\n";
+        };
+        for (int n = 2; n <= 12; ++n) {
+            size_t digits = 0, most = 0;
+            for (const char c : after(list(0, 23 + n, wide), 255)) most = std::max(most, digits = c >= '0' && c <= '9' ? digits + 1 : 0);
+            check(most > 0 && most <= 18, "a number too long for a value is not written again");
+        }
+        const auto huge = [](int i) { return "n " + std::to_string(200000000000000000 + 300000000000000000 * i) + "\n"; };
+        for (int cap : {31, 1023}) check(after(list(0, 2, huge), cap).size() <= (size_t) cap, "a counter ends before its numbers no longer fit");
+        std::string noise;
+        for (int i = 0; i < 1024; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            noise += std::to_string(100 + (seed >> 16) % 900) + (i % 4 == 3 ? "\n" : ",");
+        }
+        size_t asked = 0;
+        const auto told = [&](int32_t id) { ++asked; return bytes(id); };
+        SuffixDrafter v;
+        for (const char c : noise) v.append((int32_t) (unsigned char) c);
+        check(v.propose_rows(noise.size(), 31, out, told, piece) == 0 && asked <= noise.size(), "numbers in no order cost no more than a look at each token");
+        for (const char c : all) d.append((int32_t) (unsigned char) c);
+        d.append(-1);
+        check(d.propose_rows(all.size(), 31, out, bytes, piece) == 0, "a token without an id ends the search");
     }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;

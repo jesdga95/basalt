@@ -81,12 +81,29 @@ public:
     /// Idempotent: repeated calls without an append() in between return the same proposals.
     int propose(int max_k, int32_t* out);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
-    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
+    /// `source_out`: where in the history the proposal is read from.
+    int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr,
+                      size_t* source_out = nullptr) const;
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
     /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
-                       const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
+                       const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false,
+                       int* two_out = nullptr) const;
+
+    /// The next rows of a list the reply is writing, for tokenizers that write every digit as its own token: a row may
+    /// change its length where a number gains a digit, keep leading zeros, and repeat words in cycles of up to eight rows.
+    /// Its search costs much more than a lookup, still far less than a verify pass.
+    /// Reads only the last `generated` tokens; writes up to `cap` and returns how many (0 below LONG_ORDER). `two_out`: the
+    /// tokens of the last two rows.
+    int propose_rows(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                     const std::function<int32_t(std::string_view)>& piece, int* two_out = nullptr) const;
+    /// The longer of the two above. Beside another drafter's `count` ready `drafts`: one that begins like them and is not just
+    /// the beginning of the `window` drafts that drafter would verify itself. 0 where the reply copies its prompt and propose()
+    /// knows more.
+    int propose_list(size_t generated, int cap, int32_t* out, const int32_t* drafts, int count, int window,
+                     const std::function<std::string_view(int32_t)>& bytes,
+                     const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
 
     /// Reordered fields from the prompt, when three completed reply rows agree on one mapping.
     /// A control token has no bytes. The encoder uses only immutable tables and local scratch.

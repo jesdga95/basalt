@@ -106,7 +106,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if ((size_t) std::max(rows, lookup) > sl.sbuf.size()) sl.sbuf.resize((size_t) std::max(rows, lookup));
         const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
         int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(),
-                                                 greedy ? sl.dr : nullptr, greedy ? sl.n_dr : 0, fields) : 0;
+                                                 greedy ? sl.dr : nullptr, greedy ? sl.n_dr : 0, fields, is_tree ? 0 : w.T - 1) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
         if (rows > series_rows && series + 1 != rows) series = 0;
         if (series > 0) {

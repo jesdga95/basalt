@@ -61,9 +61,9 @@ std::string_view Runtime::token_bytes(int32_t id) const {
 }
 
 int Runtime::series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                           const int32_t* drafts, int count, bool fields) const {
+                           const int32_t* drafts, int count, bool fields, int window) const {
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
-    int k = index.propose_series(generated, rows - 1, out, bytes,
+    int k = index.propose_list(generated, rows - 1, out, drafts, count, std::min(window, count), bytes,
                                  [this](std::string_view s) { return text_tokenizer.whole_id(s); }, lookup_prompt_rows);
     if (!k && fields && lookup_prompt_rows)
         k = index.propose_fields(generated, rows - 1, out, bytes, [this](std::string_view s, std::vector<int32_t>& ids) {

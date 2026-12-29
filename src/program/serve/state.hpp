@@ -428,7 +428,7 @@ public:
     bool lookup_prompt_rows = false;
     bool lookup_full_series = false;
     int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
-                      const int32_t* drafts, int count, bool fields = false) const;
+                      const int32_t* drafts, int count, bool fields = false, int window = 0) const;
     // The next full series window may be shorter if the KV pages can hold fewer rows.
     bool series_continues(const basalt::model::ModelSession& session, const basalt::spec::SuffixDrafter& index,
                           size_t generated, int rows, int64_t pos, int64_t room, int32_t* out) const;

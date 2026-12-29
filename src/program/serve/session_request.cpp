@@ -73,10 +73,12 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (most < 2) return;
     const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
     const bool sampled_req = !greedy;
+    const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
         const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(),
-                                                  sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields);
+                                                  sampled_req ? nullptr : drafts_.data(), sampled_req ? 0 : n_draft_, fields,
+                                                  is_tree ? 0 : T - 1);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
@@ -85,7 +87,6 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
-    const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
     const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
     if (k <= 0 || !basalt::spec::SuffixDrafter::lookup_adopt_allowed(
                       n_draft_, sbuf_[0], n_draft_ > 0 ? drafts_[0] : -1, allow_override, sampled_req)) return;
