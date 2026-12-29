@@ -647,6 +647,43 @@ void test_park_ram_admits_keeps_ram(const std::string& dir, int64_t queue_mib) {
     remove_dir(dir);
 }
 
+// A conversation leaving the slot for another one, at a queue cap below its size: the park goes to the RAM tier,
+// and the RAM tier is what must hold it. Checked before the conversation is asked for again - the last one a slot
+// ran can survive on its own, so a good ending alone would not show a park that never happened.
+void test_second_conversation_parks_in_ram(const std::string& dir, int64_t queue_mib) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = 64;
+        cfg.mode = ParkMode::Auto;
+        cfg.queue_mib = queue_mib;
+        cfg.can_stream = true;
+        EngineInstance e(cfg);
+        e.rt->conversations.emplace(64u << 20, 4);
+        e.rt->conversations->set_spill(true);
+        e.rt->bs.resize(1);
+        const auto a = make_tokens(1024, 11);
+        const auto reply_a = e.run_gen(32, a);
+        const int64_t parked = (int64_t) e.rt->live.size();
+        auto back = a;
+        back.insert(back.end(), reply_a.begin(), reply_a.end());
+        const auto extra = make_tokens(128, 7);
+        back.insert(back.end(), extra.begin(), extra.end());
+        e.run_gen(32, make_tokens(1024, 703));   // another prefix takes the slot: A's park is decided here
+        CHECK(parked == 1055);
+        CHECK(e.rt->conversations->size() == 1u);
+        CHECK(e.rt->conversations->best(back, {}, 0).tokens == (size_t) parked);   // the whole conversation, reply included
+        CHECK(e.rt->disk.stats().written == 0u);
+        CHECK(e.sess->cells_source_calls == 0);
+        e.run_gen(32, back);
+        CHECK(e.sess->restore_calls == 1);
+        CHECK(e.sess->last_restored_pos == parked);   // the whole parked conversation, the reply included
+        CHECK(e.rt->disk.stats().written == 0u);
+    }
+    remove_dir(dir);
+}
+
 void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     const auto prompt1024 = make_tokens(1024, 11);
     const auto extra128 = make_tokens(128, 703);
@@ -941,6 +978,8 @@ int main() {
     test_park_queue_refuses_streams(base_dir + "-parkq", false, 1);
     test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram", 0);
     test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram", 1);
+    test_second_conversation_parks_in_ram(base_dir + "-parkab", 0);
+    test_second_conversation_parks_in_ram(base_dir + "-parkab", 1);
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
