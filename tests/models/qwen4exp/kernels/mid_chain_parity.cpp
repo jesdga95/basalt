@@ -245,16 +245,18 @@ static int a3b_parity() {
                     }
                 };
                 // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
-                for (int ord = 0; ord < 2; ++ord) {
+                const bool flags = grid == 0 && l.ty == K::kNativeI8Row;
+                for (int i = 0; i < (flags ? 4 : 2); ++i) {
                     clear();
                     {
                         K::PdlScope ps(false);
                         K::MidChainArgs a = margs(T, grid);
-                        a.ord = ord;
+                        a.ord = i % 2;
+                        a.rec_flags = i >= 2;
                         K::mid_chain(a, s);
                     }
                     CK(cudaStreamSynchronize(s));
-                    check(ord ? "second launch" : "first launch");
+                    check(i >= 2 ? "per-head flags" : i ? "second launch" : "first launch");
                 }
                 got_t[T] = snap(T);
                 // the stamping build: the same bits, and every CTA's points inside its own record
