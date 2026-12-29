@@ -252,6 +252,7 @@ public:
 
     /// Drains any in-flight async stage flush and background prefetch before reading or restoring snapshots.
     bool drain_for_snapshot(std::string& err);
+    void invalidate_snapshot_reader();
 
     /// Transient bounded-RAM reader for streaming conversation parking (holds an aligned deinterleave cache).
     class SnapshotReader {

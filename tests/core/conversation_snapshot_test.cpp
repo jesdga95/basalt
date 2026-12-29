@@ -649,9 +649,24 @@ void kv_disk_snapshots() {
             check(conversation_snapshot_source(src, view, ss, g, nullptr, err), "kv_disk snapshot source");
             check(store.write(src, err), "kv_disk streaming store write");
             check(store.queued_bytes() == 0, "kv_disk streaming write queued zero RAM");
+            // Prime the shared reader cache on layer 0 K with A and keep `src` alive across the B restore.
+            std::vector<uint8_t> head_a(32, 0), expect_a(32, 0), expect_b(32, 0);
+            check(pat_a[0].k.read(expect_a.data(), 0, 32) && pat_b[0].k.read(expect_b.data(), 0, 32) &&
+                      expect_a != expect_b,
+                  "kv_disk A and B differ at offset 0");
+            check(src.kv[0].parts[0].read(0, head_a.data(), 32) && head_a == expect_a,
+                  "kv_disk primed reader sees A");
 
             ImageKvRead overwrite_b(pat_b);
             check(conversation_kv_restore(overwrite_b, targets, g, upto, err), "kv_disk overwrite with B");
+            // A fresh source created while the older `src` is still alive must observe B, never cached A.
+            {
+                ConversationSource fresh_b;
+                check(conversation_snapshot_source(fresh_b, view, ss, g, nullptr, err), "kv_disk fresh B source");
+                std::vector<uint8_t> head_b(32, 0);
+                check(fresh_b.kv[0].parts[0].read(0, head_b.data(), 32) && head_b == expect_b,
+                      "kv_disk fresh source after B restore sees B while older source is alive");
+            }
 
             std::vector<int32_t> probe = ids;
             probe.push_back(77);

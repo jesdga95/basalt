@@ -8,6 +8,11 @@
 
 namespace basalt::kernels {
 
+void KvDiskBacking::invalidate_snapshot_reader() {
+    std::lock_guard<std::mutex> lk(snap_mu_);
+    weak_reader_.reset();
+}
+
 bool KvDiskBacking::drain_for_snapshot(std::string& err) {
     if (!wait_async_flush(err)) return false;
     drain_prefetch();
@@ -164,9 +169,9 @@ std::shared_ptr<KvDiskBacking::SnapshotReader> KvDiskBacking::acquire_snapshot_r
         err = "kv_disk: backing store not initialized";
         return nullptr;
     }
+    if (!drain_for_snapshot(err)) return nullptr;
     std::lock_guard<std::mutex> lk(snap_mu_);
     if (auto existing = weak_reader_.lock()) return existing;
-    if (!drain_for_snapshot(err)) return nullptr;
     std::shared_ptr<SnapshotReader> reader(new SnapshotReader(*this));
     if (reader->slots_.empty()) {
         err = "kv_disk snapshot read: failed to allocate aligned read buffer";
@@ -554,6 +559,7 @@ std::unique_ptr<KvDiskBacking::RestoreSession> KvDiskBacking::begin_snapshot_res
         seen[(size_t) l] = 1;
     }
     if (!drain_for_snapshot(err)) return nullptr;
+    invalidate_snapshot_reader();
     std::unique_ptr<RestoreSession> sess(new RestoreSession(*this, layers, upto_cells));
 
     error_latched_.store(false, std::memory_order_release);

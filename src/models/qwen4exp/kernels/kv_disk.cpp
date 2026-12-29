@@ -285,6 +285,7 @@ void KvDiskBacking::release() {
 }
 
 void KvDiskBacking::publish_flushed(int layer, int64_t blocks) {
+    invalidate_snapshot_reader();
     layers_[(size_t) layer].flushed_blocks = blocks;
     if (h_flushed_blocks_ != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
