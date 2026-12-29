@@ -578,25 +578,40 @@ void release_free_heap() {
 }
 
 namespace {
-std::atomic<bool> g_guard_on{false};
-std::atomic<RamLevel> g_guard_level{RamLevel::Ok};
-std::atomic<uint64_t> g_guard_floor{0};
-std::atomic<uint64_t> g_guard_drops{0};
-RamGuardEpoch g_guard_epoch;
-std::mutex g_guard_mu;   // the reading behind the level
-uint64_t g_guard_avail = 0;
-uint64_t g_guard_sample_floor = 0;
-bool g_guard_cgroup = false;
-bool g_guard_commit = false;
-std::atomic<bool> g_guard_commit_low{false};
-MemoryStalls g_guard_stalls;
-std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
-RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
-BelowFloorClock g_below;            // how long the reading has been below the floor (under g_judge_mu)
+// The guard's thread is detached and still runs while exit() destroys static-duration objects, so the state it locks
+// and updates is allocated once on the heap and never destroyed.
+struct RamGuardState {
+    std::atomic<bool> on{false};
+    std::atomic<RamLevel> level{RamLevel::Ok};
+    std::atomic<uint64_t> floor{0};
+    std::atomic<uint64_t> drops{0};
+    RamGuardEpoch epoch;
+    std::mutex guard_mu;   // the reading behind the level
+    uint64_t avail = 0;
+    uint64_t sample_floor = 0;
+    bool cgroup = false;
+    bool commit = false;
+    std::atomic<bool> commit_low{false};
+    MemoryStalls stalls;
+    std::mutex judge_mu;               // one judgement at a time: the guard's thread, or an unpause
+    RamLevel judged = RamLevel::Ok;    // the level the last judgement left (under judge_mu)
+    BelowFloorClock below;             // how long the reading has been below the floor (under judge_mu)
+#if defined(_WIN32)
+    std::mutex reclaim_mu;             // held per chunk, so a withdrawn view is not touched afterwards
+    const void* reclaim_base = nullptr;
+    uint64_t reclaim_bytes = 0;
+#endif
+};
 
-// Judges the reading against the floor under g_judge_mu: sets the level, counts drops and logs changes.
+RamGuardState& ram_guard() {
+    static RamGuardState* s = new RamGuardState;
+    return *s;
+}
+
+// Judges the reading against the floor under g.judge_mu: sets the level, counts drops and logs changes.
 void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0) {
-    const uint64_t configured = g_guard_floor.load();
+    RamGuardState& g = ram_guard();
+    const uint64_t configured = g.floor.load();
     const RamGuardReading sample = have_hm ? guard_reading(hm, configured)
                                            : RamGuardReading{fallback_avail, configured};
     const uint64_t avail = sample.available;
@@ -606,26 +621,26 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
     const bool below = known && floor > 0 && avail < floor;
     // the stall reading only matters below the floor
     const MemoryStalls stalls = below ? memory_stalls() : MemoryStalls{};
-    const uint64_t below_ms = g_below.update(
+    const uint64_t below_ms = g.below.update(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(),
         below);
     const RamLevel level = sample.commit || (known && floor > 0 && avail == 0)
                                ? RamLevel::Critical
                                : ram_level(avail, floor, hard, stalls, below_ms);
-    const RamLevel was = g_judged;
+    const RamLevel was = g.judged;
     // A low commit charge sheds what the engine can spare and refuses new parks; it says nothing about the RAM.
     const bool commit_low = have_hm && hm.commit_available < configured;
-    const bool commit_drop = commit_low && !g_guard_commit_low.load();
+    const bool commit_drop = commit_low && !g.commit_low.load();
     {
-        std::lock_guard<std::mutex> lock(g_guard_mu);
-        g_guard_avail = avail;
-        g_guard_sample_floor = floor;
-        g_guard_cgroup = sample.cgroup;
-        g_guard_commit = sample.commit;
-        g_guard_stalls = stalls;
-        if (commit_drop || (was == RamLevel::Ok && level != RamLevel::Ok)) g_guard_drops.fetch_add(1);
-        g_guard_commit_low = commit_low;
-        g_guard_level = level;
+        std::lock_guard<std::mutex> lock(g.guard_mu);
+        g.avail = avail;
+        g.sample_floor = floor;
+        g.cgroup = sample.cgroup;
+        g.commit = sample.commit;
+        g.stalls = stalls;
+        if (commit_drop || (was == RamLevel::Ok && level != RamLevel::Ok)) g.drops.fetch_add(1);
+        g.commit_low = commit_low;
+        g.level = level;
     }
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     if (commit_drop)
@@ -635,7 +650,7 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
                           (unsigned long long) (hm.physical().available >> 20));
     if (sample.commit) {
         if (was != RamLevel::Critical) basalt::log::warn("basalt", "%s", ram_low_text(avail, floor, true).c_str());
-        g_judged = level;
+        g.judged = level;
         return;
     }
     if (was == RamLevel::Ok && level != RamLevel::Ok)
@@ -649,27 +664,25 @@ void guard_judge(const HostMemory& hm, bool have_hm, uint64_t fallback_avail = 0
     if (level == RamLevel::Low && was == RamLevel::Critical)
         basalt::log::info("basalt", "RAM low, no longer critical: %llu MiB free", mib);
     if (level == RamLevel::Ok && was != RamLevel::Ok) basalt::log::info("basalt", "RAM back: %llu MiB free", mib);
-    g_judged = level;
+    g.judged = level;
 }
 #if defined(_WIN32)
 constexpr uint64_t kReclaimLead = 1ull << 30;       // how far above the floor the guard gives the view back
 constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock hold
-std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
-const void* g_reclaim_base = nullptr;
-uint64_t g_reclaim_bytes = 0;
 
 // Gives the registered view back in chunks, releasing the lock between them so a withdrawal waits for one chunk.
 void reclaim_view_now() {
+    RamGuardState& g = ram_guard();
     const void* base;
     uint64_t bytes;
     {
-        std::lock_guard<std::mutex> lock(g_reclaim_mu);
-        base = g_reclaim_base;
-        bytes = g_reclaim_bytes;
+        std::lock_guard<std::mutex> lock(g.reclaim_mu);
+        base = g.reclaim_base;
+        bytes = g.reclaim_bytes;
     }
     for (uint64_t off = 0; base != nullptr && off < bytes; off += kReclaimChunk) {
-        std::lock_guard<std::mutex> lock(g_reclaim_mu);
-        if (g_reclaim_base != base) return;
+        std::lock_guard<std::mutex> lock(g.reclaim_mu);
+        if (g.reclaim_base != base) return;
         (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));
     }
 }
@@ -678,9 +691,10 @@ void reclaim_view_now() {
 
 void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
 #if defined(_WIN32)
-    std::lock_guard<std::mutex> lock(g_reclaim_mu);
-    g_reclaim_base = bytes > 0 ? base : nullptr;
-    g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
+    RamGuardState& g = ram_guard();
+    std::lock_guard<std::mutex> lock(g.reclaim_mu);
+    g.reclaim_base = bytes > 0 ? base : nullptr;
+    g.reclaim_bytes = g.reclaim_base != nullptr ? bytes : 0;
 #else
     (void) base, (void) bytes;   // MemAvailable already counts a view's pages
 #endif
@@ -693,16 +707,17 @@ void ram_guard_reclaim_now() {
 }
 
 void start_ram_guard(uint64_t floor_bytes) {
-    g_guard_floor = floor_bytes;
-    if (g_guard_on.exchange(true)) return;
-    std::thread([] {
+    RamGuardState& g = ram_guard();
+    g.floor = floor_bytes;
+    if (g.on.exchange(true)) return;
+    std::thread([&g] {
 #if defined(_WIN32)
         bool logged_reclaim = false;
         uint64_t avail_after = 0;   // the reading right after the last give-back
         auto last_reclaim = std::chrono::steady_clock::now();
 #endif
         for (;;) {
-            const uint64_t epoch = g_guard_epoch.sample();
+            const uint64_t epoch = g.epoch.sample();
             if (RamGuardEpoch::paused(epoch)) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
@@ -711,7 +726,7 @@ void start_ram_guard(uint64_t floor_bytes) {
             bool have_hm = read_host_available_memory(hm, "", "", "", "");
             uint64_t fallback_avail = have_hm ? 0 : os_available_memory();
 #if defined(_WIN32)
-            const uint64_t configured = g_guard_floor.load();
+            const uint64_t configured = g.floor.load();
             const RamGuardReading cur = have_hm ? ram_guard_reading(hm.physical(), configured)
                                                 : RamGuardReading{fallback_avail, configured};
             uint64_t avail = cur.available;
@@ -722,8 +737,8 @@ void start_ram_guard(uint64_t floor_bytes) {
             if (reclaim_due(avail, floor, kReclaimLead, avail_after, (uint64_t) since)) {
                 bool have;
                 {
-                    std::lock_guard<std::mutex> lock(g_reclaim_mu);
-                    have = g_reclaim_base != nullptr;
+                    std::lock_guard<std::mutex> lock(g.reclaim_mu);
+                    have = g.reclaim_base != nullptr;
                 }
                 if (have) {
                     if (!logged_reclaim) {
@@ -740,45 +755,47 @@ void start_ram_guard(uint64_t floor_bytes) {
             }
 #endif
             {
-                std::lock_guard<std::mutex> judge(g_judge_mu);
-                if (g_guard_epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail);
+                std::lock_guard<std::mutex> judge(g.judge_mu);
+                if (g.epoch.accepts(epoch)) guard_judge(hm, have_hm, fallback_avail);
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }).detach();   // runs for the life of the process
 }
 
-bool ram_guard_commit_low() { return g_guard_commit_low.load(std::memory_order_relaxed); }
+bool ram_guard_commit_low() { return ram_guard().commit_low.load(std::memory_order_relaxed); }
 
 RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls, bool* cgroup, bool* commit) {
+    RamGuardState& g = ram_guard();
     if (avail || stalls || cgroup || commit) {
-        std::lock_guard<std::mutex> lock(g_guard_mu);
-        if (avail) *avail = g_guard_avail;
-        if (floor) *floor = g_guard_sample_floor;
-        if (stalls) *stalls = g_guard_stalls;
-        if (cgroup) *cgroup = g_guard_cgroup;
-        if (commit) *commit = g_guard_commit;
-        return g_guard_level.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(g.guard_mu);
+        if (avail) *avail = g.avail;
+        if (floor) *floor = g.sample_floor;
+        if (stalls) *stalls = g.stalls;
+        if (cgroup) *cgroup = g.cgroup;
+        if (commit) *commit = g.commit;
+        return g.level.load(std::memory_order_relaxed);
     }
-    if (floor) *floor = g_guard_floor.load();
-    return g_guard_level.load(std::memory_order_relaxed);
+    if (floor) *floor = g.floor.load();
+    return g.level.load(std::memory_order_relaxed);
 }
 
-uint64_t ram_guard_drops() { return g_guard_drops.load(); }
+uint64_t ram_guard_drops() { return ram_guard().drops.load(); }
 
 void ram_guard_pause(bool paused) {
-    std::lock_guard<std::mutex> judge(g_judge_mu);
-    if (paused == RamGuardEpoch::paused(g_guard_epoch.sample())) return;
+    RamGuardState& g = ram_guard();
+    std::lock_guard<std::mutex> judge(g.judge_mu);
+    if (paused == RamGuardEpoch::paused(g.epoch.sample())) return;
     if (!paused) {
-        g_below = BelowFloorClock{};   // a sleep is not time spent below the floor
+        g.below = BelowFloorClock{};   // a sleep is not time spent below the floor
         // Publish the fresh judgement before a new polling period begins.
-        if (g_guard_on.load()) {
+        if (g.on.load()) {
             HostMemory hm;
             const bool have_hm = read_host_available_memory(hm, "", "", "", "");
             guard_judge(hm, have_hm, have_hm ? 0 : os_available_memory());
         }
     }
-    g_guard_epoch.set_paused(paused);
+    g.epoch.set_paused(paused);
 }
 
 }  // namespace basalt::platform
