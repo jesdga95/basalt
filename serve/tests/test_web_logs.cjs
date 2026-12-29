@@ -350,6 +350,23 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
   flushRafs(2);
   assert.equal(expMap.classList.contains("eased"), true, "easing returns once frames are drawn again");
 
+  // Resizes rebuild the map even if the browser hasn't drawn it. Only the last build needs to resume easing.
+  const resize = width => {
+    expMap.clientWidth = width;
+    update("r_8", [0, 2, 0, 2], [10, 50, 20, 40], [5, 10, 2, 8]);
+  };
+  const pending = () => rafQueue.filter(item => !item.cancelled).length;
+  resize(481);
+  const afterResize = pending();
+  for (let i = 0; i < 20; i++) resize(480 + i % 2);
+  assert.equal(pending(), afterResize, "undrawn rebuilds do not accumulate easing callbacks");
+  flushRafs(1);
+  resize(480);
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), false, "the replaced map's second frame cannot ease its successor");
+  flushRafs(1);
+  assert.equal(expMap.classList.contains("eased"), true, "the latest build eases after its own second frame");
+
   // stop() removes the visibilitychange listener and snaps the map cleanly.
   doc.hidden = false;
   fire("visibilitychange");
