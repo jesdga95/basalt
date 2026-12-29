@@ -490,7 +490,7 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
         return false;
     }
     const uint64_t n_embd = t->shape[0];
-    if (n_embd != (uint64_t) cfg_.n_embd) {
+    if (n_embd != (uint64_t) pack_.geo.n_embd) {
         err = "token_embd.weight width does not match model geometry";
         return false;
     }
