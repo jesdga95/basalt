@@ -137,7 +137,7 @@ int main() {
             }
             cudaMemcpy(one.data(), d_one, (size_t) hd * 4, cudaMemcpyDeviceToHost);
             for (int d = 0; d < hd; ++d)
-                alone = std::fmax(alone, std::fabs(one[d] - out_gpu[(size_t) r * hd + d]));
+                alone = worse(alone, std::fabs(one[d] - out_gpu[(size_t) r * hd + d]));
         }
         std::printf("hd=%d: lone row against its window row: %.3e\n", hd, alone);
         check(alone < 1e-6f, "a row normed alone matches its row in the window");
