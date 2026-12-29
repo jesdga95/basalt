@@ -56,8 +56,8 @@ Finding check_commit(unsigned long long available_mib, unsigned long long vram_m
 Finding check_wsl(const std::string& os_name);
 
 /// Free RAM in unaccounted CMA pageblocks (`CmaTotal` 0 with `CmaFree` at least `kCmaKhoWarnMib`), as Linux kernels
-/// with default-on Kexec HandOver (KHO) scratch report: long-term GPU pins cannot use those blocks, and `kho=off`
-/// reclaims them. An empty `Finding` (no line) otherwise.
+/// with default-on Kexec HandOver (KHO) scratch report: long-term GPU pins cannot use those blocks, and where KHO
+/// scratch is enabled `kho=off` may reclaim them. An empty `Finding` (no line) otherwise.
 constexpr unsigned long long kCmaKhoWarnMib = 256;
 Finding check_kho_cma(unsigned long long cma_total_mib, unsigned long long cma_free_mib);
 
