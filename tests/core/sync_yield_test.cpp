@@ -36,6 +36,7 @@ struct FakeClock {
     struct State {
         ch::steady_clock::time_point t;   // fake "now", starts at the epoch
         int64_t slept_ns = 0;             // total fake time the wait slept
+        int64_t delay_ns = 0;             // how late a requested sleep returns
         bool prompt = true;               // what prompt() reports
     };
     State* s;
@@ -43,7 +44,7 @@ struct FakeClock {
     ch::steady_clock::time_point now() const { return s->t; }
     bool prompt() const { return s->prompt; }
     void sleep(ch::steady_clock::duration d) {
-        s->t += d;
+        s->t += d + ch::nanoseconds(s->delay_ns);
         if (d.count() > 0) s->slept_ns += ch::duration_cast<ch::nanoseconds>(d).count();
     }
 };
@@ -134,6 +135,20 @@ void fast_drain_overshoots() {
     CHECK(us < 5000.0);
 }
 
+// A first-probe success at the tolerance still counts as an overshoot. One nanosecond later the
+// wake itself is suspect, so it must not teach the predictor that the drain was fast.
+void late_wake_boundary(int64_t extra_ns, PredictResult expected) {
+    const auto kind = wait_stats::WaitKind::kGeneric;
+    for (int i = 0; i < 4; ++i) wait_stats::observe_drain(1000000, kind);
+    FakeClock::State st;
+    st.delay_ns = wait_stats::wake_margin_ns() + basalt::core::sync_yield::kLateWakeToleranceNs + extra_ns;
+    FakeClock clock(&st);
+    int calls = 0;
+    const auto outcome = predictive_sleep(clock.now(), kind, [&]() -> cudaError_t { ++calls; return cudaSuccess; }, clock);
+    CHECK(st.slept_ns > 0 && calls == 1);
+    CHECK(outcome == expected);
+}
+
 // The tail catch: the wake lands on target but the drain is not there yet - the sliver-paced tail meets it a
 // few checks later and returns Caught (the sleep ran, so this is a catch, not an overshoot).  One slow sample
 // in the ring keeps the cap quantile wide past the wake, so the tail gets its checks.
@@ -180,6 +195,8 @@ int main() {
     std::thread(cap_expiry_mispredicts).join();
     std::thread(already_done_catches).join();
     std::thread(fast_drain_overshoots).join();
+    std::thread(late_wake_boundary, 0, PredictResult::Overshot).join();
+    std::thread(late_wake_boundary, 1, PredictResult::LateWake).join();
     std::thread(tail_catches).join();
     fallback_is_paced();
     if (g_fail) return 1;
