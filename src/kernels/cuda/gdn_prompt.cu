@@ -758,15 +758,16 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "gdn_recurrence: device %d out of range", dev); std::abort(); }
-        int n = sms[dev].load(std::memory_order_relaxed);
+        // `sms` is published last: a thread that sees it also sees the L2 size, whose 0 means a discrete GPU.
+        int n = sms[dev].load(std::memory_order_acquire);
         int l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!n) {
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
             int integrated = 0;
             cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
             if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
-            sms[dev].store(n, std::memory_order_relaxed);
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
+            sms[dev].store(n, std::memory_order_release);
         }
         // Slice T into super-chunks (multiple of CK).  An integrated GPU takes L2-sized ones so qk, ctl, and y stay
         // resident in L2 between prepare -> chunk -> out_norm instead of round-tripping through DRAM, snapped down to a
