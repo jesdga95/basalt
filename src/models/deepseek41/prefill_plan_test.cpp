@@ -793,6 +793,69 @@ int main() {
         slow.batch_base_s = 50e-3;
         CHECK(cpu_prefill_take(slow, mp.work, mp.main_rows, mp.main_bytes, mp.blob, row_b, row_b, kCpuShareRows,
                                false, /*small_rows=*/8) == 0);
+
+        // Budgeted STQ take: budget clamps from the measured GPU span; the take is the longest ascending-rows prefix
+        // whose priced pool makespan fits the budget and the row cap.
+        CHECK(stq_cpu_share_budget(0.0) == 0.020);
+        CHECK(stq_cpu_share_budget(0.010) == 0.012);
+        CHECK(stq_cpu_share_budget(0.040) == 0.030);
+        CHECK(stq_cpu_share_budget(0.200) == 0.050);
+
+        CpuPrefillRates hr;
+        hr.link0 = 30e9;
+        hr.batch_base_s = 2e-4;
+        hr.batch_row_s = 1e-5;
+        hr.quant_tok_s = 0.0;
+        hr.max_t = 8;
+        const double xb = 20480.0;
+        std::vector<CpuExpertRows> hw;
+        for (int i = 0; i < 39; ++i) hw.push_back({1, 1});
+        for (int i = 0; i < 10; ++i) hw.push_back({12, 10});
+        for (int i = 0; i < 10; ++i) hw.push_back({60, 50});
+        const double c4 = stq_cpu_share_cost_s(hr, hw, stq_cpu_share_take(hr, hw, xb, 100000, 0.004, hw.size()), xb);
+        const int take4 = stq_cpu_share_take(hr, hw, xb, 100000, 0.004, hw.size());
+        CHECK(take4 > 0 && take4 < (int) hw.size());
+        CHECK(c4 <= 0.004);
+        CHECK(stq_cpu_share_cost_s(hr, hw, take4 + 1, xb) > 0.004);
+        const int take30 = stq_cpu_share_take(hr, hw, xb, 100000, 0.030, hw.size());
+        CHECK(take30 > take4);
+        const double c30 = stq_cpu_share_cost_s(hr, hw, take30, xb);
+        CHECK(c30 <= 0.030);
+        CHECK(stq_cpu_share_cost_s(hr, hw, take30 + 1, xb) > 0.030);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 45, 1.0, hw.size()) == 39);   // 39 pairs of smalls; the 12-row next exceeds 45
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1.0, 3) <= 3);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1.0, 0) == 0);
+        CpuPrefillRates hr_bad = hr;
+        hr_bad.link0 = 0.0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        hr_bad = hr;
+        hr_bad.max_t = 0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        hr_bad = hr;
+        hr_bad.batch_base_s = 0.0;
+        hr_bad.batch_row_s = 0.0;
+        CHECK(stq_cpu_share_take(hr_bad, hw, xb, 100000, 1.0, hw.size()) == 0);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 0.0, hw.size()) == 0);
+        CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1e-12, hw.size()) == 0);
+
+        // W2-shaped widening control: with the W2 calibration rates and a 0.052 s span, the 0.039 s budget reaches past
+        // the old <=8-row head into the 9-24-row bucket and stops on the priced makespan.
+        CpuPrefillRates w2;
+        w2.link0 = 28.4e9;
+        w2.batch_base_s = 1.902e-4;
+        w2.batch_row_s = 1.35e-5;
+        w2.quant_tok_s = 4.7e-7;
+        w2.max_t = 8;
+        std::vector<CpuExpertRows> w2w;
+        for (int i = 0; i < 40; ++i) w2w.push_back({3, 3});
+        for (int i = 0; i < 10; ++i) w2w.push_back({16, 15});
+        for (int i = 0; i < 10; ++i) w2w.push_back({60, 55});
+        const double w2_budget = stq_cpu_share_budget(0.052);
+        CHECK(w2_budget == 0.039);
+        const int take_w2 = stq_cpu_share_take(w2, w2w, xb, 12288, w2_budget, w2w.size());
+        CHECK(take_w2 > 40);
+        CHECK(stq_cpu_share_cost_s(w2, w2w, take_w2, xb) <= w2_budget);
+        CHECK(stq_cpu_share_cost_s(w2, w2w, take_w2 + 1, xb) > w2_budget);
     }
 
     // CPU+GPU prefill pricing
