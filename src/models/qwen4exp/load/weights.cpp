@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
+#include "../cli/loop_adapter.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -326,6 +327,11 @@ int weights(Context& context) {
             }
             basalt::kernels::mrope_table_set(context.tp->mrope);
         }
+    }
+    // before session_init: the sessions, the prompt and the decode windows are sized and captured by its schedule
+    if (!cli::load_loop_adapter(o, g, err)) {
+        basalt::log::error("basalt generate", "loop adapter: %s", err.c_str());
+        return 2;
     }
     if (context.adapters != nullptr) {   // a layer split's cards take their layers' experts once the cut is known (sessions)
         bool ok = *context.multi_gpu ? context.adapters->upload(err) : context.adapters->upload_experts(0, g.n_layers, err) && context.adapters->upload(err);

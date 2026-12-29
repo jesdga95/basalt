@@ -9,6 +9,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include <algorithm>
 #include <string>
 
@@ -76,7 +77,8 @@ uint64_t Verifier::fold_bytes(const ModelGeometry& g, int slots, int max_t, int 
 bool Verifier::fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
                          bool vision, int spec) {
     return serve && batch >= 2 && one_card && slot_windows && mtp_only && !vision &&
-           spec >= 2 && spec <= basalt::kernels::kFoldMaxK && batch_gdn_in_place(g.n_embd);
+           spec >= 2 && spec <= basalt::kernels::kFoldMaxK && batch_gdn_in_place(g.n_embd) &&
+           !basalt::kernels::loop_adapter().loaded();   // its books hold a state a layer, not a step
 }
 
 bool Verifier::fold_fits(std::string& why) const {

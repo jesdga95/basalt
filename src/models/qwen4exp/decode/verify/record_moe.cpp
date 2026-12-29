@@ -108,7 +108,7 @@ bool Verifier::WindowRecorder::post(int64_t step) {
             ga.plan = P; ga.xq = v_.nat_xq_;
             { ga.ring_on = true; ga.ring = glue_ring; }
             if (v_.dm_->landed_pin != nullptr) {
-                ga.landed = v_.dm_->landed + (step - step_lo);
+                ga.landed = v_.dm_->landed + (l - v_.lb_);
                 ga.landed_need = v_.dm_->landed + v_.dm_->rings;
                 ga.landed_stop = v_.dm_->m_w + 60;
             }
@@ -276,8 +276,10 @@ bool Verifier::WindowRecorder::layer_tail(int64_t step) {
             for (int t = 0; t < T; ++t) gr_write(Rt(t), v_.bo_ + t * N, v_.inj2_ + t * HC, gs, Rt(t), cs);
             steer(l, false);
         }
-    } else if (steered(l)) {
-        steer(l, true);
+        cur_pending = fuse_head_gr;
+    } else {
+        if (steered(l)) steer(l, true);
+        cur_pending = !steered(l);
     }
     return true;
 }
