@@ -117,6 +117,16 @@ class Steps(unittest.TestCase):
         merged = [USER, asst([call(A1), call(B1)]), result(A1), result(C1)]
         self.assertEqual(shape(convert(merged))[1], ("assistant", (A1, B1)))
 
+    def test_missing_or_repeated_results_leave_the_history_as_sent(self):
+        """Only a turn with exactly one result for every call is put back; anything else keeps the order it came in."""
+        calls = [call(A1), call(A2), call(B1)]
+        for results in ([B1, A1], [B1, A1, A1], [A1, A2, B1, B1], [A1, A1, B1], []):
+            merged = [USER, asst(calls), *[result(i) for i in results]]
+            with self.subTest(results=results):
+                self.assertEqual(shape(convert(merged)), [("user", None), ("assistant", (A1, A2, B1)), *[("tool", i) for i in results]])
+                self.assertEqual(shape(convert([*merged, {"role": "user", "content": "and then?"}]))[1],
+                                 ("assistant", (A1, A2, B1)))
+
     def test_closing_text_follows_the_last_step(self):
         merged = [USER, asst([call(A1), call(B1)], "The 07:20 ferry works."), result(A1), result(B1),
                   {"role": "user", "content": "thanks"}]

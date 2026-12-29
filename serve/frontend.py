@@ -710,7 +710,7 @@ def _split_tool_steps(messages: list[dict]) -> list[dict]:
     Text sent with the calls stays with the first step while the turn is running and becomes the closing assistant
     message once the conversation went on; reasoning goes with the last step. Anything else is left as it was
     sent: an id without a response mark (another server's, or an older one), one response's calls not adjacent,
-    a result of an unknown call."""
+    and results that are not exactly one for each call (one missing, repeated or of an unknown call)."""
     out, i = [], 0
     while i < len(messages):
         m = messages[i]
@@ -734,8 +734,10 @@ def _split_tool_steps(messages: list[dict]) -> list[dict]:
         while j < len(messages) and messages[j].get("role") == "tool":
             j += 1
         owner = {c["id"]: n for n, (_, cs) in enumerate(steps) for c in cs}
+        answered = [r.get("tool_call_id") for r in messages[i:j]]
+        # exactly one result for every call: a missing, repeated or unknown one leaves the history as it was sent
         if not marked or len(steps) < 2 or len({mark for mark, _ in steps}) != len(steps) or len(owner) != len(calls) \
-                or any(not isinstance(r.get("tool_call_id"), str) or r["tool_call_id"] not in owner for r in messages[i:j]):
+                or len(answered) != len(calls) or any(not isinstance(a, str) for a in answered) or set(answered) != set(owner):
             out.append(m)
             continue
         went_on = j < len(messages)
