@@ -849,6 +849,22 @@ int main() {
         CHECK(resident_budget_limited_by_ram(13 * GiB, 9 * GiB, 1));                 // explicit budget cut with file spill
         CHECK(resident_budget_limited_by_ram(13 * GiB, 0, 64));                      // zero available RAM room with spill
     }
+    // swap_sizes_of_ranks with include_peer=true covers sizes shared by (Main || Peer) and Ram,
+    // including peer-only sizes and copies-only tiers (h.main == 0, h.peer > 0).
+    {
+        const uint64_t sz[12] = {100, 100, 200, 200, 300, 300, 100, 200, 300, 400, 200, 300};
+        const auto at = [&](int r) { return sz[r]; };
+        // Main=[0..2) (100), Peer=[2..6) (200, 300), Ram=[6..12) (100, 200, 300, 400)
+        const Homes h_both{2, 4, 6, 0};
+        const auto main_only = swap_sizes_of_ranks(h_both, 12, at);
+        CHECK(main_only == std::vector<uint64_t>({100}));
+        const auto with_peer = swap_sizes_of_ranks(h_both, 12, at, 0, true);
+        CHECK(with_peer == std::vector<uint64_t>({100, 200, 300}));
+        // Copies-only main (h.main == 0, copies == 2): Ram=[0..2) + [6..12), Peer=[2..6) (200, 300)
+        const Homes h_copies{0, 4, 8, 0};
+        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, false).empty());
+        CHECK(swap_sizes_of_ranks(h_copies, 12, at, 2, true) == std::vector<uint64_t>({200, 300}));
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
