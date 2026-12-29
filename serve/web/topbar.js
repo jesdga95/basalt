@@ -124,6 +124,11 @@ const BTBar = (function () {
   // whether the models list shows the pending action took; a post that answered ok settles at the next reading anyway
   function settle(models) {
     if (!pending) return;
+    // The old server can still report a loaded model after acknowledging the restart.
+    if (pending.path === "v1/restart") {
+      if (!restart) pending = null;
+      return;
+    }
     const m = models.find(x => x.id === pending.id), v = m ? m.status.value : null;
     const took = pending.path === "v1/unload" ? v !== "loaded" : pending.path === "sleep" ? v === "loaded" && !!m.asleep
       : pending.path === "wake" ? v === "loaded" && !m.asleep : v === "loading" || (v === "loaded" && !m.asleep);
