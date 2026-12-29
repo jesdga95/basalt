@@ -201,6 +201,76 @@ void test_invariance_and_segmented(std::mt19937& rng) {
     w2.destroy();
 }
 
+// Segment.act_col0: segments read disjoint column ranges of ONE activation plane (the DS4.1 dense attention wo_a
+// slice geometry: 8 slices of 4096 columns into one 8*4096-wide plane, and a gapped 3-segment case). Bitwise equal
+// to the separate quantize + gemm calls, on both kernel paths (64x64 at ntok 257, persistent at ntok 1024).
+void test_act_col0_segmented(std::mt19937& rng) {
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    const auto run_case = [&](int64_t ntok, int G, int64_t w_cols, int64_t rows,
+                              const std::vector<int64_t>& col0) {
+        int64_t act_cols = 0;
+        for (int g = 0; g < G; ++g) act_cols = std::max(act_cols, col0[(size_t) g] + w_cols);
+        const int64_t ld = (int64_t) G * rows;
+        std::vector<float> x((size_t) (ntok * act_cols));
+        for (float& v : x) v = dist(rng);
+        std::vector<GpuWeight> w((size_t) G);
+        for (int g = 0; g < G; ++g) {
+            std::vector<float> wf((size_t) (rows * w_cols));
+            for (float& v : wf) v = dist(rng);
+            std::vector<block_q8_0> wb;
+            make_q8_0(wf, rows, w_cols, wb);
+            w[(size_t) g].init(wb, rows, w_cols);
+        }
+        float *d_x = nullptr, *d_ref = nullptr, *d_seg = nullptr;
+        void* d_wide = nullptr;
+        ck(cudaMalloc(&d_x, x.size() * 4), "malloc x");
+        ck(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "cpy x");
+        ck(cudaMalloc(&d_ref, (size_t) (ntok * ld) * 4), "malloc ref");
+        ck(cudaMalloc(&d_seg, (size_t) (ntok * ld) * 4), "malloc seg");
+        ck(cudaMemset(d_ref, 0xaa, (size_t) (ntok * ld) * 4), "ref sentinel");
+        ck(cudaMemset(d_seg, 0xbb, (size_t) (ntok * ld) * 4), "seg sentinel");
+        ck(cudaMalloc(&d_wide, q8::act_bytes(ntok, act_cols)), "malloc wide");
+        for (int g = 0; g < G; ++g) {
+            void* d_act_g = nullptr;
+            ck(cudaMalloc(&d_act_g, q8::act_bytes(ntok, w_cols)), "malloc act g");
+            q8::quantize(d_x + col0[(size_t) g], ntok, w_cols, act_cols, d_act_g, nullptr);
+            q8::gemm(w[(size_t) g].codes(), w[(size_t) g].scales_t, rows, w_cols, d_act_g, ntok,
+                     d_ref + (size_t) g * rows, ld, q8::Epilogue::Store, nullptr);
+            cudaFree(d_act_g);
+        }
+        q8::quantize(d_x, ntok, act_cols, act_cols, d_wide, nullptr);
+        std::vector<q8::Segment> seg((size_t) G);
+        for (int g = 0; g < G; ++g)
+            seg[(size_t) g] = {w[(size_t) g].codes(), rows, w[(size_t) g].scales_t, d_seg + (size_t) g * rows, ld,
+                               col0[(size_t) g]};
+        q8::gemm_segmented(seg.data(), G, w_cols, d_wide, ntok, q8::Epilogue::Store, nullptr);
+        ck(cudaDeviceSynchronize(), "sync act_col0");
+        std::vector<uint32_t> a((size_t) (ntok * ld)), b((size_t) (ntok * ld));
+        ck(cudaMemcpy(a.data(), d_ref, a.size() * 4, cudaMemcpyDeviceToHost), "d2h ref");
+        ck(cudaMemcpy(b.data(), d_seg, b.size() * 4, cudaMemcpyDeviceToHost), "d2h seg");
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) ++diff;
+        if (diff) {
+            std::printf("FAIL act_col0 segmented G=%d [%lld cols] ntok=%lld: %zu/%zu bits differ\n", G,
+                        (long long) w_cols, (long long) ntok, diff, a.size());
+            std::exit(1);
+        }
+        std::printf("PASS act_col0 segmented G=%d x[%lld x %lld] plane %lld ntok=%lld: bitwise equal (%zu floats)\n", G,
+                    (long long) rows, (long long) w_cols, (long long) act_cols, (long long) ntok, a.size());
+        cudaFree(d_x);
+        cudaFree(d_ref);
+        cudaFree(d_seg);
+        cudaFree(d_wide);
+        for (int g = 0; g < G; ++g) w[(size_t) g].destroy();
+    };
+    std::vector<int64_t> ds41;
+    for (int g = 0; g < 8; ++g) ds41.push_back((int64_t) g * 4096);
+    run_case(257, 8, 4096, 1024, ds41);    // 64x64 kernel path
+    run_case(1024, 8, 4096, 1024, ds41);   // persistent kernel path
+    run_case(130, 3, 256, 128, {0, 512, 768});   // gaps, plane 1024
+}
+
 // The int8-row products (the shared expert's gate/up and down at the Qwen4 shapes) at wide windows: every column's rows are
 // bitwise the one-column launch's (native_i8row_mmvq's one-column path is the gemv kernel), for windows up to the
 // column cap; native_i8row_mmvq_tiles (the tile blocks at every width) at 1 to 8 columns the same, also on a shape with
@@ -782,6 +852,7 @@ int main(int argc, char** argv) {
     test_case(rng, 130, 2304, 3072, true);
     test_case(rng, 257, 6552, 2304, false);
     test_invariance_and_segmented(rng);
+    test_act_col0_segmented(rng);
     test_q8_planes_mmvq_parity(rng);
     test_i8row_window_invariance(rng);
     test_native_entry(rng);

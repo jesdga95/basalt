@@ -60,18 +60,23 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
 enum class Epilogue { Store, Add, StoreBF16 };
 
 /// One weight matrix of a segmented product: int8 codes `w` [rows][w_cols] and coalesced fp16 scales `w_scales_t`
-/// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`.
+/// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`. `act_col0` is the first activation column of the
+/// plane this segment reads (a multiple of 32; 0, the default, is the single-plane call).
 struct Segment {
     const int8_t* w;
     int64_t rows;
     const uint16_t* w_scales_t;
     float* dst;
     int64_t ld_dst;
+    int64_t act_col0 = 0;   ///< first activation column of the plane this segment reads; see gemm_segmented
 };
 
-/// One product over up to three Q8 weight matrices that share `act` (e.g. attention Q/K/V): every segment gets what a
-/// gemm of it alone would give (bitwise), in one launch. w_cols a multiple of 64; each segment's rows even and
-/// ld_dst >= rows (ld_dst even, dst 8-byte aligned).
+/// One product over up to eight (MAX_SEG) Q8 weight matrices that share one activation plane: every segment gets what
+/// a gemm of it alone would give (bitwise), in one launch. The plane holds `act_cols = max_i(act_col0_i + w_cols)`
+/// columns and was produced by `q8::quantize(x, rows, act_cols, ld, act, stream)` into `q8::act_bytes(rows, act_cols)`
+/// bytes; segment i reads columns [act_col0_i, act_col0_i + w_cols). All act_col0 = 0 (the default) is the old
+/// single-plane call, byte-identical. w_cols a multiple of 64; each segment's rows even and ld_dst >= rows (ld_dst
+/// even, dst 8-byte aligned).
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                     void* stream);
 
