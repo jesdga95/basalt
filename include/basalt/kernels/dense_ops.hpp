@@ -141,11 +141,16 @@ void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, c
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
 struct CandidateDraw {
+    struct Alternate {
+        int32_t id;
+        float ratio;   // exp(score - best), zero when there is no other finite candidate
+    };
     float temperature = 0.0f;
     uint64_t seed = 0;
     int64_t pos0 = 0;
     int32_t* q_ids = nullptr;
     float* q_p = nullptr;
+    Alternate* alternate = nullptr;   ///< optional second choice per position on a candidate path
 };
 /// A selector's cached codebooks: pred and succ hold the listed tokens and cached context rows at col_of[id]. A token
 /// outside that cache (col_of -1) reads its row from pred_all / succ_all, the whole tables in memory the device reads (mapped host
