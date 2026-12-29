@@ -469,7 +469,7 @@ int main(int argc, char** argv) {
             {"blk.0.ffn_up.weight", 19968, 6656},
             {"blk.0.ffn_down.weight", 6656, 19968},
         };
-        int stq_found = 0;
+        int stq_found = 0, exl3_found = 0;
         for (const auto& pr : projs) {
             const mg::TensorRef* t = p.find(pr.name);
             check(t != nullptr, pr.name);
@@ -483,8 +483,26 @@ int main(int argc, char** argv) {
                       "STQ tensor shape [K, rows]");
                 check(t->bytes == mg::stq_pair_blob_bytes(pr.rows, pr.K, rate), "STQ tensor blob bytes");
             }
+            const int k2 = basalt::kernels::cpu::dense_exl3_k2(t->type);
+            if (k2 > 0) {   // a hybrid dense EXL3 pack (exl3 attention + NVFP4 MLP) through the same real-pack check
+                ++exl3_found;
+                const bool qgkv = mg::dense_exl3_is_qgkv(pr.name);
+                check(t->section == "exl3", "dense EXL3 tensor lives in section exl3");
+                check((k2 == 8 || k2 == 12) && t->k2 == k2, "dense EXL3 k2 admitted and recorded");
+                check(t->shape.size() == 2 && (int64_t) t->shape[0] == pr.K && (int64_t) t->shape[1] == pr.rows,
+                      "dense EXL3 tensor shape [K, rows]");
+                check(t->n_parts == (qgkv ? 4 : 1), "dense EXL3 n_parts (attn_qgkv 4, others 1)");
+                check(t->bytes == mg::dense_exl3_blob_bytes(pr.rows, pr.K, k2, t->n_parts), "dense EXL3 tensor blob bytes");
+            }
         }
-        check(stq_found > 0, "at least one layer-0 projection is STQ_PAIR1");
+        check(stq_found + exl3_found > 0, "at least one layer-0 projection is dense STQ_PAIR1 or dense EXL3");
+        if (exl3_found > 0) {
+            const mg::TensorRef* h = p.find("output.weight");
+            check(h && mg::dense_exl3_head_k2(p) == 12 && h->n_parts == 1 && h->section == "exl3",
+                  "dense EXL3 lm head output.weight k2=12 n_parts=1");
+            check(mg::dense_head(p) && mg::has_dense_exl3(p) && p.has_stq, "dense EXL3 pack sets has_stq and dense_head");
+        }
+        std::printf("real pack: %d STQ_PAIR1 and %d dense EXL3 layer-0 projections\n", stq_found, exl3_found);
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

@@ -191,9 +191,9 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows,
-                                                kv_host_vmm_, stage_slots, !flags_.vision, true, pack_.stq_drafter(),
-                                                pack_.drafter_blas) +
+                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8,
+                                                dense_head(pack_), rows, kv_host_vmm_, stage_slots, !flags_.vision, true,
+                                                pack_.stq_drafter(), pack_.drafter_blas) +
                                        pipe
                                  : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows, stage_cells,
                                                     kv_stage, stage_slots, pack_.stq_drafter(), pack_.drafter_blas));
@@ -201,8 +201,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
                                                   cut_.end(c), c == 0, kv_host_vmm_);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows, kv_host_vmm_,
-                                  stage_slots, !flags_.vision, true, pack_.stq_drafter(), pack_.drafter_blas) +
+            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, dense_head(pack_), rows,
+                                  kv_host_vmm_, stage_slots, !flags_.vision, true, pack_.stq_drafter(), pack_.drafter_blas) +
                          pipe
                    : later_card_bytes(g, n_sess, has_drafter(), pack_.stq_trunk(), pack_.mx8, rows, stage_cells, kv_stage,
                                       stage_slots, pack_.stq_drafter(), pack_.drafter_blas) +
@@ -228,7 +228,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
                       (double) weight_bytes_ / (double) (1ull << 30),
-                      pack_.stq_trunk() ? "STQ_PAIR1 + NVFP4" : pack_.mx8 ? "MXFP8" : "NVFP4 as the release stores them", cut_.cards(),
+                      pack_fmt_name(pack_), cut_.cards(),
                       (long long) ctx_, n_sess);
     return {};
 }

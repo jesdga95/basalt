@@ -101,7 +101,8 @@ bool text_table(Pack& p, std::string& err) {
         if (name.starts_with("v.") || name.starts_with("dflash.")) continue;
         int n = 0;
         if (name.ends_with(".scale") || name.ends_with(".input_scale") || name.find(".ffn_gate.") != std::string::npos ||
-            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n)) {
+            name.find(".ffn_up.") != std::string::npos || stq_pair_type(t.type, n) ||
+            basalt::kernels::cpu::dense_exl3_k2(t.type) > 0) {
             err = "an 8-bit pack holds no " + name;
             return false;
         }
@@ -197,6 +198,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    bool has_stq_pair = false, has_exl3 = false;
     bool has_stq_w16 = false, has_stq_w18 = false;
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
@@ -248,7 +250,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 return false;
             }
             r.rate_n = n;
-            p.has_stq = true;
+            p.has_stq = true;   // dense trellis present
+            has_stq_pair = true;
             if (name.starts_with("dflash."))
                 p.has_stq_drafter = true;
             else
@@ -257,6 +260,85 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 has_stq_w18 = true;
             else
                 has_stq_w16 = true;
+        }
+        const int k2 = basalt::kernels::cpu::dense_exl3_k2(r.type);
+        const int dk2 = r.type >= basalt::kernels::cpu::kDenseExl3TypeBase + 2 &&
+                                r.type <= basalt::kernels::cpu::kDenseExl3TypeBase + 16
+                            ? r.type - basalt::kernels::cpu::kDenseExl3TypeBase : 0;
+        if (dk2 != 0 && k2 == 0) {   // in the 224..240 block but not admitted: refuse with the reason
+            err = (dk2 & 1) ? path + ": dense EXL3 tensor " + name + " has odd k2 " + std::to_string(dk2) +
+                                  " (CPU refs take even k2 only; only k2 8 or 12 admitted)"
+                            : path + ": dense EXL3 tensor " + name + " has k2 " + std::to_string(dk2) +
+                                  " not admitted (only k2 8 or 12)";
+            return false;
+        }
+        if (k2 != 0) {
+            if (section != "exl3") {
+                err = path + ": dense EXL3 tensor " + name + " must live in section exl3, got " + section;
+                return false;
+            }
+            if (r.shape.size() != 2) {
+                err = path + ": dense EXL3 tensor " + name + " needs a 2-D shape [K, rows]";
+                return false;
+            }
+            const int64_t K = (int64_t) r.shape[0], rows = (int64_t) r.shape[1];
+            if (K <= 0 || rows <= 0 || K % 128 != 0 || rows % 128 != 0) {
+                err = path + ": dense EXL3 tensor " + name + " geometry " + std::to_string(rows) + "x" +
+                      std::to_string(K) + " is not divisible by 128";
+                return false;
+            }
+            if (!t.get("n_parts") || !t.get("n_parts")->is_number()) {
+                err = path + ": dense EXL3 tensor " + name + " has no n_parts";
+                return false;
+            }
+            const int n_parts = (int) t.get("n_parts")->num();
+            const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+            const std::string perr = dense_exl3_parts_error(name, n_parts, rows, K, g.n_embd, qd, kd);
+            if (!perr.empty()) {
+                err = path + ": " + perr;
+                return false;
+            }
+            if (dense_exl3_is_qgkv(name)) {
+                const Json* prs = t.get("part_rows");
+                if (!prs || prs->items.size() != 4) {
+                    err = path + ": dense EXL3 tensor " + name + " needs part_rows[4]";
+                    return false;
+                }
+                if ((int64_t) prs->items[0].num() != qd || (int64_t) prs->items[1].num() != qd ||
+                    (int64_t) prs->items[2].num() != kd || (int64_t) prs->items[3].num() != kd) {
+                    err = path + ": dense EXL3 tensor " + name + " part_rows must be {qd, qd, kd, kd}";
+                    return false;
+                }
+            } else if (t.get("part_rows")) {
+                err = path + ": dense EXL3 tensor " + name + " carries part_rows but is not attn_qgkv";
+                return false;
+            }
+            const uint64_t want = dense_exl3_blob_bytes(rows, K, k2, n_parts);
+            if (r.bytes != want) {
+                err = path + ": dense EXL3 tensor " + name + " has " + std::to_string(r.bytes) + " bytes, expected " +
+                      std::to_string(want) + " for k2=" + std::to_string(k2) + " n_parts=" + std::to_string(n_parts);
+                return false;
+            }
+            for (int c = 0; c + 1 < n_parts; ++c) {
+                const int64_t end = (c == 0 ? qd : (c == 1 ? 2 * qd : 2 * qd + kd));
+                if (end % 128 != 0) {
+                    err = path + ": dense EXL3 tensor " + name + " part boundary " + std::to_string(end) +
+                          " is not a multiple of 128";
+                    return false;
+                }
+            }
+            if (const Json* off = t.get("offset"); !off || off->u64() % 256 != 0) {
+                err = path + ": dense EXL3 tensor " + name + " offset is not 256-byte aligned";
+                return false;
+            } else if (off->u64() > sec->bytes || r.bytes > sec->bytes - off->u64()) {
+                err = path + ": dense EXL3 tensor " + name + " extends past section exl3";
+                return false;
+            }
+            r.k2 = k2;
+            r.n_parts = n_parts;
+            has_exl3 = true;
+            p.has_stq = true;          // dense trellis present
+            p.has_stq_trunk = true;    // dense EXL3 tensors are trunk matrices (blk.<l>.* / output.weight)
         }
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
@@ -281,8 +363,18 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": " + err;
         return false;
     }
-    if (p.has_stq) {
+    if (meta.get("stq") && meta.get("exl3")) {
+        err = path + ": pack carries both meta.stq and meta.exl3";
+        return false;
+    }
+    if (has_stq_pair) {
+        // STQ region meta: top-level meta.stq, or of a mixed pack meta.hybrid.regions.stq
         const Json* sm = meta.get("stq");
+        if (!sm || !sm->is_object()) {
+            const Json* hyb = meta.get("hybrid");
+            const Json* rg = hyb && hyb->is_object() ? hyb->get("regions") : nullptr;
+            if (rg && rg->is_object()) sm = rg->get("stq");
+        }
         if (!sm || !sm->is_object()) {
             err = path + ": STQ pack has no meta.stq";
             return false;
@@ -315,12 +407,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.stq.hadamard must be 128";
             return false;
         }
-        if (!p.file.find("stq.layout")) {
-            err = path + ": STQ pack has no stq.layout section";
+        std::string layout_sec = "stq.layout";
+        if (const Json* ls = sm->get("layout_section"); ls && ls->is_string()) layout_sec = ls->s;
+        if (!p.file.find(layout_sec)) {
+            err = path + ": STQ pack has no " + layout_sec + " section";
             return false;
         }
         std::vector<uint8_t> layout;
-        if (!p.file.read("stq.layout", layout, err)) return false;
+        if (!p.file.read(layout_sec, layout, err)) return false;
         const std::string text((const char*) layout.data(), layout.size());
         std::string l_codebook, l_tile_order, l_digest, l_hadamard;
         bool l_codebook_seen = false;
@@ -329,23 +423,65 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
         if (!l_codebook_seen) {
-            err = path + ": stq.layout header has no codebook=";
+            err = path + ": " + layout_sec + " header has no codebook=";
             return false;
         }
         if (l_codebook != cb->s) {
-            err = path + ": stq.layout codebook " + l_codebook + " does not match meta.stq codebook " + cb->s;
+            err = path + ": " + layout_sec + " codebook " + l_codebook + " does not match meta.stq codebook " + cb->s;
             return false;
         }
         if (l_tile_order != "pair_major") {
-            err = path + ": stq.layout header tile_order is not pair_major";
+            err = path + ": " + layout_sec + " header tile_order is not pair_major";
             return false;
         }
         if (l_digest != "c089b4eb") {
-            err = path + ": stq.layout header digest is not c089b4eb";
+            err = path + ": " + layout_sec + " header digest is not c089b4eb";
             return false;
         }
         if (!l_hadamard.empty() && l_hadamard != "128") {
-            err = path + ": stq.layout header hadamard is not 128";
+            err = path + ": " + layout_sec + " header hadamard is not 128";
+            return false;
+        }
+    }
+    if (has_exl3) {
+        // dense EXL3 region meta: top-level meta.exl3, or of a mixed pack meta.hybrid.regions.exl3
+        const Json* xm = meta.get("exl3");
+        if (!xm || !xm->is_object()) {
+            const Json* hyb = meta.get("hybrid");
+            const Json* rg = hyb && hyb->is_object() ? hyb->get("regions") : nullptr;
+            if (rg && rg->is_object()) xm = rg->get("exl3");
+        }
+        if (!xm || !xm->is_object()) {
+            err = path + ": dense EXL3 pack has no meta.exl3";
+            return false;
+        }
+        auto eq = [&](const char* k, const char* want) {
+            const Json* j = xm->get(k);
+            return j && j->is_string() && j->s == want;
+        };
+        if (!eq("format", "exl3 dense mul1 v1") || !eq("codebook", "mul1") || !eq("tile_order", "pair_major") ||
+            !eq("mult", "83dcd12d")) {
+            err = path + ": meta.exl3 does not name exl3 dense mul1 v1 / mul1 / pair_major / 83dcd12d";
+            return false;
+        }
+        if (const Json* h = xm->get("hadamard"); !h || !h->is_number() || (int) h->num() != 128) {
+            err = path + ": meta.exl3.hadamard must be 128";
+            return false;
+        }
+        std::string layout_sec = "exl3.layout";
+        if (const Json* ls = xm->get("layout_section"); ls && ls->is_string()) layout_sec = ls->s;
+        if (!p.file.find(layout_sec)) {
+            err = path + ": dense EXL3 pack has no " + layout_sec + " section";
+            return false;
+        }
+        std::vector<uint8_t> layout;
+        if (!p.file.read(layout_sec, layout, err)) return false;
+        const std::string text((const char*) layout.data(), layout.size());
+        if (text.rfind("# exl3 dense mul1 v1", 0) != 0 || text.find("codebook=mul1") == std::string::npos ||
+            text.find("tile_order=pair_major") == std::string::npos ||
+            text.find("hadamard=128") == std::string::npos ||
+            text.find("mult=83dcd12d") == std::string::npos) {
+            err = path + ": " + layout_sec + " does not carry the dense mul1 v1 header";
             return false;
         }
     }

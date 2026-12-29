@@ -53,6 +53,14 @@ bool layer_proj_slab_bytes(const Pack& pack, const std::string& name, int64_t ro
         bytes = need;
         return true;
     }
+    const int k2 = basalt::kernels::cpu::dense_exl3_k2(t->type);
+    if (k2 > 0) {   // dense EXL3 mul1 in the `exl3` section (attn_qgkv carries n_parts == 4)
+        if (t->section != "exl3" || t->n_parts != (dense_exl3_is_qgkv(name) ? 4 : 1)) return false;
+        const uint64_t need = dense_exl3_blob_bytes(rows, K, k2, t->n_parts);
+        if (t->bytes != need) return false;
+        bytes = need;
+        return true;
+    }
     return false;
 }
 
@@ -134,7 +142,8 @@ std::vector<uint64_t> packed_layer_weight_bytes(const Pack& pack) {
         if (l < 0 || l >= g.n_layers) continue;
         if (name.ends_with(".ffn_up.input_scale")) continue;   // prompt path reads gate's for both
         int rate_n = 0;
-        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || t.type == kTypeMxfp8 || stq_pair_type(t.type, rate_n)) &&
+        if (packed[(size_t) l] && (t.type == kTypeNvfp4Planes || t.type == kTypeMxfp8 || stq_pair_type(t.type, rate_n) ||
+                                   basalt::kernels::cpu::dense_exl3_k2(t.type) > 0) &&
             is_layer_proj_weight(name))
             continue;
         per_layer[(size_t) l] += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
@@ -262,8 +271,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
             const uint64_t free_b0 = vram_known && free_vram > packed_w ? free_vram - packed_w : 0;
             const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
                                                             core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
-            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, 2,
-                                                false, false, pack.stq_drafter(), pack.drafter_blas) + res_b + conv_b;
+            const uint64_t need2 = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, dense_head(pack), rows,
+                                                kv_host_vmm, 2, false, false, pack.stq_drafter(), pack.drafter_blas) + res_b + conv_b;
             alloc_slots = staging_fits(need2, free_b0, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1);
         }
     }
@@ -275,8 +284,8 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     return decide_single_card_placement(
         pack,
         packed_w,
-        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm, alloc_slots, false, false,
-                     pack.stq_drafter(), pack.drafter_blas),
+        shared_bytes(g, want, kv, (int) n_sess, drafter, pack.stq_trunk(), pack.mx8, dense_head(pack), rows, kv_host_vmm, alloc_slots,
+                     false, false, pack.stq_drafter(), pack.drafter_blas),
         res_b,
         conv_b,
         free_vram,
@@ -307,7 +316,7 @@ int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, Kv
     const auto fits = [&](int chunk) {
         p.geo.chunk = chunk;
         return device_kv_fits(kv_floor_shape(p, kv, want, n, drafter, rows, gran), req.kv_floor,
-                              shared_bytes(p.geo, want, kv, n, drafter, p.stq_trunk(), p.mx8, rows, false, 0,
+                              shared_bytes(p.geo, want, kv, n, drafter, p.stq_trunk(), p.mx8, false, rows, false, 0,
                                            false, false, p.stq_drafter(), p.drafter_blas),
                               spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
     };

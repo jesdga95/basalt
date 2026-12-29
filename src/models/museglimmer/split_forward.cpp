@@ -275,6 +275,12 @@ void Session::split_head_body(int rows, int head, float* logits) {
     if (head <= 0) return;
     bk::copy_from_mapped(x.xn + (size_t) (rows - head) * E, sp.ret + (size_t) (rows - head) * E, (int64_t) head * E, stream_);
     bk::PdlScope pdl(true, true);
+    if (m_.head_stq().blob) {   // the head lives on the main card
+        const int64_t Vr = g_.vocab_rows();
+        stq_dense_gemm(dense_of(m_.head_stq()), x.xn + (size_t) (rows - head) * E, false, x.hraw, Vr, head, x.stq, stream_);
+        softcap_rows(x.hraw, Vr, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+        return;
+    }
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);

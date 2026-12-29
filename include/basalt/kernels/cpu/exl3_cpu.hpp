@@ -158,6 +158,30 @@ inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexc
 /// The six fp16 vectors of a PAIR1 blob: the same layout as EXL3's.
 inline size_t stq_pair_vec_bytes(int64_t n_embd, int64_t n_ff) noexcept { return exl3_vec_bytes(n_embd, n_ff); }
 
+// ---- Dense EXL3 (mul1 codebook, single suh per part) ----------------------------------------------------------------
+//
+// The dense mul1 blob is a pair-major EXL3 trellis [rows/32][K/16][2][4 k2] u32: band pair pb, K-tile kt, then the
+// two output tiles of the pair (tile b at byte (((pb * K/16 + kt) * 2 + b) * 16 k2), W = 4 k2 u32 = 8 k2 u16 per tile),
+// NOT flat [rows/16][K/16] output-major order; followed by n_parts suh[K] fp16 vectors (1, or 4 for attn_qgkv: q,
+// attn-gate, k, v) and svh[rows] fp16.
+// Type id kDenseExl3TypeBase + k2; the single admission predicate admits k2 in {8,12} only (the rates the packer emits:
+// even, so the CPU refs map them to EXL3 CPU types 160+k2, and rate_words 8*k2 <= 96 fits the 4*96-word staging
+// buffers). Opening a pack refuses any other k2 in the 224..240 block with a clear error. 224..240 is free upstream:
+// exl3_supported is 162..176 and stq_pair_supported 192..227 (W18 ends at 227), and neither predicate is widened here.
+inline constexpr int kDenseExl3TypeBase = 224;
+
+/// Whether `type` is an admitted dense EXL3 mul1 type (224 + k2): only k2 in {8,12}.
+inline bool dense_exl3_supported(int type) noexcept {
+    const int k2 = type - kDenseExl3TypeBase;
+    return k2 == 8 || k2 == 12;
+}
+/// The half-bit-rate k2 of a dense EXL3 type; 0 for any other type.
+inline int dense_exl3_k2(int type) noexcept { return dense_exl3_supported(type) ? type - kDenseExl3TypeBase : 0; }
+/// Bytes of a dense EXL3 matrix blob: trellis rows*K*k2/16 + n_parts suh[K] + svh[rows] fp16.
+inline size_t dense_exl3_matrix_bytes(int k2, int64_t n_in, int64_t n_out, int n_parts = 1) noexcept {
+    return (size_t) (n_in * n_out * k2 / 16) + (size_t) (2 * (n_parts * n_in + n_out));
+}
+
 /// One row of the PAIR1 codebook: the constants of a rate n, scale always 4096.
 struct StqPair {
     uint32_t mult;

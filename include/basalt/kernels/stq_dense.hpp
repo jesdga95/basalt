@@ -8,9 +8,14 @@
 
 namespace basalt::kernels {
 
-/// A dense STQ-Trellis (PAIR1) matrix in device memory: pair-major trellis [rows/32][K/16][2][rate_n] u16,
-/// followed by suh[K] fp16 and svh[rows] fp16. Both rows and K are multiples of 128; rate_n is even in 24..64.
+/// A dense STQ-Trellis matrix in device memory: PAIR1 pair-major trellis [rows/32][K/16][2][rate_n] u16 (k2 == 0),
+/// or dense EXL3 mul1 pair-major trellis [rows/32][K/16][2][4 k2] u32 (k2 > 0): output tile pairs, tile b of K-tile kt
+/// at byte (((pb * K/16 + kt) * 2 + b) * 16 k2), NOT flat [rows/16][K/16] order; followed by n_parts suh[K] fp16
+/// vectors and svh[rows] fp16. Both rows and K are multiples of 128; rate_n is even in 24..64 (PAIR1); k2 is one of the
+/// EXL3 half-rates (8 or 12, dense EXL3 mul1).
 /// `window` is the codeword width: 16 (any rate) or 18 (W18, rates 44..64); the same PAIR1 codebook serves both.
+/// `n_parts` is the number of suh parts: 1, or 4 for the dense EXL3 attn_qgkv stack (q, attn-gate, k, v), each part
+/// carrying its own suh and activation slot (`part_end` holds the cumulative row end per part).
 struct StqDenseMat {
     const uint8_t* trellis = nullptr;
     const uint16_t* suh = nullptr;
@@ -18,13 +23,27 @@ struct StqDenseMat {
     int64_t rows = 0, K = 0;
     int rate_n = 0;
     int window = 16;
+    int k2 = 0;   ///< 0: PAIR1 (rate_n); > 0: EXL3 mul1 (k2 half-bits per weight)
+    int n_parts = 1;                     ///< suh parts: 1, or 4 for attn_qgkv (q, attn-gate, k, v)
+    const uint16_t* suh_parts[4] = {};   ///< per-part suh pointers (used when n_parts > 1; n_parts == 1 uses `suh`)
+    int part_end[4] = {};                ///< cumulative row end per part (n_parts == 1: {rows})
+    int slots() const { return n_parts > 1 ? n_parts : 1; }
+    /// Output-row activation slot: the part containing `row` (first part_end > row); 0 when n_parts == 1.
+    int slot_of(int row) const {
+        if (n_parts <= 1) return 0;
+        for (int i = 0; i < n_parts; ++i)
+            if (part_end[i] > row) return i;
+        return n_parts - 1;
+    }
+    /// Words per (band pair, K-tile) entry of the trellis: PAIR1 rate_n, dense EXL3 8*k2 (two 4*k2-word tiles).
+    int rate_words() const { return k2 ? 8 * k2 : rate_n; }
 };
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.
 struct StqDecodeScratch {
-    uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
-    float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
-    float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
+    uint16_t* act_hi = nullptr;   ///< tile-major [slots:2, or 4 when max_k covers n_parts=4][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
+    float* act_inv = nullptr;     ///< coalesced [slots][K/128][R] fp32 per-128-block inverse scales
+    float* inner_u = nullptr;     ///< [2][R][max_out] fp32 pre-Hadamard inner product
     int max_rows = 0;
     int64_t max_k = 0;
     int64_t max_out = 0;
@@ -33,8 +52,8 @@ struct StqDecodeScratch {
 /// Carved device scratch for dense STQ prompt calls of up to C rows (kChunk).
 struct StqPromptScratch {
     static constexpr int kStripRows = 3328;   ///< most rows of an FFN gate/up strip (multiple of 128)
-    uint16_t* hi_in = nullptr;     ///< [2][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
-    float* inv_in = nullptr;       ///< [2][C][max(E, qd) / 128] fp32
+    uint16_t* hi_in = nullptr;     ///< [slots:2, or 4 when max_e covers n_parts=4][C][max(E, qd)] fp16 (also base of MXFP8 aliased pool)
+    float* inv_in = nullptr;       ///< [slots][C][max(E, qd) / 128] fp32
     uint16_t* hi_down = nullptr;   ///< [C][F] fp16 (SwiGLU transformed down activations)
     float* inv_down = nullptr;     ///< [C][F / 128] fp32
     float* u_gu = nullptr;         ///< [2][C][kStripRows] fp32 (gate+up strip outputs)
@@ -60,8 +79,9 @@ StqPromptMode stq_prompt_mode();
 /// Overrides the active prompt mode (for parity tests).
 void stq_set_prompt_mode(StqPromptMode mode);
 
-/// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(2*max(E, qd), F),
-/// `max_out` = max(F, QG)).
+/// Bytes of StqDecodeScratch for up to `rows` rows and projection limits (`max_k` = max(4*max(E, qd), F),
+/// `max_out` = max(F, QG, vocab_rows when the model's head is a dense trellis); 4 activation slots are carved when
+/// `max_k` covers 4 n_parts=4 matrices (else 2).
 size_t stq_decode_scratch_bytes(int rows, int64_t max_k, int64_t max_out);
 /// Carves `s` out of a 256-byte-aligned device buffer `base` of at least stq_decode_scratch_bytes().
 void stq_decode_scratch_init(StqDecodeScratch& s, void* base, int rows, int64_t max_k, int64_t max_out);

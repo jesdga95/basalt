@@ -26,7 +26,7 @@ void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvTy
     const auto room = [&](const Pack& p) {   // the least that holds the whole KV beside a chunk's buffers and rings
         return least_room([&](uint64_t f) {
             return device_kv_fits(kv_floor_shape(p, kv, ctx, 1, false, rows, gran), 0,
-                                  shared_bytes(p.geo, ctx, kv, 1, false, p.has_stq, p.mx8, rows, false, 0), 0,
+                                  shared_bytes(p.geo, ctx, kv, 1, false, p.has_stq, p.mx8, false, rows, false, 0), 0,
                                   kSessionOwn + conv_bytes(p.geo, ctx, kv, false, rows), f);
         });
     };

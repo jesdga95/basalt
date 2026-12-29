@@ -93,7 +93,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     if (has_stq || need_stq_draft) {
         const int64_t max_e = (int64_t) std::max(E, qd);
         const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
-        const size_t hi_in_all = 2u * hi_in_one;
+        const size_t hi_in_all = 4u * hi_in_one;
         const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
         const size_t hi_down_bytes = C * F * sizeof(uint16_t);
         if (has_stq && hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
@@ -105,7 +105,7 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
             stq_.attn_pool_bytes = qp_bytes;
             stq_.mlp_pool_bytes = attn_pool_bytes;
             stq_.spare = reinterpret_cast<uint8_t*>(mlp_), stq_.spare_bytes = plane * sizeof(float);   // written after the attention
-            stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
+            stq_.inv_in = c.take<float>(4u * C * (size_t) (max_e / 128));
             stq_.inv_down = c.take<float>(C * (F / 128));
             // The MLP's output is written after its last gate and up strip, and nothing before the MLP is left in it.
             const size_t strips = 2u * C * (size_t) StqPromptScratch::kStripRows;

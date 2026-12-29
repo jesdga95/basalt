@@ -430,11 +430,18 @@ void hadamard128_f64(double* v, int n) {
 void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
                        int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
     const int n = stq_pair_n(type), window = stq_pair_window(type);
-    if (n == 0 || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
+    const int k2 = dense_exl3_k2(type);
+    if ((n == 0 && k2 == 0) || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
         basalt::log::error("basalt", "stq_dense_ref_f64: unsupported type %d, shape %dx%d, nt %d", type, n_out, n_in, nt);
         std::abort();
     }
-    const StqPair& p = stq_pair_row(n);
+    if (k2 & 1) {
+        basalt::log::error("basalt", "stq_dense_ref_f64: dense EXL3 type %d has odd k2 %d (CPU refs take even k2 only)",
+                           type, k2);
+        std::abort();
+    }
+    const StqPair pair = k2 ? StqPair{0, 0, 0, 0} : stq_pair_row(n);
+    const StqPair& p = pair;
     std::vector<double> ax((size_t) nt * (size_t) n_in);
     for (int t = 0; t < nt; ++t) {
         double* dst = ax.data() + (size_t) t * (size_t) n_in;
@@ -447,7 +454,17 @@ void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, cons
     float wv[256];
     for (int band = 0; band < ot; ++band) {
         for (int kt = 0; kt < it; ++kt) {
-            decode_tile(tile_at(w, n, n_in, kt, band), n, window, p, wv);
+            if (k2) {
+                // pair-major dense EXL3 trellis [rows/32][K/16][2][16*k2 bytes]: tile (band, kt) of band pair band/2
+                // at byte offset (((band / 2) * it + kt) * 2 + (band % 2)) * 16 * k2; decode its 256 states in double.
+                uint16_t st[256];
+                exl3_tile_states(w + ((size_t) ((size_t) (band / 2) * (size_t) it + (size_t) kt) * 2u +
+                                      (size_t) (band % 2)) * (size_t) (16 * k2), k2, st);
+                for (int t = 0; t < 256; ++t)
+                    wv[16 * (kExl3Perm[t] / 16) + kExl3Perm[t] % 16] = exl3_mul1_value(st[t]);
+            } else {
+                decode_tile(tile_at(w, n, n_in, kt, band), n, window, p, wv);
+            }
             for (int t = 0; t < nt; ++t) {
                 const double* at = ax.data() + (size_t) t * (size_t) n_in + 16 * kt;
                 double* ut = u.data() + (size_t) t * (size_t) n_out + 16 * band;
@@ -469,15 +486,71 @@ void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, cons
 void stq_dense_rows_cpu(Exl3Isa isa, int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16,
                         int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
     const int n = stq_pair_n(type);
-    if (n == 0 || !exl3_isa_ok(isa) || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
+    const int k2 = dense_exl3_k2(type);
+    if ((n == 0 && k2 == 0) || !exl3_isa_ok(isa) || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had ||
+        nt < 1) {
         basalt::log::error("basalt", "stq_dense_rows_cpu: unsupported type %d, isa %d, shape %dx%d, nt %d", type, (int) isa,
                            n_out, n_in, nt);
+        std::abort();
+    }
+    if (k2 & 1) {
+        basalt::log::error("basalt", "stq_dense_rows_cpu: dense EXL3 type %d has odd k2 %d (CPU refs take even k2 only)",
+                           type, k2);
         std::abort();
     }
     const uint8_t* suh_b = reinterpret_cast<const uint8_t*>(suh_f16);
     const uint8_t* svh_b = reinterpret_cast<const uint8_t*>(svh_f16);
     std::vector<Exl3Act> acts((size_t) kExl3MaxTokens);
     std::vector<float> u((size_t) kExl3MaxTokens * (size_t) n_out);
+    if (k2) {
+        // Dense EXL3 mul1: pair-major trellis [rows/32][K/16][2][16*k2 bytes], activation through exl3_prep, rows
+        // through exl3_rows (type 160+k2, which takes flat output-major tiles [rows/16][K/16]), and exl3_finish
+        // (H_128 * svh) per row. Each output band pair (32 rows) and K chunk is gathered from [pb][kt][2][W] into a
+        // flat output-major slice [2][K chunk][tile], so the same gather serves matrices wider than kExl3MaxN.
+        std::vector<float> chunk_u((size_t) kExl3MaxTokens * 32u);
+        std::vector<uint8_t> mul1_slice;
+        const int it_total = n_in / 16;
+        const size_t tile_bytes = (size_t) (16 * k2);
+        const int chunk_k = std::min(n_in, kExl3MaxN);
+        mul1_slice.resize((size_t) 2 * (size_t) (chunk_k / 16) * tile_bytes);
+        for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+            const int gn = std::min(nt - t0, kExl3MaxTokens);
+            const Exl3Act* ap[kExl3MaxTokens];
+            float* up[kExl3MaxTokens];
+            float* cp[kExl3MaxTokens];
+            for (int t = 0; t < gn; ++t) {
+                ap[t] = &acts[(size_t) t];
+                up[t] = u.data() + (size_t) t * (size_t) n_out;
+                cp[t] = chunk_u.data() + (size_t) t * 32u;
+            }
+            std::fill(u.begin(), u.begin() + (ptrdiff_t) ((size_t) gn * (size_t) n_out), 0.0f);
+            for (int k0 = 0; k0 < n_in; k0 += kExl3MaxN) {
+                const int ck = std::min(kExl3MaxN, n_in - k0);
+                const int kt0 = k0 / 16, ckt = ck / 16;
+                for (int t = 0; t < gn; ++t)
+                    exl3_prep(isa, x + (size_t) (t0 + t) * (size_t) ld_x + k0, suh_b + 2 * (size_t) k0, ck,
+                              acts[(size_t) t]);
+                for (int pb = 0; pb < n_out / 32; ++pb) {
+                    for (int b = 0; b < 2; ++b)
+                        for (int k = 0; k < ckt; ++k) {
+                            const uint8_t* src =
+                                w + ((size_t) ((size_t) pb * (size_t) it_total + (size_t) (kt0 + k)) * 2u + (size_t) b) *
+                                        tile_bytes;
+                            std::memcpy(mul1_slice.data() + ((size_t) b * (size_t) ckt + (size_t) k) * tile_bytes, src,
+                                        tile_bytes);
+                        }
+                    exl3_rows(isa, kExl3TypeBase + k2, mul1_slice.data(), ck, ap, gn, cp, 0, 32);
+                    for (int t = 0; t < gn; ++t)
+                        for (int r = 0; r < 32; ++r) up[t][32 * pb + r] += cp[t][r];
+                }
+            }
+            for (int t = 0; t < gn; ++t) {
+                exl3_finish(isa, up[t], svh_b, 0, n_out);
+                std::memcpy(y + (size_t) (t0 + t) * (size_t) ld_y, up[t], (size_t) n_out * sizeof(float));
+            }
+        }
+        return;
+    }
     std::vector<float> chunk_u;
     std::vector<uint8_t> pair_slice;
     const int it_total = n_in / 16;

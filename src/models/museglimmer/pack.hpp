@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cstdint>
@@ -58,26 +59,36 @@ struct TensorRef {
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
     int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+    int k2 = 0;                      ///< dense EXL3 (mul1) half-bit-rate k2, 0 for other types
+    int n_parts = 1;                 ///< dense EXL3 suh parts: 4 for attn_qgkv (q, attn-gate, k, v), else 1
 };
 
-/// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
-/// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
+/// A dense STQ-Trellis matrix as the loader sees it: PAIR1 (k2 == 0) in the `stq` section, trellis pair-major
+/// [rows/32][K/16][2][rate_n] u16; or dense EXL3 mul1 (k2 > 0) in the `exl3` section, trellis pair-major
+/// [rows/32][K/16][2][4 k2] u32 (two output tiles per (pb, kt) entry, NOT flat [rows/16][K/16] order); both
+/// followed by n_parts suh[K] fp16 vectors (1, or 4 for attn_qgkv) and svh[rows] fp16.
 struct StqMat {
     const uint8_t* blob = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
-    int window = 16;   ///< codeword width: 16 (any rate) or 18 (W18, rates 44..64)
+    int window = 16;   ///< PAIR1 codeword width: 16 (any rate) or 18 (W18, rates 44..64); 16 for dense EXL3
+    int k2 = 0;
+    int n_parts = 1;                 ///< dense EXL3 suh parts: 1, or 4 for attn_qgkv (q, attn-gate, k, v); PAIR1 is 1
+    int part_end[4] = {};            ///< cumulative row end per part (n_parts == 1: {rows} unset here)
     uint64_t bytes = 0;
     const uint8_t* trellis() const { return blob; }
-    const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
-    const uint16_t* svh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128 + 2 * (uint64_t) K); }
+    uint64_t trellis_bytes() const { return k2 ? (uint64_t) rows * K * k2 / 16 : (uint64_t) rows * K * rate_n / 128; }
+    const uint16_t* suh() const { return (const uint16_t*) (blob + trellis_bytes()); }
+    /// Part `i`'s suh vector: suh() + i*K fp16, parts in order q, attn-gate, k, v (i < n_parts).
+    const uint16_t* suh_part(int i) const { return suh() + (size_t) i * (size_t) K; }
+    const uint16_t* svh() const { return (const uint16_t*) (blob + trellis_bytes() + 2 * (uint64_t) n_parts * (uint64_t) K); }
 };
 
 struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
-    bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq = false;            ///< dense trellis present: a PAIR1 tensor in `stq`, or a dense EXL3 tensor in `exl3`
     bool has_stq_trunk = false;      ///< at least one STQ_PAIR1 tensor outside `dflash.*`
     bool has_stq_drafter = false;    ///< at least one STQ_PAIR1 tensor under `dflash.*`
     bool drafter_blas = true;        ///< whether any drafter prompt context projection (fc, k, v) needs NVFP4/cuBLAS
@@ -113,6 +124,70 @@ inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
 
 /// The numbers of the tensor types a pack stores.
 constexpr int kTypeF32 = 0, kTypeBF16 = 30, kTypeNvfp4Planes = 45, kTypeMxfp8 = 46;
+/// k2 (> 0) when the pack's lm head is a dense EXL3 tensor (output.weight type 224+k2), else 0.
+inline int dense_exl3_head_k2(const Pack& p) {
+    const TensorRef* t = p.find("output.weight");
+    return t ? basalt::kernels::cpu::dense_exl3_k2(t->type) : 0;
+}
+/// Whether the pack holds any dense EXL3 (mul1) tensor.
+inline bool has_dense_exl3(const Pack& p) {
+    for (const auto& [name, t] : p.tensors)
+        if (basalt::kernels::cpu::dense_exl3_k2(t.type) > 0) return true;
+    return false;
+}
+/// Whether the pack's lm head (output.weight) is a dense trellis matrix: dense EXL3 (type 224+k2) or STQ_PAIR1.
+inline bool dense_head(const Pack& p) {
+    const TensorRef* t = p.find("output.weight");
+    if (!t) return false;
+    int n = 0;
+    return basalt::kernels::cpu::dense_exl3_k2(t->type) > 0 || stq_pair_type(t->type, n);
+}
+/// The pack's weight-format label for the load log (dense EXL3 + NVFP4, STQ_PAIR1 + NVFP4, MXFP8, or NVFP4).
+inline const char* pack_fmt_name(const Pack& p) {
+    if (p.mx8) return "MXFP8";
+    if (has_dense_exl3(p)) return "EXL3 dense mul1 + NVFP4";
+    return p.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4";
+}
+/// Bytes of a dense EXL3 (mul1) blob: pair-major trellis [rows/32][K/16][2][4 k2] u32, suh parts (n_parts x K fp16),
+/// then svh[rows] fp16.
+inline uint64_t dense_exl3_blob_bytes(int64_t rows, int64_t K, int k2, int n_parts = 1) {
+    return (uint64_t) rows * (uint64_t) K * (uint64_t) k2 / 16 +
+           2 * ((uint64_t) n_parts * (uint64_t) K + (uint64_t) rows);
+}
+
+/// Whether a dense EXL3 tensor is the stacked attention q/gate/k/v projection (`blk.<l>.attn_qgkv.weight`).
+inline bool dense_exl3_is_qgkv(const std::string& name) {
+    static const char kSuffix[] = ".attn_qgkv.weight";
+    const size_t n = sizeof(kSuffix) - 1;
+    return name.size() > n && name.compare(name.size() - n, n, kSuffix) == 0;
+}
+/// Dense EXL3 per-part rule: n_parts in {1, 4}; an attn_qgkv tensor must be n_parts == 4 with rows == 2*qd + 2*kd and
+/// K == E; every other dense EXL3 tensor must be n_parts == 1. Returns "" when valid, else the reason.
+inline std::string dense_exl3_parts_error(const std::string& name, int n_parts, int64_t rows, int64_t K, int64_t E,
+                                          int64_t qd, int64_t kd) {
+    if (n_parts != 1 && n_parts != 4) return name + ": dense EXL3 n_parts must be 1 or 4";
+    if (dense_exl3_is_qgkv(name)) {
+        if (n_parts != 4) return name + ": attn_qgkv requires n_parts == 4";
+        if (rows != 2 * qd + 2 * kd) return name + ": attn_qgkv rows " + std::to_string(rows) + " != 2*qd+2*kd";
+        if (K != E) return name + ": attn_qgkv K " + std::to_string(K) + " != n_embd";
+    } else if (n_parts != 1) {
+        return name + ": only attn_qgkv may carry n_parts == 4";
+    }
+    return {};
+}
+/// Expected cumulative part row ends of a dense EXL3 matrix with `n_parts` parts and `rows` rows.
+inline void dense_exl3_part_ends(const std::string& name, int n_parts, int64_t rows, int64_t qd, int64_t kd,
+                                 int part_end[4]) {
+    for (int i = 0; i < 4; ++i) part_end[i] = 0;
+    if (n_parts > 1 && dense_exl3_is_qgkv(name)) {
+        part_end[0] = (int) qd;
+        part_end[1] = (int) (2 * qd);
+        part_end[2] = (int) (2 * qd + kd);
+        part_end[3] = (int) (2 * qd + 2 * kd);
+    } else {
+        part_end[0] = (int) rows;
+    }
+}
 /// Bytes of an MXFP8 matrix [rows][K] (K a multiple of 128): per 128 values 4 UE8M0 scales, then 128 E4M3 codes.
 inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 

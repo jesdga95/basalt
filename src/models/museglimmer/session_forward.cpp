@@ -208,6 +208,12 @@ void Session::body(int rows, int head, float* logits, bool tree, int64_t dma_pre
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, stream_, tree, dma_prefix);
     if (head <= 0) return;
+    if (m_.head_stq().blob) {   // dense EXL3 (or dense STQ_PAIR1) lm head over the final normed rows
+        const int64_t Vr = m_.geo().vocab_rows();
+        stq_dense_gemm(dense_of(m_.head_stq()), x.xn + (size_t) (rows - head) * E, false, x.hraw, Vr, head, x.stq, stream_);
+        softcap_rows(x.hraw, Vr, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+        return;
+    }
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);

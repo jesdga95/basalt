@@ -23,7 +23,7 @@ namespace {
 template <class A>
 void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Shared::Role role, bool drafter, bool has_stq,
                 bool mx8, size_t kv_stage_bytes = 0, int kv_stage_slots = 0, bool text_split = false, bool split = false,
-                bool has_stq_drafter = false) {
+                bool has_stq_drafter = false, bool head_dense = false) {
     const bool main = role == Shared::Role::Main;
     const bool blog = main && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
@@ -75,8 +75,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, Sh
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
     }
     if (has_stq || (drafts && has_stq_drafter)) {
-        int64_t max_k = has_stq ? std::max<int64_t>(2 * std::max(E, qd), g.n_ff) : 0;
-        int64_t max_out = has_stq ? std::max<int64_t>(g.n_ff, QG) : 0;
+        int64_t max_k = has_stq ? std::max<int64_t>(4 * std::max(E, qd), g.n_ff) : 0;
+        // any dense head (dense EXL3 or dense STQ_PAIR1) writes vocab_rows outputs from the decode scratch
+        int64_t max_out = has_stq ? std::max<int64_t>({g.n_ff, QG, (main && head_dense) ? g.vocab_rows() : (int64_t) 0}) : 0;
         if (drafts && has_stq_drafter) {
             const DraftGeometry& d = g.draft;
             const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
@@ -132,11 +133,12 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.stq_trunk(), pack.mx8,
-                   kv_stage, slots, text_split, split, pack.stq_drafter());
+        const bool head_dense = dense_head(pack);
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Main, use_draft, pack.stq_trunk(),
+                   pack.mx8, kv_stage, slots, text_split, split, pack.stq_drafter(), head_dense);
         if (sessions > 1)
             lay_shared(s, g, kRows, 1, count, Shared::Role::Side, use_draft, pack.stq_trunk(), pack.mx8, 0, 0, false, split,
-                       pack.stq_drafter());
+                       pack.stq_drafter(), false);
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
@@ -185,7 +187,8 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& e
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
     lay_shared(*this, m.geo(), R, window ? m.sessions() : 1, a, role, m.has_drafter(), m.pack().stq_trunk(), m.pack().mx8, kv_stage,
-               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter());
+               alloc_slots, main && m.cut().split() && !m.encoder().staged() && !alias, m.cut().split(), m.pack().stq_drafter(),
+               main && dense_head(m.pack()));
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;
         kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;

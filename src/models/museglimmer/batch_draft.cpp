@@ -7,6 +7,8 @@
 #include "models/museglimmer/drafter.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
+#include <stdexcept>
+
 namespace basalt::models::museglimmer {
 
 // A pass of S blocks (tokens `tok`, positions `bpos`, R rows in all) through the embedding and the drafter's layers into the
@@ -27,8 +29,21 @@ void Session::draft_layers(const int32_t* tok, const int32_t* bpos, const spec::
 void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const Shared& sh = *sh_;
-    const Mat& hm = m_.head();
-    product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    if (m_.head_stq().blob) {   // dense EXL3 (or dense STQ_PAIR1) head over the normed bf16 rows (packed [rows][E])
+        const int64_t Vr = g_.vocab_rows();
+        const StqDenseMat hd = dense_of(m_.head_stq());
+        if (hd.rows != Vr || hd.K != g_.n_embd)
+            throw std::runtime_error("museglimmer: the dense head shape does not match the geometry");
+        const uint16_t* act = static_cast<const uint16_t*>(packed);
+        const int chunk = std::max(1, std::min(64, sh.stq.max_rows));   // the decode kernel takes T <= 64 and <= scratch rows
+        for (int r0 = 0; r0 < rows; r0 += chunk) {
+            const int n = std::min(chunk, rows - r0);
+            stq_dense_gemm(hd, act + (size_t) r0 * g_.n_embd, true, sh.hraw + (size_t) r0 * Vr, Vr, n, sh.stq, s);
+        }
+    } else {
+        const Mat& hm = m_.head();
+        product(sh, hm, sh.hraw, hm.rows, rows, packed, s);
+    }
     // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
     // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
     // the selector's walk weighs the logprobs' spread: more drafts from the plain rows are kept); the logprobs
@@ -48,7 +63,7 @@ void Session::draft_head(const void* packed, int rows, cudaStream_t s) {
 void Session::draft_tree(DraftState& ds, const int32_t* tok, const int32_t* anchor, int B, cudaStream_t s) {
     const DraftWeights& w = m_.drafter();
     const DraftScratch& d = sh_->draft;
-    bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, m_.head().rows);
+    bk::row_logprobs(sh_->hraw, B - 1, (int) g_.n_vocab, tok + 1, w.g.top_k, d.lp, d.lp_scratch, s, g_.vocab_rows());
     bk::candidate_tree(d.lp, bk::kLogprobStride, w.g.top_k, d.sel, w.pred, w.succ, w.g.rank, anchor, B - 1,
                        std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes, d.pairs);
 }
@@ -190,8 +205,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             const int row = b.row - base;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            bk::row_logprobs(sh.hraw + (size_t) row * g_.vocab_rows(), b.drafts, (int) V, d.tok + 1, dg.top_k, d.lp,
+                             d.lp_scratch, s, g_.vocab_rows());
             bk::candidate_path(d.lp, bk::kLogprobStride, dg.top_k, d.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
                                ds.anchor, b.drafts, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, d.pairs);
             cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) b.drafts * 4, cudaMemcpyDeviceToHost, s);
