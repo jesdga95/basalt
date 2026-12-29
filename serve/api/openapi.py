@@ -243,12 +243,21 @@ def _schemas() -> dict:
             "previous_response_id": {"type": "string", "description": "refused: the server is stateless, send the whole conversation"},
             "background": {"type": "boolean", "description": "refused: use `stream` or wait for the answer"}},
             "required": ["input"], "additionalProperties": True},
+        "ResponseTimings": {"type": "object", "description": "Engine timings when reported. Durations are in milliseconds.",
+                            "properties": {
+            "cache_n": {"type": "integer"}, "prompt_n": {"type": "integer"}, "prompt_ms": {"type": "number"},
+            "prompt_per_token_ms": {"type": ["number", "null"]}, "prompt_per_second": {"type": ["number", "null"]},
+            "predicted_n": {"type": "integer"}, "predicted_ms": {"type": "number"},
+            "predicted_per_token_ms": {"type": ["number", "null"]}, "predicted_per_second": {"type": ["number", "null"]},
+            "read_ms": {"type": "number"}, "read_per_second": {"type": ["number", "null"]},
+            "decode_windows": {"type": "integer"}, "decode_window_tokens": {"type": "integer"},
+            "draft_n": {"type": "integer"}, "draft_n_accepted": {"type": "integer"}}},
         "ResponseObject": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "response"}, "created_at": {"type": "integer"},
             "status": {"type": "string", "enum": ["completed", "failed", "in_progress"]},
             "error": {"type": ["object", "null"]}, "incomplete_details": {"type": ["object", "null"]},
             "model": {"type": "string"}, "output": {"type": "array", "items": {"type": "object"}},
-            "usage": _ref("Usage"), "store": {"type": "boolean"}}},
+            "usage": _ref("Usage"), "timings": _ref("ResponseTimings"), "store": {"type": "boolean"}}},
         "MessagesBlock": {"oneOf": [
             {"type": "object", "properties": {"type": {"const": "text"}, "text": {"type": "string"}}},
             {"type": "object", "properties": {"type": {"const": "thinking"}, "thinking": {"type": "string"},
@@ -396,7 +405,10 @@ def _paths() -> dict:
                                         "responses": {"200": {"description": "the response object, or `text/event-stream` events under `stream`",
                                                               "headers": image_session_headers,
                                                               "content": {"application/json": {"schema": _ref("ResponseObject")},
-                                                                          "text/event-stream": {"schema": {"type": "string"}}}},
+                                                                          "text/event-stream": {"schema": {
+                                                                              "type": "string",
+                                                                              "description": "Optional `timings` appear beside `response` "
+                                                                                             "on `response.completed` or `response.incomplete`."}}}},
                                                       "400": _err(), "401": _err()}})},
         "/v1/models": {"get": {"tags": ["Models"], "summary": "the loaded models", "operationId": "listModels",
                                "responses": {"200": {"description": "the list",
