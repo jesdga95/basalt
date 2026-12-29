@@ -70,17 +70,24 @@ template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
     using Block = std::conditional_t<TY == 21, block_iq3_s, std::conditional_t<TY == 18, block_iq3_xxs,
                   std::conditional_t<TY == 23, block_iq4_xs,
                   std::conditional_t<TY == 14, block_q6_K,
-                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>>;
+                  std::conditional_t<TY == 17, block_iq2_xs,
+                  std::conditional_t<TY == 22, block_iq2_s,
+                  std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>>>>>;
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
-    static constexpr int STAGES = (MT == 2 && NT == 2) ? 2 : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
-    static constexpr int PITCH = FAST_CP16 && (TY == 18 || TY == 21) ? ((SEG + 12 + 15) / 16) * 16 : SEG;
+    // IQ2_XS keeps the standalone's 3 stages at the 32x16 tile (the grid-LUT decode regressed at 2);
+    // IQ2_S's 1024-entry uint64 grid leaves room for only 2.
+    static constexpr int STAGES = (MT == 2 && NT == 2) ? (TY == 17 ? 3 : 2) : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
+    static constexpr int PITCH = FAST_CP16 && (TY == 18 || TY == 21 || TY == 17 || TY == 22)
+                                     ? ((SEG + 12 + 15) / 16) * 16
+                                     : SEG;
     static constexpr int WBYTES = R * PITCH;
     static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
-    static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : 0;
-    static constexpr int SMEM = RING + GRID * 4;
+    static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : TY == 17 ? 512 : TY == 22 ? 1024 : 0;
+    static constexpr int GRID64 = TY == 17 || TY == 22 ? 1 : 0;   // the IQ2 grids are uint64_t
+    static constexpr int SMEM = RING + GRID * (GRID64 ? 8 : 4);
     static_assert(!FAST_CP16 || (MT == 2 && NT == 2));
     static_assert(SMEM <= 48 * 1024 && SLOT % 16 == 0 && WBYTES % 16 == 0);
     static_assert(COLS * R * 9 * 4 <= RING);
@@ -181,9 +188,60 @@ __device__ __forceinline__ void q6k_decode(const uint8_t* bp, int w, int t, int 
     dw = __half2float(*(const __half*) (bp + 208));
 }
 
+// The 4 values 16*half + 4t .. +3 of sub-block `ib` of the IQ2_XS block at `bp` (in shared
+// memory), sign-negated per byte.  The word qs[2*ib + 2*half + t/2] holds the grid index in its
+// low 9 bits and the sign bits in its high 7; the byte slice is at offset (t % 2) * 4 of the 8
+// grid values.
+__device__ __forceinline__ uint32_t iq2xs_decode4(const uint8_t* bp, int ib, int t, int half,
+                                                  const uint64_t* grid) {
+    const uint16_t* qs = (const uint16_t*) (bp + 2);
+    const uint32_t q2l = qs[4 * ib + 2 * half + t / 2];
+    const uint64_t gv = grid[q2l & 0x1FF];
+    const uint32_t signs = unpack_ksigns((uint8_t) (q2l >> 9));
+    const uint32_t sgn = __vcmpne4(signs & ((t & 1) ? 0x80402010u : 0x08040201u), 0);
+    const uint32_t bytes = (uint32_t) (gv >> (8 * ((t & 1) * 4)));
+    return __vsub4(bytes ^ sgn, sgn);   // per byte: negate where the sign bit is set
+}
+// The 4 values 16*half + 4t .. +3 of sub-block `ib` of the IQ2_S block at `bp` (in shared
+// memory), sign-negated per byte: the 10-bit grid index is a byte of qs plus two bits of qh,
+// the sign byte is in the second half of qs (Split<22>::load's layout).
+__device__ __forceinline__ uint32_t iq2s_decode4(const uint8_t* bp, int ib, int t, int half,
+                                                 const uint64_t* grid) {
+    const int vg = half * 4 + t;                  // value-group 0..7
+    const int l0 = 2 * (vg >> 1);                 // Split<22>::load's loop index
+    const uint32_t qs_packed = get_int_b2(bp + 2, ib);
+    const uint32_t qh = bp[66 + ib];
+    const uint32_t signs_packed_32 = get_int_b2(bp + 2, 8 + ib);
+    const uint32_t idx = packed_byte(qs_packed, l0 / 2) | ((qh << (8 - l0)) & 0x300);
+    const uint32_t sgn = packed_byte(signs_packed_32, l0 / 2);
+    const uint32_t gv = (uint32_t) (grid[idx] >> (32 * (vg & 1)));
+    const uint32_t signs = (vg & 1)
+        ? __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0)
+        : __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0);
+    return __vsub4(gv ^ signs, signs);   // per byte: negate where the sign bit is set
+}
+// Row `bp` (one of the two rows of the 16-row tile): the sub-block's two 16-value halves' A
+// fragments a0/a1, the halves' 4-bit scales ls0/ls1 and the block scale dw.  The halves combine
+// with SplitLs2::apply's arithmetic in the MMA loop.
+template<int TY>
+__device__ __forceinline__ void iq2_decode(const uint8_t* bp, int w, int t, const uint64_t* grid,
+                                           uint32_t& a0, uint32_t& a1, int& ls0, int& ls1, float& dw) {
+    dw = __half2float(*(const __half*) bp);
+    const uint8_t sc = bp[(TY == 17 ? 66 : 74) + w];   // the scales trail the block
+    ls0 = sc & 0x0F;
+    ls1 = sc >> 4;
+    if constexpr (TY == 17) {
+        a0 = iq2xs_decode4(bp, w, t, 0, grid);
+        a1 = iq2xs_decode4(bp, w, t, 1, grid);
+    } else {
+        a0 = iq2s_decode4(bp, w, t, 0, grid);
+        a1 = iq2s_decode4(bp, w, t, 1, grid);
+    }
+}
+
 template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
-                                        const uint32_t* s_grid, int w, int g, int t, int rb_mod16,
+                                        const void* s_grid, int w, int g, int t, int rb_mod16,
                                         int c_seg_mod16) {
     using C = M3Cfg<TY, MT, NT, FAST_CP16>;
 #pragma unroll
@@ -216,22 +274,25 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             uint32_t a[4];
             int ls[2];
             float dw[2], dm[2];
-            uint32_t a0[2], a1[2];   // TY == 14 only: the two 16-value halves' A fragments
-            int sc0[2], sc1[2];
+            uint32_t a0[2], a1[2];   // TY == 14/17/22 only: the two 16-value halves' A fragments
+            int sc0[2], sc1[2];      // TY == 14 only
+            int ls0[2], ls1[2];      // TY == 17/22 only: the halves' 4-bit scales
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int rr = 16 * mt + 8 * h + g;
                 int pad = 0;
                 if constexpr (FAST_CP16) pad = (rr * rb_mod16 + c_seg_mod16) & 15;
                 const uint8_t* bp = slot + rr * C::PITCH + pad + (C::SEG / 2) * s;
-                if constexpr (TY == 21) m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
-                if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 21) m3_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 18) gm_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 23) iq4xs_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
                 if constexpr (TY == 14) {
                     q6k_decode(bp, w, t, 0, s == 0, a0[h], sc0[h], dw[h]);
                     q6k_decode(bp, w, t, 1, s == 0, a1[h], sc1[h], dw[h]);
                 }
+                if constexpr (TY == 17 || TY == 22)
+                    iq2_decode<TY>(bp, w, t, (const uint64_t*) s_grid, a0[h], a1[h], ls0[h], ls1[h], dw[h]);
             }
 #pragma unroll
             for (int ct = 0; ct < NT; ++ct) {
@@ -245,6 +306,20 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                         const int si = sc0[q >> 1] * si0[q] + sc1[q >> 1] * si1[q];
                         const float d8 = (q & 1) ? d8b[ct] : d8a[ct];
                         acc[mt][ct][IIB + s][q] += dw[q >> 1] * d8 * (float) si;
+                    }
+                    continue;
+                }
+                if constexpr (TY == 17 || TY == 22) {
+                    // two m16n8k16 MMAs (one per 16-value half), combined with SplitLs2::apply's
+                    // arithmetic before the float accumulation
+                    int si0[4], si1[4];
+                    gm_mma16(si0, a0, b0[ct]);
+                    gm_mma16(si1, a1, b1[ct]);
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int sumi = (si0[q] * ls0[q >> 1] + si1[q] * ls1[q >> 1] + (si0[q] + si1[q]) / 2) / 4;
+                        const float d = dw[q >> 1] * ((q & 1) ? d8b[ct] : d8a[ct]);
+                        acc[mt][ct][IIB + s][q] += d * sumi;
                     }
                     continue;
                 }
@@ -276,11 +351,15 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using C = M3Cfg<TY, MT, NT, FAST_CP16>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
-    uint32_t* s_grid = (uint32_t*) (s_m3 + C::RING);
+    void* s_grid = s_m3 + C::RING;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     if constexpr (TY == 21)
-        for (int i = tid; i < C::GRID; i += 256) s_grid[i] = iq3s_grid[i];
-    if constexpr (TY == 18) s_grid[tid] = iq3xxs_grid[tid];
+        for (int i = tid; i < C::GRID; i += 256) ((uint32_t*) s_grid)[i] = iq3s_grid[i];
+    if constexpr (TY == 18) ((uint32_t*) s_grid)[tid] = iq3xxs_grid[tid];
+    if constexpr (TY == 17)
+        for (int i = tid; i < C::GRID; i += 256) ((uint64_t*) s_grid)[i] = iq2xs_grid[i];
+    if constexpr (TY == 22)
+        for (int i = tid; i < C::GRID; i += 256) ((uint64_t*) s_grid)[i] = iq2s_grid[i];
     const int row0 = blockIdx.x * C::R;
     const int nch = n_in / 512;
     const int last = n_out - 1;   // rows past n_out stage a valid row, never stored
@@ -292,7 +371,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         uint8_t* d = s_m3 + (c % C::STAGES) * C::SLOT;
         const uint8_t* src = W + (size_t) c * C::SEG;
         if constexpr (FAST_CP16) {
-            if constexpr (TY == 18 || TY == 21) {
+            if constexpr (TY == 18 || TY == 21 || TY == 17 || TY == 22) {
                 const int i = tid & 15;
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
