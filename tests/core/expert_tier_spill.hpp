@@ -184,5 +184,101 @@ static int check_spill(const std::string& path, int fd, const std::vector<uint8_
         }
         std::remove(mpath.c_str());
     }
+    // A spilling tier with use-based eviction and admit_margin (admit_uses == 0) promotes on repeat misses gated by
+    // admit_margin rather than waiting kPromoteUses CPU uses, warming untouched post-prompt slots (lv == 0) quickly
+    // while still protecting warm resident slots (lv > 0).
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test-spill-by-use";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 3;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = 16;
+        spec.diag_tier_vram = kSlots;
+        spec.victim_half_life = 256;
+        spec.admit_margin = 2;
+        spec.fetch_scratch = 4;
+        spec.fetch_spill_hits = true;
+        auto tier_p = std::make_unique<core::ExpertTier>(spec);
+        auto& tier = *tier_p;
+        core::LoadPlan plan;
+        std::string err;
+        core::Loader loader;
+        if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "spill-by-use test setup: %s\n", err.c_str());
+            return 1;
+        }
+        CHECK(tier.spill().experts == kLayers * (kExperts - kSlots - 16));
+        std::vector<int32_t> ram_ids;
+        for (int32_t e = kSlots; e < kExperts && ram_ids.size() < 4; ++e)
+            if (tier.locate(0, e).pinned) ram_ids.push_back(e);
+        if (ram_ids.size() < 4) return 1;
+        std::vector<int32_t> residents;
+        for (int32_t r = 0; r < kExperts; ++r)
+            if (tier.locate(0, r).dev) residents.push_back(r);
+        CHECK((int) residents.size() == kSlots);
+        // Warm every resident slot to lv == 2: a repeat miss with looks == 2 (< 2 + 2) must not evict them.
+        for (int round = 0; round < 2; ++round) {
+            for (int32_t r : residents) {
+                tier.begin_token(1);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(0, &r, 1, lk, err));
+                CHECK(lk.dev[0]);
+            }
+        }
+        const int32_t warm_pair[] = {ram_ids[0], ram_ids[1]};
+        const int start[] = {0, 2, 3};
+        for (int use = 0; use < 2; ++use) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, warm_pair, 2, lk, err));
+            CHECK(tier.fetch_rows(0, lk, start) == 1 && lk.fetched[0] && !lk.fetched[1]);
+            CHECK(tier.await_fetch(nullptr, err));
+            tier.release_fetch(nullptr);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+            tier.settle();
+        }
+        CHECK(!tier.locate(0, ram_ids[0]).dev);
+
+        // After forget_use() (post-prompt), untouched slots have lv == 0: a fresh expert stays off VRAM on its first
+        // miss and promotes on its repeat miss via both the scratch-fetch path and the CPU promote path.
+        tier.forget_use();
+        const int32_t fetch_pair[] = {ram_ids[2], ram_ids[1]};
+        for (int use = 0; use < 2; ++use) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, fetch_pair, 2, lk, err));
+            CHECK(tier.fetch_rows(0, lk, start) == 1 && lk.fetched[0] && !lk.fetched[1]);
+            CHECK(tier.await_fetch(nullptr, err));
+            tier.release_fetch(nullptr);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+            tier.settle();
+            if (use == 0) CHECK(!tier.locate(0, ram_ids[2]).dev);
+        }
+        const auto hot_fetch = tier.locate(0, ram_ids[2]);
+        CHECK(hot_fetch.dev);
+        if (hot_fetch.dev) {
+            std::vector<uint8_t> back(blob);
+            CHECK(cudaMemcpy(back.data(), hot_fetch.dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), data.data() + (size_t) ram_ids[2] * blob, blob) == 0);
+        }
+        for (int use = 0; use < 2; ++use) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &ram_ids[3], 1, lk, err));
+            tier.promote(0, lk);
+            tier.pump(-1, core::ExpertTier::kAllPieces);
+            tier.settle();
+            if (use == 0) CHECK(!tier.locate(0, ram_ids[3]).dev);
+        }
+        CHECK(tier.locate(0, ram_ids[3]).dev);
+    }
     return 0;
 }

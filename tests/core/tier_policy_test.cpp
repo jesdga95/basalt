@@ -468,6 +468,15 @@ int main() {
         CHECK(halvings == 10);
         CHECK(!use_half_life(0, kUseHalfLife - 1));
         CHECK(use_half_life(kUseHalfLife - 1, 1));
+        // kPromoteUses gate applies only to plain-LRU spilling tiers without use-based admission margin
+        CHECK(!spill_uses_promote_gate(false, 0, 0, 0));
+        CHECK(!spill_uses_promote_gate(false, 0, 256, 2));
+        CHECK(!spill_uses_promote_gate(true, 2, 0, 0));
+        CHECK(!spill_uses_promote_gate(true, 2, 256, 2));
+        CHECK(spill_uses_promote_gate(true, 0, 0, 0));
+        CHECK(spill_uses_promote_gate(true, 0, 256, 0));
+        CHECK(spill_uses_promote_gate(true, 0, 0, 2));
+        CHECK(!spill_uses_promote_gate(true, 0, 256, 2));
     }
 
     // victims by use: the counts saturate and halve once per period however the tokens come in windows; fewer lookups give
