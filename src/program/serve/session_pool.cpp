@@ -56,7 +56,7 @@ bool SessionRuntime::reserve_checkpoints() {
     // The blocks a model's load reserved before its RAM tiers read the free memory (the solo chain's, so a RAM copy
     // plans beside them) are the pool's first; the rest take what the load left: the host RAM that exists, less what
     // a request and a deferred save still need after it.
-    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
+    const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_states(bytes);
     bool known = false;
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
