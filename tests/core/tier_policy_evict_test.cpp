@@ -213,6 +213,19 @@ int main() {
             CHECK(std::abs(cold.window_cost_per_lookup(w) - kFallbackNsPerWeight * evict_cost_per_lookup(w)) < 1e-9);
         }
 
+        // a measured source scales fallback terms instead of mixing them with an unscaled placeholder
+        EvictCosts mixed;
+        mixed.ram.add(1000, 4000);   // 4 ns/byte and 4000 ns/transfer; fallback scale 2000 ns/weight
+        EvictWindow mixed_window;
+        mixed_window.ram = 1;
+        mixed_window.ram_bytes = 1000;
+        mixed_window.file = 1;
+        const double mixed_scale = 4000.0 / kEvictCostRam;
+        CHECK(std::abs(mixed.window_cost(mixed_window) - (4000.0 + kEvictCostFile * mixed_scale)) < 1e-9);
+        EvictWindow file_only;
+        file_only.file = 1;
+        CHECK(std::abs(mixed.window_cost(file_only) - kEvictCostFile * mixed_scale) < 1e-9);
+
         // measured: a slow peer (TB-like) and a fast RAM tier price the same bytes apart
         EvictCosts m;
         m.peer.add(1u << 20, 10u << 20);   // 10 ns/byte

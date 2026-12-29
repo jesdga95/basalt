@@ -133,9 +133,9 @@ inline constexpr double kEvictCostPeer = 1.0;
 inline constexpr double kEvictCostRam = 2.0;
 inline constexpr double kEvictCostFile = 10.0;
 
-/// Placeholder until measurement: the nanoseconds one fallback weight unit stands for, so an unmeasured source and a
-/// measured one can share one window's cost. While every source is unmeasured only the weights' ratio matters and
-/// this value cancels; it never picks between them.
+/// Placeholder nanoseconds per fallback weight unit until a measurement supplies a scale. A measured source's
+/// per-transfer price then scales every fallback term, so measured nanoseconds are never added to an unscaled
+/// placeholder. While every source is unmeasured only the weights' ratio matters and this value cancels.
 inline constexpr double kFallbackNsPerWeight = 1000.0;
 
 /// One source's measured transfer cost: moving averages of nanoseconds per byte and per transfer over the samples a
@@ -217,11 +217,29 @@ struct EvictCosts {
         file.reset();
     }
 
+    /// The common nanosecond scale for fallback weights. A measured transfer is the reference; before one exists
+    /// the placeholder is used. The reference only scales fallback terms, while measured sources keep their own
+    /// byte and transfer measurements.
+    double fallback_ns_per_weight() const {
+        if (peer.measured()) return peer.ns_per_transfer / kEvictCostPeer;
+        if (ram.measured()) return ram.ns_per_transfer / kEvictCostRam;
+        if (file.measured()) return file.ns_per_transfer / kEvictCostFile;
+        return kFallbackNsPerWeight;
+    }
+
     /// The fallback price of one hit from a source (nanoseconds).
-    static double fallback_per_hit(double weight) { return weight * kFallbackNsPerWeight; }
-    double ram_per_hit() const { return ram.measured() ? ram.ns_per_transfer : fallback_per_hit(kEvictCostRam); }
-    double file_per_hit() const { return file.measured() ? file.ns_per_transfer : fallback_per_hit(kEvictCostFile); }
-    double peer_per_hit() const { return peer.measured() ? peer.ns_per_transfer : fallback_per_hit(kEvictCostPeer); }
+    static double fallback_per_hit(double weight, double ns_per_weight = kFallbackNsPerWeight) {
+        return weight * ns_per_weight;
+    }
+    double ram_per_hit() const {
+        return ram.measured() ? ram.ns_per_transfer : fallback_per_hit(kEvictCostRam, fallback_ns_per_weight());
+    }
+    double file_per_hit() const {
+        return file.measured() ? file.ns_per_transfer : fallback_per_hit(kEvictCostFile, fallback_ns_per_weight());
+    }
+    double peer_per_hit() const {
+        return peer.measured() ? peer.ns_per_transfer : fallback_per_hit(kEvictCostPeer, fallback_ns_per_weight());
+    }
 
     /// The cost of `hits` served lookups of one source: bytes times the measured ns per byte, else hits times the
     /// per-transfer price (measured or fallback).
@@ -231,13 +249,13 @@ struct EvictCosts {
         return (double) hits * fallback;
     }
     double window_cost(const EvictWindow& w) const {
-        double peer_cost = source_cost(peer, fallback_per_hit(kEvictCostPeer), w.peer, w.peer_bytes);
+        double peer_cost = source_cost(peer, peer_per_hit(), w.peer, w.peer_bytes);
         if (!peer_p2p) {   // the peer path goes through host memory: it cannot be cheaper than the RAM path
-            const double ram_path = source_cost(ram, fallback_per_hit(kEvictCostRam), w.peer, w.peer_bytes);
+            const double ram_path = source_cost(ram, ram_per_hit(), w.peer, w.peer_bytes);
             if (ram_path > peer_cost) peer_cost = ram_path;
         }
-        return peer_cost + source_cost(ram, fallback_per_hit(kEvictCostRam), w.ram, w.ram_bytes) +
-               source_cost(file, fallback_per_hit(kEvictCostFile), w.file, w.file_bytes);
+        return peer_cost + source_cost(ram, ram_per_hit(), w.ram, w.ram_bytes) +
+               source_cost(file, file_per_hit(), w.file, w.file_bytes);
     }
     double window_cost_per_lookup(const EvictWindow& w) const {
         return w.lookups() == 0 ? 0.0 : window_cost(w) / (double) w.lookups();
