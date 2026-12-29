@@ -475,16 +475,6 @@ public:
     uint64_t switches() const { return switches_; }   ///< incumbent changes, not phase alignments
     /// Discards every sample scored under the old costs and returns to the cold-start state.
     void reset() { *this = EvictChooser(cold_); }
-    /// Starts a phase with the policy that is actually running, retaining learned samples and the window clock.
-    /// Only aligning a different policy restarts the current warmup or probe; reset() still clears everything.
-    void reset(EvictPolicy policy) {
-        cold_ = policy;
-        if (incumbent_ == policy && running_ == policy) return;
-        incumbent_ = running_ = policy;
-        mode_ = Mode::Run;
-        left_ = 0;
-    }
-
 private:
     enum class Mode { Run, Warmup, Probe, ProbeWarmup };
     static int index(EvictPolicy p) { return p == EvictPolicy::Freq ? 0 : 1; }

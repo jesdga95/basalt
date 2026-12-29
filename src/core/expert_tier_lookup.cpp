@@ -194,12 +194,13 @@ void ExpertTier::begin_token(int n_tokens) {
         if (evict_windows_.take_full(done))
             close_evict_window(done);   // a full window is always scored
         if (evict_windows_.prompt_phase != was_prompt) {
-            // Keep the source averages and chooser history across requests: decode windows are the learning unit,
-            // and dropping them at every prompt would prevent auto from accumulating a decision. Only the pending
-            // file batch is phase-local and is discarded; prompt lookups stay apart and thin decode windows drop.
+            // Keep the source averages and the complete chooser state (incumbent, probe, warmup, stats and switches)
+            // across requests: decode windows are the learning unit, and dropping them at every prompt would prevent
+            // auto from accumulating a decision. The tier policy is always the last observe() result, so no phase
+            // alignment is needed. Only the pending file batch is phase-local and is discarded; prompt lookups stay
+            // apart and thin decode windows drop.
             uint64_t bytes = 0, ns = 0;
             if (reads_.is_open()) (void) reads_.take_measured(bytes, ns);
-            evict_choice_.reset(evict_policy_);
         }
     }
     cpu_bytes_ = 0;

@@ -125,27 +125,43 @@ int main() {
         CHECK(ch.stats(EvictPolicy::Freq).n == 0 && ch.stats(EvictPolicy::Lru).n == 0);
         CHECK(ch.stats(EvictPolicy::Freq).fresh(0) == 0 && ch.stats(EvictPolicy::Lru).fresh(0) == 0);
 
-        // a phase change after a window switch keeps the running policy and learned windows, not the original cold start
-        EvictChooser phase(EvictPolicy::Lru);
-        EvictPolicy running = phase.current();
-        for (int i = 0; i < 120; ++i)
-            running = phase.observe(window_of(running == EvictPolicy::Freq ? 0.5 : 3.0));
-        CHECK(running == EvictPolicy::Freq && phase.current() == running);
+        // A phase boundary changes only the window accounting. It must not settle a probe or discard its warmup.
+        const auto feed = [&](EvictChooser& chooser) {
+            const EvictPolicy run = chooser.current();
+            (void) chooser.observe(window_of(run == EvictPolicy::Freq ? 3.0 : 0.5));
+        };
+        EvictChooser probe(EvictPolicy::Freq);
+        feed(probe);
+        feed(probe);   // the second incumbent window starts the Lru probe warmup
+        CHECK(probe.current() == EvictPolicy::Lru && probe.incumbent() == EvictPolicy::Freq);
+        CHECK(probe.switches() == 0);
+        const uint64_t probe_window_count = probe.windows();
+        const int probe_freq_samples = probe.stats(EvictPolicy::Freq).n;
+        const int probe_lru_samples = probe.stats(EvictPolicy::Lru).n;
         EvictPhaseWindows phase_windows;
         EvictWindow ended;
         phase_windows.active().main = 1;   // a thin decode window is dropped at the phase boundary
         CHECK(!phase_windows.begin(kEvictPhaseRows + 1, ended) && phase_windows.prompt_phase);
-        const uint64_t phase_window_count = phase.windows();
-        const uint64_t phase_switch_count = phase.switches();
-        const int phase_freq_samples = phase.stats(EvictPolicy::Freq).n;
-        const int phase_lru_samples = phase.stats(EvictPolicy::Lru).n;
-        CHECK(phase_window_count > 0 && phase_freq_samples > 0 && phase_lru_samples > 0);
-        phase.reset(running);   // the tier aligns the phase with evict_policy_ after close_evict_window
-        CHECK(phase.cold_start() == running);
-        CHECK(phase.current() == running && phase.incumbent() == running);
-        CHECK(phase.windows() == phase_window_count && phase.switches() == phase_switch_count);
-        CHECK(phase.stats(EvictPolicy::Freq).n == phase_freq_samples &&
-              phase.stats(EvictPolicy::Lru).n == phase_lru_samples);
+        CHECK(probe.current() == EvictPolicy::Lru && probe.incumbent() == EvictPolicy::Freq);
+        CHECK(probe.switches() == 0 && probe.windows() == probe_window_count);
+        CHECK(probe.stats(EvictPolicy::Freq).n == probe_freq_samples &&
+              probe.stats(EvictPolicy::Lru).n == probe_lru_samples);
+        feed(probe);   // the probe warmup is discarded, not restarted by the prompt
+        CHECK(probe.current() == EvictPolicy::Lru && probe.incumbent() == EvictPolicy::Freq);
+        feed(probe);   // one Lru sample is not a clear lead; the incumbent returns
+        CHECK(probe.current() == EvictPolicy::Freq && probe.incumbent() == EvictPolicy::Freq);
+        CHECK(probe.switches() == 0);
+
+        // A later probe with two Lru samples and a clear lead still switches exactly once.
+        EvictChooser winner(EvictPolicy::Freq);
+        for (int i = 0; i < 5; ++i) feed(winner);   // the first probe fails; its warmup then settles
+        for (int i = 0; i < 32 && winner.current() == EvictPolicy::Freq; ++i) feed(winner);
+        CHECK(winner.current() == EvictPolicy::Lru && winner.incumbent() == EvictPolicy::Freq);
+        CHECK(winner.switches() == 0 && winner.stats(EvictPolicy::Lru).n == 1);
+        feed(winner);   // the second probe warmup
+        feed(winner);   // its second sample is below 85% of the incumbent's cost
+        CHECK(winner.current() == EvictPolicy::Lru && winner.incumbent() == EvictPolicy::Lru);
+        CHECK(winner.switches() == 1);
 
         // hysteresis on noise: costs inside the band never switch, from either cold start
         for (EvictPolicy cold : {EvictPolicy::Freq, EvictPolicy::Lru}) {
