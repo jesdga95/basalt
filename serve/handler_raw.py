@@ -106,8 +106,10 @@ class RawRoutes:
         if isinstance(schema, str):
             try:
                 schema = json.loads(schema)
-            except ValueError:
+            except (ValueError, RecursionError):    # a string nested deep enough overflows the decoder itself
                 raise ValueError("grammar_schema: a JSON object, or a string holding one") from None
+            if _json_depth(schema) > JSON_MAX_DEPTH:
+                raise ValueError(f"grammar_schema nests more than {JSON_MAX_DEPTH} levels deep")
         if not isinstance(schema, dict):
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}

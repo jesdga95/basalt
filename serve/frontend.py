@@ -577,10 +577,14 @@ def _object_list(value, name: str) -> list[dict]:
     if value is None:
         return []
     if isinstance(value, str):
+        from serve.handler_body import JSON_MAX_DEPTH, _json_depth
+        # imported here, not at the top: handler_body -> engine.process -> api.grammar -> this module
         try:
             value = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):    # a string nested deep enough overflows the decoder itself
             raise ValueError(f"{name} must be a list of objects (a string was sent that is not JSON)") from None
+        if _json_depth(value) > JSON_MAX_DEPTH:
+            raise ValueError(f"{name} must be a list of objects (it nests more than {JSON_MAX_DEPTH} levels deep)")
     if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
         raise ValueError(f"{name} must be a list of objects")
     return value
@@ -725,11 +729,12 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
-                    # a call the model left unparsable (cut off, unescaped) is history like any other: it goes to
-                    # the template as written, beside the client's error result, so the model sees what it sent
+                    # a call the model left unparsable (cut off, unescaped, or too deeply nested to decode) is
+                    # history like any other: it goes to the template as written, beside the client's error
+                    # result, so the model sees what it sent
                     try:
                         args = json.loads(args) if args.strip() else {}
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         pass
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
