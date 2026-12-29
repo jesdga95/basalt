@@ -411,9 +411,10 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
     const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
-    // the writer's queue would drop a whole image larger than --conversation-cache-disk-queue-mib: a streamable
-    // model streams instead of capturing an image the writer refuses (a write from the session never pays the cap)
-    const bool queue_refuses = estimate > disk_queue_cap();
+    // the writer's queue would drop a whole image larger than --conversation-cache-disk-queue-mib, and a write from
+    // the session never pays that cap: only a park already bound for the disk tier (no RAM tier to hold it) trades
+    // its whole image for a stream.  A park the RAM tier would hold keeps that hit whatever the queue cap is.
+    const bool queue_refuses = to_disk && estimate > disk_queue_cap();
     enum class StreamParkResult { Stored, RefusedBefore, Failed, RequestFailed };
     auto stream_park = [&](std::string& se) {
         bool failed = false, refused_before = false;

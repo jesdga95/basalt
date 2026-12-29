@@ -605,11 +605,6 @@ void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
         EngineInstance e(cfg);
         e.run_gen(32, make_tokens(1024, 11));
         e.rt->bs.resize(1);
-        if (can_stream) {
-            // RAM can hold the estimate, so queue_refuses must be what selects streaming.
-            e.rt->conversations.emplace(64u << 20, 4);
-            e.rt->conversations->set_spill(true);
-        }
         CHECK(e.rt->park_current(0, 0));
         e.rt->disk.flush();
         const auto st = e.rt->disk.stats();
@@ -620,6 +615,32 @@ void test_park_queue_refuses_streams(const std::string& dir, bool can_stream) {
             CHECK(st.written == 0u && st.streamed == 0u);   // a copy-cells model's lever stays the queue cap
             CHECK(e.sess->save_cells_calls == 0 && e.sess->cells_source_calls == 0);
         }
+    }
+    remove_dir(dir);
+}
+
+// The same park with a RAM tier that admits the whole image: the writer's queue cap is not this park's route, so the
+// RAM hit stands - nothing is captured for the queue and nothing is written from the session.
+void test_park_ram_admits_keeps_ram(const std::string& dir) {
+    remove_dir(dir);
+    {
+        EngineCfg cfg;
+        cfg.cache_dir = dir;
+        cfg.disk_mib = 64;
+        cfg.mode = ParkMode::Auto;
+        cfg.queue_mib = 0;
+        cfg.can_stream = true;
+        EngineInstance e(cfg);
+        e.run_gen(32, make_tokens(1024, 11));
+        e.rt->bs.resize(1);
+        e.rt->conversations.emplace(64u << 20, 4);
+        e.rt->conversations->set_spill(true);
+        CHECK(e.rt->park_current(0, 0));
+        e.rt->disk.flush();
+        const auto st = e.rt->disk.stats();
+        CHECK(st.written == 0u && st.streamed == 0u);
+        CHECK(e.rt->conversations->size() == 1u);
+        CHECK(e.sess->save_cells_calls == 1 && e.sess->cells_source_calls == 0);
     }
     remove_dir(dir);
 }
@@ -913,6 +934,7 @@ int main() {
     test_streamed_repark_skips_prefix_blocks(base_dir);
     test_park_queue_refuses_streams(base_dir + "-parkq", true);
     test_park_queue_refuses_streams(base_dir + "-parkq", false);
+    test_park_ram_admits_keeps_ram(base_dir + "-parkq-ram");
     test_refused_park_keeps_superseded_prefix(true);
     test_refused_park_keeps_superseded_prefix(false);
     for (bool pool : {false, true}) {
