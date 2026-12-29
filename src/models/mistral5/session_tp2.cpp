@@ -554,7 +554,7 @@ void Session::moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, c
 }
 
 void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block,
-                       bool use_vhead) {
+                       int vhead_mode) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
     const cudaStream_t side = rank == 0 ? side_ : r1_.side;
     const cudaEvent_t fork_ev = rank == 0 ? fork_ev_ : r1_.fork_ev;
@@ -687,24 +687,25 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
         const int r0 = (int) m_.head(0).rows;
         const int r1 = (int) m_.head(1).rows;
         bk::native_quantize_q8_1(hx, w.xq, E, head, st);
-        // use_vhead holds on both ranks or neither (forward_tp2), so both run the all-max's epoch. Each shard's cutoff
-        // bounds the whole vocabulary's 64th approximate logit: the larger one spares GPU 1's lower-logit half most of
-        // its rescoring and still rescores every row the whole head's top 64 can come from.
+        // vhead_mode > 0 holds on both ranks or neither (forward_tp2), so both run the all-max's epoch. Each shard's cutoff
+        // bounds the whole vocabulary's 64th approximate logit (plus kVheadDepth when vhead_mode == 2 for min_p): the
+        // larger one spares GPU 1's lower-logit half most of its rescoring while keeping every qualifying row exact.
         static_assert(bk::kMxVheadMaxCols <= bk::kTpAllmaxMax, "a verify head's cutoffs fit one all-max");
+        const float vdepth = vhead_mode > 1 ? kVheadDepth : 0.0f;
         auto vhead = [&](float* y, int n, int64_t ld) {
-            bk::mx_vhead_score(m_.vproxy(rank), w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld);
+            bk::mx_vhead_score(m_.vproxy(rank), w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld, vdepth);
             bk::tp_allmax_f32(bk::mx_vhead_cutoffs(vhead_scr_[rank]), head, sync, st);
             bk::mx_vhead_rescore(m_.head(rank).w, w.xq, y, E, n, head, vhead_scr_[rank], st, nullptr, ld);
         };
         // striped (r0_logits_): rank 0's rows go to its own buffer, and the finish puts them at their ids in logits_
         const bool hs = r0_logits_ != nullptr;
         if (rank == 0) {
-            if (use_vhead) vhead(hs ? r0_logits_ : logits_, r0, hs ? 0 : V);
+            if (vhead_mode > 0) vhead(hs ? r0_logits_ : logits_, r0, hs ? 0 : V);
             else if (hs) mx8_tp2(m_.head(0), w, w.xq, head, r0_logits_, st);
             else bk::native_mxfp8_mmvq_strided(m_.head(0).w, w.xq, logits_, E, r0, V, head, st);
             bk::tp_head_finish(logits_, pick_, r1_logits_dev0_, keep_d_[0], head, r0, V, sync, st, hs, r0_logits_);
         } else {
-            if (use_vhead) vhead(r1_.logits, r1, 0);
+            if (vhead_mode > 0) vhead(r1_.logits, r1, 0);
             else mx8_tp2(m_.head(1), w, w.xq, head, r1_.logits, st);
             float* peer_dst = m_.tp_link() == bk::TpLink::P2P ? (hs ? logits_ : logits_ + r0) : r1_logits_dev1_;
             const int ld_dst = m_.tp_link() == bk::TpLink::P2P ? V : r1;
@@ -714,7 +715,7 @@ void Session::body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool
 }
 
 bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                          bool exact_logits, bool div, const float* embeds) {
+                          bool exact_logits, bool div, const float* embeds, int vhead_mode) {
     batch_logits_ = nullptr;
     TpExpertStore* ex = m_.tp_experts();
     div_win_ = div_ready_ = false;
@@ -736,20 +737,22 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
 
     const int64_t keys = keys_of(pos0 + rows - 1);
     // both ranks or neither: the split head's all-max is an epoch of the pair's ring
-    const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
-                           vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
-                           bk::mx_vhead_supported(g_.n_embd, (int) m_.head(1).rows, head);
-    const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) (div ? 1 : 0) << 16) |
-                         ((uint64_t) (use_vhead ? 1 : 0) << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const int vh = (head > 0 && !exact_logits && vhead_mode > 0 && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
+                    vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
+                    bk::mx_vhead_supported(g_.n_embd, (int) m_.head(1).rows, head))
+                       ? vhead_mode
+                       : 0;
+    const uint64_t key = ((uint64_t) keys << 18) | ((uint64_t) (div ? 1 : 0) << 17) |
+                         ((uint64_t) vh << 15) | ((uint64_t) head << 8) | (uint64_t) rows;
 
     // Eagerly capture each distinct kernel-instantiation shape (rows, head, vhead, div, and SDSA key-regime switches)
     // once so CUDA lazy module loading completes inside cudaStreamBeginCapture before any spinning TP=2 all-reduce runs;
     // once that exact shape has been captured, skip capturing one-off intermediate suffix lengths and head == 0 tails.
-    const uint32_t warm_key = (uint32_t) (key & 0x1FFFFu) |
-                              ((uint32_t) (keys > g_.top_k) << 17) |
-                              ((uint32_t) (keys >= 16384) << 18) |
-                              ((uint32_t) (keys >= 65536) << 19) |
-                              ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 20);
+    const uint32_t warm_key = (uint32_t) (key & 0x3FFFFu) |
+                              ((uint32_t) (keys > g_.top_k) << 18) |
+                              ((uint32_t) (keys >= 16384) << 19) |
+                              ((uint32_t) (keys >= 65536) << 20) |
+                              ((uint32_t) ((int64_t) rows * keys * 4 > (32ll << 20)) << 21);
     const bool skip_first = tp_warmed_.count(warm_key) != 0 && (head == 0 || (rows > m_.drafts() + 1 && rows < w_.R));
     enum class Mode { Replay, Direct, Capture };
     Mode mode = embeds ? Mode::Direct : Mode::Capture;
@@ -767,7 +770,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
         if (graphs_.size() >= 8) {
             bool pruned = false;
             for (auto it = graphs_.begin(); it != graphs_.end();)
-                if ((it->first >> 17) != (uint64_t) keys) {
+                if ((it->first >> 18) != (uint64_t) keys) {
                     graph_lru_.erase(it->first);
                     it = graphs_.erase(it);
                     pruned = true;
@@ -775,7 +778,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
             if (pruned)
                 m_.tp_worker().run([&] {
                     for (auto it = r1_.graphs.begin(); it != r1_.graphs.end();)
-                        if ((it->first >> 17) != (uint64_t) keys) it = r1_.graphs.erase(it); else ++it;
+                        if ((it->first >> 18) != (uint64_t) keys) it = r1_.graphs.erase(it); else ++it;
                 });
         }
         if (graphs_.size() >= kMaxTpGraphs) {
@@ -802,7 +805,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     const bk::PdlScope pdl(true, true);
                     if (!gr.begin(st, er)) return false;
                     embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
-                    body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
+                    body_tp2(rank, w, rows, head, keys, true, -1, vh);
                     if (div) div_rows_tp2(rank, w, rows, keys);
                     return gr.end(st, er, core::CapturedGraph::Priority::Captured);
                 } catch (const std::exception& e) { er = e.what(); return false; }
@@ -862,7 +865,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
                     cudaMemcpyAsync(w.hn, embeds, (size_t) rows * g_.n_embd * 4, cudaMemcpyHostToDevice, st);
                     replicate_streams(w.hn, rows, g_.n_embd, w.streams, st);
                 } else embed_streams(m_.embedding(), w.io, rows, g_.n_embd, w.streams, st);
-                body_tp2(rank, w, rows, head, keys, true, -1, use_vhead);
+                body_tp2(rank, w, rows, head, keys, true, -1, vh);
                 if (div) div_rows_tp2(rank, w, rows, keys);
             }
         } catch (const std::exception& e) { m_.tp_abort_all(); er = e.what(); return false; }
@@ -884,7 +887,7 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     ex->end_window_r0(rows, stream_);
 
     head_full_ = (head == 0 || keep_mode == 0);
-    head_exact_ = (head == 0 || !use_vhead);
+    head_exact_ = (head == 0 || vh == 0);
     last_tp_greedy_ = (head > 0 && keep_mode == 1);
     win_pos_ = pos0, win_rows_ = rows, win_inplace_ = false, win_conv_inplace_ = false, win_row0_ = 0,
     win_seq_ = ex->last_window_seq();
