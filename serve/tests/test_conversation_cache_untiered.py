@@ -36,6 +36,19 @@ class ConversationCacheUntieredConfigTests(unittest.TestCase):
         self.assertEqual(flag_value(inherited, "--conversation-cache-untiered"), "on")
         self.assertEqual(flag_value(overridden, "--conversation-cache-untiered"), "off")
 
+    def test_command_line_overrides_inherited_and_per_model_values(self):
+        flag = "--conversation-cache-untiered"
+        for config, cli in (("on", "off"), ("off", "on")):
+            with self.subTest(cli=cli):
+                path = self._write_conf({
+                    "engine": {"conversation-cache-untiered": config},
+                    "models": [{"model": "a.basalt"}, {"model": "b.basalt", "conversation-cache-untiered": config}],
+                })
+                settings = model_settings(build_parser(), ["--config", path, flag, cli])
+                self.assertEqual([flag_value(words, flag) for _, _, words, _ in settings], [config, config])
+                for _, _, words, overrides in settings:
+                    self.assertEqual(flag_value(words + overrides, flag), cli)
+
     def test_omitted_emits_no_flag(self):
         p = self._write_conf({"models": [{"model": "a.basalt"}]})
         ((_, _, words, _),) = model_settings(build_parser(), ["--config", p])
