@@ -408,7 +408,10 @@ void Session::sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaC
 void Session::sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, int64_t keys, float* out, bool xq) {
     const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
-    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, false, xq);
+    // With keys <= top_k every key participates, so idx_scores/idx_topk return without reading the queries:
+    // skip the index-query norm/quantize/projection (the graph key carries the exact key count, so the two
+    // regimes capture separately). Index-key generation and cache writes stay in sdsa_keys_tp2 either way.
+    sdsa_keys_tp2(rank, w, s, c, x, rows, pos, keys <= g_.top_k, xq);
     const int64_t ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
