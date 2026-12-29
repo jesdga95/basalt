@@ -341,42 +341,7 @@ int main() {
         }
     }
 
-    // 2c. Homes without a RAM tier: the slots beside them are filled from the file, at the start and after a shrink. A cap at
-    // the homes opens no staging, and a tier whose staging fails keeps its homes.
-    {
-        auto spec = make_spec(0, /*keep_homes=*/true, "grow-from-file");
-        spec.diag_tier_ram = 0;
-        const auto run = [&](bool from_file, int cap, int want) {
-            spec.copies_from_file = from_file;
-            spec.diag_tier_vram = cap;
-            core::ExpertTier tier(spec);
-            const bool open = open_with_ext(tier, 0, /*keep_homes=*/true);
-            CHECK(open);
-            for (int round = 0; open && round < 2; ++round) {
-                int n_res = 0;
-                CHECK(tier.slots() == kLayers * want);
-                CHECK(verify_all_resident(tier, 0, data, blob, n_res) && n_res == tier.slots());
-                for (int i = 0; i < kLayers * kExperts; ++i) CHECK(tier.pinned_blob(i / kExperts, i % kExperts) == nullptr);
-                tier.shrink();
-                CHECK(tier.slots() == kLayers * kBaseTarget);
-                tier.grow_start();
-                CHECK(tier.grow_finish());
-            }
-        };
-        run(true, kTotalTarget, kTotalTarget);
-#if defined(BASALT_TEST_BULK_SYNC_FAILURE)
-        const int with = open_events;
-        run(false, kTotalTarget, kBaseTarget);
-        const int without = open_events;
-        CHECK(with > without);
-        run(true, kBaseTarget, kBaseTarget);
-        CHECK(open_events == without);
-        fail_event = without + 1;   // the first one of the staging
-        run(true, kTotalTarget, kBaseTarget);
-        CHECK(open_events == without + 1);
-        fail_event = 0;
-#endif
-    }
+#include "expert_tier_grow_test_file.inc"
 
     // 3. Copies-only tier: lend_all -> reclaim(restore=false) -> grow_start -> grow_finish syncs stream-0 base zeroing.
     {

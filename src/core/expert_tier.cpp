@@ -664,8 +664,9 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    // Only where the cap leaves slots beside the homes. Without the staging the homes serve alone.
-    if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !direct_vram_ssd_ &&
+    // Only on a card with memory of its own, where the cap leaves slots beside the homes. Without the staging the homes
+    // serve alone.
+    if (s_.copies_from_file && homes_.file > 0 && homes_.main > 0 && peers_.empty() && !p.unified && !direct_vram_ssd_ &&
         (cap_per_layer_ < 0 || homes_.main < cap_per_layer_)) {
         std::string why = "cannot pin the staging";
         if (!open_direct_staging(p.max_blob) || !fill_reads_.open(s_.path, s_.fd, why)) {
