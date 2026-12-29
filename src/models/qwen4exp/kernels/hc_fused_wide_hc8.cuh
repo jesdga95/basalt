@@ -22,6 +22,7 @@
 
 namespace basalt::kernels {
 namespace {
+#if BASALT_CUDA_CC >= 90
 // ---------------------------------------------------------------- a wide window in the 8-bit copy form (hc8)
 // More tokens than a tile without int8-row copies: the same stage split over the whole window, matching cn_x, cn_dot,
 // cn_lo, hc_up_main_mma8<..., false>, hc_router_rows and hc_top10 bit for bit.
@@ -334,15 +335,7 @@ __global__ void __launch_bounds__(THREADS) hc_wide_top10_kernel(const __grid_con
 }
 #endif
 
-struct DevInfo {
-    std::atomic<bool> checked{false};
-    bool ok = false;
-    int sms = 0;
-    float* t10 = nullptr;                 // [NE] fixed logits for the top-10's dry run, then [sms][2 * KT] float scratch
-    unsigned long long* lg = nullptr;     // [NSLOT][MAXT][NE] tagged router logits (zero: no tag)
-    float* cn = nullptr;                  // [NSLOT][MAXT * CN_HS * CN_ROWS + MAXT * CN_HS] (HcLaunch::cnp)
-    char* wide = nullptr;                 // [kWideSlots][kWideSlotBytes]: the wide reads' scratch (WideArgs)
-};
+#endif  // BASALT_CUDA_CC >= 90
 // a wide read's scratch for kHcMaxWindow tokens; consecutive reads take turns (a read on another stream beside one)
 constexpr int kWideSlots = 2;
 constexpr size_t kWideXq = (size_t) kHcMaxWindow * (D / 32) * sizeof(HcQ81), kWideCnp = (size_t) kHcMaxWindow * CN_HS * CN_ROWS * 4,
@@ -350,6 +343,16 @@ constexpr size_t kWideXq = (size_t) kHcMaxWindow * (D / 32) * sizeof(HcQ81), kWi
 constexpr size_t kWideSlotBytes = (kWideXq + kWideCnp + kWideCns + kWideLoq + 1023) & ~(size_t) 1023;
 int g_wide_slot = 0;
 constexpr size_t CN_SLOT = (size_t) CN_PART + CN_SSN;
+struct DevInfo {
+    std::atomic<bool> checked{false};
+    bool ok = false;
+    int major = 0;
+    int sms = 0;
+    float* t10 = nullptr;                 // [NE] fixed logits for the top-10's dry run, then [sms][2 * KT] float scratch
+    unsigned long long* lg = nullptr;     // [NSLOT][MAXT][NE] tagged router logits (zero: no tag)
+    float* cn = nullptr;                  // [NSLOT][MAXT * CN_HS * CN_ROWS + MAXT * CN_HS] (HcLaunch::cnp)
+    char* wide = nullptr;                 // [kWideSlots][kWideSlotBytes]: the wide reads' scratch (WideArgs)
+};
 DevInfo g_dev[16];
 std::mutex g_dev_mu;
 
@@ -369,11 +372,12 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+            d.major = major;
             d.sms = sms;
-            d.ok = basalt::core::cuda_cc_is_ours(major, minor) && optin >= SMEM + 1024 &&
+            d.ok = ((major == 8 && minor >= 9) || basalt::core::cuda_cc_is_ours(major, minor)) && optin >= SMEM + 1024 &&
                    cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
                    cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess &&
+                   (major < 9 || cudaMalloc((void**) &d.wide, (size_t) kWideSlots * kWideSlotBytes) == cudaSuccess) &&
                    cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
                    cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess;
             if (d.ok) {   // distinct logits with a few ties, so the dry run takes the usual path
@@ -382,10 +386,12 @@ const DevInfo& dev_info() {
                 d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
             for (int t = 0; t < MAXT && d.ok; ++t) {
-                for (int f = 0; f < (kKernelStamps ? 4 : 2) && d.ok; ++f)
-                    d.ok = cudaFuncSetAttribute(read_kernel(f >> 1 != 0, (f & 1) != 0, t + 1), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
-                d.ok = d.ok && cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
-                d.ok = d.ok && cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                for (int f = 0; f < (major >= 9 ? 4 : 2) && d.ok; ++f)
+                    d.ok = cudaFuncSetAttribute(kKernels[f >> 1][f & 1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+#if BASALT_CUDA_CC >= 90
+                d.ok = d.ok && (major < 9 || cudaFuncSetAttribute(kWideX[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess);
+                d.ok = d.ok && (major < 9 || cudaFuncSetAttribute(kWideX8[t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess);
+#endif
             }
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);

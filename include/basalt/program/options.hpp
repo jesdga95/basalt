@@ -60,6 +60,8 @@ struct CommonOptions {
     }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::vector<basalt::adapter::Named> adapters;   ///< --adapter, by name: taken by the models that have places for them
+    bool prompt_replay = false;   ///< --prompt-replay: a prompt read's later layers run its last window of rows only
+    bool short_text_guard = false;   ///< --short-text-guard: a short text's rows keep off the experts of its first token
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
@@ -190,6 +192,13 @@ struct CommonOptions {
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
     /// --serve: keep an earlier boundary for edits near the end of a long text read.
     bool late_edit_checkpoint = false;
+    // Keep only exact prefill snapshots when the decoder changes recurrent state.
+    bool prefill_only_cache = false;
+    // LPTune: the learned recurrent-state edit, one per continuing response. Opt-in; off by default.
+    bool lptune = false;
+    std::string lptune_file;
+    float lptune_strength = 1.0f;
+    bool lptune_strength_given = false;
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;

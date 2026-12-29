@@ -15,52 +15,85 @@ namespace basalt::kernels {
 namespace {
 // ---------------------------------------------------------------- primitives
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void mbar_init_nofence(uint64_t* bar, unsigned count) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
-}
-__device__ __forceinline__ void mbar_init_fence() {
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-}
 __device__ __forceinline__ void mbar_init(uint64_t* bar, unsigned count) {
-    mbar_init_nofence(bar, count);
-    mbar_init_fence();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(bar)), "r"(count) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#else
+    (void) bar; (void) count;
+#endif
 }
 __device__ __forceinline__ void mbar_expect_tx(uint64_t* bar, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(bar)), "r"(bytes) : "memory");
+#else
+    (void) bar; (void) bytes;
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* bar, unsigned ph) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     unsigned done = 0;
     while (!done) {
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done) : "r"(smem_u32(bar)), "r"(ph) : "memory");
     }
+#else
+    (void) bar; (void) ph;
+#endif
+}
+__device__ __forceinline__ void mbar_arrive(uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(bar)) : "memory");
+#else
+    (void) bar;
+#endif
 }
 __device__ __forceinline__ void bulk_g2s(void* dst, const void* src, unsigned bytes, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
                  ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(bar)) : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) bar;
+#endif
 }
 // A 2D tensor copy (box of the map) at element coordinates (x, y) into shared memory, completing on bar.
 __device__ __forceinline__ void tma_2d(void* dst, const CUtensorMap* map, int x, int y, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) bar;
+#endif
 }
 __device__ __forceinline__ void tma_3d(void* dst, const CUtensorMap* map, int x, int y, int z, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4}], [%5];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) z; (void) bar;
+#endif
 }
 __device__ __forceinline__ void tma_4d(void* dst, const CUtensorMap* map, int x, int y, int z, int w, uint64_t* bar) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.4d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3, %4, %5}], [%6];"
                  ::"r"(smem_u32(dst)), "l"(reinterpret_cast<uint64_t>(map)), "r"(x), "r"(y), "r"(z), "r"(w), "r"(smem_u32(bar))
                  : "memory");
+#else
+    (void) dst; (void) map; (void) x; (void) y; (void) z; (void) w; (void) bar;
+#endif
 }
 __device__ __forceinline__ void prefetch_l2(const void* p, size_t bytes) {   // 16-byte aligned, multiple of 16
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     const char* c = (const char*) p;
     for (size_t o = 0; o < bytes; o += 65536) {
         const unsigned sz = (unsigned) (bytes - o < 65536 ? bytes - o : 65536);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(c + o), "r"(sz) : "memory");
     }
+#else
+    (void) p; (void) bytes;
+#endif
 }
 // DBG: the bench's phase times (a separate instantiation of the kernel); otherwise no code at all
 template <bool DBG>
@@ -274,8 +307,8 @@ __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
     return {a.q_inject, a.s_inject, LR, HC, d - CN_G * CN_HS};
 }
 // Warp w's rows [4 w, 4 w + 4) (weights and scales of the half-stream) by two tensor copies into shared memory on
-// bars[w], its scales at CN_SWT per warp.  False: no rows for this warp (no w_inject, or 4 * warp >= w.nrows), leaving
-// the warp's barrier untouched.
+// bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
+// untouched.
 // dw (non-null, the int8-row form's w_down rows): the rows' scales into dw[0..nrows), read before the dependency wait
 __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                          float* dw = nullptr) {
@@ -284,7 +317,13 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
     if (dw != nullptr && a.i8_down != nullptr && w.row0 < LR && tid < w.nrows)
         dw[tid] = __ldg(reinterpret_cast<const float*>(a.i8_down + (size_t) LR * D) + w.row0 + tid);
     const int warp = tid >> 5, lane = tid & 31;
-    if (4 * warp >= w.nrows) return false;
+    if (4 * warp >= w.nrows) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        if (lane == 0) mbar_arrive(&bars[warp]);
+#endif
+        return true;
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     if (lane == 0) {
         const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
         const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
@@ -294,6 +333,24 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
         tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
         if (!i8) tma_2d(smem + CN_WB + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
     }
+#else
+    (void) bars; (void) tm;
+    for (int r = 0; r < 4; ++r) {
+        const char* src_q = reinterpret_cast<const char*>(w.q + (size_t) (4 * warp + r) * D + w.hs * CN_W);
+        char* dst_q = smem + (4 * warp + r) * CN_W;
+        for (int c = lane; c < CN_W / 16; c += 32) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst_q + c * 16)), "l"(src_q + c * 16) : "memory");
+        }
+        if (lane < CN_SB / 16) {
+            const char* src_s = reinterpret_cast<const char*>(w.s + (size_t) (4 * warp + r) * (D / G8) + w.hs * (CN_W / G8));
+            char* dst_s = smem + CN_WB + warp * CN_SWT + r * CN_SB;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"(smem_u32(dst_s + lane * 16)), "l"(src_s + lane * 16) : "memory");
+        }
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     return true;
 }
 // x of the half-stream for every token into shared memory as two planes per token ([T][2][CN_W / 8] float4: floats 0-3,
@@ -391,7 +448,13 @@ template <int T>
 __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp) {
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     mbar_wait(&bars[warp], ph);
+#else
+    (void) bars; (void) ph;
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncwarp();
+#endif
     const int soff = CN_WB + warp * CN_SWT;
     const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF);
     float acc[4 * T];

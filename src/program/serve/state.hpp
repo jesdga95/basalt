@@ -497,6 +497,7 @@ public:
     bool in_eof{};
     std::mutex ram_stop_mu{};
     std::string ram_stop_reason{};
+    std::atomic<int64_t> ram_trim_ms{-1};   // when the guard last trimmed at RamLevel::Critical (steady ms; -1: not)
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_cgroup_avail{};
@@ -513,6 +514,8 @@ public:
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
+        bool lptune_edited = false;    ///< this reply's state already carries the LPTune edit
+        bool lptune_pending = false;   ///< the reply has tokens but the edit has not applied yet
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
         std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
@@ -582,6 +585,7 @@ public:
         int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         bool pend_limit = false;    ///< keep folded shared-prefix tail groups within round_rows(1)
+        double pend_read_ms = 0.0;   ///< ms spent reading deferred prompt tokens (w.reading), reported on BDONE
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
         bool gap_armed = false;

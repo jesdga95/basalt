@@ -31,6 +31,8 @@
 #include <cerrno>
 #include <iterator>
 #include <limits>
+#include <optional>
+#include <sstream>
 #include <thread>
 
 namespace basalt::program::serve {

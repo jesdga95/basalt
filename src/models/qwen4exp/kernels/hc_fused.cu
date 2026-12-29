@@ -10,18 +10,15 @@
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
-#include "basalt/kernels/stamps.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cooperative_groups.h>
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <unordered_map>
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <cfloat>
 #include <cmath>
@@ -62,7 +59,13 @@ namespace basalt::kernels {
 
 #ifdef HC_FUSED_VARIANT
 bool hc_fused_supported_a3b() { return dev_info().ok; }
-void hc_fused_set_debug_a3b(unsigned long long* dbg) { g_dbg = kKernelStamps ? dbg : nullptr; }
+void hc_fused_set_debug_a3b(unsigned long long* dbg) {
+#if BASALT_CUDA_CC >= 90
+    g_dbg = dbg;
+#else
+    (void) dbg;
+#endif
+}
 #else
 bool hc_fused_supported_a3b();
 void hc_fused_set_debug_a3b(unsigned long long* dbg);
@@ -70,7 +73,9 @@ void hc_fused_set_debug_a3b(unsigned long long* dbg);
 bool hc_fused_supported() { return dev_info().ok && hc_fused_supported_a3b(); }
 void hc_fused_init() { (void) hc_fused_supported(); }
 void hc_fused_set_debug(unsigned long long* dbg) {
-    g_dbg = kKernelStamps ? dbg : nullptr;
+#if BASALT_CUDA_CC >= 90
+    g_dbg = dbg;
+#endif
     hc_fused_set_debug_a3b(dbg);
 }
 #endif
@@ -78,7 +83,8 @@ void hc_fused_set_debug(unsigned long long* dbg) {
 #ifdef HC_FUSED_VARIANT   // another width's build keeps its copies of these to itself
 namespace {
 #endif
-// cuTensorMapEncodeTiled from the driver.
+#if BASALT_CUDA_CC >= 90
+// cuTensorMapEncodeTiled from the driver; the maps of a read's 8-bit matrices, kept per q_down.
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
                               const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
                               CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -114,24 +120,18 @@ bool tmap_2d(CUtensorMap* m, const void* base, CUtensorMapDataType ty, uint64_t 
 struct CnMaps {
     CUtensorMap tm[6];
     bool ok;
-    std::array<const void*, 5> other_addresses;
 };
 // The tensor maps of a read's 8-bit matrices; false when one failed.
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     static std::mutex mu;
-    static std::unordered_multimap<const void*, CnMaps> cache;
+    static std::unordered_map<const void*, CnMaps> cache;
     std::lock_guard<std::mutex> lk(mu);
     // the int8-row form: its codes in place of the 8-bit copies' (their scales are read from global memory)
     const void* qdown = h.i8_down != nullptr ? (const void*) h.i8_down : (const void*) h.q_down;
     const void* qup = h.i8_up != nullptr ? (const void*) h.i8_up : (const void*) h.q_up;
-    const std::array<const void*, 5> other_addresses = {h.i8_down ? nullptr : h.s_down, h.q_inject,
-                                                        h.q_inject ? h.s_inject : nullptr, qup,
-                                                        h.i8_up ? nullptr : h.s_up};
-    const auto [first, last] = cache.equal_range(qdown);
-    auto it = std::find_if(first, last, [&](const auto& entry) { return entry.second.other_addresses == other_addresses; });
-    if (it == last) {
+    auto it = cache.find(qdown);
+    if (it == cache.end()) {
         CnMaps c{};
-        c.other_addresses = other_addresses;
         constexpr auto U64 = CU_TENSOR_MAP_DATA_TYPE_UINT64, U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
         c.ok = tmap_2d(&c.tm[0], qdown, U64, D / 8, LR, D, CN_W / 8, 4) &&
                (h.i8_down != nullptr || tmap_2d(&c.tm[1], h.s_down, U16, D / G8, LR, D / G8 * 2, CN_W / G8, 4)) &&
@@ -143,11 +143,12 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
         const cuuint64_t sd[3] = {SU8, N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) N * SU8 * 2};
         const cuuint32_t sb[3] = {SU8, UPCM_SL, HC};
         c.ok = c.ok && tmap(&c.tm[4], qup, U64, 4, qd, qs, qb) && (h.i8_up != nullptr || tmap(&c.tm[5], h.s_up, U16, 3, sd, ss, sb));
-        it = cache.emplace(qdown, c);
+        it = cache.emplace(qdown, c).first;
     }
     std::copy(it->second.tm, it->second.tm + 6, tm);
     return it->second.ok;
 }
+#endif  // BASALT_CUDA_CC >= 90
 #ifdef HC_FUSED_VARIANT
 }  // namespace
 #endif
@@ -180,7 +181,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
         HcFusedArgs& h = L.a;
         bool q8 = false;
         if (h.q_down == nullptr) {
-            const bool i8 = a.i8_down != nullptr && a.i8_up != nullptr;   // the int8-row form needs no 8-bit down and up
+            const bool i8 = d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr;   // the int8-row form needs no 8-bit down and up
             q8 = (hc8_lookup(a.w_down, &h.q_down, &h.s_down) || i8) && (hc8_lookup(a.w_up, &h.q_up, &h.s_up) || i8) &&
                  (a.w_inject == nullptr || hc8_lookup(a.w_inject, &h.q_inject, &h.s_inject));
             for (int r = 0; q8 && r < 4; ++r) {
@@ -190,7 +191,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
                 if (h.pf[r] != nullptr && hc8_lookup(h.pf[r], &q, &sc, &bytes)) { h.pf[r] = q; h.pf_bytes[r] = bytes; }
             }
         } else {
-            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || (a.i8_down != nullptr && a.i8_up != nullptr)) &&
+            q8 = ((h.q_up != nullptr && h.s_down != nullptr && h.s_up != nullptr) || (d.major >= 9 && a.i8_down != nullptr && a.i8_up != nullptr)) &&
                  (a.w_inject == nullptr || (h.q_inject != nullptr && h.s_inject != nullptr));
         }
         if (!q8) {
@@ -202,14 +203,19 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     L.cnp = d.cn + (size_t) L.slot * CN_SLOT;
     L.cns = L.cnp + CN_PART;
     L.lg64 = d.lg + (size_t) L.slot * MAXT * NE;
-    CUtensorMap maps[6];
-    if (!cn_maps(L.a, maps)) {
-        basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
-        std::exit(1);
+#if BASALT_CUDA_CC >= 90
+    if (d.major >= 9) {
+        CUtensorMap maps[6];
+        if (!cn_maps(L.a, maps)) {
+            basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
+            std::exit(1);
+        }
+        std::memcpy(L.tm, maps, sizeof L.tm);
     }
-    std::memcpy(L.tm, maps, sizeof L.tm);
+#endif
+    const bool use_i8 = d.major >= 9 && a.i8_down != nullptr;
     L.nu = up_q8_inline(a) ? CN_MIN_NU : 0;   // whole q8_1 blocks
-    launch_pdl(read_kernel(g_dbg != nullptr, a.i8_down != nullptr, a.T), dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
+    launch_pdl(kKernels[use_i8 ? 1 : 0][g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -218,6 +224,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream, bool chain = 
     }
 }
 
+#if BASALT_CUDA_CC >= 90
 // A wide window in the int8-row form (HcFusedArgs::i8_down): the stages as kernels over the whole window (hc_wide_*).
 static void hc_fused_read_wide(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
@@ -357,6 +364,7 @@ static void hc_fused_read_wide_hc8(const HcFusedArgs& a, void* stream) {
         std::exit(1);
     }
 }
+#endif  // BASALT_CUDA_CC >= 90
 
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The tiles
@@ -392,6 +400,7 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         hc_fused_read_tile(a, stream);
         return;
     }
+#if BASALT_CUDA_CC >= 90
     if (LR == THREADS && a.i8_down != nullptr && a.i8_up != nullptr && a.w_router == nullptr && a.pub_ctr == nullptr) {
         hc_fused_read_wide(a, stream);
         return;
@@ -400,6 +409,7 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
         hc_fused_read_wide_hc8(a, stream);
         return;
     }
+#endif
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);

@@ -5,13 +5,14 @@
 #pragma once
 
 #include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/throw.hpp"
+#include "../../../kernels/cuda/mx_mma.cuh"
 
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <cstdint>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -93,6 +94,10 @@ __device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void tc_mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    basalt::kernels::mxmma::mma_e4m3_f32(c, a, b0, b1);
 }
 #endif
 
@@ -315,7 +320,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                     sm.s[grp][g + 8][kk + 1] = ((float) acc_hi[3] * qs_hi1 + (float) acc_lo[3] * qs_lo1) * ks_1;
                 }
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -448,7 +453,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                         o[j][3] += ((float) acc_hi[3] + (float) acc_lo[3] * kPLoScale) * ps1;
                     }
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
@@ -571,7 +576,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 sm.s[grp][g][kk] = ((float) acc_hi[0] * qs_hi0 + (float) acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = ((float) acc_hi[1] * qs_hi0 + (float) acc_lo[1] * qs_lo0) * ks_1;
             } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 float acc_hi[4] = {}, acc_lo[4] = {};
 #pragma unroll
                 for (int ks = 0; ks < 4; ++ks) {
@@ -660,7 +665,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                     o[j][0] += ((float) acc_hi[0] + (float) acc_lo[0] * kPLoScale) * ps0;
                     o[j][1] += ((float) acc_hi[1] + (float) acc_lo[1] * kPLoScale) * ps0;
                 } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     float acc_hi[4] = {}, acc_lo[4] = {};
                     tc_mma_e4m3(acc_hi, ph, b0, b1);
                     tc_mma_e4m3(acc_lo, pl, b0, b1);
@@ -690,7 +695,7 @@ __global__ void __launch_bounds__(kTcThreads, 3) attend_rows_tc_kernel(
     const int32_t n = pos[r0 + (int) blockIdx.x] + 1;
     const int32_t nk = n > top_k ? top_k : n;
     if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                   || F == KvFmt::Fp8
 #endif
     ) {
@@ -706,7 +711,7 @@ __global__ void __launch_bounds__(kTcThreads, 4) attend_rows_tc_h8_sel_kernel(
     int top_k, float scale, const uint8_t* __restrict__ cache, int64_t cs, float* __restrict__ out) {
     extern __shared__ __align__(16) uint8_t dyn_smem[];
     if constexpr (F == KvFmt::Int8
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                   || F == KvFmt::Fp8
 #endif
     )
@@ -720,7 +725,7 @@ inline void optin_tc_smem(K kernel) {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
     if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int) sizeof(AttnTcSmem<MAX_H>)) != cudaSuccess)
-        basalt::throw_runtime("mistral5 sdsa_attend_rows: smem opt-in failed");
+        throw std::runtime_error("mistral5 sdsa_attend_rows: smem opt-in failed");
 }
 
 template <KvFmt F, int MAX_H>

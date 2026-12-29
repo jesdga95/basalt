@@ -138,6 +138,8 @@ struct LoadRequest {
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
     int64_t prompt_cache_every = 0;   ///< token interval for checkpoints inside a long prompt (0: off)
     bool reproducible = false;        ///< avoid placement decisions based on transfer completion times
+    std::string lptune_file;          ///< --lptune-file: the adapter file (empty: beside the pack)
+    float lptune_strength = 0.f;      ///< --lptune-strength: the edit scale (0: the edit does not run)
 };
 
 struct DecodeRequest {
@@ -160,6 +162,10 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
     /// Upper bound on reply tokens left including this window, or zero if unknown. A scheduling hint only.
     int64_t output_remaining = 0;
+    /// Row zero consumes the first generated token, after every prompt row has committed.
+    bool first_continuation = false;
+    /// Remaining prompt rows waiting behind this decode window (0 when decoding alone).
+    int64_t prompt_rows = 0;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
@@ -224,6 +230,9 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    /// Optional, for a model with checkpoints_inside(): the running state after this position, inside the tokens and not at
+    /// their end, goes to `checkpoint` on the calling thread before prefill_chunk returns; the read does not stop there.
+    int64_t checkpoint_at = -1;
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
@@ -541,6 +550,9 @@ public:
     virtual Result restore_cells_read(const std::vector<core::ConversationKv>& shapes, core::ConversationKvRead& kv, int64_t positions);
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n);
+    /// Replay the recurrent-state edit at `pos` while a same-reply continuation rebuilds its state, before the
+    /// reply's tokens are read again. True when the model has no edit or it applied.
+    virtual Result replay_lptune(int64_t pos) { (void) pos; return {}; }
     /// Conversations shorter than this are cheaper to read again than to keep on disk.
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
@@ -610,6 +622,11 @@ public:
     /// The VRAM reply line of the last set_vram_reserve or set_low_memory when the model writes its own (with what it
     /// lent and could lend); empty: the shared server writes its short line.  Taken once.
     virtual std::string take_vram_line();
+    /// --profile: per-window GPU stage breakdown accumulated since the last call (empty when off or none).  Taken once.
+    virtual std::string take_profile_report() { return {}; }
+
+    /// Windows: between requests, give back the commit WDDM charged for the GPU allocations made since the last sweep.
+    virtual void vram_commit_sweep() {}
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid);
@@ -738,6 +755,9 @@ public:
     virtual bool kv_resident_auto() const { return false; }
     /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
     virtual int planned_spec(const program::CommonOptions& o) const;
+    /// False when --route-tail-skip cannot run on more than one card.
+    virtual bool route_tail_skip_multi_card() const { return true; }
+    virtual bool checkpoints_inside() const { return false; }
     /// The flags the quality gate starts this model with, space separated.
     virtual const char* quality_flags() const { return ""; }
     /// The widest window the gate scores on this model; 0 takes what the request asks.

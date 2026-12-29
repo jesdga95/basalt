@@ -36,6 +36,13 @@ constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per wa
 // code takes registers from the other's
 template <int T, bool DBG, bool I8>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ < 900
+    if constexpr (I8) {
+        (void) L;
+        __trap();
+    } else {
+#endif
     extern __shared__ __align__(128) char smem[];
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
     __shared__ __align__(8) uint64_t dbars[WARPS];   // the down items' rows, per warp
@@ -73,7 +80,10 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     if (!L.chain) pdl_wait();
     if (L.early == 2) pdl_launch_dependents();
     stamp<DBG>(dbg, b, 1, tid);
-    unsigned up_ph = 0, rt_ph = 0, dn_ph = 0, lo_ph = 0;
+#if __CUDA_ARCH__ >= 900
+    unsigned up_ph = 0, rt_ph = 0;
+#endif
+    unsigned dn_ph = 0, lo_ph = 0;
     while (item < it.end) {
         if (item < it.up) {
             const int d = item;
@@ -100,7 +110,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
             uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
             float* const s_udw = reinterpret_cast<float*>(reinterpret_cast<char*>(sc8) + UPSC_B);   // the slots' row scales
+#if __CUDA_ARCH__ >= 900
             if (tid == 0) hc_up_tma(sl, smem, sc8, &tms[4], &bars[0], I8);   // ahead of R'
+#else
+            hc_up_cp(a, sl, tid, smem, sc8);
+#endif
             if (I8 && tid < HC * UPCM_SL) {   // the slots' row scales, ahead of the wait
                 const int c = tid / UPCM_SL, dd = tid - c * UPCM_SL;
                 s_udw[tid] = dd < sl.nc ? __ldg(reinterpret_cast<const float*>(a.i8_up + (size_t) D * LR) + c * N + sl.c0 + dd) : 0.0f;
@@ -109,25 +123,37 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             // the down items' sums by two bulk copies once they are all stored (past the item's shared memory), where
             // they fit; else read from global memory
             const int lst_off = (int) (((reinterpret_cast<char*>(s_udw + HC * UPCM_SL) - smem) + 127) & ~127);
+#if __CUDA_ARCH__ >= 900
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
+#else
+            const bool lst = false;
+#endif
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
             if (tid == 0) {
-                qpeek = __nv_atomic_load_n(&sy->q.v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+                qpeek = *reinterpret_cast<const volatile unsigned*>(&sy->q.v);
                 while (ld_acquire(&sy->down.v) < (unsigned) CN_ND) {}
+#if __CUDA_ARCH__ >= 900
                 if (lst) {
                     asm volatile("fence.proxy.async;" ::: "memory");
                     mbar_expect_tx(&lbar, lst_p + lst_s);
                     bulk_g2s(lsm, L.cnp, lst_p, &lbar);
                     bulk_g2s(lsm + T * CN_HS * CN_ROWS, L.cns, lst_s, &lbar);
                 }
+#endif
             }
             __syncthreads();
             stamp<DBG>(dbg, b, 2, tid);
+#if __CUDA_ARCH__ >= 900
             hc_up_main_mma8<T, DBG, I8>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
                                     item == it.up, lst ? &lbar : nullptr, lo_ph, &bars[0], up_ph,
                                     I8 ? s_udw : nullptr);
             up_ph ^= 1u;
+#else
+            hc_up_main_mma8<T, DBG, I8>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
+                                    item == it.up, lst ? &lbar : nullptr, lo_ph, nullptr, 0u,
+                                    I8 ? s_udw : nullptr);
+#endif
             if (lst) lo_ph ^= 1u;
             if (a.w_router != nullptr) {   // nothing waits on it without a router
                 __syncthreads();
@@ -164,8 +190,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
             char* const rt_p = smem + RT_MAX_ROWS * N * 2;
+            const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
+#if __CUDA_ARCH__ >= 900
             if (tid == 0) {   // the rows into shared memory while the up slices run
-                const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
                 mbar_expect_tx(&bars[1], bytes + (sh ? N * 2 : 0));
                 bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
                 if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, N * 2, &bars[1]);
@@ -173,6 +200,27 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
             mbar_wait(&bars[1], rt_ph);
             rt_ph ^= 1u;
+#else
+            {
+                const unsigned n16 = bytes >> 4;
+                const char* src_r = reinterpret_cast<const char*>(a.w_router + (size_t) e0 * N);
+                for (unsigned q = (unsigned) tid; q < n16; q += THREADS) {
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                 ::"r"(smem_u32(smem + (q << 4))), "l"(src_r + ((size_t) q << 4)) : "memory");
+                }
+                if (sh) {
+                    const char* src_sh = reinterpret_cast<const char*>(a.w_gate_sh);
+                    for (unsigned q = (unsigned) tid; q < (unsigned) (N * 2 / 16); q += THREADS) {
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                                     ::"r"(smem_u32(smem + bytes + (q << 4))), "l"(src_sh + ((size_t) q << 4)) : "memory");
+                    }
+                }
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+            }
+            cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
+            asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+#endif
             stamp<DBG>(dbg, b, 4, tid);
             hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
                               tag, sh);
@@ -209,41 +257,34 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     stamp<DBG>(dbg, b, 7, tid);
     if (tid == 0) {
         __threadfence();
-        // Wrap the exit count atomically. Acquire all claims and stage updates
-        // before advancing the tag or recycling this slot's other counters.
-        if (atomicInc(&sy->exit.v, (unsigned) nb - 1) == (unsigned) nb - 1) {
+        if (atomicAdd(&sy->exit.v, 1u) == (unsigned) nb - 1) {
+            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0; sy->exit.v = 0;
             __threadfence();
-            sy->epoch.v += 1u; sy->q.v = 0; sy->down.v = 0; sy->up.v = 0;
         }
     }
+#if __CUDA_ARCH__ < 900
+    }
+#endif
+#elif defined(__CUDA_ARCH__)
+    (void) L;
+    __trap();
+#endif
 }
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
-template <int T, bool DBG>
-KernelFn read_kernel_of(bool i8) { return i8 ? hc_fused_kernel<T, DBG, true> : hc_fused_kernel<T, DBG, false>; }
-// a window's kernel by its rows and form (the 8-bit copies, the int8-row form)
-template <bool DBG>
-KernelFn read_kernel_by(int T, bool i8) {
-    static_assert(MAXT == 8, "a case per window width");
-    switch (T) {
-#define X(T) case T: return read_kernel_of<T, DBG>(i8);
-        X(1) X(2) X(3) X(4) X(5) X(6) X(7)
-#undef X
-        default: return read_kernel_of<MAXT, DBG>(i8);
-    }
-}
-// dbg: the bench's stamping instances (stamps.hpp)
-template <bool STAMPS = kKernelStamps>
-KernelFn read_kernel(bool dbg, bool i8, int T) {
-    if constexpr (STAMPS) {
-        if (dbg) return read_kernel_by<true>(T, i8);
-    }
-    return read_kernel_by<false>(T, i8);
-}
-
-unsigned long long* g_dbg = nullptr;   // set in a build with the stamping instances only
+// [form: the 8-bit copies, the int8-row form][bench stamps][T - 1]
+constexpr KernelFn kKernels[2][2][MAXT] = {
+    {{hc_fused_kernel<1, false, false>, hc_fused_kernel<2, false, false>, hc_fused_kernel<3, false, false>, hc_fused_kernel<4, false, false>,
+      hc_fused_kernel<5, false, false>, hc_fused_kernel<6, false, false>, hc_fused_kernel<7, false, false>, hc_fused_kernel<8, false, false>},
+     {hc_fused_kernel<1, true, false>, hc_fused_kernel<2, true, false>, hc_fused_kernel<3, true, false>, hc_fused_kernel<4, true, false>,
+      hc_fused_kernel<5, true, false>, hc_fused_kernel<6, true, false>, hc_fused_kernel<7, true, false>, hc_fused_kernel<8, true, false>}},
+    {{hc_fused_kernel<1, false, true>, hc_fused_kernel<2, false, true>, hc_fused_kernel<3, false, true>, hc_fused_kernel<4, false, true>,
+      hc_fused_kernel<5, false, true>, hc_fused_kernel<6, false, true>, hc_fused_kernel<7, false, true>, hc_fused_kernel<8, false, true>},
+     {hc_fused_kernel<1, true, true>, hc_fused_kernel<2, true, true>, hc_fused_kernel<3, true, true>, hc_fused_kernel<4, true, true>,
+      hc_fused_kernel<5, true, true>, hc_fused_kernel<6, true, true>, hc_fused_kernel<7, true, true>, hc_fused_kernel<8, true, true>}}};
+unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
-#endif
+#endif  // FZ_DEV_ONLY
 }  // namespace
 }  // namespace basalt::kernels
