@@ -151,6 +151,27 @@ std::optional<int> finish_flags(Options& o) {
                            "a row's length is its strength there (1: removed), and layers=A-B picks the layers", o.ablate_file.c_str());
         return 2;
     }
+    if (!o.lptune && (o.lptune_strength_given || !o.lptune_file.empty())) {
+        basalt::log::error("basalt", "--lptune-file and --lptune-strength require --lptune");
+        return 2;
+    }
+    if (o.lptune) {
+        if ((!o.serve && !o.gpu_plan) || o.diag_batch_check) {
+            basalt::log::error("basalt", "LPTune requires basalt serve");
+            return 2;
+        }
+        // Never turn state from a generated continuation into a later native prompt.
+        o.prefill_only_cache = true;
+        if (o.batch > 1) {
+            basalt::log::error("basalt", "LPTune prompt caching requires a single slot");
+            return 2;
+        }
+        o.batch = 1;
+        o.conversation_cache_mib = 0;
+        o.conversation_cache_disk_mib = 0;
+        o.conversation_cache_dir.clear();
+        if (o.lptune_strength > 0) o.lossy.push_back({"--lptune", "the learned edit changes the recurrent state the response continues from"});
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;

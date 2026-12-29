@@ -240,7 +240,10 @@ Flow Request::restore() {
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
     // every source checks its own adapter: a parked conversation may hold the wanted one when the live
     // conversation does not
-    if (runtime_.o.prompt_cache > 0) respell_prompt();
+    // Keep the model's prefill checkpoints and their matching KV rows. A live
+    // generated tail may already contain a state edit even on a cancelled turn.
+    if (runtime_.o.prefill_only_cache) runtime_.live_ok = false;
+    if (runtime_.o.prompt_cache > 0 && !runtime_.o.prefill_only_cache) respell_prompt();
     // Compare against the post-respell prompt and media positions so a yielded read before the first image resumes.
     if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
@@ -256,7 +259,7 @@ Flow Request::restore() {
         // the slots: an idle slot that holds the start of this prompt (the conversation it served last) is a
         // source too - its sessions are copied back below, so only the new part is read
         SlotStart<ConvCheckpoint> from;
-        if (runtime_.o.prompt_cache > 0 && runtime_.slots_copy_checkpoints()) {
+        if (runtime_.o.prompt_cache > 0 && !runtime_.o.prefill_only_cache && runtime_.slots_copy_checkpoints()) {
             from = slot_start(runtime_.bs, own_slot, want_adapter, resume, runtime_.slots_share_cells() && !in_slot, eligible);
             // The solo session's chain is slot 0's conversation, a source for requests in another slot.
             if (in_slot && runtime_.slot0_solo() && solo_book.adapter == want_adapter)
@@ -285,7 +288,9 @@ Flow Request::restore() {
                 }
         }
         match_slots();
-        parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
+        // under prefill-only caching a parked slot image may carry an edited live tail: never reuse it as a new prompt's state
+        parked = runtime_.o.prefill_only_cache ? basalt::core::ConversationCache::Match{}
+                                               : runtime_.conversations->best(ids32, runtime_.req_imgs, want_adapter);
         in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
         in_live = parked.live;
         // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
