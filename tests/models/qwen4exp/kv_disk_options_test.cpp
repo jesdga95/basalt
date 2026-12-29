@@ -190,16 +190,16 @@ int main() {
         if (!expect_err(o, false, "single active conversation", "batch=2")) ++fail;
     }
 
-    // Conversation parking/restoration rejected.
+    // Conversation parking/restoration is supported with --kv-disk (streaming disk & RAM snapshots).
     {
         Options o = base_valid();
         o.conversation_cache_mib = 512;
-        if (!expect_err(o, false, "conversation parking", "ram parking")) ++fail;
+        if (!expect_null(o, false, "ram parking")) ++fail;
     }
     {
         Options o = base_valid();
         o.conversation_cache_disk_mib = 1024;
-        if (!expect_err(o, false, "conversation parking", "disk parking")) ++fail;
+        if (!expect_null(o, false, "disk parking")) ++fail;
     }
 
     // Split mode and diag_gpu_same rejected.

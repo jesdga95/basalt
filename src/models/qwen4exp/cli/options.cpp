@@ -171,8 +171,6 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
     }
     if (o.max_running > 1 || o.batch > 1)
         return "--kv-disk currently supports only a single active conversation (--max-running 1)";
-    if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
-        return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
     if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
     if (o.gpus.mode == basalt::program::GpuMode::Peer && o.gpus.cards.size() > 1 && !o.no_prompt_split)
         return "--kv-disk with --gpu-mode peer requires --no-prompt-split";

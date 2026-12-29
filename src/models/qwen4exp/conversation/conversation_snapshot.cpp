@@ -4,6 +4,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
@@ -104,13 +105,16 @@ std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
 
 bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error) {
     if (st.kv_disk != nullptr) {
-        error = "conversation snapshot: disk-backed KV (--kv-disk) does not support conversation parking/restoration";
-        return false;
+        if (st.kv_mode != 1 || st.kv_q4 || st.kv_hybrid || st.kv_k8v5 || st.kv_disk_layer < 0 ||
+            l.cells / l.page_size > st.kv_disk->max_blocks()) {
+            error = "conversation snapshot: invalid disk-backed K/V state or extent";
+            return false;
+        }
     }
     if (upto < 0 || upto > st.max_cells || st.n_pages < 0 || l.cells / l.page_size > st.n_pages ||
         st.kv_mode < 0 || st.kv_mode > 2 || st.n_slots <= 0 ||
         (st.kv_mode == 0 && st.n_slots < st.n_pages) ||
-        l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && !st.host.present())) {
+        l.pooled_rows > st.idx_pooled_rows || (st.kv_mode != 0 && st.kv_disk == nullptr && !st.host.present())) {
         error = "conversation snapshot: invalid K/V extent or missing authoritative host pool";
         return false;
     }
@@ -253,6 +257,11 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    std::shared_ptr<basalt::kernels::KvDiskBacking::SnapshotReader> disk_reader;
+    if (st.kv_disk != nullptr) {
+        disk_reader = st.kv_disk->acquire_snapshot_reader(error);
+        if (!disk_reader) return false;
+    }
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
@@ -263,7 +272,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                if (!paged_transfer(false, src[i], page, stride, p, n, at, error)) return false;
+                if (disk_reader && i < 4) {
+                    if (!disk_reader->read_part(st.kv_disk_layer, (int) i, (uint64_t) at, p, (uint64_t) n, error))
+                        return false;
+                } else {
+                    if (!paged_transfer(false, src[i], page, stride, p, n, at, error)) return false;
+                }
                 progress_beat();   // a long conversation can take longer than the watchdog interval to park
                 return true;
             })) return false;
@@ -294,7 +308,10 @@ bool conversation_kv_validate(const ConversationKv& image, const std::array<uint
         if (payload[i] != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < sizes.size(); ++i)
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] && !(st.kv_disk != nullptr && i < 4) && !dst[i]) {
+            error = "conversation snapshot: missing target state buffer";
+            return false;
+        }
     return true;
 }
 
@@ -312,7 +329,23 @@ bool conversation_kv_source(ConversationKvSource& out, const QsaState& st, const
     out.held_from = -1;   // a draft store's source sets it
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    std::shared_ptr<basalt::kernels::KvDiskBacking::SnapshotReader> disk_reader;
+    if (st.kv_disk != nullptr) {
+        disk_reader = st.kv_disk->acquire_snapshot_reader(error);
+        if (!disk_reader) return false;
+    }
     for (size_t i = 0; i < sizes.size(); ++i) {
+        if (disk_reader && i < 4) {
+            out.parts[i].size = sizes[i];
+            out.parts[i].view = nullptr;
+            const int disk_layer = st.kv_disk_layer;
+            const int part = (int) i;
+            out.parts[i].read = [disk_reader, disk_layer, part](uint64_t o, uint8_t* d, uint64_t n) {
+                std::string e;
+                return disk_reader->read_part(disk_layer, part, o, d, n, e);
+            };
+            continue;
+        }
         if (sizes[i] && !src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
@@ -375,15 +408,26 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!layout(st, g, upto, index, l, error) || !backed(st, l, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    std::unique_ptr<basalt::kernels::KvDiskBacking::RestoreSession> disk_restore;
+    if (st.kv_disk != nullptr) {
+        disk_restore = st.kv_disk->begin_snapshot_restore({st.kv_disk_layer}, upto, error);
+        if (!disk_restore) return false;
+    }
     for (size_t i = 0; i < src.size(); ++i) {
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                if (!paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error)) return false;
+                if (disk_restore && i < 4) {
+                    if (!disk_restore->write_part(st.kv_disk_layer, (int) i, (uint64_t) at, p, (uint64_t) n, error))
+                        return false;
+                } else {
+                    if (!paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error)) return false;
+                }
                 progress_beat();
                 return true;
             })) return false;
     }
+    if (disk_restore && !disk_restore->finish(error)) return false;
     return settle_resident(st, g, upto, error);
 }
 
@@ -393,12 +437,22 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
     if (kv.layers() != n) { error = "conversation snapshot: invalid K/V layer count"; return false; }
     std::vector<std::array<void*, 5>> dst(n);
     std::vector<std::array<size_t, 5>> sizes(n), page(n), stride(n);
+    basalt::kernels::KvDiskBacking* shared_disk = nullptr;
+    std::vector<int> disk_layers;
     for (size_t j = 0; j < n; ++j) {
         const QsaState& st = *targets[j].state;
         Layout l{};
         if (!layout(st, g, upto, targets[j].include_index, l, error) || !valid(st, l, upto, error) ||
             !backed(st, l, error))
             return false;
+        if (st.kv_disk != nullptr) {
+            if (shared_disk == nullptr) shared_disk = st.kv_disk;
+            else if (shared_disk != st.kv_disk) {
+                error = "conversation snapshot: multiple kv_disk backing stores in one restore";
+                return false;
+            }
+            disk_layers.push_back(st.kv_disk_layer);
+        }
         dst[j] = pools(st);
         sizes[j] = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
         for (size_t i = 0; i < sizes[j].size(); ++i) {
@@ -406,12 +460,17 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
                 error = "conversation snapshot: invalid K/V payload size";
                 return false;
             }
-            if (sizes[j][i] && !dst[j][i]) {
+            if (sizes[j][i] && !(st.kv_disk != nullptr && i < 4) && !dst[j][i]) {
                 error = "conversation snapshot: missing target state buffer";
                 return false;
             }
             page_span(st, l, sizes[j][i], i, page[j][i], stride[j][i]);
         }
+    }
+    std::unique_ptr<basalt::kernels::KvDiskBacking::RestoreSession> disk_restore;
+    if (shared_disk != nullptr) {
+        disk_restore = shared_disk->begin_snapshot_restore(disk_layers, upto, error);
+        if (!disk_restore) return false;
     }
     int device = 0;
     if (cudaGetDevice(&device) != cudaSuccess) { error = "conversation snapshot: no current device"; return false; }
@@ -420,14 +479,19 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
         const size_t size = sizes[layer][(size_t) part];
         if (offset > size || bytes > size - offset) return false;
         progress_beat();   // the serve watchdog: a long conversation's K/V is still arriving
-        // the read's threads copy into this device's buffers
+        // the read's threads copy into this device's buffers or kv_disk restore stripes
         std::string e;   // the sink reports a failed copy alone
+        const QsaState& st = *targets[layer].state;
+        if (disk_restore && st.kv_disk != nullptr && part < 4) {
+            return disk_restore->write_part(st.kv_disk_layer, part, offset, src, bytes, e);
+        }
         const size_t p = (size_t) part;
         return cudaSetDevice(device) == cudaSuccess &&
                paged_transfer(true, dst[layer][p], page[layer][p], stride[layer][p], const_cast<uint8_t*>(src), bytes,
                               offset, e);
     };
     if (!kv.read(sink, error)) return false;
+    if (disk_restore && !disk_restore->finish(error)) return false;
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
         error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
         return false;
@@ -439,6 +503,10 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,
                           std::string& error) {
+    if (from.kv_disk != nullptr || to.kv_disk != nullptr) {
+        error = "conversation snapshot: slot-to-slot K/V copy does not support disk-backed KV (--kv-disk)";
+        return false;
+    }
     Layout a{}, b{};
     if (!layout(from, g, upto, index, a, error) || !valid(from, a, upto, error) || !backed(from, a, error) ||
         !layout(to, g, upto, index, b, error) || !valid(to, b, upto, error) || !backed(to, b, error))
@@ -513,12 +581,32 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     };
     const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto authoritative = pools(st);
+    std::shared_ptr<basalt::kernels::KvDiskBacking::SnapshotReader> disk_reader;
+    if (st.kv_disk != nullptr) {
+        disk_reader = st.kv_disk->acquire_snapshot_reader(error);
+        if (!disk_reader) return false;
+    }
     for (size_t i = 0; i < saved.size(); ++i) {
         size_t page = 0, stride = 0;
         Layout l{};
         if (!layout(st, g, upto, index, l, error)) return false;
         page_span(st, l, saved[i]->size(), i, page, stride);
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (disk_reader && i < 4) {
+                    for (size_t offset = 0; offset < n;) {
+                        const size_t chunk = std::min(buffer.size(), n - offset);
+                        if (!disk_reader->read_part(st.kv_disk_layer, (int) i, (uint64_t) (at + offset),
+                                                    buffer.data(), (uint64_t) chunk, error))
+                            return false;
+                        if (std::memcmp(buffer.data(), p + offset, chunk) != 0) {
+                            error = "conversation snapshot: restored K/V bytes differ";
+                            return false;
+                        }
+                        for (size_t b = 0; b < chunk; ++b) { hash ^= buffer[b]; hash *= 1099511628211ull; }
+                        offset += chunk;
+                    }
+                    return true;
+                }
                 return compare(authoritative[i], p, n, true, page, stride, at);
             })) return false;
     }

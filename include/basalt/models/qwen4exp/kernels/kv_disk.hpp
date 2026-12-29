@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -229,6 +230,8 @@ public:
     int64_t ring_blocks() const { return ring_blocks_; }
     int64_t staging_blocks() const { return staging_blocks_; }
     int64_t max_blocks() const { return max_blocks_; }
+    int half_code_bytes() const { return half_code_bytes_; }
+    int half_scale_bytes() const { return half_scale_bytes_; }
     int64_t flushed_blocks(int layer) const;
     bool bypasses_cache() const { return file_.bypasses_cache(); }
     const std::string& file_path() const { return file_path_; }
@@ -246,6 +249,99 @@ public:
 
     /// Internal: called by `kv_stream_resolve_disk` on ring-only copies if tracked, or test accounting.
     void note_ring_copies(uint64_t n);
+
+    /// Drains any in-flight async stage flush and background prefetch before reading or restoring snapshots.
+    bool drain_for_snapshot(std::string& err);
+
+    /// Transient bounded-RAM reader for streaming conversation parking (holds an aligned deinterleave cache).
+    class SnapshotReader {
+    public:
+        ~SnapshotReader();
+        SnapshotReader(const SnapshotReader&) = delete;
+        SnapshotReader& operator=(const SnapshotReader&) = delete;
+        /// Reads `byte_len` bytes of part `part` (0=K, 1=V, 2=K_scale, 3=V_scale) at `byte_offset` for `layer`.
+        bool read_part(int layer, int part, uint64_t byte_offset, uint8_t* dst, uint64_t byte_len, std::string& err);
+
+    private:
+        friend class KvDiskBacking;
+        struct CacheSlot {
+            uint8_t* buf = nullptr;
+            int layer = -1;
+            int64_t blk0 = 0;
+            int64_t count = 0;
+            uint64_t lru = 0;
+        };
+        explicit SnapshotReader(KvDiskBacking& owner);
+        KvDiskBacking& owner_;
+        std::mutex mu_;
+        std::vector<CacheSlot> slots_;
+        int64_t cache_cap_blocks_ = 0;
+        uint64_t lru_clock_ = 0;
+    };
+
+    /// Transient bounded-RAM thread-safe streaming restorer for ConversationKvRead / ConversationKv.
+    class RestoreSession {
+    public:
+        ~RestoreSession();
+        RestoreSession(const RestoreSession&) = delete;
+        RestoreSession& operator=(const RestoreSession&) = delete;
+        /// Writes `byte_len` bytes of part `part` (0=K, 1=V, 2=K_scale, 3=V_scale) at `byte_offset` for `layer`.
+        bool write_part(int layer, int part, uint64_t byte_offset, const uint8_t* src, uint64_t byte_len,
+                        std::string& err);
+        /// Validates completeness across all target layers, publishes `flushed_blocks`, and releases stripe buffers.
+        bool finish(std::string& err);
+
+    private:
+        friend class KvDiskBacking;
+        struct Stripe {
+            uint8_t* buf = nullptr;
+            uint64_t k_have = 0;
+            uint64_t v_have = 0;
+            uint64_t seq = 0;
+            bool spilled = false;
+            bool done = false;
+            bool io_in_flight = false;
+        };
+        struct LayerRestore {
+            bool active = false;
+            std::vector<Stripe> stripes;
+            uint64_t tail_k_have = 0;
+            uint64_t tail_v_have = 0;
+            uint64_t ks_have = 0;
+            uint64_t vs_have = 0;
+        };
+        RestoreSession(KvDiskBacking& owner, const std::vector<int>& layers, int64_t upto_cells);
+        void free_buffers_locked();
+        bool write_codes(int layer, int part, uint64_t byte_offset, const uint8_t* src, uint64_t byte_len,
+                         std::string& err);
+        bool write_scales(int layer, int part, uint64_t byte_offset, const uint8_t* src, uint64_t byte_len,
+                          std::string& err);
+        KvDiskBacking& owner_;
+        std::vector<int> target_layers_;
+        std::vector<LayerRestore> layers_;
+        int64_t upto_cells_ = 0;
+        int64_t total_blocks_ = 0;
+        int64_t complete_blocks_ = 0;
+        bool has_tail_ = false;
+        int64_t stripe_blocks_ = kKvDiskFlushBatchBlocks;
+        int64_t n_stripes_ = 0;
+        size_t max_active_stripes_ = 12;
+        std::mutex mu_;
+        std::condition_variable cv_;
+        std::vector<uint8_t*> free_bufs_;
+        size_t total_allocs_ = 0;
+        uint64_t clock_ = 0;
+        uint64_t written_blocks_ = 0;
+        uint64_t written_batches_ = 0;
+        bool finished_ = false;
+    };
+
+    /// Acquires (or shares an active) SnapshotReader after draining in-flight flushes and prefetches.
+    std::shared_ptr<SnapshotReader> acquire_snapshot_reader(std::string& err);
+
+    /// Begins a bounded-RAM streaming restore for `layers` up to exact token count `upto_cells`.
+    std::unique_ptr<RestoreSession> begin_snapshot_restore(const std::vector<int>& layers, int64_t upto_cells,
+                                                           std::string& err);
 
 private:
     struct LayerState {
@@ -366,6 +462,9 @@ private:
 
     KvDiskBytes actual_bytes_{};
     uint64_t registered_ring_bytes_ = 0;
+
+    std::mutex snap_mu_;
+    std::weak_ptr<SnapshotReader> weak_reader_;
 };
 
 /// Resolves KV block selections with CLOCK residency in VRAM; serves un-flushed recent blocks from the host circular

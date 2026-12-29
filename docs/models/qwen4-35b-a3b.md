@@ -140,8 +140,10 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
   With `--kv int8` or unquantized `--kv fp16`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead
   (FP16 blocks are 8192 B, twice the INT8 block). Set `--kv-resident N` explicitly
-  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
-  conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
+  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation.
+  Conversation parking streams K/V blocks directly between `--kv-disk` and `--conversation-cache-dir` with bounded
+  RAM when `--conversation-cache-park-mode stream` is set. Split mode is unsupported. With multiple cards in peer
+  mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
