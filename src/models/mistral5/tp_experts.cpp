@@ -605,11 +605,13 @@ void TpExpertStore::Impl::refill_from_picks(const int32_t* picks, std::vector<in
         RefillLayer in{NE, owner.data() + base, lp, looks.data() + base, rank.empty() ? nullptr : rank.data() + base};
         for (int r = 0; r < 2; ++r)
             for (const int32_t s : lslots[r][(size_t) l]) in.empty[r] += live(r, s) && slot_exp[r][(size_t) s] < 0;
-        for (const RefillMove& m : plan_refill(in, rows, kAdmitMargin, kVictimHalfLife, snake)) {
-            if (m.victim >= 0) break;   // empty borrowed slots only: avoid synchronous victim H2D copies on TTFT
-            const int32_t s = empty_slot(m.card, l);
-            assign(l, m.expert, m.card, s);
-            filled[m.card].push_back(s);
+        if (in.empty[0] + in.empty[1] > 0) {
+            for (const RefillMove& m : plan_refill(in, rows, kAdmitMargin, kVictimHalfLife, snake)) {
+                if (m.victim >= 0) break;   // empty borrowed slots only: avoid synchronous victim H2D copies on TTFT
+                const int32_t s = empty_slot(m.card, l);
+                assign(l, m.expert, m.card, s);
+                filled[m.card].push_back(s);
+            }
         }
         for (int e = 0; e < NE; ++e) looks[base + e] = refill_looks(looks[base + e], lp[e], rows, kVictimHalfLife);
         settled |= 1ull << l;
@@ -620,8 +622,18 @@ void TpExpertStore::Impl::refill_from_picks(const int32_t* picks, std::vector<in
 
 bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore, const int32_t* picks) {
     Impl& p = *impl_;
+    const int32_t* looks_picks = (!p.cfg.diag_tier_frozen && p.homes_mode && restore) ? picks : nullptr;
     if (p.cfg.diag_tier_frozen || p.homes_mode) picks = nullptr;
     if (!p.settle(worker)) { failed(err); return false; }
+    if (looks_picks) {
+        for (int l = 0; l < p.NM; ++l) {
+            const int32_t* lp = looks_picks + (size_t) l * p.NE;
+            const int64_t rows = refill_rows(lp, p.NE, p.k);
+            if (rows <= 0) continue;
+            const size_t base = (size_t) l * p.NE;
+            for (int e = 0; e < p.NE; ++e) p.looks[base + e] = refill_looks(p.looks[base + e], lp[e], rows, kVictimHalfLife);
+        }
+    }
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
     int64_t gained[2] = {0, 0};
