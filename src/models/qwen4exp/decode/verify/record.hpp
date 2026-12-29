@@ -63,6 +63,7 @@ struct Verifier::WindowRecorder {
     int T;
     cudaStream_t cs;
     std::string& err;
+    int64_t step_lo = 0, step_hi = 0;
     const ModelGeometry& g = *v_.g_;
     const WeightTable& wt = *v_.wt_;
     SessionState& ss = *v_.ss_;

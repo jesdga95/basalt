@@ -19,7 +19,8 @@ namespace basalt::core {
 void ExpertTier::tune_share(size_t card) {
     if (card >= shares_.size() || !shares_[card] || !s_.share_max_tokens || !s_.share_stride) return;
     const prefill::PeerShare::Dims base_d = shares_[card]->dims();
-    const uint64_t base_peer = prefill::PeerShare::peer_bytes(base_d);
+    const int dev = peers_[card]->device();
+    const uint64_t base_peer = prefill::PeerShare::peer_bytes(base_d, dev);
     const uint64_t base_host = prefill::PeerShare::host_bytes(base_d);
     const uint64_t free_b = peers_[card]->room();
     const uint64_t peer_res = (uint64_t) std::max(s_.peer_reserve_for(card), 0) << 20;
@@ -46,7 +47,7 @@ void ExpertTier::tune_share(size_t card) {
         return d;
     };
     auto fits = [&](const prefill::PeerShare::Dims& d) {
-        if (prefill::PeerShare::peer_bytes(d) > vram_budget) return false;
+        if (prefill::PeerShare::peer_bytes(d, dev) > vram_budget) return false;
         const uint64_t hb = prefill::PeerShare::host_bytes(d);
         const uint64_t extra_h = hb > base_host ? hb - base_host : 0;
         return extra_h == 0 || (host_avail > host_reserve && host_avail - host_reserve >= extra_h);
@@ -75,7 +76,6 @@ void ExpertTier::tune_share(size_t card) {
             break;
         }
     }
-    const int dev = peers_[card]->device();
     if (!upgraded) {
         basalt::log::info(s_.area.c_str(),
                           "peer GPU %d prompt share: keeping default (post-pin free %.0f MiB, budget %.0f MiB)",
@@ -93,7 +93,7 @@ void ExpertTier::tune_share(size_t card) {
                           "(%.0f MiB of %.0f MiB budget, %.0f MiB free)",
                           dev, best.launch_experts, (long long) best.launch_rows, best.stage_experts, best.stage_bufs,
                           shares_[card]->stage_capacity(), best.bufs,
-                          (double) prefill::PeerShare::peer_bytes(best) / 1048576.0,
+                          (double) prefill::PeerShare::peer_bytes(best, dev) / 1048576.0,
                           (double) vram_budget / 1048576.0, (double) peers_[card]->room() / 1048576.0);
     } else {
         auto fallback = std::make_unique<prefill::PeerShare>();

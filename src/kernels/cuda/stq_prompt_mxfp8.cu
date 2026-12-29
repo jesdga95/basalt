@@ -23,6 +23,7 @@
 #include <cstring>
 
 namespace basalt::kernels::stq_detail {
+#if BASALT_CUDA_CC >= 100
 namespace {
 
 namespace bk = basalt::kernels;
@@ -751,5 +752,19 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     // After gate+up finishes, a_in_codes/a_in_scales are dead: down's strips take their memory too.
     run_single_mxfp8_strips(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M, st);
 }
+#else
+void stq_prompt_mxfp8_prepare_device() {}
+void stq_prompt_mxfp8_gemm(const StqDenseMat&, const void*, bool, float*, int64_t, int, const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8 requires sm_100+");
+}
+void stq_prompt_mxfp8_swiglu(const StqDenseMat&, const StqDenseMat&, const void*, bool, float*, uint16_t*, int,
+                             const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8 requires sm_100+");
+}
+void stq_prompt_mxfp8_mlp(const StqDenseMat&, const StqDenseMat&, const StqDenseMat&, const void*, bool, const float*,
+                          float, float*, int64_t, int, const StqPromptScratch&, cudaStream_t) {
+    basalt::throw_runtime("stq_prompt_mxfp8 requires sm_100+");
+}
+#endif
 
 }  // namespace basalt::kernels::stq_detail

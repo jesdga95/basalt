@@ -29,12 +29,12 @@ constexpr int kScanWarps = 8;
 template <int N, int Warps = kScanWarps>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* state, float* state_out, int rows, int heads,
-                                          float* __restrict__ out) {
+                                          float* __restrict__ out, int64_t conv_ld = 0) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
-    const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
+    const int64_t cols = conv_ld > 0 ? conv_ld : (int64_t) (heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV);
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
     float s[4];
@@ -71,9 +71,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 template <int N, int Warps = kScanWarps>
 __global__ void __launch_bounds__(Warps * 32)
 gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
-                float* state_out, int rows, int heads, float* __restrict__ out) {
+                float* state_out, int rows, int heads, float* __restrict__ out, int64_t conv_ld = 0) {
     bk::pdl_wait();
-    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out, conv_ld);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
@@ -189,26 +189,46 @@ constexpr int kScanRowsWarp = 4;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#else
+    (void) b; (void) n;
+#endif
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#else
+    (void) b; (void) bytes;
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#else
+    (void) b;
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t done = 0;
     while (!done)
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#else
+    (void) b; (void) parity;
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
                  "r"(bytes), "r"(su32(b))
                  : "memory");
+#else
+    (void) dst; (void) src; (void) bytes; (void) b;
+#endif
 }
 
 template <int N, int kScanBlkWarps>
@@ -232,7 +252,9 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             mbar_init(full + i, N + 3);
             mbar_init(empty + i, kScanBlkWarps * 32);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#endif
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {
@@ -321,7 +343,9 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
         // Order every consumer's shared reads before the producer refills this slot.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#endif
         mbar_arrive(empty + sl);
     }
 #pragma unroll

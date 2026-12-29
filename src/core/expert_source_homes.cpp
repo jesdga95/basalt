@@ -380,6 +380,13 @@ uint8_t* FileExpertSource::spare_take(int64_t layer, uint64_t& off, int64_t expe
     return dst;
 }
 
+bool FileExpertSource::spare_pinned(int64_t layer, uint64_t off, int64_t expert) const {
+    if (!complement_ready_ || layer < 0 || layer >= n_layers_) return false;
+    const uint64_t need = (expert >= 0 && expert < n_expert_) ? blob_bytes_at(layer, expert)
+                                                             : layer_blob_bytes_[(size_t) layer];
+    return offset_pinned(off, need);
+}
+
 bool FileExpertSource::spare_land(int64_t layer, int64_t out, uint64_t off) {
     if (!complement_ready_ || layer < 0 || out < 0 || layer >= n_layers_ || out >= n_expert_) return false;
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) out;

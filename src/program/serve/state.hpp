@@ -181,6 +181,8 @@ public:
     void finish_park_prefault(bool keep);
     bool shed_park_pool();
     void report_park_pool();
+    std::pair<long long, long long> trim(bool deep, const char* why);
+    long long trim_ram();
     size_t park_prefault_inflight_bytes() const;
     int next_idle_line(int ms);
     /// The refusal of a capture of `tokens` tokens (a snapshot of `snapshot_bytes`): counted, and said in the log once

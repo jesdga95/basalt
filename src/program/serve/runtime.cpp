@@ -790,7 +790,7 @@ std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
         parked = conversations->size();
         freed = conversations->clear();
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                 disk.put(std::move(sc), disk_queue_cap()))
                 ++to_disk;
     }

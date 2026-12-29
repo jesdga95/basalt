@@ -343,4 +343,6 @@ bool stream_kernel(const HcFusedArgs& a, bool up, void* stream_) {
 
 }  // namespace hc_fp8_mix_internal
 
+std::uint64_t hc_fp8_mix_scratch_bytes() { return (std::uint64_t) (kSlots * kSlotBytes); }
+
 }  // namespace basalt::kernels

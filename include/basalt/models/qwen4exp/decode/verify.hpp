@@ -388,6 +388,7 @@ public:
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
     int64_t profile_windows() const { return prof_windows_; }
+    int64_t window_steps() const;
     int64_t step_layer(int64_t k) const;
 
 private:
@@ -627,6 +628,11 @@ private:
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
     int64_t prof_windows_ = 0;
+    uint64_t read_ahead_bytes_ = 0;
+    int commit_seg_blocks_ = 128;
+    float *loop_anchor_ = nullptr, *loop_m0_ = nullptr, *loop_mprev_ = nullptr;
+    float *loop_cat_ = nullptr, *loop_mid_ = nullptr, *loop_delta_ = nullptr, *loop_rms_ = nullptr;
+    int64_t n_steps_ = 0, n_gdn_virt_ = 0, n_qsa_virt_ = 0;
 
     const WeightTable* wt_ = nullptr;
     const ModelGeometry* g_ = nullptr;

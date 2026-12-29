@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adapter.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/log.hpp"
@@ -122,7 +123,7 @@ bool Verifier::WindowRecorder::inputs() {
     }
 
     // per-step state indices (GDN and QSA steps are numbered separately)
-    const auto& la = loop_adapter();
+    const auto& la = basalt::kernels::loop_adapter();
     step_lo = la.loaded() ? 0 : v_.lb_;
     step_hi = la.loaded() ? la.n_steps() : v_.le_;
     const int64_t n_steps = la.loaded() ? la.n_steps() : g.n_layers;

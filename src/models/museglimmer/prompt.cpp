@@ -51,6 +51,8 @@ struct PromptPath::Carve {
     }
 };
 
+bool PromptPath::normed_input(int l) const { return mxa_ != nullptr || m_->layer(l).stq_qgkv.blob != nullptr; }
+
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes, bool split) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;

@@ -878,6 +878,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
 #ifndef MID_VARIANT
     if (a.rec.n_embd == 2048) { mid_chain_a3b(a, stream); return; }
 #endif
+#if BASALT_CUDA_CC >= 90
     MidDev& d = mid_dev();
     if (!MID_FN(mid_chain_supported)(a)) {
         basalt::log::error("basalt", "mid_chain: unsupported arguments or device");
@@ -917,6 +918,12 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
         basalt::log::error("basalt", "mid_chain: %s", cudaGetErrorString(e));
         std::exit(1);
     }
+#else
+    (void) a;
+    (void) stream;
+    basalt::log::error("basalt", "mid_chain: requires compute capability 9.0+");
+    std::exit(1);
+#endif
 }
 
 }  // namespace basalt::kernels
