@@ -258,7 +258,10 @@ bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why)
               cudaMalloc((void**) &dB, hB.size() * sizeof(__half)) == cudaSuccess &&
               cudaMalloc((void**) &dC, (size_t) M * N * sizeof(float)) == cudaSuccess &&
               cudaMemcpy(dA, hA.data(), hA.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
-              cudaMemcpy(dB, hB.data(), hB.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess;
+              cudaMemcpy(dB, hB.data(), hB.size() * sizeof(__half), cudaMemcpyHostToDevice) == cudaSuccess &&
+              // 0xFFFFFFFF is a quiet NaN, so a C element the kernel never stores stays NaN
+              // and fails the check below instead of reading as a valid zero.
+              cudaMemset(dC, 0xFF, (size_t) M * N * sizeof(float)) == cudaSuccess;
     cudaError_t err = ok ? cudaSuccess : cudaGetLastError();
     if (ok) {
         calib_gemm_launch(dA, dB, dC, M, N, K);
@@ -289,6 +292,14 @@ bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why)
                 ref += (double) __half2float(hA[(size_t) i * K + k]) * (double) __half2float(hB[(size_t) k * N + j]);
             const double got = (double) hC[(size_t) i * N + j];
             const double e = std::fabs(got - ref);
+            if (!std::isfinite(e)) {
+                // A NaN error is not > max_abs, so it would otherwise pass silently.
+                char b[200];
+                std::snprintf(b, sizeof b, "calib GEMM %dx%dx%d: non-finite |C-ref| at (%d,%d): C %.9g, ref %.9g",
+                              M, N, K, i, j, got, ref);
+                why = b;
+                return false;
+            }
             if (e > max_abs) {
                 max_abs = e;
                 bad_r = i;
@@ -296,7 +307,7 @@ bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why)
             }
         }
     }
-    if (max_abs > 1e-2) {
+    if (!(max_abs <= 1e-2)) {
         char b[200];
         std::snprintf(b, sizeof b, "calib GEMM %dx%dx%d: max |C-ref| %.4g at (%d,%d)", M, N, K, max_abs, bad_r, bad_c);
         why = b;
