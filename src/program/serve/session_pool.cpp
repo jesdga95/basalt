@@ -61,19 +61,22 @@ bool SessionRuntime::reserve_checkpoints() {
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
     basalt::platform::HostMemory hm;
     const bool have_hm = basalt::platform::host_available_memory(hm);
-    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
+    const bool pin_pool = !basalt::platform::kBoundHostRegistration;
+    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, pin_pool)
                                     : basalt::platform::ram_budget(&known);
     if (have_hm) known = true;
-    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
-    const uint64_t free_ram = have_hm ? hm.pinnable : (known ? budget + reserve_ram : 0);
-    const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, pin_pool) : reserve_ram;
+    const uint64_t free_ram = have_hm ? (pin_pool ? hm.pinnable : hm.available) : (known ? budget + reserve_ram : 0);
+    const uint64_t headroom =
+        basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::bounce_bytes_for(bytes, pin_pool);
     size_t pool = asked;
     if (known) {
         const uint64_t allowed = budget > headroom ? budget - headroom : 0;
         const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
         pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
     }
-    size_t pinned = 0;
+    size_t pool_bytes = 0;
+    bool pool_locked = false;
     if (pool < 2) {
         basalt::log::warn("basalt serve", "checkpoint pool off: %llu MiB of host RAM free, %.1f MiB per "
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
@@ -88,9 +91,11 @@ bool SessionRuntime::reserve_checkpoints() {
         basalt::log::warn("basalt serve", "checkpoint blocks not reserved: out of host memory");
     } else {
         check_pool = pool;
-        pinned = bytes * (pool + 1);
-        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
-                          check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        pool_bytes = bytes * (pool + 1);
+        pool_locked = basalt::core::CheckpointBytes::allocator_type::locked_bytes() > 0;
+        basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB %s",
+                          check_pool, (double) bytes / 1048576.0, (double) pool_bytes / 1048576.0,
+                          pool_locked ? "page-locked" : "pageable");
         if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
             basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): one root checkpoint "
                               "per slot can fill the pool and force later turns to reread context",
@@ -118,8 +123,9 @@ bool SessionRuntime::reserve_checkpoints() {
     // A reserve failure above is handled by its own path; this stops the load only for a fault still pending on the device.
     if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
         basalt::log::error("basalt serve", "startup: the GPU reported %s after the checkpoint pool "
-                           "(%llu MiB page-locked, %llu MiB of host RAM free)",
-                           cudaGetErrorString(e), (unsigned long long) (pinned >> 20),
+                           "(%llu MiB %s, %llu MiB of host RAM free)",
+                           cudaGetErrorString(e), (unsigned long long) (pool_bytes >> 20),
+                           pool_locked ? "page-locked" : "pageable",
                            (unsigned long long) (free_ram >> 20));
         return false;
     }
