@@ -187,6 +187,14 @@ Flow Request::read_prompt() {
             explicit SfxSyncGuard(Request& r) : self(r) { self.prompt_sfx_begin(); }
             ~SfxSyncGuard() { self.prompt_sfx_end(); }
         } sfx_guard{*this};
+        const auto edit_reply = [&] {
+            if (lptune_at < 0 || at < lptune_at) return true;
+            const basalt::model::Result rr = replay_lptune_at(lptune_at);
+            lptune_at = lptune_stop_at = -1;
+            if (!rr.ok()) runtime_.err = rr.message;
+            return rr.ok();
+        };
+        if (!edit_reply()) return Flow::error;   // the read starts at the boundary: no stop below reaches it
         for (const int64_t to : stops) {
             if (to <= at) continue;
             if (!stride_checkpoint(at)) {
@@ -197,12 +205,7 @@ Flow Request::read_prompt() {
             const auto start = time_media ? Clock::now() : Clock::time_point{};
             const int64_t begin = at;
             const Flow flow = read_to(to);
-            if (lptune_at >= 0 && at >= lptune_at) {
-                const basalt::model::Result rr = replay_lptune_at(lptune_at);
-                if (!rr.ok()) { runtime_.err = rr.message; return Flow::error; }
-                lptune_at = -1;
-                lptune_stop_at = -1;
-            }
+            if (!edit_reply()) return Flow::error;
             if (time_media && flow == Flow::proceed && at > begin) {
                 const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
                 const auto pads = std::count_if(ids.begin() + begin, ids.begin() + at, is_pad);
