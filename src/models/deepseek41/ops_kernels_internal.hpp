@@ -115,6 +115,8 @@ struct CardScratch {
     int32_t *ids = nullptr, *idn = nullptr, *cand = nullptr, *cand_n = nullptr, *wpos = nullptr;
     float *sh_g = nullptr, *sh_u = nullptr, *sh_h = nullptr;
     void *sh_q1 = nullptr, *sh_q2 = nullptr;
+    void *exl3 = nullptr;          // dense EXL3 (mul1) gemm scratch, only when the pack carries dense EXL3 tensors
+    size_t exl3_bytes = 0;
     int32_t* ad_rows = nullptr;                      // with adapters: each window row's,
     float* ad_z[3] = {nullptr, nullptr, nullptr};    // and their steps' scratch: the window's stream, the latent's branch, the Engram's stream
     // the experts' staging, made with the card's tier
@@ -182,6 +184,16 @@ inline Staging expert_staging(const DsModel& m) {
 inline uint64_t staged_bytes(const Staging& st) {
     const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
     return up(st.xq) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
+}
+
+/// True when the pack carries any dense EXL3 (mul1) matrix: the head, or a layer's attention or shared-expert weights.
+inline bool model_has_dense_exl3(const DsModel& m) {
+    if (const DevTensor* h = m.tensor("output.weight"); h && kernels::dense_exl3_k2(h->type)) return true;
+    for (int il = 0; il < m.geo().n_layers; ++il) {
+        if (const DevTensor* w = m.tensor(il, "attn_kv.weight"); w && kernels::dense_exl3_k2(w->type)) return true;
+        if (const DevTensor* w = m.tensor(il, "ffn_gate_shexp.weight"); w && kernels::dense_exl3_k2(w->type)) return true;
+    }
+    return false;
 }
 
 }  // namespace ops_kernels_detail
@@ -254,6 +266,8 @@ public:
         return shared_impl(il, T, x, out, stream, err);
     }
     bool graph_capable() const override { return true; }
+    void* dense_exl3_scratch() const override { return exl3_; }
+    size_t dense_exl3_scratch_bytes() const override { return exl3_bytes_; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
 
@@ -376,6 +390,8 @@ private:
     static constexpr int kMaxK = 8;                 // routed experts of a token
     float *sh_g_ = nullptr, *sh_u_ = nullptr, *sh_h_ = nullptr;
     void *sh_q1_ = nullptr, *sh_q2_ = nullptr;
+    void* exl3_ = nullptr;              // the card's dense EXL3 (mul1) gemm scratch (CardScratch::exl3)
+    size_t exl3_bytes_ = 0;
     static constexpr int kPosStride = 4 * kMaxT;   // per layer: pos, window start, window rows, visible compressed rows
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;

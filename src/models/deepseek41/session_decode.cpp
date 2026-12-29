@@ -166,12 +166,23 @@ bool Session::ensure_exact_head(std::string& err) {
     return head_vstate_.ensure_exact(
         [&](int n_rows, std::string& e) {
             const DevTensor* head = m_.tensor("output.weight");
-            if (!head || !head->ptr || !head_q8_) {
+            const bool dense = is_dense_exl3(head);
+            if (!head || !head->ptr || (!dense && !head_q8_)) {
                 e = "deepseek41: cannot recompute exact head logits";
                 return false;
             }
-            kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
-                                 stream_);
+            if (dense) {
+                // dense EXL3 head: the fp32 rows of the head card's window that were quantized into head_q8_. A dense
+                // EXL3 head never runs the approximate q6k_vhead pass (no type-14 proxy), so this leg is defensive.
+                if (n_rows <= 0 || n_rows > kAttnMaxRows || !rows_[(size_t) head_] || !rows_[(size_t) head_]->normed) {
+                    e = "deepseek41: cannot recompute exact dense EXL3 head logits";
+                    return false;
+                }
+                dense_f32(*head, rows_[(size_t) head_]->normed, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows,
+                          stream_, op_[(size_t) head_]->dense_exl3_scratch(), op_[(size_t) head_]->dense_exl3_scratch_bytes());
+            } else {
+                kernels::native_mmvq(head->type, head->ptr, head_q8_, logits_, (int) g_.n_embd, g_.n_vocab, n_rows, stream_);
+            }
             if (cudaPeekAtLastError() != cudaSuccess) {
                 e = std::string("deepseek41: exact head recompute failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;

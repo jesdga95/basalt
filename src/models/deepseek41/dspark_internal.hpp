@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/log.hpp"
@@ -53,6 +54,8 @@ constexpr int kMetaInts = kMetaUpload + kT;          // and the argmax of each r
 struct W {
     void* p = nullptr;
     int type = 0;
+    void* exl3 = nullptr;        ///< dense EXL3 (mul1) gemm scratch, for the head when it is dense EXL3
+    size_t exl3_bytes = 0;
 };
 
 struct Stage {

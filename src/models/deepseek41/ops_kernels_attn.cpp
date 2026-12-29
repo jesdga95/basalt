@@ -78,8 +78,52 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     const DevTensor *wkv = W("attn_kv.weight"), *kvn = W("attn_kv_a_norm.weight"), *qa = W("attn_q_a.weight"),
                     *qan = W("attn_q_a_norm.weight"), *qb = W("attn_q_b.weight"), *oa = W("attn_output_a.weight"),
                     *ob = W("attn_output_b.weight"), *sk = W("attn_sinks.weight");
-    if (!wkv || !kvn || !qa || !qan || !qb || !oa || !ob || !sk) {
+    if (!wkv || !kvn || !qa || !qan || !qb || !ob || !sk) {
         err = "deepseek41: layer " + std::to_string(il) + " lacks attention tensors";
+        return false;
+    }
+    // the output's low-rank matrix: the eight sliced dense EXL3 groups of the repack, or the legacy single matrix
+    const DevTensor* oa_slice[kAttnGroups];
+    int n_slices = 0;
+    for (int g = 0; g < kAttnGroups; ++g) {
+        oa_slice[g] = m_.attn_out_a_slice(il, g);
+        if (oa_slice[g]) ++n_slices;
+    }
+    if (n_slices != 0 && n_slices != kAttnGroups) {
+        err = "deepseek41: layer " + std::to_string(il) + " has " + std::to_string(n_slices) + " of " +
+              std::to_string(kAttnGroups) + " attn_output_a slices";
+        return false;
+    }
+    const bool sliced = n_slices == kAttnGroups;
+    if (!sliced && !oa) {
+        err = "deepseek41: layer " + std::to_string(il) + " lacks attention output weights";
+        return false;
+    }
+    const bool wkv_dense = is_dense_exl3(wkv), qa_dense = is_dense_exl3(qa), qb_dense = is_dense_exl3(qb);
+    const bool ob_dense = is_dense_exl3(ob);
+    const bool a_dense = sliced ? is_dense_exl3(oa_slice[0]) : is_dense_exl3(oa);
+    if (sliced && !a_dense) {
+        err = "deepseek41: layer " + std::to_string(il) + " has sliced attn_output_a of a type no decode kernel reads";
+        return false;
+    }
+    if (sliced) {
+        const int k2_a = kernels::dense_exl3_k2(oa_slice[0]->type);
+        for (int g = 1; g < kAttnGroups; ++g) {
+            if (kernels::dense_exl3_k2(oa_slice[g]->type) != k2_a) {
+                err = "deepseek41: layer " + std::to_string(il) + " mixes dense EXL3 types across attn_output_a slices";
+                return false;
+            }
+        }
+    }
+    if (ob_dense != a_dense) {
+        err = "deepseek41: layer " + std::to_string(il) + " mixes dense EXL3 " +
+              (ob_dense ? std::string("attn_output_b with a non-dense attn_output_a")
+                        : std::string("attn_output_a with a non-dense attn_output_b"));
+        return false;
+    }
+    const bool dense_out = ob_dense && a_dense;
+    if ((wkv_dense || qa_dense || qb_dense || dense_out) && R > kAttnMaxRows) {
+        err = "deepseek41: dense EXL3 attention of " + std::to_string(R) + " rows exceeds kAttnMaxRows";
         return false;
     }
     cudaStream_t ms = (cudaStream_t) stream;
@@ -105,7 +149,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     };
     {
         const kernels::PdlScope pdl_off(false);
-        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        if (wkv_dense) {
+            kernels::dense_mul1_gemm(wkv->ptr, x, kvraw_, kAttnEmbd, kLatent, R, kernels::dense_exl3_k2(wkv->type), exl3_,
+                                     exl3_bytes_, br_[0]);
+        } else {
+            kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        }
         adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
         if (n_segs == 1) {
             kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
@@ -156,7 +205,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
-    if (touched(il, At::Qa)) {   // the step comes before the latent's norm
+    if (qa_dense) {   // dense EXL3: the product from float x, then the adapt and latent norm of the touched path
+        kernels::dense_mul1_gemm(qa->ptr, x, qr_, kAttnEmbd, kAttnQRank, R, kernels::dense_exl3_k2(qa->type), exl3_,
+                                 exl3_bytes_, stream);
+        if (touched(il, At::Qa)) adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
+        q_latent_norm(qw, R, qr_, xq2_, stream);
+    } else if (touched(il, At::Qa)) {   // the step comes before the latent's norm
         kernels::native_mmvq(qa->type, qa->ptr, xq_, qr_, kAttnEmbd, kAttnQRank, R, stream);
         adapt(il, {{At::Qa, qr_}}, x, R, 0, stream);
         q_latent_norm(qw, R, qr_, xq2_, stream);
@@ -173,7 +227,12 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
             indexer_rank(ia, qr_ + (size_t) row0[i] * kAttnQRank, dpos(i), nr[i], iws_, br_[1]);
         }
     }
-    if (touched(il, At::Qb)) {   // and before the heads' rotation
+    if (qb_dense) {   // dense EXL3: the product from float qr, then the adapt and rotation of the touched path
+        kernels::dense_mul1_gemm(qb->ptr, qr_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R,
+                                 kernels::dense_exl3_k2(qb->type), exl3_, exl3_bytes_, stream);
+        if (touched(il, At::Qb)) adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
+        rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
+    } else if (touched(il, At::Qb)) {   // and before the heads' rotation
         kernels::native_mmvq(qb->type, qb->ptr, xq2_, q_, kAttnQRank, kAttnHeads * kAttnHeadDim, R, stream);
         adapt(il, {{At::Qb, q_}}, qr_, R, 0, stream);
         rope_rows(q_, R * kAttnHeads, kAttnHeadDim, kAttnHeads, qpos, rope_[kind], false, stream);
@@ -203,7 +262,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.xq_out = xq_;
+        if (dense_out) a.out = attn_;   // dense EXL3 output reads the float attention rows
+        else a.xq_out = xq_;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -219,7 +279,8 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.xq_out = xq_;
+        if (dense_out) ba.out = attn_;
+        else ba.xq_out = xq_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -233,8 +294,25 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         sparse_mqa_batch(ba, kMaxT, mws_, stream);
     }
 
-    AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    if (dense_out) {
+        // dense EXL3 output projection: the grouped low-rank step (sliced groups or the legacy single matrix) and
+        // attn_output_b on the tensor cores
+        const int ld_o = kAttnGroups * kAttnOutRank;
+        if (sliced) {
+            const int k2_a = kernels::dense_exl3_k2(oa_slice[0]->type);
+            for (int g = 0; g < kAttnGroups; ++g)
+                kernels::dense_mul1_gemm(oa_slice[g]->ptr, attn_ + g * kAttnGroupIn, oa_ + g * kAttnOutRank, kAttnGroupIn,
+                                         kAttnOutRank, R, k2_a, exl3_, exl3_bytes_, stream, kAttnHeads * kAttnHeadDim, ld_o);
+        } else {
+            kernels::dense_mul1_gemm(oa->ptr, attn_, oa_, kAttnGroupIn, ld_o, R, kernels::dense_exl3_k2(oa->type), exl3_,
+                                     exl3_bytes_, stream, kAttnHeads * kAttnHeadDim, ld_o);
+        }
+        kernels::dense_mul1_gemm(ob->ptr, oa_, out, ld_o, kAttnEmbd, R, kernels::dense_exl3_k2(ob->type), exl3_,
+                                 exl3_bytes_, stream);
+    } else {
+        AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
+        attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
+    }
     adapt(il, {{At::Out, out}}, oa_, R, 0, stream);
     adapt(il, {{At::OutAfter, out}}, out, R, 0, stream);
     return true;
