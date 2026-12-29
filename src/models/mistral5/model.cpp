@@ -120,8 +120,9 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     // Slices (--prompt-tight-staging) fit where two layers' staging does not, in the room copies lend.
     const bool tight = prompt_tight_staging() && all_mxfp4(layers, g.n_moe);   // slices are of MXFP4 layers
-    if (tight || req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
-        core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
+    const bool staging = core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert);
+    z.slices = tight && !staging && req.gpus.cards.size() <= 1;
+    if (tight || req.vision || z.slots > 1 || req.gpus.cards.size() > 1 || staging)
         z.prompt_room = PromptPath::reserve_bytes(g, context);
     if (req.gpus.cards.size() <= 1 && none_mxfp4(layers, g.n_moe))   // it reads the chosen experts only, a group at a time
         z.prompt_room = PromptPath::reserve_bytes(g, context), z.off_most = iq::kGroup;
@@ -751,6 +752,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     prompt_reserve_bytes_ = sizing.prompt_room;
+    prompt_slices_ = sizing.slices;
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
     const uint64_t keep = platform::ram_reserve();
     if (platform::HostMemory hm; platform::host_available_memory(hm)) tier_ram_room_ = core::ram_tier_room(hm, keep, true, core::plan_reserve(keep) - keep);

@@ -11,6 +11,9 @@ namespace basalt::models::mistral5 {
 inline constexpr int kPromptChunkFrom = 320;
 /// The same beside a peer whose card pair holds nearly all experts (prompt_peer_resident): the windows find them on a card.
 inline constexpr int kPromptChunkFromPeer = 1024;
+/// The same where the experts are staged in slices: nearly all of them are off the card, and a sweep over them costs what windows take
+/// for about this many rows.
+inline constexpr int kPromptChunkFromSlices = 1024;
 inline constexpr int kPromptPeerMinGpuPercent = 75;
 inline constexpr int kPromptPeerMinHomesPercent = 25;
 

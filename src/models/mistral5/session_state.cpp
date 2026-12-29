@@ -251,7 +251,7 @@ uint64_t Session::prompt_preempt_wanted(int64_t positions, int64_t prompt_tokens
         if (grow > avail_pool && (!have_idle || idle_pool > 0)) return grow - avail_pool;
     }
     // Short prompts run through decode windows rather than PromptPath::begin().
-    if (prompt_tokens <= chunk_from()) return 0;
+    if (prompt_tokens <= read_from()) return 0;
     if (have_idle && idle_vram == 0) return 0;
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;

@@ -226,7 +226,7 @@ public:
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }
     bool prompt_fold_with_company() const override { return true; }
-    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    int64_t prompt_fold_read_limit() const override { return read_from(); }
     bool prompt_fold_headless() const override { return true; }
     void between_requests() override;
     void end_prompt() override;
@@ -399,6 +399,8 @@ private:
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t* ids);
     int chunk_from() const;
+    /// The same for the rows still to read before a pass begins; a pass under way takes a shorter tail along (chunk_from()).
+    int read_from() const;
     model::Result read_image_group(const model::PrefillImageSpan* images, int n_images,
                                    const model::PrefillCallbacks& callbacks, const model::PrefillTextSpan* text);
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer, a sliced

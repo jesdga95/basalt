@@ -164,6 +164,8 @@ public:
     /// Whether short reads beside a peer stay on the decode windows up to kPromptChunkFromPeer rows (pass_plan.hpp). Decided once,
     /// from the placement the start ends with: experts that move later do not change which path a read takes.
     bool prompt_peer_windows() const { return prompt_peer_windows_; }
+    /// Whether chunks here mean slices (--prompt-tight-staging): reads of up to kPromptChunkFromSlices rows stay on the windows.
+    bool prompt_slices() const { return prompt_slices_; }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
@@ -324,7 +326,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
-    bool prompt_peer_windows_ = false;
+    bool prompt_peer_windows_ = false, prompt_slices_ = false;
     uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0, kv_host_bytes_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
@@ -381,6 +383,7 @@ struct Sizing {
     uint64_t kv_per_token = 0, kv_host_bytes = 0;
     uint64_t slot = 0, prompt_room = 0;
     int off_most = INT_MAX;          // the experts off the card a prompt stages of a layer at a time
+    bool slices = false;             // two layers' staging cannot fit: --prompt-tight-staging reads in slices
     bool fill_prompt_room = false;   // copies beside the homes fill the idle prompt room
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);

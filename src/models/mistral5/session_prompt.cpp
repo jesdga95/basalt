@@ -40,7 +40,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                            const model::PrefillImageSpan* images, int n_images, const model::PrefillTextSpan* text) {
     const int E = g_.n_embd;
     const bool grouped = images && n_images > 0;
-    const bool tail = !grouped && rows <= chunk_from();
+    const bool tail = !grouped && rows <= read_from();
     if (!grouped && !windows && !tail && !prompt_->begin(stream_, rows, windows, err, 0, left)) return false;
     if (windows || tail) {
         prompt_->windows_ran();
@@ -203,12 +203,14 @@ int Session::chunk_from() const {
     return prompt_chunk_from(m_.tp2() && !m_.experts_off(), m_.prompt_peer_windows(), kRows);
 }
 
+int Session::read_from() const { return m_.prompt_slices() ? std::max(chunk_from(), kPromptChunkFromSlices) : chunk_from(); }
+
 // The bytes the expert copies a lend closed need to open again, or that PromptPath::begin() lacks for its work
 // buffers and contiguous staging, before a read that runs as chunks: the server's idle conversations leave VRAM for
 // them first (pool_yield_read). 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
-    if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (tokens <= read_from() || prompt_->began()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
