@@ -2,8 +2,6 @@
 #include "models/deepseek41/prefill_ffn_internal.hpp"
 #include "basalt/ggml/ggml.h"
 
-#include <functional>
-
 namespace basalt::models::deepseek41 {
 
 // The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
