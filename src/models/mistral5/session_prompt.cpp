@@ -230,7 +230,7 @@ uint64_t PromptPath::room_shortfall(int64_t tokens, uint64_t free_bytes, uint64_
                                                     tier->mapped_ext(), tier->mapped_base());
     const bool direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     return prompt_room_shortfall(own, staging, kStageRoom, free_above, floor, borrowable.ext_bytes, borrowable.arena_bytes,
-                                 kv_grow_bytes, direct, direct ? layout_savings(want) : 0);
+                                 kv_grow_bytes, direct, layout_savings(want));
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in

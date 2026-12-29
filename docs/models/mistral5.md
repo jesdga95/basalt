@@ -68,8 +68,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   runs in chunks of up to 16,384 rows. A pass takes the rows of up to three full chunks, in as many chunks as the room beside the buffers
   (counted as they are allocated) holds residual streams for, about 0.56 GiB a full chunk; when a full chunk cannot fit,
   more, smaller chunks share it. Each layer stages its experts once for the pass while each chunk keeps its own residual
-  streams and positions. If even one chunk cannot fit, the engine halves its width and tries to fit the extra streams
-  again at that width.
+  streams and positions. When a pass cannot fit at the current width, the engine drops the optional scan-fork reserve,
+  halves the chunk width down to 2,048 rows to keep the pass intact, and trims extra pass streams before halving further.
   A final tail of up to that many rows stays on the decode windows. `--reproducible` and `--diag-tier-frozen` keep the 320 rows
   beside a peer too.
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
