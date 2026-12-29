@@ -1,0 +1,47 @@
+{
+  "submitter": "jemo19",
+  "date": "2026-12-29",
+  "commit": "6ee15a38bb",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Inkling-2-Mini",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.0,
+      "sm_mhz": 2797,
+      "mem_mhz": 15501
+    },
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 250,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7,
+      "sm_mhz": 2715,
+      "mem_mhz": 14501
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "Intel Core Ultra 7 265, 20 cores",
+  "ram_gbps": 60.3,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5116.5,
+  "prefill_64k_tps": 4404.6,
+  "decode_tps": 340.0,
+  "decode_conv_tps": 208.4,
+  "decode_struct_tps": 420.9,
+  "decode_prose_tps": 167.8,
+  "accept_conv_pct": 59.3,
+  "accept_struct_pct": 79.9,
+  "accept_prose_pct": 40.5,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 8.5,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0,1 --gpu-mode peer --max-context 63233 --kv int8"
+}
