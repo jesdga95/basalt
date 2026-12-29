@@ -436,14 +436,16 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     // heavy cold prompt reclaims idle KV before starting instead of shrinking the chunk or stalling mid-decode.
     const auto raw = pool_idle(b, solo);
     if (raw.empty()) return false;
+    const double now = busy_now();
     std::vector<IdleYieldCandidate> candidates;
     candidates.reserve(raw.size());
     for (const auto& it : raw) {
         if (park_keep >= 0 && std::max(it.second, 0) == park_keep) continue;   // (the solo session, -1, is slot 0's)
-        candidates.push_back({it.second, it.first, idle_kv_bytes(it.second), idle_expired(it.second), park_refused(it.second)});
+        candidates.push_back({it.second, it.first, idle_kv_bytes(it.second), idle_expired(it.second),
+                              park_refused(it.second), park_drop_due(it.second, now)});
     }
-    const IdleYieldPlan plan = plan_idle_yield(candidates, busy_now(), kParkAfterBusy);
-    if (plan.ripe.empty() && (prompt_tokens <= 0 || plan.preempt.empty())) return false;
+    const IdleYieldPlan plan = plan_idle_yield(candidates, now, kParkAfterBusy);
+    if (plan.ripe.empty() && plan.drop.empty() && (prompt_tokens <= 0 || plan.preempt.empty())) return false;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked_ripe = 0;
     for (const int slot : plan.ripe) {
@@ -452,6 +454,16 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
         if (pool_park(slot, true, &beside_failed, b)) ++parked_ripe;
         failed = beside_failed;
         if (failed) break;
+    }
+    int dropped_pressure = 0;
+    if (!failed && !plan.drop.empty()) {
+        for (const int slot : plan.drop) {
+            if (s.kv_room_wanted(positions) == 0) break;
+            bool beside_failed = false;
+            if (pool_park(slot, false, &beside_failed, b)) ++dropped_pressure;
+            failed = beside_failed;
+            if (failed) break;
+        }
     }
     int parked_preempt = 0;
     if (!failed && prompt_tokens > 0 && !plan.preempt.empty()) {
@@ -471,11 +483,15 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     if (parked_ripe > 0)
         basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for the experts (%s)", parked_ripe,
                           s.kv_pool_line().c_str());
+    if (dropped_pressure > 0)
+        basalt::log::info("basalt serve",
+                          "KV pool: %d idle conversation%s left VRAM under sustained expert-cache pressure (%s)",
+                          dropped_pressure, dropped_pressure == 1 ? "" : "s", s.kv_pool_line().c_str());
     if (parked_preempt > 0)
         basalt::log::info("basalt serve", "KV pool: %d idle conversation%s left VRAM before a prompt of %lld tokens (%s)",
                           parked_preempt, parked_preempt == 1 ? "" : "s", (long long) prompt_tokens,
                           s.kv_pool_line().c_str());
-    return parked_ripe + parked_preempt > 0;
+    return parked_ripe + dropped_pressure + parked_preempt > 0;
 }
 
 /// Before slot `b` reads `tokens` prompt tokens: while the read lacks room for buffers of its own (prompt_room_wanted),
