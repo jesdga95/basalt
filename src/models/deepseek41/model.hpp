@@ -8,6 +8,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/ram_table.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
@@ -51,12 +52,22 @@ struct DevTensor {
     std::vector<uint64_t> shape;
 };
 
-/// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type.
+/// y[c][r] = W[r] . x[c] for `ncols` float columns, quantized through `scratch_q8_1`, whatever W's type. A dense EXL3
+/// (mul1) projection (type 224 + k2) decodes through `dense_mul1_gemm` with `exl3_scratch` / `exl3_bytes` (sized for
+/// ncols <= kAttnMaxRows at the call site) instead of the native quantized matvec.
 inline void dense_f32(const DevTensor& w, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
-                      void* stream) {
+                      void* stream, void* exl3_scratch = nullptr, size_t exl3_bytes = 0) {
+    const int k2 = kernels::dense_exl3_k2(w.type);
+    if (k2) {
+        kernels::dense_mul1_gemm(w.ptr, x, y, n_in, n_out, ncols, k2, exl3_scratch, exl3_bytes, stream);
+        return;
+    }
     kernels::native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
     kernels::native_mmvq(w.type, w.ptr, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
+
+/// True when `w` is a dense EXL3 (mul1) projection tensor (type 224 + k2).
+inline bool is_dense_exl3(const DevTensor* w) { return w && basalt::kernels::dense_exl3_k2(w->type) != 0; }
 
 class AttnBatch;
 class DsparkDrafter;
@@ -115,6 +126,10 @@ public:
     /// True when router tensor `name` is stored natively as BF16 on the device (either BF16 in pack or verified exact F32).
     bool router_stored_bf16(const std::string& name, const TensorRef& t) const {
         return is_router_weight(name) && (t.type == 30 || router_bf16_.count(name) != 0);
+    }
+    /// Dense EXL3 pack: slice `g` (0..7) of layer `il`'s grouped attn_output_a (null when absent).
+    const DevTensor* attn_out_a_slice(int il, int g) const {
+        return tensor("blk." + std::to_string(il) + ".attn_output_a.slice." + std::to_string(g) + ".weight");
     }
     /// 2-bit proxy and shared scratch for kernels::q6k_vhead (live on card_device(head_card())); null when absent.
     void* vhead_proxy() const { return vhead_proxy_; }

@@ -1,6 +1,8 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
 
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/deepseek41/engram_rows.hpp"
@@ -11,6 +13,7 @@
 #include <cstring>
 #include <sstream>
 #include <string_view>
+#include <utility>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -19,6 +22,147 @@ using core::Json;
 using namespace basalt::model::pack_json;
 
 const Json* member(const Json& o, const char* k) { return o.get(k); }
+
+// Dense EXL3 (mul1) projections of the dense repack (wave ds41-dense-mul1-repack): types 224 + k2 (236 = k2 12,
+// 240 = k2 16), blobs of the hy4flash output-major contract [trellis | suh fp16 | svh fp16]. Old packs (no dense
+// EXL3 tensor) return true without a log line and take the unchanged path.
+bool validate_dense_exl3(const std::string& path, const Json& meta, const Geometry& g,
+                         const std::map<std::string, TensorRef>& tensors, std::string& err) {
+    bool any = false;
+    for (const auto& [name, t] : tensors) any = any || kernels::dense_exl3_k2(t.type) != 0;
+    if (!any) return true;
+
+    // (1) meta.exl3 names the exact dense format the loader reads; each error names the offending token.
+    const Json* ex = meta.get("exl3");
+    if (!ex || !ex->is_object()) {
+        err = path + ": dense EXL3 tensors (type 224+k2) need a meta.exl3 object";
+        return false;
+    }
+    const auto want_str = [ex](const char* k, const char* want) {
+        const Json* v = ex->get(k);
+        return v && v->is_string() && v->s == want;
+    };
+    const std::pair<const char*, const char*> kExl3Str[] = {{"format", "exl3 dense mul1 v1"}, {"codebook", "mul1"},
+                                                            {"tile_order", "output_major"}, {"mult", "83dcd12d"}};
+    for (const auto& [k, v] : kExl3Str) {
+        if (!want_str(k, v)) {
+            err = path + ": meta.exl3." + k + " must be '" + v + "'";
+            return false;
+        }
+    }
+    if ((int) num_or(ex->get("hadamard"), 0) != 128) {
+        err = path + ": meta.exl3.hadamard must be 128";
+        return false;
+    }
+
+    // (2) shape and blob bytes of every dense EXL3 tensor; (3) allowed names first, then the pack-wide geometry below.
+    const auto layer_suffix = [](const std::string& name, int& layer, std::string& suf) {
+        if (name.compare(0, 4, "blk.") != 0) return false;
+        size_t i = 4;
+        while (i < name.size() && name[i] >= '0' && name[i] <= '9') ++i;
+        if (i == 4 || i >= name.size() || name[i] != '.') return false;
+        layer = std::atoi(name.substr(4, i - 4).c_str());
+        suf = name.substr(i + 1);
+        return true;
+    };
+    for (const auto& [name, t] : tensors) {
+        const int k2 = kernels::dense_exl3_k2(t.type);
+        if (!k2) continue;
+        if (t.shape.size() != 2) {
+            err = path + ": dense EXL3 tensor " + name + " is not a 2-D matrix";
+            return false;
+        }
+        const uint64_t K = t.shape[0], rows = t.shape[1];
+        if (K == 0 || K % 128 != 0 || rows == 0 || rows % 64 != 0) {
+            err = path + ": dense EXL3 tensor " + name + " has shape [" + std::to_string(K) + ", " +
+                  std::to_string(rows) + "] (inputs must be whole 128 blocks, rows whole 64 blocks)";
+            return false;
+        }
+        const uint64_t want = kernels::dense_exl3_blob_bytes((int64_t) K, kernels::dense_exl3_rows_padded((int64_t) rows), k2);
+        if (t.bytes != want) {
+            err = path + ": dense EXL3 tensor " + name + " has " + std::to_string(t.bytes) + " bytes, expected " +
+                  std::to_string(want);
+            return false;
+        }
+        if (name == "output.weight") continue;
+        int l = -1;
+        std::string suf;
+        if (!layer_suffix(name, l, suf) || l < 0 || l >= g.n_layers) {
+            err = path + ": dense EXL3 tensor " + name + " is not a dense EXL3 projection of the deepseek41 contract";
+            return false;
+        }
+        bool allowed = suf == "attn_kv.weight" || suf == "attn_q_a.weight" || suf == "attn_q_b.weight" ||
+                       suf == "attn_output_a.weight" || suf == "attn_output_b.weight" || suf == "ffn_gate_shexp.weight" ||
+                       suf == "ffn_up_shexp.weight" || suf == "ffn_down_shexp.weight";
+        const std::string_view kSlice = "attn_output_a.slice.";
+        if (!allowed && suf.compare(0, kSlice.size(), kSlice) == 0) {
+            const std::string_view rest(suf.data() + kSlice.size(), suf.size() - kSlice.size());
+            allowed = rest.size() == 8 && rest[0] >= '0' && rest[0] <= '7' && rest.substr(1) == ".weight";
+        }
+        if (!allowed) {
+            err = path + ": dense EXL3 tensor " + name + " is not a dense EXL3 projection of the deepseek41 contract";
+            return false;
+        }
+    }
+
+    // (3) pack-wide uniformity over the geometry: every layer carries the seven common dense projections and exactly
+    // one attn_output_a form (the legacy single weight or the 8 slices, the same for every layer); output.weight is
+    // the dense EXL3 head.
+    const TensorRef* head = nullptr;
+    {
+        auto it = tensors.find("output.weight");
+        if (it != tensors.end()) head = &it->second;
+    }
+    if (!head || kernels::dense_exl3_k2(head->type) == 0) {
+        err = path + ": a dense EXL3 pack needs output.weight as a dense EXL3 tensor";
+        return false;
+    }
+    const auto dense = [&](const std::string& name) {
+        auto it = tensors.find(name);
+        return it != tensors.end() && kernels::dense_exl3_k2(it->second.type) != 0;
+    };
+    int form = -1;   // 0: legacy single attn_output_a.weight; 1: the 8 slices
+    for (int l = 0; l < g.n_layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        for (const char* s : {"attn_kv.weight", "attn_q_a.weight", "attn_q_b.weight", "attn_output_b.weight",
+                              "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"})
+            if (!dense(b + s)) {
+                err = path + ": layer " + std::to_string(l) + " lacks dense EXL3 " + s;
+                return false;
+            }
+        const bool single = dense(b + "attn_output_a.weight");
+        int slices = 0;
+        for (int gi = 0; gi < 8; ++gi) slices += dense(b + "attn_output_a.slice." + std::to_string(gi) + ".weight") ? 1 : 0;
+        const int this_form = single && slices == 0 ? 0 : (!single && slices == 8 ? 1 : -1);
+        if (this_form < 0) {
+            err = path + ": layer " + std::to_string(l) + " attn_output_a must be either the single dense EXL3 "
+                  "attn_output_a.weight or exactly the 8 dense EXL3 slices 0..7";
+            return false;
+        }
+        if (form >= 0 && form != this_form) {
+            err = path + ": layer " + std::to_string(l) + " uses the other attn_output_a form (the pack is not uniform)";
+            return false;
+        }
+        form = this_form;
+    }
+
+    // (4) the load receipt: dense EXL3 tensor count, per-rate counts, bytes and the head.
+    int n = 0, n12 = 0, n16 = 0;
+    uint64_t bytes = 0;
+    for (const auto& [name, t] : tensors) {
+        const int k2 = kernels::dense_exl3_k2(t.type);
+        if (!k2) continue;
+        ++n;
+        if (k2 == 12) ++n12;
+        else if (k2 == 16) ++n16;
+        bytes += t.bytes;
+    }
+    basalt::log::info("basalt deepseek41",
+                      "dense EXL3 mul1: %d tensors (k2=12: %d, k2=16: %d), %.2f GiB, incl output.weight head "
+                      "(decode dense_mul1_gemm, prompt dense_mul1_to_q8)",
+                      n, n12, n16, (double) bytes / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
 
 }  // namespace
 
@@ -210,6 +354,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + rel_off;
         p.tensors.emplace(name, std::move(r));
     }
+    if (!validate_dense_exl3(path, meta, g, p.tensors, err)) return false;
 
     p.vision = p.file.range("vision/mmproj");
     p.dspark = p.file.range("dspark/gguf");
