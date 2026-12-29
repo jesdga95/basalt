@@ -236,6 +236,13 @@ if(BUILD_TESTING)
   target_link_libraries(dense_mul1_parity PRIVATE kernels kernels_cpu prefill_q8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME dense_mul1_parity COMMAND dense_mul1_parity)
   set_tests_properties(dense_mul1_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the dense EXL3 decode scratch race: attn_kv (kLatent) on the priority stream and attn_q_a (kAttnQRank) on the main
+  # stream, split scratch buffers (exl3_br / exl3), concurrent outputs bitwise equal the serialized run
+  add_executable(dense_mul1_race_parity tests/kernels/dense_mul1_race_parity.cpp)
+  target_include_directories(dense_mul1_race_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(dense_mul1_race_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dense_mul1_race_parity COMMAND dense_mul1_race_parity)
+  set_tests_properties(dense_mul1_race_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # multi-rate PAIR1 band-pair kernels (LOW_RATE / FULL, NWARP=4/5/6/8, NARROW/WIDE/multi-chunk, extreme scales)
   add_executable(exl3_band_pair_parity tests/kernels/exl3_band_pair_parity.cpp)
   target_include_directories(exl3_band_pair_parity PRIVATE ${_gpu_include_directories})
