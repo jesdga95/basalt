@@ -292,14 +292,27 @@ bool Session::run_body_stage1(const int32_t* tokens, int R, int64_t pos0, int he
 bool Session::hand_off_out(int R, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
     if (hand_.floats < floats) {
+        {   // the previous chunk's copy-in may still be reading the old slots on the head card's stream: drain it
+            // before freeing pinned memory a stream can still touch
+            const core::OnDevice on(m_.card_device(m_.head_card()));
+            (void) cudaStreamSynchronize(cs_[(size_t) m_.head_card()].stream);
+        }
         if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
         if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
         hand_.h[0] = hand_.h[1] = nullptr;
         hand_.floats = 0;
         void* p = nullptr;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) {
+            (void) cudaGetLastError();   // drain the sticky error so a later check does not see a stale one
+            err = "no pinned room for the hand-off";
+            return false;
+        }
         hand_.h[0] = (float*) p;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) {
+            (void) cudaGetLastError();   // drain the sticky error so a later check does not see a stale one
+            err = "no pinned room for the hand-off";
+            return false;
+        }
         hand_.h[1] = (float*) p;
         hand_.floats = floats;
     }
@@ -342,14 +355,27 @@ bool Session::hand_off_in(int R, int64_t pos0, std::string& err) {
 bool Session::hand_off(int R, int64_t pos0, std::string& err) {
     const int64_t floats = (int64_t) R * 4 * g_.n_embd;
     if (hand_.floats < floats) {
+        {   // the previous chunk's copy-in may still be reading the old slots on the head card's stream: drain it
+            // before freeing pinned memory a stream can still touch
+            const core::OnDevice on(m_.card_device(m_.head_card()));
+            (void) cudaStreamSynchronize(cs_[(size_t) m_.head_card()].stream);
+        }
         if (hand_.h[0]) cudaFreeHost(hand_.h[0]);
         if (hand_.h[1]) cudaFreeHost(hand_.h[1]);
         hand_.h[0] = hand_.h[1] = nullptr;
         hand_.floats = 0;
         void* p = nullptr;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) {
+            (void) cudaGetLastError();   // drain the sticky error so a later check does not see a stale one
+            err = "no pinned room for the hand-off";
+            return false;
+        }
         hand_.h[0] = (float*) p;
-        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) { err = "no pinned room for the hand-off"; return false; }
+        if (cudaMallocHost(&p, (size_t) floats * 4) != cudaSuccess) {
+            (void) cudaGetLastError();   // drain the sticky error so a later check does not see a stale one
+            err = "no pinned room for the hand-off";
+            return false;
+        }
         hand_.h[1] = (float*) p;
         hand_.floats = floats;
     }
