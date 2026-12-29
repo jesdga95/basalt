@@ -248,8 +248,10 @@ stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
 
 ### Narrower TP wire payloads: FP8 stream and BF16 latent trials, rejected
 
-Exchange transit between the two cards scales with window width (stream-step median 2.05 µs at 1 row,
-13.8 µs at 32 rows). Adding dummy peer writes to the stream-step and latent exchanges at fixed geometry
+The instrumented publish-to-observe interval (sender publish stamp to receiver observation, so it
+includes receiver-side polling delay rather than link transit alone) scales with window width
+(stream-step medians 2.05 µs at 1 row, 13.8 µs at 32 rows; timing and padding runs at the same
+450 W limit as below). Adding dummy peer writes to the stream-step and latent exchanges at fixed geometry
 (the receiver consumed no larger message) dropped struct throughput far more than conv or prose
 (same binary, pad off vs on, at ×8 pad bytes: struct −39%, conv −1%, prose −6%). Two narrower wire formats were built and measured
 on a diagnostic branch (not submitted; base `ed38f613f`; control sha256 `ec97ec2510f3...`, FP8 candidate
