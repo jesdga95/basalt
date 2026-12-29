@@ -132,7 +132,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
 let mapDrawn = true;    // a frame was drawn since the last map update
-let mapKey = "", easeSeq = 0;
+let mapKey = "", easeFrame = null;
 const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
 let mapCols = 36;   // the drawn block's columns: each row is a band of layers, top to bottom
@@ -152,8 +152,12 @@ function mapLayout(N, W, H, g = 2, pad = 0) {
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
 }
+function cancelEase() {
+  if (easeFrame != null) cancelAnimationFrame(easeFrame);
+  easeFrame = null;
+}
 function snapMap() {
-  easeSeq++;
+  cancelEase();
   const el = $("#exp-map");
   el.classList.remove("eased");
   if (typeof el.getAnimations === "function") {
@@ -162,12 +166,16 @@ function snapMap() {
   }
 }
 function easeMap() {
-  const seq = ++easeSeq, el = $("#exp-map");
+  cancelEase();
+  const el = $("#exp-map");
   el.classList.remove("eased");
   if (!active || document.hidden) return;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (seq === easeSeq && active && !document.hidden) el.classList.add("eased");
-  }));
+  easeFrame = requestAnimationFrame(() => {
+    easeFrame = requestAnimationFrame(() => {
+      easeFrame = null;
+      if (active && !document.hidden) el.classList.add("eased");
+    });
+  });
 }
 function buildMap(N, pad = 0) {
   const el = $("#exp-map"), W = el.clientWidth, H = el.clientHeight;
