@@ -45,9 +45,14 @@ extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event) {
     return result;
 }
 static std::atomic_int fail_h2d = 0;   // the nth host-to-device copy from now is refused at submission
+static std::atomic_int fail_peer = 0;  // the nth copy of fail_peer_kind from now with GPU 1 current is refused
+static cudaMemcpyKind fail_peer_kind = cudaMemcpyHostToDevice;
 extern "C" cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st);
 extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st) {
     if (kind == cudaMemcpyHostToDevice && fail_h2d > 0 && --fail_h2d == 0) return cudaErrorInvalidValue;
+    int dev = -1;
+    if (kind == fail_peer_kind && fail_peer > 0 && cudaGetDevice(&dev) == cudaSuccess && dev == 1 && --fail_peer == 0)
+        return cudaErrorInvalidValue;
     return __real_cudaMemcpyAsync(dst, src, n, kind, st);
 }
 #endif
@@ -286,6 +291,76 @@ int main() {
         CHECK(!served());
         fail_h2d = 0;
         err.clear();
+    }
+    // A second-card exchange piece refused at submission, the slot's bytes out or the incoming expert's in, fails the
+    // tier: neither land() nor land_all() publishes any of the moves.
+    if (n_dev >= 2) {
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        const uint64_t keep1 = (uint64_t) 24 * one_each + (12ull << 20);   // room for some of the homes
+        CHECK(mem1_ok && free1 > keep1);
+        for (const cudaMemcpyKind kind : {cudaMemcpyDeviceToHost, cudaMemcpyHostToDevice}) {
+            if (!mem1_ok || free1 <= keep1) break;
+            core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "test-refused-peer-piece");
+            sp.top_k = 6;
+            sp.diag_tier_vram = kBaseTarget;
+            sp.admit_uses = 2;
+            sp.share_stride = blob;
+            sp.share_max_tokens = 16;
+            sp.peer_reserve_mib = (int) ((free1 - keep1) >> 20);
+            sp.gpus.mode = program::GpuMode::Peer;
+            sp.gpus.cards.resize(2);
+            sp.gpus.cards[1].device = 1;
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
+            core::LoadPlan plan;
+            core::ExpertTier::Reserve res;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            if (!ok) std::fprintf(stderr, "refused peer piece: %s\n", err.c_str());
+            CHECK(ok && tier.peer_homes() > 0);
+            if (!ok) break;
+            const auto published = [&] {   // the RAM places and every second card's slots
+                std::vector<int32_t> v = tier.ram_table();
+                for (const auto& p : tier.peers()) v.insert(v.end(), p->residency().begin(), p->residency().end());
+                return v;
+            };
+            Lcg r{99};
+            bool refused = false;
+            for (int t = 0; t < 400 && !refused; ++t) {
+                tier.begin_token(1);
+                for (int l = 0; l < kLayers && !refused; ++l) {
+                    int32_t ids[6];
+                    for (int n = 0; n < 6;) {
+                        const int e = (int) (r.next() % kExperts);
+                        if (std::find(ids, ids + n, e) == ids + n) ids[n++] = e;
+                    }
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, ids, 6, lk, err));
+                    tier.fetch(l, lk);
+                    CHECK(tier.await_fetch(nullptr, err));
+                    tier.promote(l, lk);
+                    tier.mark_gap(nullptr);
+                    const std::vector<int32_t> before = published();
+                    fail_peer_kind = kind;
+                    fail_peer = 1;   // only issue_peer() copies to or from GPU 1 inside pump()
+                    tier.pump(l, 3);
+                    refused = fail_peer == 0;
+                    fail_peer = 0;
+                    if (!refused) continue;
+                    CHECK(tier.tier_failed());
+                    CHECK(published() == before);   // land(l) published nothing
+                    tier.settle();
+                    CHECK(published() == before);   // nor did land_all()
+                }
+            }
+            CHECK(refused);   // a second-card exchange piece was issued and refused
+            std::printf("expert_tier_grow_test: refused second-card %s piece %s\n",
+                        kind == cudaMemcpyDeviceToHost ? "slot out" : "slot in", refused ? "seen" : "never issued");
+            err.clear();
+        }
     }
 #endif
 
