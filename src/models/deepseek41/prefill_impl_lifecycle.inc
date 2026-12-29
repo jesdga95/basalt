@@ -103,6 +103,11 @@
                 return false;
             }
         }
+        if (!m_.pack().engram.layers.empty()) {
+            stage_.start();
+            basalt::log::info("basalt deepseek41",
+                              "Engram staging worker: next layer's rows dequantized and copied off the submission thread");
+        }
         return true;
     }
 
@@ -154,6 +159,8 @@
     }
 
     void detach() override {
+        stage_.drain();
+        stage_.stop();
         sync_streams();
         close_split_shares();
         cancel_ahead();
@@ -199,6 +206,7 @@
             }
             if (cd_[c].stage_free) cudaEventRecord(cd_[c].stage_free, st_[c]);
         }
+        if (!m_.pack().engram.layers.empty()) stage_.start();
         return true;
     }
 
