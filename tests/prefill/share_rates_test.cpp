@@ -34,6 +34,15 @@ int main() {
     // hand-computed pin: 3 * 4096 * 1024 = 12582912 MACs, rows = clock * 128 / macs
     CHECK(r.rows0 == 4069010.4166666665);
     CHECK(r.rows1 == 1525878.90625);
+    // Either card can be the only one with a calibration. Keep the other card's estimate
+    // and the main clock (used separately to price the work before routing).
+    const ShareRates main_cal = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 2e6, 0);
+    CHECK(main_cal.rows0 == 2e6 && main_cal.rows1 == r.rows1);
+    CHECK(main_cal.sm_hz0 == r.sm_hz0);
+    const ShareRates peer_cal = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 0, 3e6);
+    CHECK(peer_cal.rows0 == r.rows0 && peer_cal.rows1 == 3e6);
+    const ShareRates both = share_rates(r.link0, r.sm_hz0, r.link1, 1.5e11, 4096, 1024, 2e6, 3e6);
+    CHECK(both.rows0 == main_cal.rows0 && both.rows1 == peer_cal.rows1);
     // a zero rate prices zero rows and keeps the zeros the current body leaves
     const ShareRates zero = share_rates(0.0, 0.0, 0.0, 0.0, 4096, 1024);
     CHECK(zero.link0 == 0.0 && zero.link1 == 0.0 && zero.rows0 == 0.0 && zero.rows1 == 0.0 && zero.sm_hz0 == 0.0);
