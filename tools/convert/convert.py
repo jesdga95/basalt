@@ -17,6 +17,9 @@
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --gguf NEMOCHONK-IQ3_XXS.gguf --mmproj mmproj-BF16.gguf --drafter mtp-MXFP4.gguf --out MODEL.basalt
+    python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --no-vision --out TEXT.basalt
+    python3 tools/convert/convert.py --gguf NEMOCHONK.gguf --hf-dir MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--workers N]
     python3 tools/convert/convert.py --checkpoint MISTRAL5_DIR --out MODEL.basalt [--no-vision] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
@@ -227,7 +230,11 @@ def export_tokenizer(first_gguf: Path, out_dir: Path) -> list[Path]:
 def source_architecture(first_gguf: Path) -> str | None:
     """`general.architecture` from the first shard's header."""
     from gguf_reader import GGUFFile
-    return GGUFFile(first_gguf).metadata.get("general.architecture")
+    import struct
+    try:
+        return GGUFFile(first_gguf).metadata.get("general.architecture")
+    except (ValueError, KeyError, struct.error, OSError) as exc:
+        die(f"{first_gguf}: invalid GGUF header: {exc}")
 
 
 def source_tensors(model: S.SourceModel, own_sections=()):
@@ -797,6 +804,24 @@ def main():
         if not a.mmproj and not a.no_vision:
             ap.error("--mmproj is required unless --no-vision")
         convert_bf16(a)
+        return
+    src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "nemochonk":
+        if (a.dry_run or a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark
+                or a.dfly or a.head or a.compat_bf16 or (a.no_vision and a.mmproj)
+                or (a.hf_dir and (a.mmproj or a.drafter))):
+            ap.error("nemochonk takes optional --mmproj and --drafter GGUFs or --hf-dir, with --no-vision excluding --mmproj")
+        for path in (a.mmproj, a.drafter):
+            if path and not Path(path).is_file():
+                ap.error(f"missing input: {path}")
+        import checkpoint_mistral5 as M5
+        M5.build(a, Job, fingerprint, die, source_paths(a.gguf))
+        return
+    if src_arch == "muse-glimmer":
+        if len(a.gguf) != 1 or a.sections_from or a.dry_run or a.mtp_source or a.compat_bf16 or a.head or a.dfly or a.dspark or (a.mmproj and a.no_vision):
+            ap.error("Muse Glimmer needs one --gguf, optional --drafter and --mmproj, and --out")
+        import museglimmer_gguf
+        museglimmer_gguf.build(a, Job, fingerprint, die)
         return
     if a.dfly or a.experts_q5k is not None:
         ap.error("--dfly requires a Hy4.1-flash BF16 GGUF or --nvfp4, --experts-q5k a Hy4.1-flash BF16 GGUF")
