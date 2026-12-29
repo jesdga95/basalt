@@ -55,7 +55,7 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      experts) likewise to Q6_K or Q8_0, and BF16 where the checkpoint has BF16. Each form goes to Q6_K
                      where rows are whole 256-value blocks, Q8_0 elsewhere and for the output head and token embedding;
                      the other tensors keep BF16 or become F32/F16 as the engine reads them; the n-gram table (FP8
-                     code x scale, or BF16) as Q8_0, or as IQ4_NL with --ple-q. The GGUF metadata and the tokenizer come from the
+                     code x scale, or BF16) as Q8_0, or as IQ4_NL or BF16 with --ple-q. The GGUF metadata and the tokenizer come from the
                      checkpoint's files.
                      Model Optimizer's FP4-Local layout is read too: the shards in tensors/, expert scales as CSF stream
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1
@@ -76,7 +76,9 @@ From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
 From a Qwen4-MoE checkpoint (no --sections-from; the Qwen4-Exp architecture at the widths of its config.json)
   --checkpoint DIR   the same NVFP4 safetensors layout as above (transformers' tensor names, per-expert NVFP4 matrices, BF16
                      dense tensors, the n-gram table as NVFP4, FP8, BF16 or F32 shards). The pack has no drafter or vision
-                     sections; the architecture is qwen4exp, its widths come from the metadata.
+                     sections; the architecture is qwen4exp, its widths come from the metadata. The n-gram table is Q8_0
+                     by default, IQ4_NL or BF16 (kept as stored, never requantized) with --ple-q; an NVFP4-source table
+                     stays Q8_0 regardless of --ple-q.
 
 From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoint_qwen35.py)
   --checkpoint DIR   an NVFP4 checkpoint of a Qwen3.5-family dense model, NVIDIA Model Optimizer's

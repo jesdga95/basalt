@@ -91,10 +91,10 @@ def parse_args(description):
                          "tensors' bytes and every other section is copied byte for byte")
     ap.add_argument("--dense-i8-scale", choices=("fp32", "fp16"), default="fp32",
                     help="with --dense-i8: the scales' type (default fp32); the codes are rounded against the stored scale")
-    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"),
-                    help="the PLE n-gram table's rows: iq4_nl (90 B/row, what the engine calls the model's own format "
-                         "and 24 GiB smaller) or q8_0 (170 B/row, the default; the FP8 source is re-rounded either way); "
-                         "with --splice PACK, --checkpoint DIR and --out: PACK with its table rounded again from DIR")
+    ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0", "bf16"),
+                    help="PLE n-gram rows in iq4_nl, q8_0 (default) or bf16. BF16 preserves BF16 source rows and "
+                         "rounds F32 or FP8 values once. NVFP4 sources stay Q8_0. Use --splice PACK with "
+                         "--checkpoint DIR and --out to replace the table from DIR.")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")
     ap.add_argument("--checkpoint", metavar="DIR",

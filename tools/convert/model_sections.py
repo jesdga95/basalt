@@ -30,7 +30,7 @@ from arch import REGISTRY, for_architecture  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelWriter  # noqa: E402
 from quant_codecs import (IQ4_NL_TABLE, Q5K_BLOCK, Q5K_BYTES, Q6K_BLOCK, Q6K_BYTES, _FP8_E4M3_TABLE, _IQ4_NL_LANES,  # noqa: F401
-                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q5_k, q6_k, q8_0)
+                         _IQ4_NL_MID, _bf16_to_f32, fp8_e4m3_table, iq4_nl, q2_0, q5_k, q6_k, q8_0, round_bf16_f64)
 
 
 class ConvertError(Exception):
@@ -665,10 +665,16 @@ PLE_DIM = 160
 
 
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
-PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8), "bf16": ("BF16", 30)}
+PLE_QUANTS = ("iq4_nl", "q8_0", "bf16")             # the --ple-q choices: the two block quants, and BF16 (two bytes a value)
 # how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
 PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
                   "iq4_nl": "blocks of 32 (signed scale, best of 16 by weighted least squares, ggml quantize_iq4_nl)"}
+
+
+def ple_row_bytes(quant: str, dim: int) -> int:
+    """One row of `dim` values as `quant`: two bytes a value for BF16, dim / 32 blocks of 18 or 34 bytes otherwise."""
+    return dim * 2 if quant == "bf16" else dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
 
 
 def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
@@ -691,10 +697,27 @@ def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
     return q8_0(lut[flat])
 
 
+def fp8_rows_to_bf16(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> BF16 rows (two bytes a value, rounded once)."""
+    with np.errstate(invalid="ignore", over="ignore"):
+        lut = _FP8_E4M3_TABLE.astype(np.float64) * np.float64(scale)
+        flat = raw.reshape(-1)
+        if (~np.isfinite(lut))[flat].any():
+            raise ConvertError("the FP8 table holds a non-finite value")
+        bits = round_bf16_f64(lut)[flat]   # over is ignored: a product past the BF16 max is caught below
+    if ((bits & 0x7FFF) == 0x7F80).any():   # a finite product can still round past the BF16 max to Inf
+        raise ConvertError("the FP8 table overflows BF16")
+    return bits.tobytes()
+
+
 def _ple_job(args):
     path, off, rows, scale, quant, dim = args
     raw = np.fromfile(path, dtype=np.uint8, count=rows * dim, offset=off)
-    return fp8_rows_to_iq4_nl(raw, scale) if quant == "iq4_nl" else fp8_rows_to_q8_0(raw, scale)
+    if quant == "iq4_nl":
+        return fp8_rows_to_iq4_nl(raw, scale)
+    if quant == "q8_0":
+        return fp8_rows_to_q8_0(raw, scale)
+    return fp8_rows_to_bf16(raw, scale)
 
 
 def read_safetensors_header(path):
@@ -735,12 +758,13 @@ def bounded_imap(pool, fn, jobs, depth: int):
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
     BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
-    are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
-    shards over several of them; they are gathered by their index."""
+    are, BF16 rounded once from the values): code x scale, re-blocked per 32 values, or two bytes a value for BF16.
+    A release that consolidates its weight files spreads the shards over several of them; they are gathered by their
+    index."""
 
     def __init__(self, paths, chunk_rows: int = 65536, quant: str = "q8_0", *, dim: int):
-        if quant not in PLE_ROW_BLOCK_BYTES:
-            raise ConvertError(f"{quant}: the PLE is iq4_nl or q8_0")
+        if quant not in PLE_QUANTS:
+            raise ConvertError(f"{quant}: the PLE is iq4_nl, q8_0 or bf16")
         if dim % 32:
             raise ConvertError(f"PLE rows of {dim} values are not whole blocks of 32")
         self.dim = dim
@@ -789,12 +813,14 @@ class PleFp8:
         self.scale_dtype = scale_dtype
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
-        self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
+        self.row_bytes = ple_row_bytes(quant, dim)
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
         self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
-                           "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
-                                     f"{PLE_FP8_METHOD[quant]}",
+                           "method": (f"fp8 code x per-tensor {self.scale_dtype} scale, rounded once to BF16 "
+                                      "(nearest even)" if quant == "bf16" else
+                                      f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
+                                      f"{PLE_FP8_METHOD[quant]}"),
                            "scale": self.scale}
 
     def jobs(self):
