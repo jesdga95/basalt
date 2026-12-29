@@ -86,6 +86,16 @@ inline uint64_t file_stride(uint64_t largest, uint64_t align) {
     return ((largest + align - 1) / align + 1) * align;
 }
 
+// Both pinned buffers are allocated in unpadded slots. Each file read needs room for its aligned ends.
+struct FileStage {
+    size_t stride, places;
+};
+
+inline FileStage file_stage(size_t pieces, size_t slot, size_t align) {
+    const size_t stride = file_stride(slot, align);
+    return {stride, pieces * slot / stride};
+}
+
 // Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
 inline int file_pieces(uint64_t slot, uint64_t align) {
     if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
