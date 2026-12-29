@@ -184,7 +184,7 @@ private:
 /// `fixed` >= 0: that many slots a layer split between the cards (--diag-tier-vram); `weights` (one per
 /// main layer, or empty) spread each card's room across the layers.
 TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
-                           const std::vector<float>& weights);
+                           const std::vector<float>& weights, int mtp_cap);
 /// The per-layer slot weights for `n_layers` routed layers (with or without the drafter's), empty for another count.
 std::vector<float> tp_layer_slot_weights(int n_layers);
 /// What a card keeps free beside its cache slots: the reserve (`floor`), the RAM tier's page tables, the placement

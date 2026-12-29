@@ -58,17 +58,11 @@ uint64_t tp_cache_side_bytes(uint64_t floor, uint64_t ram_total, int n_layers, i
 }
 
 TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
-                           const std::vector<float>& weights) {
+                           const std::vector<float>& weights, int mtp_cap) {
     TpSlotSplit sp;
     const int64_t NE = n_expert;
-    // the drafter's layer: every expert, half on each card (in proportion to what they hold when they hold less)
-    if (mtp && avail[0] + avail[1] > 0) {
-        const int64_t all = std::min<int64_t>(NE, avail[0] + avail[1]), half = NE / 2;
-        int64_t* m = sp.mtp_n;
-        m[0] = avail[0] >= half && avail[1] >= NE - half ? half : std::min(avail[0], all * avail[0] / (avail[0] + avail[1]));
-        m[1] = std::min(avail[1], all - m[0]);
-        m[0] = std::min(avail[0], all - m[1]);
-    }
+    // the drafter's layer: all NE when high VRAM (>= 75% main residency) or fixed, else capped at mtp_cap
+    if (mtp) tp_mtp_target(avail, n_moe, n_expert, fixed, mtp_cap, sp.mtp_n);
     // the main layers: each card's room spread by the layer weights (a fixed count a layer split 50/50 when asked)
     std::vector<float> wts;
     if ((int) weights.size() >= n_moe) wts.assign(weights.begin(), weights.begin() + n_moe);

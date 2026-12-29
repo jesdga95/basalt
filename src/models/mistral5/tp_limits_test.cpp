@@ -320,5 +320,28 @@ int main() {
         CHECK(asym >= 960 && asym <= 1280 && (asym % 16) == 0);
         CHECK(tp_chunk_from(28, 512, 85, 101, 2.50, 2.50, 16) == 1536);
     }
+
+    // B4 adaptive MTP cap: 384 under constrained VRAM (< 75% main), full 512 on high VRAM or explicit fixed.
+    {
+        int64_t mn[2] = {0, 0};
+        const int64_t tight[2] = {3000, 3000};
+        tp_mtp_target(tight, 28, 512, -1, kDefaultTpMtpCap, mn);
+        CHECK(mn[0] == 192 && mn[1] == 192);
+
+        const int64_t asym[2] = {2000, 4000};
+        tp_mtp_target(asym, 28, 512, -1, kDefaultTpMtpCap, mn);
+        CHECK(mn[0] + mn[1] == 384);
+
+        const int64_t rich[2] = {6000, 6000};
+        tp_mtp_target(rich, 28, 512, -1, kDefaultTpMtpCap, mn);
+        CHECK(mn[0] == 256 && mn[1] == 256);
+
+        tp_mtp_target(tight, 28, 512, 160, kDefaultTpMtpCap, mn);
+        CHECK(mn[0] == 256 && mn[1] == 256);
+
+        const int64_t tiny[2] = {100, 150};
+        tp_mtp_target(tiny, 28, 512, -1, kDefaultTpMtpCap, mn);
+        CHECK(mn[0] + mn[1] == 250 && mn[0] <= 100 && mn[1] <= 150);
+    }
     std::puts("tensor expert limits OK");
 }

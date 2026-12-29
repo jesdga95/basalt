@@ -89,18 +89,36 @@ inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uin
     return true;
 }
 
+// Cap MTP drafter residency on constrained-VRAM TP=2 pairs (< 75% main residency), freeing 204 MiB/card (+128 main
+// experts). Validated empirically by B4 (96.0% in-domain / 94.3% cross-validated hit rate with ranked Layer 28).
+constexpr int kDefaultTpMtpCap = 384;
+
+inline void tp_mtp_target(const int64_t avail[2], int n_moe, int n_expert, int fixed, int mtp_cap, int64_t out[2]) {
+    out[0] = out[1] = 0;
+    const int64_t sum = avail[0] + avail[1];
+    if (sum <= 0 || n_expert <= 0) return;
+    const int64_t NE = n_expert;
+    const bool high_vram = sum >= (int64_t) n_moe * NE * 3 / 4 + NE;
+    const int64_t cap = (fixed < 0 && !high_vram && mtp_cap > 0) ? std::min<int64_t>(NE, mtp_cap) : NE;
+    const int64_t all = std::min<int64_t>(cap, sum), half = all / 2;
+    out[0] = avail[0] >= half && avail[1] >= all - half ? half : std::min(avail[0], all * avail[0] / sum);
+    out[1] = std::min(avail[1], all - out[0]);
+    out[0] = std::min(avail[0], all - out[1]);
+}
+
 TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
-                           const std::vector<float>& weights);
+                           const std::vector<float>& weights, int mtp_cap = kDefaultTpMtpCap);
 
 // Shared slot planning helper used by both dry-run memory planning and TpExpertStore::open().
 inline bool tp_plan_split(TpSlotSplit& sp, const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp,
                           int expert_cache, int diag_tier_vram, const std::vector<float>& weights,
-                          uint64_t free_bytes, int vram_reserve_mib, std::string& err, int64_t short_out[2] = nullptr) {
+                          uint64_t free_bytes, int vram_reserve_mib, std::string& err, int64_t short_out[2] = nullptr,
+                          int mtp_cap = kDefaultTpMtpCap) {
     if (short_out) short_out[0] = short_out[1] = -1;
     if (expert_cache > 0)
         return tp_exact_slots(sp, avail, n_moe, n_expert, mtp, expert_cache, diag_tier_vram, free_bytes,
                               vram_reserve_mib, err);
-    sp = tp_split_slots(avail, n_moe, n_expert, top_k, mtp, diag_tier_vram, weights);
+    sp = tp_split_slots(avail, n_moe, n_expert, top_k, mtp, diag_tier_vram, weights, mtp_cap);
     if (short_out) short_out[0] = sp.short_of[0], short_out[1] = sp.short_of[1];
     return true;
 }

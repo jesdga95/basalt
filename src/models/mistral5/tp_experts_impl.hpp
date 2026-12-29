@@ -99,6 +99,7 @@ struct TpExpertStore::Impl {
     std::vector<std::pair<int, int>> evicted[2];   // (layer, expert) a lend took off each card
     std::vector<Copy> pending[2];
     TpDecodeCopies copies;
+    int last_mtp_off = -1;
     tp_ex_async::AsyncState async[2];
     std::vector<uint8_t> promo_busy;    // [NL * NE] 1 while (l, e) is in async[0/1].queued or .inflight
     std::vector<std::pair<int, int>> promo_cand;
@@ -253,8 +254,10 @@ struct TpExpertStore::Impl {
                 if (idx >= mtp_base && eff_o == kCpu) ++mtp_off;
             }
         }
-        if (mtp_off > 0 && !shrunk[0] && !shrunk[1])
-            basalt::log::warn("basalt mistral5", "tensor-mode experts: %d/%d MTP experts off-card (skipped during drafting)", mtp_off, NE);
+        if (mtp_off > 0 && !shrunk[0] && !shrunk[1] && mtp_off != last_mtp_off) {
+            last_mtp_off = mtp_off;
+            basalt::log::info("basalt mistral5", "tensor-mode experts: %d/%d MTP experts off-card (skipped during drafting)", mtp_off, NE);
+        }
         return true;
     }
     bool upload(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err, uint64_t mask, bool bg_copy = false) {

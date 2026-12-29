@@ -49,7 +49,7 @@ bool mx_vhead_supported(int, int, int) { return allow_tensor; }
 }  // namespace basalt::kernels
 
 namespace basalt::models::mistral5 {
-TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int, bool, int, const std::vector<float>&) {
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int, bool, int, const std::vector<float>&, int) {
     TpSlotSplit s;
     for (int r = 0; r < 2; ++r) {
         const int64_t per = std::min<int64_t>(n_expert, avail[r] / std::max(1, n_moe));
