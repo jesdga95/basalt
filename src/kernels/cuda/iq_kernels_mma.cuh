@@ -367,15 +367,13 @@ __device__ __forceinline__ void iq2_decode(const uint8_t* bp, int w, int t, cons
     }
 }
 // Fold an IQ1 grid value g in 0..15 with delta -1 +/- 0.125 into the int8 code 8 * (g - 1) +/- 1, the 0.125
-// absorbed into dw: exact in int32, so no activation row sums are needed for the delta term.
+// absorbed into dw: exact in int32, so no activation row sums are needed for the delta term.  Packed-byte
+// form: 15 << 3 = 120 < 256, so the shift never carries between bytes, and __vsub4 subtracts per byte
+// (it splits b into bytes too, so the constants are byte-replicated).
 __device__ __forceinline__ uint32_t iq1_fold(uint32_t g, bool neg) {
-    uint32_t c = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int cv = 8 * ((int) ((g >> (8 * i)) & 0x0F) - 1) + (neg ? -1 : 1);
-        c |= (uint32_t) (uint8_t) cv << (8 * i);
-    }
-    return c;
+    uint32_t c = (g & 0x0f0f0f0f) << 3;   // 8 * nibble per byte, no cross-byte carry
+    c = __vsub4(c, 0x08080808u);           // 8 * (nibble - 1) per byte
+    return __vsub4(c, neg ? 0x01010101u : 0xffffffffu);   // +/- 1 per byte (0xff subtracts as +1)
 }
 // Row `bp` (an IQ2_XXS block in shared memory), sub-block w: the A fragment's 4 values 4t..4t+3 (group t) and
 // 16+4t..16+4t+3 (group 4 + t), the 5-bit scale and the block scale.  The grid index is a byte of the q2 word,
@@ -554,7 +552,9 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
                 int pad = 0;
                 if constexpr (FAST_CP16) pad = (rr * rb_mod16 + c_seg_mod16) & 15;
                 const uint8_t* bp = slot + rr * C::PITCH + pad + (C::SEG / 2) * s;
-                if constexpr (TY == 21) m3_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                if constexpr (TY == 21) {
+                    m3_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
+                }
                 if constexpr (TY == 18) gm_decode(bp, w, t, (const uint32_t*) s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 23) iq4xs_decode(bp, w, t, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
