@@ -251,10 +251,10 @@ class EngineControl:
         figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
         return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
 
-    def trim(self, timeout: float = 300.0) -> dict:
+    def trim(self, timeout: float = 3600.0) -> dict:
         """TRIM: parked and live conversations go to the disk tier and the engine gives back the RAM it can without a
         reload; returns {"before_mib", "after_mib"} (free RAM). Caller holds the service FIFO. ValueError carries the
-        engine's refusal."""
+        engine's refusal. The engine waits for every write: tens of GB on a slow disk."""
         return self._vram_command("TRIM", timeout, reply="TRIM ")
 
     def can_sleep(self) -> bool:

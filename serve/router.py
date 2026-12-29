@@ -614,6 +614,19 @@ class Router(RouterQueue, RouterStatus):
                                           for r in self.pools[svc]]}
         return result
 
+    def trim(self):
+        """POST /v1/trim: every loaded model's engine trims; the reply is the shown model's."""
+        others = self.loaded_models()
+        active = others.pop() if others else self.shown()
+        for svc in (active, *others):
+            for r in self.replicas_for(svc):
+                if r is not active and r.loaded():
+                    try:
+                        r.trim()
+                    except (ValueError, EngineDied, TimeoutError):
+                        pass
+        return active.trim()
+
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()

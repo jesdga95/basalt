@@ -786,16 +786,23 @@ std::pair<long long, long long> Runtime::trim(bool deep, const char* why) {
     const long long before = (long long) (basalt::platform::available_memory() >> 20);
     (void) shed_park_pool();
     size_t parked = 0, to_disk = 0, freed = 0, live = 0;
+    const auto beat = [] { basalt::core::progress_beat(); };   // a long write is no stall
     if (conversations) {
         parked = conversations->size();
         freed = conversations->clear();
-        for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
-                disk.put(std::move(sc), disk_queue_cap()))
-                ++to_disk;
+        (void) conversations->take_freed();   // trim_ram reclaims the heap below
+        for (auto& sc : conversations->take_spilled()) {
+            if (!disk.enabled() || disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) continue;
+            if (deep) disk.flush(beat);   // each alone in the writer's queue, so none is lost to the ones ahead of it
+            if (disk.put(std::move(sc), disk_queue_cap())) ++to_disk;
+        }
     }
-    // between requests the live conversation also goes to the disk tier, so a restart resumes it from there
-    if (deep && disk.enabled()) live = spill_to_disk(false, SIZE_MAX);
+    // between requests the live conversations also go to the disk tier, so a restart resumes them from there
+    if (deep && disk.enabled()) {
+        disk.flush(beat);
+        for (size_t i = 0; i <= bs.size() && spill_to_disk(false, 1) > 0; ++i, ++live) disk.flush(beat);
+    }
+    report_conversations();
     const long long got = trim_ram();
     const long long after = (long long) (basalt::platform::available_memory() >> 20);
     basalt::log::info("basalt serve", "trim (%s): %zu parked conversations (%zu MiB) left RAM, %zu to disk, %zu live "

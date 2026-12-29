@@ -303,6 +303,10 @@ class ServiceLoad:
             with self.status_lock:
                 if self.live_reqs or self.status.get("busy"):
                     return busy
+            if not self.loaded():      # again: an unload or a sleep may have held the turn until now
+                return {"status": "not loaded"}
+            if getattr(self.engine, "asleep", False) is True:
+                return {"status": "asleep"}
             got = self.engine.trim()
             print(f"[server] trim: {got.get('before_mib')} -> {got.get('after_mib')} MiB free", flush=True)
             return {"status": "ok", **got}

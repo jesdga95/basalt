@@ -463,6 +463,7 @@ def _paths() -> dict:
                                 {"requestBody": {"required": False,
                                                  "content": {"application/json": {"schema": _ref("PauseRequest")}}}})},
         "/v1/vram": {"post": post("Control", "setVramReserve", "resize the VRAM reserve", "ControlRequest")},
+        "/v1/trim": {"post": post("Control", "trimMemory", "move conversations to disk and give RAM back", "ControlRequest")},
         "/v1/trace": {"post": post("Control", "traceDump", "write the flight recorder's dump", "ControlRequest")},
         "/v1/cache/clear": {"post": post("Control", "clearCache", "empty the conversation cache", "ControlRequest")},
         "/v1/answer_now": {"post": post("Control", "answerNow", "end a running reply's thinking and answer",

@@ -288,6 +288,20 @@ Flow Runtime::dispatch() {
         clear_conversation_cache();
         return Flow::next;
     }
+    // TRIM, between requests (the server's POST /v1/trim): parked and live conversations go to the disk tier and the
+    // engine gives back the RAM it can without a reload. Reply: TRIM before_mib=<free> after_mib=<free>.
+    if (line == "TRIM") {
+        if (batch_on()) {
+            std::printf("ERR TRIM: not while batch slots are decoding\n");
+        } else {
+            const BusyScope busy_scope("trim");
+            const auto [before, after] = trim(true, "command");
+            std::printf("TRIM before_mib=%lld after_mib=%lld\n", before, after);
+        }
+        std::fflush(stdout);
+        stats_tick(true);
+        return Flow::next;
+    }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
         // only an idle engine waits here: a wait while slots decode would make every active slot's gap as long
         // as the dump write, and its rounds run on this thread; gaps_flush after a later window answers instead.
