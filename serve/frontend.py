@@ -705,16 +705,10 @@ _STEP_ID = re.compile(r"call_([0-9a-f]{16})_\d+\Z")
 
 
 def _split_tool_steps(messages: list[dict]) -> list[dict]:
-    """Some clients keep one assistant message per user turn and send every tool call of the turn in it, followed
-    by all the results. The model wrote them step by step (calls, results, calls, results); the merged form moves
-    each later call in front of the earlier results, so every request of the turn stops continuing the last one
-    right after the user's message and the turn is read again from there. Ids that name their response say which
-    calls were issued together, so the steps are put back: one assistant message per response, each followed by
-    its own results in the order they were sent. Calls of one response stay together, however many there are.
-    Text sent with the calls stays with the first step while the turn is running and becomes the closing assistant
-    message once the conversation went on; reasoning goes with the last step. Anything else is left as it was
-    sent: an id without a response mark (another server's, or an older one), one response's calls not adjacent,
-    and results that are not exactly one for each call (one missing, repeated or of an unknown call)."""
+    """Restore the prompt prefix when a client merges several tool steps into one assistant message.
+    Group adjacent calls by response ID and keep each group's results in arrival order. Leave ambiguous
+    histories unchanged. Reasoning goes with the last step. Text goes with the first step during the turn
+    and becomes a closing assistant message once the conversation moves on."""
     out, i = [], 0
     while i < len(messages):
         m = messages[i]
