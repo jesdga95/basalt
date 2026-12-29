@@ -59,6 +59,8 @@ struct ExpertLayer {
         for (uint64_t b : expert_bytes) s += b;
         return s;
     }
+
+    size_t stage_stride() const;
 };
 
 /// Whether a matrix type belongs to the EXL3 or STQ-PAIR1 families (types 160+ / 192+): their grouped kernels take

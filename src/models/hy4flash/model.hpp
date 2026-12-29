@@ -105,8 +105,7 @@ public:
     int tier_lo(int card = 0) const { return tier_lo_[(size_t) card]; }
     /// The MoE layer count of card `card`'s tier (every MoE layer with one card).
     int tier_layers(int card = 0) const { return tier_n_[(size_t) card]; }
-    /// Bytes between two staged experts of the prompt path: the largest blob rounded to every matrix type's block size, as MMQ
-    /// steps from expert to expert in whole blocks (the main card's launches and the second card's share alike).
+    /// Largest per-layer slot required by a prompt staging buffer or a ring bank.
     size_t expert_stride() const;
     /// The start's reads while it plans (null after): what the first session's tier queues into.
     core::LoadPlan* planning() const { return planning_; }

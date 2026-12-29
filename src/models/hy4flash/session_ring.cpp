@@ -170,6 +170,7 @@ bool Session::ring_copy(int tl) {
     if (layer_is_exl3(m_.pack().experts[(size_t) (tl + tier_lo_c_)])) return true;
     const int slot = tl & 1;
     const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
+    const size_t stage_stride = el.stage_stride();
     uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
     std::vector<int32_t>& pos = ring_pos_[slot];
     pos.assign((size_t) g_.n_expert, -1);
@@ -190,7 +191,7 @@ bool Session::ring_copy(int tl) {
             ++e;
             continue;
         }
-        uint8_t* dst = base + stride_ * (size_t) p;
+        uint8_t* dst = base + stage_stride * (size_t) p;
         if (src.pinned) {
             int n = 1;
             ptrdiff_t gap = 0;
@@ -205,7 +206,7 @@ bool Session::ring_copy(int tl) {
                 ++n;
             }
             if (n > 1) {
-                cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
+                cudaMemcpy2DAsync(dst, stage_stride, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
             } else {
                 cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
             }
@@ -506,12 +507,12 @@ prefill::PeerShare::Layer Session::share_layer(int tl) const {
     sl.gu_type = el.gu_type;
     sl.d_type = el.d_type;
     sl.blob_bytes = el.blob_bytes;
-    sl.stride = sl.gu_stride = sl.d_stride = stride_;
+    sl.stride = sl.gu_stride = sl.d_stride = el.stage_stride();
     sl.down_off = lay.down_off;
     const int F = g_.n_ff_exp;
     const float limit = g_.clamp_exp[(size_t) l];
     const bool fp4 = el.gu_type == kTypeNvfp4;
-    const size_t stride = stride_, tail = (size_t) el.blob_bytes - 16;
+    const size_t stride = sl.stride, tail = (size_t) el.blob_bytes - 16;
     sl.act = [=](const float* gu, float* h, const prefill::PeerShare::Launch& x, void* stream) {
         const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
         swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);

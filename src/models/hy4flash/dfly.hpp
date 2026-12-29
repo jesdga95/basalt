@@ -145,7 +145,8 @@ public:
     const float *slot_scale = nullptr, *gate1 = nullptr, *gate2 = nullptr;
     const float *enorm = nullptr, *hnorm = nullptr, *fuse_gate = nullptr, *hc_hidden_norm = nullptr, *hc_embed_norm = nullptr,
                 *final_norm = nullptr, *conf_w = nullptr, *conf_b = nullptr;
-    const void* head_q8 = nullptr;   ///< the target's Q8_0 head (the model's tensor): the drafts read it as the target does
+    const void* head_q8 = nullptr;   ///< shared target head, Q8_0 for DFly2
+    int head_type = 8;
     void* head_screen = nullptr;     ///< its 2-bit copy (kernels/q80_screen.hpp)
 
 private:

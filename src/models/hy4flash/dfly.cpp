@@ -620,7 +620,10 @@ bool DflyRunner::finish(int32_t* ids, float* conf, int& made, void* stream, std:
             }
             if (d.lc_rank) {
                 // Only the correction depends on the previous token. Share the target head read across the block.
-                if (j == 0) p.mm(w.head_q8, p.z, E, p.logits, d.vocab, E, d.vocab, p.n, st);
+                if (j == 0) {
+                    bk::native_quantize_q8_1(p.z, p.act_q8, E, p.n, st);
+                    bk::native_mmvq(w.head_type, w.head_q8, p.act_q8, p.logits, E, d.vocab, p.n, st);
+                }
                 p.mm(w.lc_out, p.hcout + E, d.lc_rank, p.delta, d.vocab, d.lc_rank, d.vocab, 1, st);
                 bk::add_scaled(p.delta, p.logits + (size_t) j * d.vocab, nullptr, d.vocab, st);
                 if (sampled_chance && need) {

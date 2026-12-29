@@ -9,6 +9,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -30,7 +31,6 @@
 #include <algorithm>
 #include <cstring>
 #include <iterator>
-#include <numeric>
 #include <set>
 #include <string_view>
 
@@ -65,21 +65,9 @@ constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f,
 Hy4Model::Hy4Model() = default;
 
 size_t Hy4Model::expert_stride() const {
-    size_t blob = 0, unit = 16;
-    for (const ExpertLayer& el : pack_.experts) {
-        blob = std::max<size_t>(blob, el.blob_bytes);
-        if (!el.present) continue;
-        std::vector<int> types{el.gu_type, el.d_type};
-        for (size_t i = 0; i < el.expert_gu_type.size(); ++i) {   // v8: an expert's own types take part too
-            types.push_back(el.expert_gu_type[i]);
-            types.push_back(el.expert_d_type[i]);
-        }
-        for (int t : types) {
-            const size_t ts = ggml_type_size((ggml_type) t);
-            if (ts > 0) unit = std::lcm(unit, ts);
-        }
-    }
-    return (blob + unit - 1) / unit * unit;
+    size_t largest = 0;
+    for (const ExpertLayer& el : pack_.experts) largest = std::max(largest, el.stage_stride());
+    return largest;
 }
 
 bool Hy4Model::all_stq_layers() const {
@@ -271,7 +259,7 @@ private:
 }  // namespace
 
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
-    if (name == "output.weight" && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
+    if (name == "output.weight" && t.type == kTypeBF16 && t.shape.size() == 2) return t.shape[0] * t.shape[1] / 32 * 34;   // a broken pack: the tensor loop says so
     if (name.size() > kRouterSuffix.size() && name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0 &&
         t.type == kTypeF32)
         return t.bytes / 2;
@@ -559,13 +547,21 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
-        if (head_q8) {
-            if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
-            d.type = kTypeQ8_0;
-            d.bytes = t.shape[0] * t.shape[1] / 32 * 34;
+        // Only BF16 heads need conversion. The target and DFly2.1 share native quantized rows.
+        const bool head_q8 = name == "output.weight" && t.type == kTypeBF16;
+        if (name == "output.weight") {
+            if (t.shape.size() != 2 || t.shape[0] != (uint64_t) g.n_embd || t.shape[1] != (uint64_t) g.n_vocab)
+                return {model::Status::Error, "hy4flash: output.weight does not match the vocabulary and embedding"};
+            if (head_q8) {
+                if (g.n_embd % 32 || t.bytes != t.shape[0] * t.shape[1] * 2)
+                    return {model::Status::Error, "hy4flash: invalid BF16 output.weight rows"};
+                d.type = kTypeQ8_0;
+                d.bytes = tensor_dev_bytes(name, t);
+            } else if (!kernels::native_mmvq_supported(t.type) || t.type < 0 || t.type >= GGML_TYPE_COUNT ||
+                       ggml_blck_size((ggml_type) t.type) <= 0 || g.n_embd % ggml_blck_size((ggml_type) t.type) ||
+                       t.bytes != kernels::native_mmvq_weight_bytes(t.type, g.n_embd, g.n_vocab)) {
+                return {model::Status::Error, "hy4flash: unsupported output.weight type or row size"};
+            }
         }
         // The router's weights are BF16 in the checkpoint and F32 in the pack (low 16 bits are zero): load as BF16
         // (exact bit-for-bit logits, 123 MiB VRAM saved -> ~32 more expert slots on GPU 0, half router traffic).
@@ -606,7 +602,10 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (dfly_) {
         const DevTensor* out_w = tensor("output.weight");
         if (!out_w || !out_w->ptr) return {model::Status::Error, "hy4flash: pack has no output.weight tensor"};
-        dfly_->head_q8 = out_w->ptr;   // the drafts read the target's own Q8_0 head
+        if (!dfly_->dims.lc_rank && out_w->type != kTypeQ8_0)
+            return {model::Status::Error, "hy4flash: DFly2 requires a Q8_0 output.weight"};
+        dfly_->head_q8 = out_w->ptr;
+        dfly_->head_type = out_w->type;
     }
     // [vision] the image encoder staged before the context and the tier are sized: it holds no VRAM afterwards
     if (req.vision) {

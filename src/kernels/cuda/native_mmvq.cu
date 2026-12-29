@@ -681,7 +681,7 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
            ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
+           ggml_type == 23 || ggml_type == 41 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 || ggml_type == 18 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 29 || ggml_type == 30 || ggml_type == 46 ||
            ggml_type == kNativeI8Row;
 }
@@ -704,6 +704,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 13: block_elems = 256; block_bytes = 176; break;
     case 14: block_elems = 256; block_bytes = 210; break;
     case 23: block_elems = 256; block_bytes = 136; break;
+    case 41: block_elems = 128; block_bytes = 18; break;
     case 42: block_elems = 64; block_bytes = 18; break;
     case 30: block_elems = 32; block_bytes = 64; break;
     case 46: block_elems = 128; block_bytes = 132; break;

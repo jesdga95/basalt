@@ -51,6 +51,15 @@ constexpr uint64_t kBlobRate56W18 = 3115008;
 }  // namespace
 
 int main(int argc, char** argv) {
+    ExpertLayer layer;
+    check(layer.stage_stride() == 0, "absent layers need no stage");
+    layer.present = true;
+    layer.gu_type = 41;
+    layer.d_type = 8;
+    layer.blob_bytes = 2512;
+    const size_t step = layer.stage_stride();
+    check(step >= layer.blob_bytes && !(step % 16) && !(step % 18) && !(step % 34),
+          "mixed Q1_0 and Q8_0 staging steps by whole blocks");
     const Geometry g = geo();
     const uint64_t section = 1ull << 30;
     std::vector<ExpertLayer> out;
