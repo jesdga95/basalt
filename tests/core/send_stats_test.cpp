@@ -518,16 +518,17 @@ void failed_window_rolls_back_and_leaks_nothing_into_the_next() {
 }
 
 void partial_event_creation_failure_cleans_up() {
-    // exec_begin creates the owner's event pair lazily.  If the second create fails, the first must be
-    // destroyed and the pair left null - a partially initialized pair is never used or leaked - and the
-    // window is counted dropped.  The next window creates cleanly.
-    std::thread t([] {
+    // Failure at either create leaves no live handle. The retry owns exactly one pair until release.
+    const auto check_failure = [](int fail_at) {
         ss::ExecEvents st;
-        g_fail_create_at = 2;   // the first create (a) succeeds, the second (b) fails
+        g_fail_create_at = fail_at;
         ss::exec_begin(st, nullptr);
         CHECK(ssd::exec_dropped == 1);
         CHECK(st.a == nullptr && st.b == nullptr);             // partial pair cleaned up
         CHECK(!st.active && !st.a_recorded && !st.b_recorded);
+        CHECK(g_create_count == fail_at - 1 && g_destroy_count == g_create_count);
+        ss::exec_release(st);
+        CHECK(g_destroy_count == g_create_count);
         g_fail_create_at = 0;
         ss::exec_begin(st, nullptr);                           // the next window creates cleanly
         CHECK(st.a != nullptr && st.b != nullptr);
@@ -537,8 +538,14 @@ void partial_event_creation_failure_cleans_up() {
         ss::window_end();
         CHECK(ssd::exec_recorded == 1);
         CHECK(ssd::exec_dropped == 1);                         // still just the one failed creation
-    });
-    t.join();
+        CHECK(g_create_count - g_destroy_count == 2);
+        ss::exec_release(st);
+        CHECK(g_destroy_count == g_create_count);
+    };
+    for (int fail_at : {1, 2}) {
+        std::thread t(check_failure, fail_at);
+        t.join();
+    }
 }
 
 void staged_samples_commit_only_on_window_end() {
