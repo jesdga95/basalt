@@ -131,6 +131,13 @@ static void cpu_small() {
     early.slots[5].expert = 80;
     early.slots[5].src = blob + 80;
     CHECK(cpu_small_experts(many, one, 100, 100, 8, &early, ram) == Ids({90}));
+    // Both groups have a copy in flight. A third expert sharing the same source is still eligible,
+    // and the skipped copies must not use any of the two-row CPU budget.
+    EarlyExperts both;
+    both.slots[0] = {0, blob, nullptr};
+    both.slots[EarlyExperts::kSlots - 1] = {2, blob, nullptr};
+    const auto shared = [](int) { return blob; };
+    CHECK(cpu_small_experts({0, 1, 2, 3}, rows({1, 1, 1, 1}), 4, 2, 1, &both, shared) == Ids({1, 3}));
     // An expert the RAM does not hold is never taken, and the fewest rows go first whatever the expert's number.
     CHECK(cpu_small_experts({0, 1, 2}, rows({3, 2, 1}), 100, 100, 8, nullptr, [&](int e) { return e == 1 ? nullptr : ram(e); }) == Ids({2, 0}));
 }
