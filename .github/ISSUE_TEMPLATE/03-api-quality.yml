@@ -111,6 +111,10 @@ body:
     attributes:
       value: |
         ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-system-environment.png)
+
+        **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
+        The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
+        Older NVIDIA GPUs can only host peer experts or run the vision encoder in supported builds.
   - type: dropdown
     id: platform
     attributes:
@@ -125,26 +129,6 @@ body:
         - Other or unknown
     validations:
       required: true
-  - type: dropdown
-    id: arch
-    attributes:
-      label: CPU architecture
-      description: Select the build target if cross-compiling.
-      options:
-        - x86_64
-        - Arm64
-        - Other or unknown
-  - type: dropdown
-    id: install
-    attributes:
-      label: Installation method
-      description: How did you get Basalt?
-      options:
-        - Release archive
-        - Source build
-        - Container image
-        - Desktop
-        - Other or unknown
   - type: dropdown
     id: mode
     attributes:
@@ -172,6 +156,8 @@ body:
         | Component | Details |
         | --- | --- |
         | OS and version | |
+        | CPU architecture (if known) | |
+        | Installation method (if known) | |
         | GPU(s) and VRAM | |
         | RAM | |
         | NVIDIA driver | |
@@ -185,7 +171,7 @@ body:
       label: Hardware and software details
       description: >-
         Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
-        per device, RAM, driver and toolkit if known.
+        per device, RAM and driver. If known, add CPU architecture, installation method and CUDA toolkit.
       placeholder: OS version, GPU(s), VRAM, RAM, driver and CUDA toolkit
     validations:
       required: true

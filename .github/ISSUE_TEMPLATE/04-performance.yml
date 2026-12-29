@@ -80,6 +80,10 @@ body:
     attributes:
       value: |
         ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-system-environment.png)
+
+        **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
+        The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
+        Older NVIDIA GPUs can only host peer experts or run the vision encoder in supported builds.
   - type: dropdown
     id: platform
     attributes:
@@ -203,6 +207,10 @@ body:
         | Basalt version | | |
         | Prefill (tok/s) | | |
         | Decode (tok/s) | | |
+        | Decode time (ms/window) | | |
+        | Decode passes/s | | |
+        | GPU power limit per card (W) | | |
+        | Expert placement (VRAM / RAM / SSD) | | |
         | Time to first token (ms) | | |
         | Peak VRAM (GiB) | | |
         | Peak RAM (GiB) | | |
