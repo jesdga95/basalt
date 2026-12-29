@@ -717,7 +717,8 @@ class EffortPosition(unittest.TestCase):
                 self.assertIn("needs an engine with --tail-role-token", printed)
 
     def test_end_warns_when_vocab_lacks_valid_system_token(self):
-        for raw in (b"{}", b'{"system": true}', b'{"system": -1}'):
+        for raw in (b"{}", b'{"system": true}', b'{"system": -1}',
+                    b'{"system": 9223372036854775808}', b'{"system": ' + b"9" * 5000 + b'}'):
             with self.subTest(raw=raw):
                 files = {**{n: b"{}" for n in server.TOKENIZER_NEEDED}, "vocab.json": raw}
                 cfg = {"tokenizer": files, "arch": "qwen4exp", "model_name": "FN", "items": [], "start_lines": [],

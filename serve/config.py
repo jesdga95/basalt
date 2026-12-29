@@ -96,9 +96,9 @@ def effort_end_words(position, dialect, known, margs: list[str], files: dict,
     if "vocab.json" in files:
         try:
             role = json.loads(files["vocab.json"].decode("utf-8")).get("system")
-        except (UnicodeDecodeError, json.JSONDecodeError, AttributeError):
+        except (ValueError, AttributeError):
             role = None
-    if isinstance(role, bool) or not isinstance(role, int) or role < 0:
+    if isinstance(role, bool) or not isinstance(role, int) or not 0 <= role < 1 << 63:
         return [], False, "effort-position end needs a single 'system' token in vocab.json; effort stays at the top"
     return ["--tail-role-token", str(role)], True, None
 
