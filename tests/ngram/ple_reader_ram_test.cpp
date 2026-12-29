@@ -3,8 +3,9 @@
 // zero-fill, empty tickets, concurrent issue/collect, mode switching, RAM accounting and error paths.
 #include "basalt/ngram/ple_reader.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

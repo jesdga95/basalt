@@ -1,13 +1,14 @@
 // src/vision/video.cpp - see basalt/vision/video.hpp.
 #include "basalt/vision/video.hpp"
 
+#include "basalt/core/progress.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
-#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -17,6 +18,7 @@
 #include <sstream>
 #include <thread>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
 
 namespace basalt::vision {
@@ -617,6 +619,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         if (!count.open(path, err)) return false;
         int r;
         while ((r = count.next(err)) == 1) {
+            core::progress_beat();
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
             if (++total > o.max_source_frames) break;
@@ -705,6 +708,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     int64_t i = 0, first = ff::kNoPts;
     int r = 1;
     while (k < (size_t) n && err.empty() && (r = rd.next(err)) == 1) {
+        core::progress_beat();   // decoding can take a full watchdog interval before the first group is encoded
         const int64_t pts = ff::field<int64_t>(rd.frm, ff::kFramePts);
         if (i == 0) first = pts;
         const double t = first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;

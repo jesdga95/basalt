@@ -6,6 +6,8 @@
 #include "bench_options.hpp"
 #include "bench_phases.hpp"
 
+#include <fstream>
+
 namespace {
 
 // The device the hardware measurements run through follows the same rule.

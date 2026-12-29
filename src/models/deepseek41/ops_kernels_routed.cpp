@@ -16,7 +16,11 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     }
     const int n = g_.n_embd;
     const bool per_expert = el.has_per_expert();
-    const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
+    const void* act_buf = layer_is_exl3(el) ? (const void*) staged_x_ : ex_xq_;
+    if (layer_is_exl3(el) && !act_buf) {
+        err = "deepseek41: routed experts called without staged activations";
+        return false;
+    }
     const kernels::NativeExpertLayout L =
         per_expert ? kernels::NativeExpertLayout{} : kernels::native_expert_layout(el.gu_type, el.d_type, n, g_.n_ff_exp);
     if (!per_expert && L.bytes != el.blob_bytes) {
@@ -364,7 +368,7 @@ void KernelOps::await_ids(cudaStream_t st, int n_ids) {
 
 // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
 bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
-                std::string& err) {
+                std::string& err, const float* x) {
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const int K = g_.n_used;
@@ -373,7 +377,11 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         return false;
     }
     const bool per_expert = el.has_per_expert();
-    const void* act_buf = layer_is_exl3(el) ? ex_xf32_ : ex_xq_;
+    const void* act_buf = layer_is_exl3(el) ? (const void*) (x ? x : staged_x_) : ex_xq_;
+    if (layer_is_exl3(el) && !act_buf) {
+        err = "deepseek41: routed experts called without staged activations";
+        return false;
+    }
     const kernels::NativeExpertLayout L =
         per_expert ? kernels::NativeExpertLayout{}
                    : kernels::native_expert_layout(el.gu_type, el.d_type, g_.n_embd, g_.n_ff_exp);

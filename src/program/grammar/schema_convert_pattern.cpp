@@ -1,6 +1,8 @@
 // src/program/grammar/schema_convert_pattern.cpp - regex pattern to GBNF rule, excluded-string tries, $ref resolution.
 #include "schema_convert_internal.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 namespace {

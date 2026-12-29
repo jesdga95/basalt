@@ -36,6 +36,10 @@ public:
     /// Maps the file at the UTF-8 `path`. nullopt on failure, with the reason in `*err` when it is given.
     static std::optional<MappedFile> open_ro(const std::string& path, std::string* err, const MapOptions& opt = {});
 
+    /// Maps the already-open file. The caller keeps its descriptor and the view survives closing it.
+    static std::optional<MappedFile> open_ro_fd(int fd, const std::string& diagnostic_path, std::string* err,
+                                                const MapOptions& opt = {});
+
     const uint8_t* data() const { return data_; }
     uint64_t size() const { return size_; }
     /// The size of the whole file when it was mapped (`size()` is the exposed part of it).

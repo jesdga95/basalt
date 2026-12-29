@@ -5,6 +5,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -20,7 +21,6 @@
 #include <atomic>
 #include <cstddef>
 #include <limits>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -148,8 +148,8 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
                                 const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s,
                                 std::string& err, float* out_override) {
     if (groups <= 0 || rows <= 0) return true;
-    if (armed_L_.gate_softcap > 0.f || armed_L_.up_softcap > 0.f || armed_L_.gelu) {
-        err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+    if (armed_L_.gelu) {
+        err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
         return false;
     }
     if (groups > cap || (int) experts.size() != groups) {
@@ -229,7 +229,8 @@ bool PeerExperts::launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const 
     }
     basalt::kernels::exl3_expert_grouped_v8(n_embd_, n_ff_, dm.ptr, dm.start, dm.count, dm.dst, dm.tok,
                                             dm.vec_off, dm.dn_off, dm.gu_idx, gu_b, n_gu, dm.d_idx, d_b, n_d,
-                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit);
+                                            rows, d_x_, d_scratch_, d_out_, s, armed_L_.swiglu_limit,
+                                            armed_L_.gate_softcap, armed_L_.up_softcap);
     if (out_override != nullptr) {
         try {
             basalt::kernels::scatter_rows_f32(d_out_, out_override, dm.out_row, rows, n_embd_, s);
@@ -294,10 +295,6 @@ bool PeerExperts::preload_kernels(std::string& err) {
             basalt::kernels::quantize_q8_1_rows(d_x_, 1, n_embd_, d_q8_, s, lead_fm_);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
                                                    d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_grouped_set_mma_hint(true);   // and the tensor-core gate/up image, where it applies
-            basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 1, d_q8_,
-                                                   d_scratch_, d_out_, s, 1);
-            basalt::kernels::native_grouped_set_mma_hint(false);
             basalt::kernels::native_expert_grouped(L, (const unsigned long long*) none, none, none, none, none, 1, 160, d_q8_,
                                                    d_scratch_, d_out_, s, 1);   // and the stream-wide images (160 = kStreamWide in iq_kernels.cu)
         }
@@ -339,8 +336,8 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     }
     const bool stq = is_exl3_family(L.gu_type) || (L.gu_type <= 0 && has_stq_layers_);
     if (stq) {
-        if (L.gate_softcap > 0.f || L.up_softcap > 0.f || L.gelu) {
-            err = "peer experts: STQ/EXL3 peer dispatch does not support GELU or SwiGLU softcaps";
+        if (L.gelu) {
+            err = "peer experts: STQ/EXL3 peer dispatch does not support GELU";
             return false;
         }
         if (!ensure_stq_scratch(err)) return false;
@@ -687,12 +684,10 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
         if (!add_adapters(L, true, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     } else {
         basalt::kernels::quantize_q8_1_rows(d_x_, n_tok, n_embd_, d_q8_, s, lead_fm_);
-        basalt::kernels::native_grouped_set_mma_hint(rows >= 2 * groups);   // several entries per expert
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, groups, rows, d_q8_,
                                                d_scratch_, d_out_, s);
         basalt::kernels::native_grouped_set_dependents(dep_prev);
-        basalt::kernels::native_grouped_set_mma_hint(false);
         if (!add_adapters(L, false, d_meta_, n_tok * k, ids, k, rows, err)) return false;
     }
     if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)

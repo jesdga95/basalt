@@ -170,6 +170,17 @@ class Routing(Base):
         self.assertEqual(status, 200, body)
         self.assertIn("answer of B", body)
 
+    def test_a_listed_name_wins_over_another_models_file(self):
+        self.engines["A"].model_path = "/packs/B"
+        status, reply = self.chat("B")
+        self.assertEqual(status, 200, reply)
+        self.assertIn("answer of B", reply)
+
+    def test_a_shared_file_still_routes_to_the_first_profile(self):
+        self.engines["B"].model_path = self.engines["A"].model_path
+        self.assertIn("answer of A", self.chat("A.basalt")[1])
+        self.assertIn("answer of B", self.chat("B")[1])
+
     def test_a_wrong_name_is_the_normal_error_with_no_swap(self):
         for path in ROUTES:
             for name in ("C", None, 3):
