@@ -1,10 +1,11 @@
 """Score a Basalt pack against the reference through the engine's `score=N score_top=K` serve mode.
   basalt_score.py --pack FILE.basalt --ref ref.safetensors --out DIR [--smoke] [--top 256] [--engine BIN] [--gpu 0]
+  Multi-GPU runs: --gpu 1,2 --gpu-mode tensor --engine-args "--kv int8 --diag-tier-frozen ..." (tensor-mode row collection).
 Starts `basalt --serve --ppl-out DIR/rows.txt`, sends one `GEN 1 score=0 score_top=K <ids>` per conversation (the
 whole stream is teacher-forced, so every reference row exists), splits the rows file per conversation by byte offset
 and writes DIR/conv_NNNN.txt. Conversations longer than --max-context are skipped. Then: score.py REF --basalt
 DIR/conv_*.txt [--smoke], which scores the conversations the file names give."""
-import argparse, os, subprocess, sys, time
+import argparse, os, shlex, subprocess, sys, time
 from pathlib import Path
 from safetensors.numpy import load_file
 from common import smoke_convs
@@ -12,6 +13,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--pack", required=True); ap.add_argument("--ref", required=True); ap.add_argument("--out", required=True)
 ap.add_argument("--smoke", action="store_true"); ap.add_argument("--top", type=int, default=256)
 ap.add_argument("--engine", default=str(Path(__file__).resolve().parents[2] / "bin" / "basalt"), help="the basalt binary (default: bin/basalt in the repo)"); ap.add_argument("--gpu", default="0")
+ap.add_argument("--gpu-mode", default="", help="engine --gpu-mode value (e.g. tensor; requires a multi-GPU --gpu list)")
+ap.add_argument("--engine-args", default="", help="extra engine argv, shlex-split (e.g. '--kv int8 --diag-tier-frozen --diag-tier-vram 512'); the collector's own --max-context/--prompt-cache/--ppl-out come last")
 ap.add_argument("--max-context", type=int, default=5120); ap.add_argument("--ppl-t", type=int, default=16); ap.add_argument("--limit", type=int)
 a = ap.parse_args()
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
@@ -23,8 +26,11 @@ os.makedirs(a.out, exist_ok=True)
 rows = os.path.join(a.out, "rows.txt")
 if os.path.exists(rows): os.remove(rows)
 log = open(os.path.join(a.out, "engine.log"), "w")
-eng = subprocess.Popen([a.engine, "--serve", "--model", a.pack, "--gpu", a.gpu, "--max-context", str(a.max_context),
-                        "--prompt-cache", "0", "--ppl-out", rows], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+cmd = [a.engine, "--serve", "--model", a.pack, "--gpu", a.gpu]
+if a.gpu_mode: cmd += ["--gpu-mode", a.gpu_mode]
+cmd += shlex.split(a.engine_args)
+cmd += ["--max-context", str(a.max_context), "--prompt-cache", "0", "--ppl-out", rows]
+eng = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
 for line in eng.stdout:
     if line.startswith("READY"): break
 else: sys.exit("engine exited before READY; see " + log.name)
