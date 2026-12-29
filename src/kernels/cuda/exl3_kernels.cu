@@ -236,7 +236,7 @@ Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, i
 }
 
 bool exl3_expert_v8_dev_supported(int64_t n_embd, int64_t n_ff) noexcept {
-    const auto ok = [](int64_t n) { return n > 0 && n % kHad == 0 && pair_v8_warps((int) n) != 8; };
+    const auto ok = [](int64_t n) { return n > 0 && n % kHad == 0 && pair_v8_warps((int) n) < 6; };
     return ok(n_embd) && ok(n_ff);
 }
 

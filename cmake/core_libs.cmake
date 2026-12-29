@@ -113,6 +113,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/exl3_pair_rates.cu
     src/kernels/cuda/exl3_pair_w4.cu
     src/kernels/cuda/exl3_pair_w5.cu
+    src/kernels/cuda/exl3_pair_w6.cu
     src/kernels/cuda/exl3_pair_w8.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -164,6 +165,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_pair_rates.cu
                         src/kernels/cuda/exl3_pair_w4.cu
                         src/kernels/cuda/exl3_pair_w5.cu
+                        src/kernels/cuda/exl3_pair_w6.cu
                         src/kernels/cuda/exl3_pair_w8.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu
