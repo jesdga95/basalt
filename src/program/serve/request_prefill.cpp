@@ -194,7 +194,7 @@ Flow Request::read_prompt() {
             if (lptune_at < 0 || at < lptune_at) return true;
             const basalt::model::Result rr = replay_lptune_at(lptune_at);
             lptune_at = lptune_stop_at = -1;
-            if (!rr.ok()) runtime_.err = rr.message;
+            if (!rr.ok()) emit_engine_exit(rr.message);
             return rr.ok();
         };
         if (!edit_reply()) return Flow::error;   // the read starts at the boundary: no stop below reaches it
