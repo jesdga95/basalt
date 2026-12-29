@@ -44,6 +44,12 @@ extern "C" cudaError_t __wrap_cudaEventSynchronize(cudaEvent_t event) {
     if (result == cudaSuccess && fail_event_sync > 0 && --fail_event_sync == 0) return cudaErrorUnknown;
     return result;
 }
+static std::atomic_int fail_h2d = 0;   // the nth host-to-device copy from now is refused at submission
+extern "C" cudaError_t __real_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st);
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t st) {
+    if (kind == cudaMemcpyHostToDevice && fail_h2d > 0 && --fail_h2d == 0) return cudaErrorInvalidValue;
+    return __real_cudaMemcpyAsync(dst, src, n, kind, st);
+}
 #endif
 
 static int g_fail = 0;
@@ -252,6 +258,33 @@ int main() {
         tier.settle();
         CHECK(!served());
         fail_event_sync = 0;
+        err.clear();
+    }
+    // A fetch whose copy is refused at submission keeps the expert on the CPU, and the slot is never served.
+    {
+        auto spec = make_spec(0, false, "test-refused-fetch");
+        spec.n_layers = 1;
+        spec.layers.resize(1);
+        spec.diag_tier_vram = kBaseTarget;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+        CHECK(open);
+        if (!open) return 1;
+        const int ids[2] = {kExperts - 2, kExperts - 1};
+        core::ExpertTier::Lookup lk;
+        tier.begin_token();
+        CHECK(tier.lookup(0, ids, 2, lk, err) && !lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1]);
+        fail_h2d = 1;
+        tier.fetch(0, lk);
+        CHECK(fail_h2d == 0 && tier.tier_failed());
+        CHECK(!lk.dev[0] && !lk.dev[1] && lk.host[0] && lk.host[1] && !lk.fetched[0] && !lk.fetched[1]);
+        const auto served = [&] { return tier.residency_table()[(size_t) ids[0]] >= 0 || tier.residency_table()[(size_t) ids[1]] >= 0; };
+        CHECK(!tier.lookup(0, ids, 2, lk, err) && !served());
+        tier.settle();
+        CHECK(!served());
+        fail_h2d = 0;
         err.clear();
     }
 #endif
