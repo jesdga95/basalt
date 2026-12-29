@@ -96,7 +96,9 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   When even a 512-row chunk does not fit beside two layers' staging, the read runs as decode windows. With
   `--prompt-tight-staging` ([quality cost](../precision/mistral5.md#tight-staging)) it stays in chunks where slices fit: on
   one card, with MXFP4 experts, more than 64 of a layer's off the card and no VRAM lent out, each layer's experts are staged and multiplied
-  in slices of 64, one chunk a pass, as wide as fits in steps of 512 rows.
+  in slices of up to 64, and a pass takes up to 48 narrow chunks: every chunk of a block chooses its experts, each slice is
+  copied once and multiplied for all the chunks' rows in one product, then every chunk merges its own. The plan is the one
+  with the fewest passes over the read, then the widest slice (64, 32 or 16), then the widest chunk (steps of 512 rows).
 - **Decode:** windows of up to 16 rows by default; one configured slot drafting three tokens verifies up to 32 rows
   in one-card, tensor, and peer modes. The projections read their weights once a window, the experts run grouped by
   expert, the attention splits each row's chosen keys in chunks and merges them, so a row's result does not depend on the

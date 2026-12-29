@@ -12,7 +12,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/model_tp2.cpp
   src/models/mistral5/model_tp2_weights.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_iq.cpp src/models/mistral5/prompt_file_ring.cpp
   src/models/mistral5/prompt_files.cpp src/models/mistral5/prompt_gdp_tc.cpp
-  src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
+  src/models/mistral5/prompt_products.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_slices.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/prompt_tp2_lease.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp

@@ -17,6 +17,7 @@ bool PromptPath::alloc_scan_fork(bool protect, uint64_t loan_pool, uint64_t marg
     untouched = loan_pool;
     if (!inp_alias_ || boundary_ >= 0 || routed_) return true;   // opened for a routed read: no pass runs in these buffers
     if (selective_) return true;                                 // no layer's experts run beside a scan
+    if (sliced_ && pass_cap() > 1) return true;            // its experts run between the halves of a block, not beside a scan
     const Geometry& g = m_.geo();
     const uint64_t xq_b = ExpertBufs::hidden_bytes(g, rows_);
     const uint64_t ex_b = (uint64_t) rows_ * g.n_used * g.n_latent * sizeof(float);

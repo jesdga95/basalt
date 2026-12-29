@@ -7,6 +7,7 @@
 #include <vector>
 
 namespace {
+using basalt::models::mistral5::blocks_need;
 using basalt::models::mistral5::chunk_by_chunk;
 using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
@@ -308,6 +309,28 @@ int main() {
         expect_mib(prompt_room_shortfall(1500, 3500, 32, 3800, 512, frozen_homes.ext_bytes, frozen_homes.arena_bytes), 1200,
                    "frozen tier reports shortfall without assuming ext/arena loans");
     }
+    // two blocks: 1.0 GiB lent and 0.6 beside it hold the larger or the smaller, not both, until the loan grows
+    expect_mib(blocks_need(1400, 1112, 1024, 512, 430, 920), 1400, "the need itself brings the loan that holds the larger");
+    expect_mib(blocks_need(1500, 1624, 1024, 0, 430, 920), 1520, "the smaller beside the loan, the larger in it");
+    expect_mib(blocks_need(1300, 1324, 1024, 0, 430, 920), 300 + 1350, "neither beside it: both in the loan");
+    for (uint64_t need = 500; need <= 6000; need += 370)
+        for (uint64_t avail = 0; avail <= 6000; avail += 230)
+            for (uint64_t loan = 0; loan <= avail; loan += 190)
+                for (uint64_t a = 0; a <= need; a += 310)
+                    for (uint64_t b = 0; a + b <= need; b += 290) {
+                        uint64_t in = loan, out = avail - loan + 512;
+                        bool placed = avail >= need;
+                        for (const uint64_t x : {std::max(a, b), std::min(a, b)}) {
+                            uint64_t& from = x <= in ? in : out;
+                            placed = placed && x <= from;
+                            if (x <= from) from -= x;
+                        }
+                        if (placed != (avail >= blocks_need(need, avail, loan, 512, a, b))) {
+                            std::printf("FAIL: need %llu, avail %llu, loan %llu, blocks %llu and %llu\n", (unsigned long long) need,
+                                        (unsigned long long) avail, (unsigned long long) loan, (unsigned long long) a, (unsigned long long) b);
+                            ++failures;
+                        }
+                    }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
 }

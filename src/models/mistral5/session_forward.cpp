@@ -499,7 +499,7 @@ void Session::experts_beside(Work& w, int rows) {
     scan_fork_ = -1;
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside, bool choose) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -511,7 +511,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         if (beside) {   // quantize after adapt(At::LatDown) before gdp_input reuses w.proj (which holds w.lat)
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
-        } else {
+        } else if (!choose) {
             prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
         }
     } else {
@@ -628,7 +628,7 @@ void Session::adapted_mlp(Work& w, const Mx8& up, const Mx8& down, int rows) {
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead,
-                   int64_t prompt_end, const std::function<void(size_t)>& progress) {
+                   int64_t prompt_end, const std::function<void(size_t)>& progress, int half) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -705,15 +705,23 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // Keep synchronous when At::Up/At::Down adapters run: with inp_alias_, w.xf == w.xr == w.latn,
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
-        const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs(b.moe.layer) &&
+        const bool scan_beside = !fork && !half && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs(b.moe.layer) &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
-        if (b.moe.layer >= 0) {
+        if (half == 2) {
+            moe_finish(w, b.moe, rows, true, w.routed);   // before the mixer, whose scratch can cover the latent's
+            step(attn, {}, 1);
+        } else if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
                 // Pack BF16 hi + lo directly into w.xr (two BF16 planes fit the FP32 row), skipping f32_to_bf16 + bf16_lo.
                 routed_rd.out = nullptr;
                 routed_rd.out_bf16 = reinterpret_cast<uint16_t*>(w.xr);
                 routed_rd.out_bf16_lo = routed_rd.out_bf16 + (size_t) rows * E;
+            }
+            if (half == 1) {   // the streams stay as they are: the second half reads the mixer's rows from them
+                step(routed_rd, {}, 1);
+                moe_start(w, b.moe, w.xr, rows, true, false, /*choose=*/true);
+                return;
             }
             step(routed_rd, attn, 2);
             if (fork) {

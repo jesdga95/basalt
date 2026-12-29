@@ -149,9 +149,9 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw, int e0, int e1) {
+                     const float* rw, int e0, int e1, bool rebase) {
     const int NE = g.n_expert, n = (e1 < 0 ? NE : e1) - e0, LT = g.n_latent, F = g.n_ff_exp;
-    if (e0 == 0) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    if (e0 == 0 && !rebase) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     // bounds hold positions in the sorted rows, so a range of the experts reads and writes its own rows
     mx::plan_blocks_w4(b.bounds + e0, n, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
@@ -169,6 +169,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
+    up.relu2_base = rebase ? b.bounds + e0 : nullptr;   // the hidden rows from this range's first pair
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
@@ -179,6 +180,8 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.w_cols = F;
     dn.act = b.xq_h;
     dn.act_rows = max_pairs;
+    dn.act_base = up.relu2_base;
+    dn.relu2_base = nullptr;
     dn.ids = nullptr;
     dn.dst_ids = b.dst;
     if (rw) {
@@ -189,10 +192,6 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     dn.dst = out;
     dn.ld_dst = LT;
     mx::run(dn, st);
-}
-
-bool PromptPath::can_slice() const {
-    return prompt_tight_staging() && boundary_ < 0 && m_.tier()->peers().empty() && all_mxfp4(m_.pack().experts, m_.geo().n_moe);
 }
 
 void PromptPath::quantize_latent(const float* lat, int rows, cudaStream_t st) {
@@ -219,13 +218,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                             reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                             (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors, nullptr,
                             unit.e0, unit.e1);
-        if (!staging_ || hold_) continue;
-        const bool last = u + 1 == (int) stage_units_.size();
-        if (last && pass_timed_ && cudaEventRecord(pass_ev_[1], st) == cudaSuccess) timed_rows_ = pass_rows_;
-        cudaEventRecord(done_[u % banks_], st);   // only the last chunk releases the bank
-        // Let the first sort and products launch before another transfer can block their first use.
-        std::string err;
-        if (!last && !selective_ && !issue(u + 1, rows, st, err)) throw std::runtime_error(err);
+        if (staging_ && !hold_) release_unit(u, rows, st);   // only the last chunk releases the bank
     }
 }
 

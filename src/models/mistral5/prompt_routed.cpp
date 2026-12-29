@@ -139,7 +139,7 @@ bool PromptPath::start_routed(std::string& err) {
 }
 
 int PromptPath::stage_of(int off) const {
-    return routed_ ? std::min(off, kRoutedStage) : sliced_ ? std::min(off, kSlice) : selective_ ? std::min(off, iq::kGroup) : off;
+    return routed_ ? std::min(off, kRoutedStage) : sliced_ ? std::min(off, slice_) : selective_ ? std::min(off, iq::kGroup) : off;
 }
 
 // The experts off the card are read from RAM by the pool and by the link alike, so all of them must be there (none in the mapped file);

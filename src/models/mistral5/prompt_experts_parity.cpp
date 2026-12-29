@@ -206,15 +206,52 @@ int main() {
         failed += !same;
         cudaFree(xq_n);
     }
+    // The hidden rows counted from each range's first pair, in the front of a buffer too small for all the pairs (a pass of
+    // several chunks): the caller sorts, reads the bounds back and cuts the experts into ranges whose pairs fit, and nothing
+    // is written past the pairs given.
+    std::vector<int32_t> bounds((size_t) NE + 1);
+    const auto ranged = [&](int cap, const char* what) {
+        const size_t given = mx::act_bytes(cap, F), held = mx::act_bytes(P, F);
+        if (cudaMemset(d_out, 0, n_out * 4) != cudaSuccess || cudaMemset(b.xq_h, 0xA5, held) != cudaSuccess) return false;
+        basalt::kernels::moe_sort(d_ids, R, K, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, nullptr);
+        if (cudaMemcpy(bounds.data(), b.bounds, bounds.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+        int ranges = 0;
+        for (int e0 = 0, e1 = 0; e0 < NE; e0 = e1) {
+            while (e1 < NE && bounds[(size_t) e1 + 1] - bounds[(size_t) e0] <= cap) ++e1;
+            if (e1 == e0) return std::fprintf(stderr, "FAIL expert %d alone does not fit %d pairs\n", e0, cap), false;
+            if (bounds[(size_t) e1] == bounds[(size_t) e0]) continue;
+            expert_products(g, b, d_up, d_dn, xq, R, d_ids, R, cap, d_out, nullptr, colmajor, sectors, nullptr, e0, e1, true);
+            ++ranges;
+        }
+        sliced.resize(n_out);
+        std::vector<uint8_t> past(held - given);
+        if (cudaMemcpy(sliced.data(), d_out, n_out * 4, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(past.data(), (const uint8_t*) b.xq_h + given, past.size(), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        const bool same = std::memcmp(whole.data(), sliced.data(), n_out * 4) == 0;
+        const bool inside = std::all_of(past.begin(), past.end(), [](uint8_t v) { return v == 0xA5; });
+        std::printf("%s, %d ranges of at most %d pairs: %s\n", what, ranges, cap,
+                    !inside ? "FAIL wrote past the pairs given" : same ? "identical" : "FAIL differs");
+        failed += !same || !inside;
+        return true;
+    };
     const std::vector<int32_t> drawn = ids;
-    for (int r = 0; r < R; ++r) {   // one expert chosen by every row
-        bool has = false;
-        for (int k = 0; k < K; ++k) has = has || ids[r * K + k] == 5;
-        if (!has) ids[r * K] = 5;
+    for (const bool popular : {false, true}) {
+        if (popular) {   // one expert chosen by every row, which alone fills a buffer of R pairs
+            for (int r = 0; r < R; ++r) {
+                bool has = false;
+                for (int k = 0; k < K; ++k) has = has || ids[r * K + k] == 5;
+                if (!has) ids[r * K] = 5;
+            }
+            CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
+            if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
+            frozen("one expert in every row", 0xf033897657c28aecull);
+        }
+        for (const int cap : {R, 2 * R, P / 3}) {   // R: one expert's pairs at most
+            if (!ranged(cap, popular ? "one expert in every row" : "routes as drawn")) return std::fprintf(stderr, "a ranged product failed\n"), 1;
+            if (popular && bounds[6] - bounds[5] != R) return std::fprintf(stderr, "FAIL expert 5 has not every row\n"), 1;
+        }
     }
-    CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
-    if (!run({0, NE}, whole)) return std::fprintf(stderr, "the whole product failed\n"), 1;
-    frozen("one expert in every row", 0xf033897657c28aecull);
     ids = drawn;
     CHECK(cudaMemcpy(d_ids, ids.data(), (size_t) P * 4, cudaMemcpyHostToDevice));
     for (const bool skewed : {false, true}) {
@@ -255,6 +292,7 @@ int main() {
             const bool alike = std::memcmp(by_rows.data(), whole.data(), n_out * 4) == 0;
             std::printf("%s routes, down %s, against rows: %s\n", skewed ? "skewed" : "even", layout, alike ? "identical" : "FAIL differs");
             failed += !alike;
+            if (!ranged(2 * R, layout)) return std::fprintf(stderr, "a ranged product failed\n"), 1;
             for (const std::vector<int>& cuts :
                  {std::vector<int>{0, 64, NE}, {0, 1, 2, 9, 40, 48, 95, NE}, {0, 17, 34, 51, 68, 85, NE}}) {
                 if (!run(cuts, sliced)) return std::fprintf(stderr, "a sliced product failed\n"), 1;
