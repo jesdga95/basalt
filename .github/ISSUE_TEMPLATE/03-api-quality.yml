@@ -11,6 +11,10 @@ body:
         Name the client or model and the unexpected behavior in the title.
         Remove credentials and private data.
         [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Problem description](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-01-problem-description.png)
   - type: dropdown
     id: behavior
     attributes:
@@ -38,25 +42,10 @@ body:
       description: Release tag or commit SHA. For a failed install, give the version you tried.
     validations:
       required: true
-  - type: dropdown
-    id: platform
+  - type: markdown
     attributes:
-      label: Operating system
-      description: Choose the environment running Basalt. Include host details below for containers or VMs.
-      options:
-        - Linux
-        - Windows
-        - WSL2
-        - Container
-        - Virtual machine
-        - Other or unknown
-    validations:
-      required: true
-  - type: input
-    id: client
-    attributes:
-      label: Client or frontend
-      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
+      value: |
+        ![02. Reproduction and frequency](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-02-reproduction-and-frequency.png)
   - type: dropdown
     id: frequency
     attributes:
@@ -93,6 +82,24 @@ body:
       description: >-
         Share sanitized steps or a synthetic prompt. Include the client endpoint and streaming mode for API
         calls.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-system-environment.png)
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
     validations:
       required: true
   - type: dropdown
@@ -142,6 +149,10 @@ body:
         per device, RAM, driver and toolkit if known.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![04. Model and client](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-04-model-and-client.png)
   - type: dropdown
     id: origin
     attributes:
@@ -160,6 +171,11 @@ body:
       description: >-
         Give the model, quantization and pack link or revision. Mention community or custom conversions,
         adapters and any drafter.
+  - type: input
+    id: client
+    attributes:
+      label: Client or frontend
+      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
   - type: textarea
     id: sampling
     attributes:
@@ -167,6 +183,10 @@ body:
       description: >-
         Include temperature, seed, context length, reasoning settings and whether a fresh conversation
         behaves differently.
+  - type: markdown
+    attributes:
+      value: |
+        ![05. Diagnostics and logs](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-05-diagnostics-and-logs.png)
   - type: textarea
     id: config
     attributes:
@@ -197,6 +217,10 @@ body:
     validations:
       required: false
       accept: ".log,.txt,.png,.jpg,.zip"
+  - type: markdown
+    attributes:
+      value: |
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-06-final-checks.png)
   - type: checkboxes
     id: checks
     attributes:

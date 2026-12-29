@@ -11,6 +11,10 @@ body:
         Name the model, hardware and main finding in the title.
         Remove credentials and private data.
         [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Findings](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-01-findings.png)
   - type: dropdown
     id: kind
     attributes:
@@ -43,6 +47,23 @@ body:
       description: Release tag or commit SHA. For a failed install, give the version you tried.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Measurement conditions](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-02-measurement-conditions.png)
+  - type: textarea
+    id: method
+    attributes:
+      label: Measurement conditions
+      description: >-
+        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
+        other GPU workloads. For comparisons, identify both revisions and any changed settings.
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-system-environment.png)
   - type: dropdown
     id: platform
     attributes:
@@ -57,31 +78,6 @@ body:
         - Other or unknown
     validations:
       required: true
-  - type: textarea
-    id: method
-    attributes:
-      label: Measurement conditions
-      description: >-
-        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
-        other GPU workloads. For comparisons, identify both revisions and any changed settings.
-    validations:
-      required: true
-  - type: textarea
-    id: results
-    attributes:
-      label: Benchmark comparison
-      description: Edit the rows you measured. For a single run use Current. Clear the table if it does not apply.
-      value: |
-        | Metric | Baseline | Current |
-        | --- | --- | --- |
-        | Basalt version | | |
-        | Prefill (tok/s) | | |
-        | Decode (tok/s) | | |
-        | Time to first token (ms) | | |
-        | Peak VRAM (GiB) | | |
-        | Peak RAM (GiB) | | |
-        | Context (tokens) | | |
-        | Runs | | |
   - type: dropdown
     id: arch
     attributes:
@@ -129,6 +125,10 @@ body:
         per device, RAM, driver and toolkit if known.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![04. Model and configuration](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-04-model-and-configuration.png)
   - type: dropdown
     id: origin
     attributes:
@@ -155,6 +155,26 @@ body:
         Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
         decoding. Remove secrets.
       render: text
+  - type: markdown
+    attributes:
+      value: |
+        ![05. Results and evidence](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-05-results-and-evidence.png)
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark comparison
+      description: Edit the rows you measured. For a single run use Current. Clear the table if it does not apply.
+      value: |
+        | Metric | Baseline | Current |
+        | --- | --- | --- |
+        | Basalt version | | |
+        | Prefill (tok/s) | | |
+        | Decode (tok/s) | | |
+        | Time to first token (ms) | | |
+        | Peak VRAM (GiB) | | |
+        | Peak RAM (GiB) | | |
+        | Context (tokens) | | |
+        | Runs | | |
   - type: textarea
     id: evidence
     attributes:
@@ -169,6 +189,10 @@ body:
     validations:
       required: false
       accept: ".log,.txt,.png,.jpg,.zip"
+  - type: markdown
+    attributes:
+      value: |
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-06-final-checks.png)
   - type: checkboxes
     id: checks
     attributes:

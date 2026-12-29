@@ -11,6 +11,10 @@ body:
         Describe the requested capability in the title.
         Remove credentials and private data.
         [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Problem and proposal](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-01-problem-and-proposal.png)
   - type: textarea
     id: problem
     attributes:
@@ -25,6 +29,10 @@ body:
       description: Describe the outcome you want and how you would use it.
     validations:
       required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Alternatives and scope](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-02-alternatives-and-scope.png)
   - type: textarea
     id: alternatives
     attributes:
@@ -35,6 +43,10 @@ body:
     attributes:
       label: Affected setups and references
       description: Mention relevant models, platforms, related issues or documentation.
+  - type: markdown
+    attributes:
+      value: |
+        ![03. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-final-checks.png)
   - type: checkboxes
     id: checks
     attributes:
