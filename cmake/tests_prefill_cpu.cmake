@@ -173,6 +173,12 @@ if(BUILD_TESTING)
   target_link_libraries(fp4_dense_tma_test PRIVATE prefill_fp4 kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME fp4_dense_tma_test COMMAND fp4_dense_tma_test)
   set_tests_properties(fp4_dense_tma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the NVFP4 expert product below sm_100: every scale and code, a double reference, frozen bits, rows at any chunk length
+  add_executable(moe_fp4_ada_test tests/kernels/moe_fp4_ada_test.cpp)
+  target_link_libraries(moe_fp4_ada_test PRIVATE prefill_fp4 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME moe_fp4_ada_test COMMAND moe_fp4_ada_test)
+  set_tests_properties(moe_fp4_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   # the NVFP4 expert batch on the TMA kernels at 2048 / 512 against CPU references, rows bitwise under another routing
   add_executable(moe_fp4_tma_test tests/kernels/moe_fp4_tma_test.cpp)
   target_link_libraries(moe_fp4_tma_test PRIVATE prefill_fp4 ggml_quants ${_gpu_runtime_target})
