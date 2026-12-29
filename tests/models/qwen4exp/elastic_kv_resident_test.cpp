@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/rope.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
+#include "models/qwen4exp/decode/tensor_index.hpp"
 #include "models/qwen4exp/load/elastic_plan.hpp"
 #include "models/qwen4exp/serve/slot_back.hpp"
 
@@ -157,6 +158,59 @@ void test_single_layer_grouped_reset(const char* name, const ModelGeometry& g, i
     delete[] s1.qsa_states;
     cuda_check(cudaFree(sb1), "cudaFree 1-layer stage");
     (void) name;
+}
+
+// Two logical ranks on one device let the peer refuse a grow without exhausting VRAM.
+void test_tensor_slot(const ModelGeometry& g, int64_t cells, const SessionState& solo, int dev) {
+    const int64_t floor = kElasticKvBaseBatch;
+    std::string err;
+    KvArena a, b, flat;
+    check(open_tensor_slot(g, cells - 1, flat, err) && !flat.valid(), "tensor unaligned context stays eager");
+    check(open_tensor_slot(g, qsa_kv_resident(), flat, err) && !flat.valid(), "tensor resident KV stays eager");
+    if (!open_tensor_slot(g, cells, a, err) || !open_tensor_slot(g, cells, b, err) || !a.valid() || !b.valid()) {
+        check(false, "open tensor slot pair");
+        return;
+    }
+    const auto full = a.mapped_bytes();
+    const auto gran = a.granularity();
+    check(full == (slot_state_bytes(g, cells) + gran - 1) / gran * gran, "tensor full allocation matches plan");
+    SessionState s;
+    const auto used = slot_state_init(g, cells, g.n_expert_used, a.array(0), s, solo, 0, -1, &a);
+    if (!used) { check(false, "tensor carve"); return; }
+    check(used <= slot_state_bytes(g, cells, 0, -1, true), "tensor fixed state fits before index");
+    auto& q = s.qsa_states[0];
+    auto& other = s.qsa_states[1];
+    check(q.idx_pooled_arena == &a && other.idx_pooled == q.idx_pooled + g.idx_key_dim &&
+          q.idx_pooled_stride == g.idx_key_dim * g.n_qsa_layers(), "tensor layer-interleaved index");
+    float* const last = other.idx_pooled + (other.idx_pooled_rows - 1) * other.idx_pooled_stride;
+    const float salt = 29;
+    cuda_check(cudaMemcpy(last, &salt, sizeof(float), cudaMemcpyHostToDevice), "write last spare row");
+    check(a.unmap(floor, err) && b.unmap(floor, err), "release tensor tails");
+    const auto small = a.mapped_bytes();
+    check(small < full && small == a.bytes_for(floor), "only fixed state and first extent remain");
+    slot_state_zero(s, g, nullptr);
+    cuda_check(cudaDeviceSynchronize(), "reset partially mapped tensor state");
+    ConversationKv out;
+    check(!conversation_kv_save(out, q, g, cells, true, err), "refuse snapshot past tensor extent");
+    err.clear();
+    cuda_check(cudaMemcpy(q.idx_pooled, &salt, sizeof(float), cudaMemcpyHostToDevice), "seed live row");
+    bool refused = false;
+    const TensorIndexSide primary{&a, dev, 0}, peer{&b, dev, 0};
+    check(!grow_tensor_slot(primary, {&b, dev, UINT64_MAX}, cells, refused, err) && refused,
+          "peer reserve refuses tensor grow");
+    check(a.mapped_bytes() == small && b.mapped_bytes() == small && a.usable() && b.usable(),
+          "tensor grow rolls first rank back");
+    err.clear();
+    check(!grow_tensor_slot(primary, peer, cells + 1, refused, err) && !refused, "reject tensor grow past cap");
+    err.clear();
+    if (grow_tensor_slot(primary, peer, cells, refused, err) && a.mapped_bytes() == full && b.mapped_bytes() == full) {
+        float first = 0, tail = 1;
+        cuda_check(cudaMemcpy(&first, q.idx_pooled, sizeof(float), cudaMemcpyDeviceToHost), "read preserved row");
+        cuda_check(cudaMemcpy(&tail, last, sizeof(float), cudaMemcpyDeviceToHost), "read regrown row");
+        check(first == salt && tail == 0, "tensor growth preserves prefix and clears tail at stable addresses");
+    } else check(false, "regrow both tensor ranks");
+    session_release(s);
+    delete[] s.qsa_states;
 }
 
 void test_format(const char* name, bool int8, bool fp4, bool k8v5, int dev) {
@@ -433,6 +487,11 @@ void test_format(const char* name, bool int8, bool fp4, bool k8v5, int dev) {
     session_release(slot);
     delete[] slot.qsa_states;
     delete lazy;
+    if (fp4) {
+        qsa_set_kv_elastic(0);
+        test_tensor_slot(g, max_cells, ss, dev);
+        qsa_set_kv_elastic(floor_cells);
+    }
     session_release(ss);
     delete[] ss.qsa_states;
     cuda_check(cudaFree(sbuf), "cudaFree solo");

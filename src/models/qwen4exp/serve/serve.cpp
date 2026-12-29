@@ -368,6 +368,16 @@ int Engine::serve() {
         at_exit();
         return rc;
     }
+    if (tp.active) {
+        for (int b = 1; b < (int) started.sessions.size(); ++b) {
+            const auto r = tensor_slot_index(b, 0, true);
+            if (!r.ok()) {
+                basalt::log::error("basalt serve", "tensor slot %d: %s", b, r.message.c_str());
+                at_exit();
+                return 1;
+            }
+        }
+    }
     loan_return_ready_ = true;
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();

@@ -754,6 +754,7 @@ private:
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
     bool slot_kv_usable_all(int b, std::string& e);
+    basalt::model::Result tensor_slot_index(int b, int64_t positions, bool trim = false);
     int64_t slot_backed_cells(int b);
     basalt::model::Result ensure_slot_backed(int b, int64_t end_pos);
     basalt::model::Result privatize_slot(int b, int64_t pos, bool trim_tail = false);

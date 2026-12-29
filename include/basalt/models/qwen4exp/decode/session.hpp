@@ -44,6 +44,7 @@ struct SessionState {
     std::vector<KvArena*> kv_extra;
     /// The range this session's layers' pool arrays share (QsaKvGroup), also among `kv_extra`'s: owned, released with the session.
     KvArena* kv_group = nullptr;
+    KvArena* tensor_slot = nullptr;   ///< borrows the slot allocation with its pooled index at the end
     QsaBuffers qsa_bufs;                 ///< scratch, shared across the 12 (they never run concurrently)
     void* qsa_buf_arena = nullptr;
 
@@ -117,7 +118,8 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
 /// The page-locked host memory a session's or a slot's QSA states of a layer range take (qsa_state_host_bytes each).
 uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
+                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                         KvArena* slot_index = nullptr);
 /// A slot whose state was given back and backed again (zeroed): its streaming maps (mode 1) and PLE window as a new
 /// session's. Returns false with `err` on a CUDA synchronization error.
 bool slot_state_remap(SessionState& s, std::string& err);

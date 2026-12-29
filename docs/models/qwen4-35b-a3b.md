@@ -288,4 +288,9 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
+In tensor mode with streamed `nvfp4` KV, extra slots can give unused FP32 index pages back to the GPU after
+warm-up and on reset. The first slot, resident KV rings and expert placement stay fixed. Each card still needs
+room for all requested slots at full length during startup. A later request can be refused if that memory is
+no longer free. This requires virtual memory management and the default `kv-pool` setting.
+
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.

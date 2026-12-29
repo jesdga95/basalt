@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "conversation_checked.hpp"
 
 #include <algorithm>
@@ -282,6 +283,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
+    if (ss.tensor_slot && (int64_t) c.ids.size() > ss.tensor_slot->cells())
+        return fail(error, "checkpoint exceeds the backed tensor index");
     if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error)) return false;
     if (!c.ids.empty()) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
         const size_t row = c.ids.size() / basalt::kernels::qsa_real_shapes().idx_block;

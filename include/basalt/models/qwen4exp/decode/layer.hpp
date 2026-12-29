@@ -252,7 +252,7 @@ struct QsaState {
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
     float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
     int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
-    KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning: `kv_group` or `kv_arena`), or null
+    KvArena* idx_pooled_arena = nullptr;   ///< elastic arena backing `idx_pooled` (non-owning), or null
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -356,6 +356,9 @@ struct QsaKvGroup {
     /// The arena's array of every layer's pooled indexer keys, row-interleaved (row r of tenant t at (r * layers + t) rows),
     /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
     int pooled = -1;
+    // A streamed tensor slot can put all layers' index rows after its fixed state in one allocation.
+    KvArena* slot_index = nullptr;
+    float* slot_rows = nullptr;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
 };
 void qsa_set_kv_group(QsaKvGroup* group);

@@ -2,6 +2,9 @@
 // and the facts the shared server reports.
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "models/qwen4exp/decode/tensor_index.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/program/image_loan.hpp"
@@ -82,7 +85,55 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v.adapter = adapter_of(b);
 }
 
+// Only the index tail grows. The expert cache, the resident ring, RoPE and slot zero stay fixed.
+Result Engine::tensor_slot_index(int b, int64_t positions, bool trim) {
+    if (!tp.active || b <= 0) return {};
+    const auto& u = slot_state(b);
+    auto* a = u.tensor_slot;
+    auto* p = tp_slot_state(b).tensor_slot;
+    if (!a && !p) return {};
+    const int64_t need = std::max<int64_t>(basalt::core::kElasticKvBaseBatch, cells_needed(u, positions));
+    const auto changes = [&](const basalt::core::KvArena* slot) {
+        return slot && (trim ? slot->unmap_bytes(need) > 0 : need > slot->cells());
+    };
+    if (!changes(a) && !changes(p)) return {};
+    const auto bytes = [&] { return (a ? a->mapped_bytes() : 0) + (p ? p->mapped_bytes() : 0); };
+    const uint64_t before = bytes();
+    std::string err;
+    if (trim) {
+        // A deferred commit can still write into a retiring index on either rank.
+        if (!pipe_land(err) || !commit_settle(err) || !ver.wait_commit(err) || !cards_idle("trimming tensor index", err))
+            return {Status::Error, err};
+        for (int rank = 0; rank < 2; ++rank) {
+            auto* arena = rank ? p : a;
+            if (!changes(arena)) continue;
+            const basalt::core::OnDevice on(rank ? tp.dev : home_dev());
+            if (!on.ok()) return {Status::Error, "cannot select device for tensor index"};
+            if (!arena->unmap(need, err)) return {Status::Error, err};
+        }
+    } else {
+        const auto reserve = [](int mib) { return (uint64_t) std::max(mib, 0) << 20; };
+        if (!basalt::core::grow_tensor_slot({a, home_dev(), reserve(o.vram_reserve_mib)},
+                                            {p, tp.dev, reserve(o.peer_reserve_for(0))}, need, kv_short, err))
+            return {kv_short ? Status::Refused : Status::Error, err};
+    }
+    if (basalt::core::diagnostics().decode_timing) {
+        const uint64_t after = bytes();
+        if (before != after)
+            basalt::log::info("basalt serve", "tensor slot %d: mapped %llu -> %llu bytes across ranks", b,
+                              (unsigned long long) before, (unsigned long long) after);
+    }
+    return {};
+}
+
 bool Engine::slot_kv_usable_all(int b, std::string& e) {
+    if (tp.active && b > 0) {
+        for (const auto* arena : {slot_state(b).tensor_slot, tp_slot_state(b).tensor_slot})
+            if (arena && !arena->usable()) {
+                e = "tensor slot index backing is uncertain";
+                return false;
+            }
+    }
     for (size_t k = 0; k <= stages.size(); ++k) {
         if (!basalt::core::session_kv_usable(stage_state(k, b))) {
             e = "elastic KV: slot " + std::to_string(b) + "'s backing is uncertain";
@@ -105,6 +156,7 @@ int64_t Engine::slot_backed_cells(int b) {
 
 Result Engine::ensure_slot_backed(int b, int64_t end_pos) {
     if (std::string e; !slot_kv_usable_all(b, e)) return {Status::Error, e};
+    if (tp.active) return tensor_slot_index(b, end_pos);
     if (kv_floor <= 0 || end_pos <= 0) return {};
     bool short_cells = false;
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -240,6 +292,7 @@ Result Engine::zero_slot(int b, int64_t keep_cells) {
             return {Status::Error, e};
         }
     }
+    if (const Result r = tensor_slot_index(b, keep_cells, true); !r.ok()) return r;
     ver.fold_zeroed(b, true);
     // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
     // previous conversation's last tokens do not leak into the new conversation's prefill.
@@ -294,6 +347,7 @@ Result Engine::slot_kv_back_floor(int b, int64_t positions, int64_t min_backed_c
     if (std::string ue; !slot_kv_usable_all(b, ue)) return {Status::Error, ue};
     // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
     if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
+    if (tp.active) return tensor_slot_index(b, std::max(positions, min_backed_cells));
     if (kv_floor <= 0) return {};
     const auto need_for = [&](const basalt::core::SessionState& u) {
         const int64_t pos_need = positions >= 0 ? cells_needed(u, positions) : 0;
@@ -366,6 +420,10 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
         e.clear();
         if (!ver.fold_release(b, e)) basalt::log::error("basalt serve", "slot %d's release: %s", b, e.c_str());
         e.clear();
+    }
+    if (tp.active && positions <= 0) {
+        if (const Result r = tensor_slot_index(b, 0, true); !r.ok())
+            basalt::log::warn("basalt serve", "slot %d: %s", b, r.message.c_str());
     }
     if (kv_floor <= 0) return;
     // A prompt's loan is out (a read between its batched part and its window part, which parks idle conversations for

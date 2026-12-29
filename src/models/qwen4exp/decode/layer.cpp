@@ -483,7 +483,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
-    if (!elastic) {
+    if (g_kv_group && g_kv_group->slot_index) {
+        st.idx_pooled = g_kv_group->slot_rows + g_kv_group->pooled_taken++ * s.idx_dim;
+        st.idx_pooled_stride = g_kv_group->layers * s.idx_dim;
+        st.idx_pooled_arena = g_kv_group->slot_index;
+    } else if (!elastic) {
         st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
         st.idx_pooled_arena = nullptr;
@@ -775,6 +779,11 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
         return false;
     }
     if (cell1 == cell0) return true;
+    for (const auto* index : {src.idx_pooled_arena, dst.idx_pooled_arena})
+        if (index && cell1 > index->cells()) {
+            err = "a QSA state copy past its backed index";
+            return false;
+        }
     // the pools, page by page: each array holds a page's rows (kv heads x page cells) back to back
     const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
     const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;

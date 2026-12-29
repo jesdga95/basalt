@@ -1,6 +1,12 @@
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
+#include "tensor_index.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -187,10 +193,69 @@ uint64_t session_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t l
     return (uint64_t) q_n * qsa_state_host_bytes(g, max_cells, 0);
 }
 
+bool open_tensor_slot(const ModelGeometry& g, int64_t cells, KvArena& arena, std::string& err) {
+    const int64_t layers = g.n_qsa_layers();
+    if (layers <= 0 || cells <= kElasticKvBaseBatch || !qsa_kv_fp4() || qsa_kv_resident() <= 0 ||
+        qsa_kv_elastic() || !qsa_kv_disk_dir().empty() || !vmm::supported()) return true;
+    const auto shape = qsa_shapes(g);
+    if (shape.idx_block <= 0 || shape.idx_block != shape.page_size || cells % shape.idx_block ||
+        std::max(qsa_kv_resident(), qsa_kv_resident_min()) > cells - shape.page_size) return true;
+    const uint64_t gran = vmm::granularity();
+    const uint64_t row = (uint64_t) layers * shape.idx_dim * sizeof(float);
+    const int64_t pages = cells / shape.idx_block;
+    const uint64_t fixed = slot_state_bytes(g, cells, 0, -1, true);
+    const uint64_t total = slot_state_bytes(g, cells, 0, -1, false);
+    // One extent covers the slot state, two spare rows and the first pages. Grow only the row-interleaved tail.
+    if (!gran || fixed + (pages + 2) * row != total || (total + gran - 1) / gran * gran > cuda_malloc_bytes(total) ||
+        KvArena::array_bytes(row, fixed + 2 * row, pages, shape.idx_block, 0, gran, kElasticKvBaseBatch) >= total)
+        return true;
+    if (!arena.open({row}, pages, shape.idx_block, err, {fixed + 2 * row})) return false;
+    // Keep the full cost visible to slot admission, expert placement and graph capture until serving starts.
+    arena.set_extent_cells(kElasticKvBaseBatch);
+    return arena.map(cells, err);
+}
+
+bool grow_tensor_slot(TensorIndexSide primary, TensorIndexSide peer, int64_t cells, bool& refused, std::string& err) {
+    refused = false;
+    const auto grow = [&](TensorIndexSide side) {
+        if (!side.slot) return true;
+        if (!side.slot->usable() || cells > side.slot->max_cells()) {
+            err = "invalid tensor index extent";
+            return false;
+        }
+        if (side.slot->cells() >= cells) return true;
+        const OnDevice on(side.device);
+        size_t free = 0, total = 0;
+        if (!on.ok() || gpu_mem_info(&free, &total) != cudaSuccess) {
+            err = "cannot read free VRAM for tensor index";
+            return false;
+        }
+        if (free < side.reserve || free - side.reserve < side.slot->grow_bytes(cells)) err = kKvNoVram;
+        else if (side.slot->map(cells, err)) return true;
+        refused = side.slot->usable() && err.rfind(kKvNoVram, 0) == 0;
+        return false;
+    };
+    const int64_t old = primary.slot ? primary.slot->cells() : 0;
+    if (!grow(primary)) return false;
+    if (grow(peer)) return true;
+    if (primary.slot && primary.slot->cells() > old) {
+        const OnDevice on(primary.device);
+        std::string why;
+        if (!on.ok() || !primary.slot->unmap(old, why)) {
+            err = "tensor index rollback failed: " + why;
+            refused = false;
+        }
+    }
+    return false;
+}
+
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, KvArena* slot_index) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
+    if (slot_index && (layer_lo != 0 || layer_hi != g.n_layers || slot_index->array(0) != base ||
+                       slot_index->max_cells() != max_cells || slot_index->cells() != max_cells || qsa_kv_elastic()))
+        return 0;
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {
@@ -209,13 +274,18 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, slot_index || qsa_kv_elastic() > 0);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
-    QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
+    QsaKvGroup group;
     group.layers = s.qsa_alloc;
+    s.tensor_slot = slot_index;
+    if (slot_index) {
+        group.slot_index = slot_index;
+        group.slot_rows = (float*) (p + slot_state_bytes(g, max_cells, layer_lo, layer_hi, true));
+    }
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {

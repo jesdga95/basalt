@@ -13,11 +13,13 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
+#include "models/qwen4exp/decode/tensor_index.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cstdio>
+#include <memory>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -599,12 +601,25 @@ int sessions(Context& context) {
                     }
                 }
                 SlotSession u(new basalt::core::SessionState(), SlotDelete{true, dev, nullptr});
+                std::unique_ptr<basalt::core::KvArena> index;
+                if (tp_on && b > 0 && o.serve && !o.vram_elastic && o.kv_floor == 0 && o.kv_resident > 0 && o.kv == "nvfp4") {
+                    index = std::make_unique<basalt::core::KvArena>();
+                    std::string why;
+                    if (!basalt::core::open_tensor_slot(g, slot_cap[(size_t) b], *index, why)) {
+                        basalt::log::warn("basalt generate", "tensor slot %d CUDA%d: %s", b, dev, why.c_str());
+                        slot_limit = slot_limit_info("slot_allocation_failed", dev, bytes, std::nullopt);
+                        fit = b;
+                        break;
+                    }
+                    if (!index->valid()) index.reset();
+                    else buf = index->array(0);
+                }
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
-                if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi) == 0) {
+                if ((buf == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, stage_ss, lo, hi, index.get()) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
-                    if (lazy == nullptr && buf != nullptr) cudaFree(buf);
+                    if (lazy == nullptr && !index && buf != nullptr) cudaFree(buf);
                     delete lazy;
                     size_t fb = 0, tb = 0;
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
@@ -622,7 +637,8 @@ int sessions(Context& context) {
                     u->kv_extra.push_back(lazy);
                     u->ple_prev[0] = u->ple_prev[1] = u->ple_token = -1;
                 } else {
-                    u.get_deleter().buf = buf;
+                    if (index) u.get_deleter().arena = index.release();
+                    else u.get_deleter().buf = buf;
                     basalt::core::slot_state_zero(*u, g, nullptr);
                 }
                 sessions_on_card.push_back(std::move(u));
