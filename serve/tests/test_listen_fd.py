@@ -165,6 +165,15 @@ class ServerOnAPassedSocket(unittest.TestCase):
         self.assertTrue(ready.wait(60), "".join(lines))
         return proc, lines
 
+    def request_restart(self, sock):
+        conn = http.client.HTTPConnection("127.0.0.1", sock.getsockname()[1], timeout=10)
+        try:
+            conn.request("POST", "/v1/restart", "{}", {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            self.assertEqual((response.status, json.load(response)), (200, {"status": "restarting"}))
+        finally:
+            conn.close()
+
     def test_restart_waits_for_engine_quit_before_exec(self):
         # A child of the engine anchor loses its parent thread at exec, even though the server PID survives.
         stub = """import sys, time
@@ -192,14 +201,32 @@ server.restart_argv = lambda: [sys.executable, '-c', {replacement!r}, {marker!r}
 sys.exit(server.main())
 """
             proc, lines = self.serve_on(sock, entry=("-c", entry))
-            conn = http.client.HTTPConnection("127.0.0.1", sock.getsockname()[1], timeout=10)
-            try:
-                conn.request("POST", "/v1/restart", "{}", {"Content-Type": "application/json"})
-                response = conn.getresponse()
-                self.assertEqual((response.status, json.load(response)), (200, {"status": "restarting"}))
-            finally:
-                conn.close()
+            self.request_restart(sock)
             self.assertEqual(proc.wait(30), 0, "".join(lines))
+
+    def test_stop_during_restart_cancels_exec(self):
+        # Deliver each signal inside close(), without racing a timer against server start-up.
+        for signum, saved in (("SIGTERM", True), ("SIGINT", False)):
+            with self.subTest(signal=signum), tempfile.TemporaryDirectory() as tmp, listener() as sock:
+                marker = Path(tmp) / "close"
+                entry = f"""import signal, sys
+from pathlib import Path
+from serve import server
+from serve.engine.mock import MockEngine
+def close(self):
+    marker = Path({str(marker)!r})
+    marker.write_text("started")
+    signal.raise_signal(signal.{signum})
+    marker.write_text("saved")
+MockEngine.close = close
+server.restart_argv = lambda: [sys.executable, "-c", "raise SystemExit(42)"]
+sys.exit(server.main())
+"""
+                proc, lines = self.serve_on(sock, entry=("-c", entry))
+                self.request_restart(sock)
+                result = proc.wait(30)
+                self.assertEqual(marker.read_text(), "saved" if saved else "started")
+                self.assertEqual(result, 0, "".join(lines))
 
     def test_the_server_answers_on_the_socket_and_binds_nothing(self):
         with listener() as s, listener() as busy:

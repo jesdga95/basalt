@@ -922,9 +922,14 @@ def main() -> int:
 
     threading.Thread(target=register_guarded, daemon=True, name="register").start()
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
+    restarting = False
+
     def on_sigterm(signum, frame):
+        nonlocal restarting
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # one stop: a later TERM must not cut the engine's QUIT short
-        raise KeyboardInterrupt
+        restarting = False                              # a stop during restart cancels the pending exec
+        if not stopped.is_set():                        # let an engine already saving finish its QUIT
+            raise KeyboardInterrupt
     try:
         signal.signal(signal.SIGTERM, on_sigterm)
         # a shell that starts the server in the background leaves SIGINT ignored, and Python then raises no
@@ -933,7 +938,6 @@ def main() -> int:
     except (ValueError, OSError, AttributeError):         # not the main thread
         pass
     rc = 0
-    restarting = False
     try:
         while True:
             time.sleep(1)                               # a timed wait keeps Ctrl+C deliverable
@@ -960,6 +964,7 @@ def main() -> int:
             try:
                 close()
             except KeyboardInterrupt:                   # second Ctrl+C: do not wait for the engine
+                restarting = False
                 for s in router.engines:
                     if getattr(s.engine, "proc", None):
                         s.engine.proc.kill()
