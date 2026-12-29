@@ -143,12 +143,17 @@ __device__ __forceinline__ void fp8_mma_compute_stage_compact_x(const std::uint8
     }
 }
 
+template <class S, bool CompactX>
+__host__ __device__ constexpr int down_threads() {
+    return S::kThreads - (CompactX ? S::kProducerThreads : 0);
+}
+
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.  The first stages' weight tiles are requested
 // before the wait (a programmatic launch loads them during the combine), the combine's codes after it.
 // When Stages >= Steps, every stage is single-use: only `full` barriers are allocated and empty handshakes are omitted.
 template <class Sg, int Columns, int Stages = Sg::kSegmentK / 128, bool CompactX = false>
-__global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1) void down_small(
-    const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns) {
+__global__ __launch_bounds__(down_threads<SmallDownSchedule<Sg, Columns, Stages>, CompactX>(), 1) void down_small(
+    const __grid_constant__ Fp8TmaDescriptors maps, float* partials, int columns, const std::uint8_t* codes) {
     if (threadIdx.x == 0) trigger_dependents();
     using S = SmallDownSchedule<Sg, Columns, Stages>;
     constexpr int Rows = S::kBlockRows, K = S::kBlockK;
@@ -182,12 +187,25 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int kt = 0; kt < Ahead; ++kt) {
-            cta_mbarrier_arrive_expect_tx(full + kt, (ActRows + Rows) * K);
+            cta_mbarrier_arrive_expect_tx(full + kt, (CompactX ? Rows : ActRows + Rows) * K);
             tma_load_2d(w + kt * Rows * K, maps.weight.get(), (first_k + kt) * K, row, full + kt);
         }
     }
     wait_for_dependencies();
-    if (threadIdx.x < S::kProducerThreads) {
+    if constexpr (CompactX) {
+        // One 16-byte copy per lane and K step. The padded lanes reuse the last row and never store a result.
+        static_assert(SingleUse && down_threads<S, CompactX>() == 64 && ActRows == 8 && K == 128);
+        const int t = threadIdx.x / 8, col = (threadIdx.x % 8) * 16;
+        const int offset = min(t, columns - 1) * Sg::kTotal + first_k * K + col;
+#pragma unroll
+        for (int kt = 0; kt < Steps; ++kt) {
+            cp_async<16, Cache::ca>(x + kt * ActRows * K + t * K + fp8_mma_shared_byte<S>(t, col),
+                                    codes + offset + kt * K);
+        }
+        cp_commit();
+        cp_wait<0>();
+        __syncthreads();
+    } else if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
@@ -204,7 +222,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
         }
         return;
     }
-    const int warp = (threadIdx.x - S::kProducerThreads) / 32, lane = threadIdx.x % 32;
+    const int warp = (threadIdx.x - (CompactX ? 0 : S::kProducerThreads)) / 32, lane = threadIdx.x % 32;
     float sum[S::kMmaTokens][S::kMmaRows][4]{};
 #pragma unroll
     for (int kt = 0; kt < Steps; ++kt) {
@@ -264,17 +282,32 @@ template <class Sg, bool Injection, int PartialColumns>
 __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* partial, const Bf* weights,
                                                                   const float* control, std::uint8_t* codes,
                                                                   float* scales, float* injection, int columns) {
-    if (threadIdx.x == 0) trigger_dependents();
-    wait_for_dependencies();
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
     const int row = group * Sg::kUpGroup + tid;
+    const float factor = __bfloat162float(weights[row]);
+    if (tid == 0) trigger_dependents();
+    const int offset = token * Sg::kSegmentPartitions;
+    const float* src = partial + offset * Sg::kRank + row;
+    wait_for_dependencies();
     float sum = 0;
+    // The controls are aligned and common to every lane. Keep the partition order of the scalar dot.
+    static_assert(Sg::kSegmentPartitions == 16);
+    float4 ctl[4];
+    float val[16];
 #pragma unroll
-    for (int part = 0; part < Sg::kSegmentPartitions; ++part) {
-        const int index = (token * Sg::kSegmentPartitions + part) * Sg::kRank + row;
-        sum = fmaf(partial[index], control[token * Sg::kSegmentPartitions + part], sum);
+    for (int j = 0; j < 4; ++j)
+        ctl[j] = load_vec<float4>(control + offset + j * 4);
+#pragma unroll
+    for (int part = 0; part < 16; ++part)
+        val[part] = src[part * Sg::kRank];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sum = fmaf(val[j * 4 + 0], ctl[j].x, sum);
+        sum = fmaf(val[j * 4 + 1], ctl[j].y, sum);
+        sum = fmaf(val[j * 4 + 2], ctl[j].z, sum);
+        sum = fmaf(val[j * 4 + 3], ctl[j].w, sum);
     }
-    const float value = silu(sum * __bfloat162float(weights[row]) * .25F);
+    const float value = silu(sum * factor * .25F);
     constexpr int warps = Sg::kUpGroup / 32;
     __shared__ float maxima[warps];
     const float local = warp_max(fabsf(value));
