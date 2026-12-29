@@ -448,15 +448,12 @@ inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t 
     return since_ms >= cooldown_ms && after >= refill && avail <= after - refill;
 }
 
-/// Updates the post-reclaim watermark `after` as available RAM changes: resets to 0 once `avail` recovers to or above
-/// `floor + lead`, and tracks a rising high-water mark while still inside the lead band so a transient low reading
-/// cannot latch future reclaims off. An unknown reading (`avail == 0`) leaves `after` unchanged.
-inline uint64_t reclaim_after_update(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t after) {
-    if (avail == 0) return after;
-    const uint64_t band = floor > ~uint64_t{0} - lead ? ~uint64_t{0} : floor + lead;
-    if (avail >= band) return 0;
-    if (after > 0 && avail > after) return avail;
-    return after;
+/// Updates the post-reclaim high-water mark `after` as available RAM rises. Before the first give-back (`after == 0`)
+/// it stays 0 so the first dip into the lead band reclaims immediately; afterwards it tracks the highest known reading
+/// (both inside and above the lead band) so a transient low reading cannot latch future reclaims off, while edge-of-band
+/// jitter still requires a full `refill` drop and `cooldown_ms` before reclaiming again.
+inline uint64_t reclaim_after_update(uint64_t avail, uint64_t after) {
+    return (after > 0 && avail > after) ? avail : after;
 }
 
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and

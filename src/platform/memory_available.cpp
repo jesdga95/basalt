@@ -716,7 +716,7 @@ void start_ram_guard(uint64_t floor_bytes) {
                                                 : RamGuardReading{fallback_avail, configured};
             uint64_t avail = cur.available;
             const uint64_t floor = cur.floor;
-            avail_after = reclaim_after_update(avail, floor, kReclaimLead, avail_after);
+            avail_after = reclaim_after_update(avail, avail_after);
             // A later give-back waits for the view to be read in again, so a long prompt read keeps it in check.
             const auto since = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - last_reclaim).count();
