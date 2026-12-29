@@ -75,8 +75,10 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         all_stq &= stq;
     }
     const size_t stage_cap = all_stq ? 1 : (size_t) prefillp::kStageExperts;
-    const bool wide_cpu = prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
-                                                        m.tiers().reproducible, m.tiers().pool_workers) &&
+    const bool wide_cpu = (prefillp::adaptive_cpu_allowed(m.cards(), m.tiers().gpus.cards.size() > 1, has_stq,
+                                                           m.tiers().reproducible, m.tiers().pool_workers) ||
+                            prefillp::stq_cpu_share_allowed(m.cards(), m.tiers().gpus.cards.size() > 1,
+                                                             m.tiers().reproducible, m.tiers().pool_workers)) &&
                           !core::any_integrated_device();
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;

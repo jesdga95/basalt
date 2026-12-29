@@ -207,6 +207,9 @@ inline bool peer_windows(const Dims& d, int cap) {
            d.n_used == 6 && d.n_expert == 384 && d.n_embd == 5120 && d.n_ff_exp == 2304 && !d.stq_dq_bytes;
 }
 
+inline constexpr bool kStqCpuShare = false;   // the STQ/EXL3 routed path computes small pinned-RAM experts on the CPU
+                                              // pool beside its Phase 2 copies (ledger 3692 #1, 3709); off until benched
+
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
 inline uint64_t per_token_bytes(const Dims& d) {
@@ -643,6 +646,12 @@ inline std::vector<int> cpu_small_experts(const std::vector<int>& used, const st
     return take;
 }
 
+/// Whether the STQ/EXL3 routed path may compute a share of its experts on the CPU pool: the kStqCpuShare knob on,
+/// one card, no second card, not reproducible, a real pool. The MMQ path keeps adaptive_cpu_allowed's !has_stq gate.
+inline bool stq_cpu_share_allowed(int cards, bool peer, bool reproducible, int workers, bool stq_share = kStqCpuShare) {
+    return stq_share && cards == 1 && !peer && !reproducible && workers != 1;
+}
+
 struct CpuExpertRows {
     int64_t pairs;
     int new_inputs;   // distinct tokens not already needed by smaller experts
@@ -710,6 +719,61 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
         }
     }
     return best;
+}
+
+/// One active expert of an STQ/EXL3 layer as the CPU-share planner sees it.
+struct StqShareExpert {
+    int id = 0;
+    int64_t rows = 0;      ///< pair rows routed to it this layer
+    uint64_t bytes = 0;    ///< its blob bytes
+    bool dev = false, pinned = false, peer = false;   ///< tier residency (locate(): mutually exclusive)
+};
+
+/// The STQ/EXL3 routed path's CPU-share plan over a layer's active experts. Candidates are the pinned-RAM experts only
+/// (`pinned && !dev && !peer`: the ones routed_stq H2D-copies today), ordered ascending by pair rows (ties by id).
+/// `work[i]` prices candidate `order[i]`: its pair rows and the distinct tokens not already needed by an earlier
+/// candidate. `main_rows` counts every active non-candidate's rows; `main_bytes` the blob bytes of the active
+/// non-candidate experts the main card still copies (not dev, not peer); `blob` is the candidates' mean blob bytes.
+/// Pure and deterministic (CUDA-free; prefill_plan_test drives it).
+struct StqSharePlan {
+    std::vector<int> order;
+    std::vector<CpuExpertRows> work;
+    int64_t main_rows = 0;
+    double main_bytes = 0.0;
+    double blob = 0.0;
+};
+
+inline StqSharePlan plan_stq_cpu_share(const std::vector<StqShareExpert>& active,
+                                       const std::vector<std::vector<int32_t>>& by, int n_used, int T) {
+    StqSharePlan p;
+    std::vector<const StqShareExpert*> cand;
+    for (const StqShareExpert& a : active) {
+        if (a.pinned && !a.dev && !a.peer) {
+            cand.push_back(&a);
+        } else {
+            p.main_rows += a.rows;
+            if (!a.dev && !a.peer) p.main_bytes += (double) a.bytes;
+        }
+    }
+    std::sort(cand.begin(), cand.end(), [](const StqShareExpert* a, const StqShareExpert* b) {
+        return a->rows != b->rows ? a->rows < b->rows : a->id < b->id;
+    });
+    std::vector<uint8_t> seen((size_t) std::max(T, 0), 0);
+    uint64_t bytes = 0;
+    for (const StqShareExpert* a : cand) {
+        const auto& pairs = by[(size_t) a->id];
+        int inputs = 0;
+        for (int32_t q : pairs) {
+            auto& hit = seen[(size_t) (q / n_used)];
+            if (!hit) ++inputs;
+            hit = 1;
+        }
+        p.order.push_back(a->id);
+        p.work.push_back({(int64_t) pairs.size(), inputs});
+        bytes += a->bytes;
+    }
+    p.blob = cand.empty() ? 0.0 : (double) bytes / (double) cand.size();
+    return p;
 }
 
 }  // namespace basalt::models::deepseek41::prefillp

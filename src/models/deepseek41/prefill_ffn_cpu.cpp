@@ -208,7 +208,9 @@ void warm_cpu_prefill_rates(const DsModel& m, core::ExpertTier& tier, int device
         }
     }
     if (!prefillp::adaptive_cpu_allowed(m.cards(), tier.peer() != nullptr, has_stq, m.tiers().reproducible,
-                                        m.tiers().pool_workers))
+                                        m.tiers().pool_workers) &&
+        !prefillp::stq_cpu_share_allowed(m.cards(), tier.peer() != nullptr, m.tiers().reproducible,
+                                         m.tiers().pool_workers))
         return;
     core::OnDevice here(device);
     for (int l = 0; l < run_layers; ++l) {
