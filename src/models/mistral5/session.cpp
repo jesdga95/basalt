@@ -409,10 +409,8 @@ static void lay_tp_batch_aux(BatchScratch& b, const Geometry& g, int rank, int b
     b.tp_head_idx = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
     b.keep0_d = (int32_t*) a(sizeof(int32_t));
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
-    if (rank == 0) {
-        b.logits = (float*) a((size_t) head_cap * (size_t) g.n_vocab * sizeof(float));
-        b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
-    }
+    if (rank == 0) b.logits = (float*) a((size_t) head_cap * (size_t) g.n_vocab * sizeof(float));
+    b.tp_div_d = (int32_t*) a((size_t) 3 * kTpMaxSlots * sizeof(int32_t));
     const int64_t hrows = rank == 0 ? (g.n_vocab / 2) : (g.n_vocab - g.n_vocab / 2);
     if (rank == 1 || bk::tp_head_striped(g.n_vocab))
         b.r0_logits = (float*) a((size_t) head_cap * (size_t) hrows * sizeof(float));
