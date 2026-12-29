@@ -74,6 +74,7 @@ struct TpRankPf {
     const void** dn_ptrs = nullptr;
     int32_t *ids_skip = nullptr, *ids_mine = nullptr;
     uint8_t* pf_mask = nullptr;
+    int32_t* picks = nullptr;       // [n_moe][n_expert]: prompt pairs this rank computed, by expert
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_src_ready = nullptr, kv_copied = nullptr;
     uint8_t* kv_stage = nullptr;
@@ -96,6 +97,7 @@ struct TpRankPf {
 };
 
 inline size_t align256(size_t b) { return (std::max<size_t>(b, 16) + 255) & ~(size_t) 255; }
+inline size_t picks_bytes(const Geometry& g) { return (size_t) g.n_moe * (size_t) g.n_expert * sizeof(int32_t); }
 
 // Sequence-parallel layout: a rank's residual streams hold only its own rows (at most sp_stream_rows(R), and any chunk
 // of < 256 rows that runs replicated), and two MXFP8 planes of slice-compact activations alternate between exchanges.
@@ -210,6 +212,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.ids_skip = (int32_t*) a((size_t) P * 4);
     p.ids_mine = (int32_t*) a((size_t) P * 4);
     p.pf_mask = (uint8_t*) a((size_t) g.n_moe * g.n_expert);
+    p.picks = (int32_t*) a(picks_bytes(g));
     // 1-slice BF16 buffer (<= 2048 rows in SP mode, <= 4096 in replicated) for fused stream_step -> preab_slice.
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
@@ -784,6 +787,8 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
                     reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
                     (int64_t) W * g.n_used, w.ex_rows, st, colmajor_dn);
+    clear_expert_counts(tmp.picks, g.n_expert, st);
+    add_expert_counts(tmp.eb.bounds, g.n_expert, tmp.picks, st);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,
                                 reinterpret_cast<uint16_t*>(w.upd), st);

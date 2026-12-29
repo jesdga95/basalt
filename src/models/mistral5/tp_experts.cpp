@@ -1,5 +1,6 @@
 // src/models/mistral5/tp_experts.cpp - Dual-GPU TP=2 routed-expert store public lifecycle & tier methods.
 #include "models/mistral5/tp_experts_impl.hpp"
+#include "models/mistral5/tp_refill.hpp"
 
 #include "basalt/core/ram_load.hpp"
 #include "basalt/platform/memory.hpp"
@@ -594,8 +595,32 @@ void TpExpertStore::lend_all(TpWorker& worker) {
     ++p.gen;
 }
 
-bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
+void TpExpertStore::Impl::refill_from_picks(const int32_t* picks, std::vector<int32_t> (&filled)[2]) {
+    uint64_t settled = 0;
+    for (int l = 0; l < NM; ++l) {
+        const int32_t* lp = picks + (size_t) l * NE;
+        const int64_t rows = refill_rows(lp, NE, k);
+        if (rows <= 0) continue;
+        const size_t base = (size_t) l * NE;
+        RefillLayer in{NE, owner.data() + base, lp, looks.data() + base, rank.empty() ? nullptr : rank.data() + base};
+        for (int r = 0; r < 2; ++r)
+            for (const int32_t s : lslots[r][(size_t) l]) in.empty[r] += live(r, s) && slot_exp[r][(size_t) s] < 0;
+        for (const RefillMove& m : plan_refill(in, rows, kAdmitMargin, kVictimHalfLife, snake)) {
+            if (m.victim >= 0) break;   // empty borrowed slots only: avoid synchronous victim H2D copies on TTFT
+            const int32_t s = empty_slot(m.card, l);
+            assign(l, m.expert, m.card, s);
+            filled[m.card].push_back(s);
+        }
+        for (int e = 0; e < NE; ++e) looks[base + e] = refill_looks(looks[base + e], lp[e], rows, kVictimHalfLife);
+        settled |= 1ull << l;
+    }
+    for (auto& ev : evicted)
+        std::erase_if(ev, [&](const std::pair<int, int>& x) { return ((settled >> x.first) & 1ull) != 0; });
+}
+
+bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore, const int32_t* picks) {
     Impl& p = *impl_;
+    if (p.cfg.diag_tier_frozen || p.homes_mode) picks = nullptr;
     if (!p.settle(worker)) { failed(err); return false; }
     uint64_t fr[2];
     if (!p.free_bytes(worker, fr)) return refuse(err, "cannot query free device memory for reclaim");
@@ -640,14 +665,14 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
             for (int l = 0; l < p.NL && !has_empty; ++l)
                 if (p.empty_slot(r, l) >= 0) has_empty = true;
     }
-    if (gained[0] + gained[1] == 0 && !has_empty) {
+    if (gained[0] + gained[1] == 0 && !has_empty && !(restore && picks)) {
         if (!restore && !p.homes_mode) { p.evicted[0].clear(); p.evicted[1].clear(); }
         return true;
     }
     p.dirty_mask = p.all_layers_mask();
     ++p.gen;
     if (restore) {
-        if (!p.refill(worker, err)) return false;
+        if (!p.refill(worker, err, picks)) return false;
         if (p.homes_mode) {
             if (p.win_armed && p.win_ev) {
                 const core::OnDevice on(p.dev[0]);

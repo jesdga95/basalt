@@ -328,6 +328,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                             cudaEventRecord(p.done[l & 1], st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                         }
+                        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, st);
                         start_lat_ar(w.ex_rows);
                     }
                 } else {
@@ -417,6 +418,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                             cudaEventRecord(p.done[l & 1], p.moe_st);
                             if (l + 2 < g.n_moe) issue_rank_pf(m_, p, l + 2);
                         }
+                        add_expert_counts(p.eb.bounds, NE, p.picks + (size_t) l * NE, p.moe_st);
                         cudaEventRecord(p.moe_done, p.moe_st);
                         gdp_scan_tc_tp2(w.conv, w.ab, lab, st_ptr, st_ptr, nr, gs, w.go, st, w.gn, gn_bytes);
                         cudaStreamWaitEvent(st, p.moe_done, 0);

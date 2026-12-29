@@ -312,6 +312,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return cudaMemcpyAsync((void*) p.up_ptrs, up[r].data(), up[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync((void*) p.dn_ptrs, dn[r].data(), dn[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync(p.pf_mask, mask[r].data(), mask[r].size(), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+               clear_expert_counts(p.picks, (int64_t) g.n_moe * g.n_expert, st) &&
                cudaStreamSynchronize(st) == cudaSuccess;
     };
     worker.run_pair([&] { u0 = upload_tabs(0); }, [&] { u1 = upload_tabs(1); });
@@ -345,10 +346,17 @@ bool TpPromptPath::end(std::string& err) {
     began_ = false;
     tp_->multi_pass_capped = false;
     TpWorker& worker = m_.tp_worker();
+    const Geometry& g = m_.local_geo();
+    std::vector<int32_t> picks[2];
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
         if (tp_->rk[r].moe_st) cudaStreamSynchronize(tp_->rk[r].moe_st);
         if (tp_->rk[r].copy) cudaStreamSynchronize(tp_->rk[r].copy);
+        if (tp_->rk[r].picks) {
+            picks[r].assign((size_t) g.n_moe * g.n_expert, 0);
+            if (cudaMemcpy(picks[r].data(), tp_->rk[r].picks, picks_bytes(g), cudaMemcpyDeviceToHost) != cudaSuccess)
+                picks[r].clear();
+        }
         free_rank_pf(tp_->rk[r]);
     };
     if (worker.active()) worker.run_pair([&] { cleanup(0); }, [&] { cleanup(1); });
@@ -357,7 +365,9 @@ bool TpPromptPath::end(std::string& err) {
     tp_->pass_rows.clear();
     TpExpertStore* ex = m_.tp_experts();
     if (!ex) return true;
-    if (!ex->reclaim(worker, err, true)) return false;
+    const bool counted = !picks[0].empty() && picks[0].size() == picks[1].size();
+    for (size_t i = 0; counted && i < picks[0].size(); ++i) picks[0][i] += picks[1][i];
+    if (!ex->reclaim(worker, err, true, counted ? picks[0].data() : nullptr)) return false;
     ex->grow(worker);
     if (!ex->prompt_begin(m_.stream(0), m_.stream(1), worker, err)) return false;
     bool s0 = false, s1 = false;

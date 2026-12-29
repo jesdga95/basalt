@@ -737,3 +737,75 @@ void test_sp_deferred() {
     test_sp_deferred_for(640);
     test_sp_deferred_for(12288);
 }
+
+void test_add_expert_counts() {
+    CK(cudaSetDevice(0));
+    cudaStream_t st = nullptr;
+    cudaEvent_t ready = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming));
+    auto sync_default = [&] {
+        CK(cudaEventRecord(ready, nullptr));
+        CK(cudaStreamWaitEvent(st, ready, 0));
+    };
+    constexpr int K = 10;
+    Rng rng{0xc0a57ull};
+    for (const int NE : {512, 300}) {
+        const int R = 4096, P = R * K;
+        std::vector<int32_t> ids((size_t) P), want((size_t) NE + 1, 0);
+        for (int32_t& e : ids) {
+            e = rng.next() % 3 == 0 ? -1 : (int32_t) std::min(rng.next() % (uint64_t) NE, rng.next() % (uint64_t) NE);
+            if (e >= 0) ++want[(size_t) e];
+        }
+        DBuf<int32_t> d_ids(0, P), bounds(0, NE + 1), tok(0, P), dst(0, P);
+        DBuf<uint8_t> scr(0, bk::moe_sort_scratch(P, NE));
+        d_ids.up(ids);
+        sync_default();
+        for (const int step : {R, 1337, 1}) {
+            const int rows = step == 1 ? 64 : R;
+            std::vector<int32_t> ref = want;
+            if (rows < R) {
+                std::fill(ref.begin(), ref.begin() + NE, 0);
+                for (int i = 0; i < rows * K; ++i)
+                    if (ids[(size_t) i] >= 0) ++ref[(size_t) ids[(size_t) i]];
+            }
+            for (const int fill : {0x5a, 0xff}) {
+                int32_t left;
+                std::memset(&left, fill, sizeof(left));
+                for (const bool clear : {true, false}) {
+                    DBuf<int32_t> counts(0, NE + 1);
+                    sync_default();
+                    CK(cudaMemsetAsync(counts.p, fill, counts.n * sizeof(int32_t), st));
+                    if (clear) expect(m5::clear_expert_counts(counts.p, NE, st), "clear_expert_counts NE=%d", NE);
+                    for (int r = 0; r < rows; r += step) {
+                        bk::moe_sort(d_ids.p + (size_t) r * K, std::min(step, rows - r), K, NE, scr.p, bounds.p, tok.p,
+                                     dst.p, nullptr, st);
+                        m5::add_expert_counts(bounds.p, NE, counts.p, st);
+                    }
+                    CK(cudaStreamSynchronize(st));
+                    std::vector<int32_t> exp = ref;
+                    for (int e = 0; !clear && e < NE; ++e) exp[(size_t) e] += left;
+                    exp[(size_t) NE] = left;
+                    expect(counts.down() == exp, "add_expert_counts NE=%d rows=%d in chunks of %d over 0x%02x bytes, %s", NE,
+                           rows, step, fill, clear ? "cleared: equal to the CPU count" : "not cleared: off by them");
+                }
+            }
+        }
+        DBuf<int32_t> counts(0, NE);
+        sync_default();
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0));
+        CK(cudaEventCreate(&e1));
+        CK(cudaEventRecord(e0, st));
+        for (int i = 0; i < 200; ++i) m5::add_expert_counts(bounds.p, NE, counts.p, st);
+        CK(cudaEventRecord(e1, st));
+        CK(cudaEventSynchronize(e1));
+        float ms = 0.f;
+        CK(cudaEventElapsedTime(&ms, e0, e1));
+        CK(cudaEventDestroy(e0));
+        CK(cudaEventDestroy(e1));
+        std::printf("BENCH add_expert_counts (NE=%d): %.2f us\n", NE, ms / 200 * 1000.f);
+    }
+    CK(cudaEventDestroy(ready));
+    CK(cudaStreamDestroy(st));
+}

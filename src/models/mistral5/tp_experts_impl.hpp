@@ -857,8 +857,10 @@ struct TpExpertStore::Impl {
         return -1;
     }
 
-    bool refill(TpWorker& worker, std::string& err) {
+    void refill_from_picks(const int32_t* picks, std::vector<int32_t> (&filled)[2]);
+    bool refill(TpWorker& worker, std::string& err, const int32_t* picks = nullptr) {
         std::vector<int32_t> filled[2];
+        if (picks && !homes_mode) refill_from_picks(picks, filled);
         std::vector<size_t> restored;
         auto put = [&](int r, int l, int e) {
             const int32_t s = empty_slot(r, l);
