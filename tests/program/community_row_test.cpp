@@ -147,6 +147,22 @@ int main(int argc, char** argv) {
               "unobserved GPU clocks omitted independently", row);
         check(community_run_id(r) == community_run_id(plain_row()), "the id ignores clock figures");
     }
+    {
+        CommunityRow r = plain_row();
+        r.ple_io = "direct";
+        const std::string row = community_row_text(r);
+        check(row.find("  \"kv\": \"int8\",\n  \"ple_io\": \"direct\",\n  \"prefill_16k_tps\":") != std::string::npos,
+              "ple_io is written right after kv when set", row);
+        CommunityRow parsed;
+        std::string perr;
+        check(community_parse_row(row, parsed, perr) && parsed.ple_io == "direct", "ple_io parses back from house form", perr);
+        check(community_run_id(r) == community_run_id(plain_row()) && community_same_setup(r, plain_row()),
+              "ple_io does not alter the setup id");
+        r.ple_io = "ram";
+        check(community_row_text(r).find("  \"ple_io\": \"ram\",\n") != std::string::npos &&
+                  community_run_id(r) == community_run_id(plain_row()),
+              "ple_io ram serializes cleanly without altering the setup id");
+    }
 
     check(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
               sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&

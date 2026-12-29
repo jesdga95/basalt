@@ -270,6 +270,8 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
             return 1;
         }
         crow.kv = info["kv"];
+        if (auto it = info.find("ple_io"); it != info.end() && (it->second == "direct" || it->second == "ram"))
+            crow.ple_io = it->second;
         crow.ram_gib = host_ram_gib + carveout_total_gib;
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
