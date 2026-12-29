@@ -29,10 +29,27 @@ try:
     extra = shlex.split(a.engine_args)
 except ValueError as e:
     ap.error(f"--engine-args: {e}")
-_owned = {"--model", "--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
-_bad = sorted({t.partition("=")[0] for t in extra if t.partition("=")[0] in _owned})
+# Reject flags the collector owns, so passthrough cannot silently override the pack/GPU selection.
+# --model is rejected in any position: the engine's startup pre-scan reads every bare --model token.
+# Other owned flags are rejected only in option position: a bare --flag consumes the next token as its
+# value, so e.g. --diag-logits --gpu=1 names a file. (A bare Switch flag followed by an owned token is
+# the accepted residual: the token is read as that flag's value.)
+_owned = {"--gpu", "--gpu-mode", "--serve", "--max-context", "--prompt-cache", "--ppl-out"}
+_bad = set()
+_expect_val = False
+for _t in extra:
+    _name = _t.partition("=")[0]
+    if _name == "--model":
+        _bad.add("--model")
+        _expect_val = False
+    elif _expect_val:
+        _expect_val = False
+    elif _name in _owned:
+        _bad.add(_name)
+    else:
+        _expect_val = _t.startswith("--") and "=" not in _t
 if _bad:
-    ap.error(f"--engine-args must not set collector-owned flags {', '.join(_bad)}; use the collector's --gpu/--gpu-mode/--max-context options")
+    ap.error(f"--engine-args must not set collector-owned flags {', '.join(sorted(_bad))}; use the collector's --gpu/--gpu-mode/--max-context options")
 for what, path in (("--pack", a.pack), ("--ref", a.ref), ("--engine", a.engine)):
     if not os.path.isfile(path): ap.error(f"{what} {path}: no such file")
 t = load_file(a.ref); off, ro, toks = t["conv_off"], t["row_off"], t["tokens"]
