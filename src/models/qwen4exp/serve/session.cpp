@@ -158,6 +158,12 @@ int Session::prompt_fold_window() const {
                ? std::min(e_.S, basalt::kernels::kSegMaxT)
                : 1;
 }
+bool Session::fold_read_tail(const int32_t* tokens, int rows) {
+    if (rows < 1 || rows >= prompt_fold_window() || rows >= max_window() || !e_.solo_allowed() ||
+        e_.multi_gpu || e_.tp.active || e_.adapter_of(b_) >= 0) return false;
+    e_.dflash2.note_prompt(tokens, rows);
+    return true;
+}
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
 cudaStream_t Session::batch_stream() const { return e_.ver.stream(); }
@@ -719,7 +725,7 @@ int Session::prefill_alone_rows() const {
     if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;
     // Yield only while the single-card prompt can keep its full-sized inner chunk in memory of its own.
     const int64_t chunk = e_.read_cap();
-    if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
+    if (chunk <= 0 || e_.own_chunk_shortfall(chunk, chunk) != std::optional<uint64_t>(0)) return 0;
     return kAloneRows;
 }
 
@@ -743,7 +749,9 @@ bool Session::shares_prompt_prefixes() const {
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
     clear_drawn();
     std::string err;
-    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};   // reads run between rounds
+    if (r.beside && e_.ver.fold_on()) return {Status::Error, "gdn fold: a prompt read beside the windows"};
+    if (r.beside) return prefill_beside(r);
+    if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
@@ -770,6 +778,8 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    read_from_ = INT64_MAX;
+    read_pictures_ = false;
     prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;

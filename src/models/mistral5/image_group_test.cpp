@@ -22,7 +22,9 @@ int main() {
     };
     expect(true, "three adjacent equal pictures");
     if (plan.rows_each != 660 || plan.rows_total != 1980) ++fail;
-    if (!image_group_plan(images, 2, 320, true, false, false, true, plan) || plan.rows_each != 660 || plan.rows_total != 1320) ++fail;
+    if (!image_group_plan(images, 2, 320, true, false, false, true, plan) || plan.rows_each != 660 ||
+        plan.rows_total != 1320 || plan.streams != 2 || plan.images != 2)
+        ++fail;
     if (image_group_plan(nullptr, 3, 320, true, false, false, true, plan) ||
         image_group_plan(images, 1, 320, true, false, false, true, plan) ||
         image_group_plan(images, 4, 320, true, false, false, true, plan))
@@ -30,6 +32,78 @@ int main() {
     images[1].pos++;
     expect(false, "text or a gap between pictures");
     images[1].pos--;
+
+    std::vector<int32_t> tokens(2048, 42);
+    model::PrefillImageSpan separated[] = {images[0], images[1]};
+    model::PrefillTextSpan text{separated[0].pos + separated[0].n_rows, tokens.data(), 700};
+    separated[1].pos = text.pos + text.n_tokens;
+    if (!image_group_plan(separated, 2, 320, true, false, false, true, plan, &text) ||
+        plan.rows_each != 700 || plan.rows_total != 2020 || plan.streams != 3 || plan.images != 2)
+        ++fail;
+    text.stop_before_next_image = true;
+    if (!image_group_plan(separated, 2, 320, true, false, false, true, plan, &text) ||
+        plan.rows_each != 700 || plan.rows_total != 1360 || plan.streams != 2 || plan.images != 1)
+        ++fail;
+    text.stop_before_next_image = false;
+    // Vary the length alone. The second image always follows the complete text span.
+    const auto gap = [&](int rows_each, int n, int min_rows, bool stop, bool want) {
+        model::PrefillImageSpan pair[] = {images[0], images[1]};
+        pair[0].n_rows = pair[1].n_rows = rows_each;
+        const model::PrefillTextSpan span{pair[0].pos + rows_each, tokens.data(), n, stop};
+        pair[1].pos = span.pos + n;
+        const bool got = image_group_plan(pair, 2, min_rows, true, false, false, true, plan, &span);
+        const int used = stop ? 1 : 2;
+        if (got != want || (got && (plan.images != used || plan.streams != used + 1 ||
+                                    plan.rows_each != std::max(rows_each, n) || plan.rows_total != used * rows_each + n)) ||
+            (!got && (plan.images || plan.streams || plan.rows_each || plan.rows_total))) {
+            std::printf("FAIL image rows %d, gap %d at cutoff %d, stop %d\n", rows_each, n, min_rows,
+                        (int) stop);
+            ++fail;
+        }
+    };
+    for (bool stop : {false, true}) {
+        gap(510, 319, 320, stop, false);
+        gap(510, 320, 320, stop, false);
+        gap(510, 321, 320, stop, true);
+        gap(510, 511, 320, stop, true);
+        gap(510, 512, 320, stop, true);
+        gap(510, 513, 320, stop, false);
+        gap(512, 512, 320, stop, true);
+        gap(513, 512, 320, stop, false);
+        gap(513, 513, 320, stop, true);
+        gap(1024, 513, 320, stop, true);
+        gap(1024, 1025, 1024, stop, false);
+        gap(1025, 1024, 1024, stop, false);
+        gap(1025, 1025, 1024, stop, true);
+        gap(1536, 1025, 1024, stop, true);
+        gap(1537, 1025, 1024, stop, false);
+    }
+    // Position accounting remains checked one span at a time above the larger active cutoff.
+    {
+        model::PrefillImageSpan pair[] = {images[0], images[1]};
+        pair[0].n_rows = pair[1].n_rows = 1025;
+        pair[0].pos = std::numeric_limits<int64_t>::max() - pair[0].n_rows;
+        pair[1].pos = 0;
+        const model::PrefillTextSpan span{std::numeric_limits<int64_t>::max(), tokens.data(), 1025};
+        if (image_group_plan(pair, 2, 1024, true, false, false, true, plan, &span) || plan.rows_each ||
+            plan.rows_total || plan.streams || plan.images)
+            ++fail;
+    }
+    text.tokens = nullptr;
+    if (image_group_plan(separated, 2, 320, true, false, false, true, plan, &text)) ++fail;
+    text.tokens = tokens.data();
+    text.pos++;
+    if (image_group_plan(separated, 2, 320, true, false, false, true, plan, &text)) ++fail;
+    text.pos--;
+    text.n_tokens = 1100;   // within the per-span maximum, but a different 512-row stream width
+    separated[1].pos = text.pos + text.n_tokens;
+    if (image_group_plan(separated, 2, 320, true, false, false, true, plan, &text)) ++fail;
+    text.n_tokens = 700;
+    separated[1].pos = text.pos + text.n_tokens;
+    model::PrefillImageSpan third = images[2];
+    third.pos = separated[1].pos + separated[1].n_rows;
+    model::PrefillImageSpan mixed_three[] = {separated[0], separated[1], third};
+    if (image_group_plan(mixed_three, 3, 320, true, false, false, true, plan, &text)) ++fail;
     images[0].pos = -1;
     expect(false, "negative position");
     images[0].pos = std::numeric_limits<int64_t>::max();

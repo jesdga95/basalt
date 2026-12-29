@@ -194,6 +194,7 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
+    if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
@@ -226,7 +227,7 @@ void Verifier::give_back() {
 void Verifier::size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t) {
     n_vocab_ = n_vocab;
     const basalt::kernels::QsaShapes s = shapes_of(g);
-    cap_ = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
+    cap_ = basalt::kernels::qsa_selection_capacity(s);
     max_blocks_ = max_cells / s.idx_block + 2;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     // the GPU plan's words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
@@ -623,6 +624,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             if (tally_) cudaFree(tally_);
             tally_ = nullptr;
         }
+    }
+    // without the counter the router and the plan stay two launches
+    if (all_resident_ && route_done_ == nullptr &&
+        (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
+         cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
+        cudaGetLastError();
+        if (route_done_) cudaFree(route_done_);
+        route_done_ = nullptr;
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,

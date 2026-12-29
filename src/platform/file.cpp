@@ -3,9 +3,9 @@
 // One implementation per platform behind one spelling per call. The Linux half is the plain POSIX call the engine
 // made there before; the Windows half is the wide-call form of it, plus what reading a CRT descriptor needs there.
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -117,16 +117,22 @@ bool is_overlapped_fd(int fd) {
     return overlapped_overflow.count(fd) != 0;
 }
 
-/// The CRT owns the handle once it has a descriptor. Reads on these handles each use their own event and offset.
-int overlapped_descriptor(HANDLE h) {
+/// The CRT owns the handle once it has a descriptor. Overlapped reads each use their own event and offset.
+int read_descriptor(HANDLE h, bool overlapped = true) {
     if (h == INVALID_HANDLE_VALUE) return -1;
-    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) { CloseHandle(h); return -1; }
+    if (!overlapped) return fd;
     if (fd < kFastFdCap) {
         overlapped_bits[fd >> 6].fetch_or(1ull << (fd & 63), std::memory_order_release);
     } else {
-        std::lock_guard<std::mutex> lock(overlapped_mu);
-        overlapped_overflow.insert(fd);
+        try {
+            std::lock_guard<std::mutex> lock(overlapped_mu);
+            overlapped_overflow.insert(fd);
+        } catch (...) {
+            _close(fd);
+            throw;
+        }
     }
     return fd;
 }
@@ -138,12 +144,7 @@ int overlapped_descriptor(HANDLE h) {
 /// descriptor's handle when the file cannot be reopened (it still reads correctly, only in turn).
 HANDLE read_handle(HANDLE cur) {
     if (cur == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
-    wchar_t path[4096];
-    const DWORD cap = (DWORD) (sizeof path / sizeof path[0]);
-    const DWORD len = GetFinalPathNameByHandleW(cur, path, cap, VOLUME_NAME_DOS);
-    if (len == 0 || len >= cap) return cur;
-    const HANDLE own = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const HANDLE own = ReOpenFile(cur, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
     return own == INVALID_HANDLE_VALUE ? cur : own;
 }
 }  // namespace
@@ -153,9 +154,19 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
 }
 
 int open_fd_utf8(const std::string& path) {
-    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+    return read_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr));
+}
+
+int duplicate_fd(int fd) {
+    if (fd < 0) return -1;
+    const bool overlapped = is_overlapped_fd(fd);
+    const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    HANDLE copy = INVALID_HANDLE_VALUE;
+    const HANDLE process = GetCurrentProcess();
+    if (!DuplicateHandle(process, original, process, &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return -1;
+    return read_descriptor(copy, overlapped);
 }
 
 void close_fd(int fd) {
@@ -270,12 +281,12 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;
     const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    return overlapped_descriptor(ReOpenFile(original, GENERIC_READ,
+    return read_descriptor(ReOpenFile(original, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED));
 }
 
 int open_unbuffered(const std::string& path) {
-    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+    return read_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
 }
@@ -400,6 +411,10 @@ int open_fd_utf8(const std::string& path) {
     return ::open(path.c_str(), O_RDONLY);
 }
 
+int duplicate_fd(int fd) {
+    return fd < 0 ? -1 : ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
+
 void close_fd(int fd) {
     if (fd >= 0) ::close(fd);
 }
@@ -472,7 +487,7 @@ int open_unbuffered(int fd) {
     // The descriptor's own path, reopened: /proc/self/fd names the file a descriptor stands for, so this is a second
     // handle on it with the unbuffered flag, and the first keeps its mapping and its cached reads.
     const std::string self = "/proc/self/fd/" + std::to_string(fd);
-    return ::open(self.c_str(), O_RDONLY | O_DIRECT);
+    return ::open(self.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
 }
 
 int open_unbuffered(const std::string& path) {
@@ -586,6 +601,29 @@ bool make_dirs(const std::string& path) {
 
 #endif
 
+OpenedFile::~OpenedFile() { close_fd(fd_); }
+
+std::shared_ptr<const OpenedFile> OpenedFile::open(const std::string& path) {
+    std::unique_ptr<OpenedFile> file(new OpenedFile);
+#if defined(_WIN32)
+    file->fd_ = open_fd_utf8(path);
+    if (file->fd_ < 0) return {};
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(file->fd_));
+    LARGE_INTEGER size{};
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileSizeEx(h, &size) || size.QuadPart < 0) return {};
+    file->size_ = (uint64_t) size.QuadPart;
+#else
+    // Opening a FIFO must not block before fstat can refuse it.
+    file->fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (file->fd_ < 0) return {};
+    struct stat st{};
+    if (::fstat(file->fd_, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        ::fcntl(file->fd_, F_SETFL, 0) < 0) return {};
+    file->size_ = (uint64_t) st.st_size;
+#endif
+    return std::shared_ptr<const OpenedFile>(std::move(file));
+}
+
 bool list_files(const std::string& dir, std::vector<DirFile>& out) {
     out.clear();
     std::error_code ec;
@@ -652,6 +690,40 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
         n -= (uint64_t) got;
     }
     return true;
+}
+
+bool OpenedFile::identity(std::string& out) const {
+#if defined(_WIN32)
+    if (fd_ < 0) return false;
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd_));
+    FILE_ID_INFO id{};
+    FILE_BASIC_INFO times{};
+    LARGE_INTEGER size{};
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof id) ||
+        !GetFileInformationByHandleEx(h, FileBasicInfo, &times, sizeof times) ||
+        !GetFileSizeEx(h, &size)) return false;
+    out.assign(reinterpret_cast<const char*>(id.FileId.Identifier), sizeof id.FileId.Identifier);
+    out += ":" + std::to_string(id.VolumeSerialNumber) + ":" + std::to_string(size.QuadPart) + ":" +
+           std::to_string(times.LastWriteTime.QuadPart) + ":" + std::to_string(times.ChangeTime.QuadPart);
+    return true;
+#else
+    return file_identity(fd_, out);
+#endif
+}
+
+bool file_identity(int fd, std::string& out) {
+#if defined(_WIN32)
+    (void) fd;
+    (void) out;
+    return false;  // no stable file identity on this platform yet: callers refuse what depended on it
+#else
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return false;
+    out = std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+          std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+          std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
+    return true;
+#endif
 }
 
 std::string install_root() {

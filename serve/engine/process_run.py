@@ -125,6 +125,11 @@ class EngineRun:
                 if line.startswith("CACHE "):               # the answer to CACHE CLEAR; never a reply line
                     cache_q.put(line)
                     continue
+                if line.startswith("ERR engine_exit: "):
+                    # The child is exiting, but its teardown can outlast an immediate retry.
+                    # Publish EOF to every queue only after this run is marked ended.
+                    self.silent_note = line.removeprefix("ERR engine_exit: ").strip() or "the engine is exiting"
+                    break
                 if line.startswith(FATAL_PREFIXES):         # before batch routing
                     self.silent_note = "unrecoverable verification failure: " + line[4:].strip()
                     self.ended = True

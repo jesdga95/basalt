@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -107,6 +108,10 @@ public:
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
     void each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
                                                               const std::vector<ConversationImageKey>&)>& f) const;
+
+    /// Indexed checkpoint prefixes shorter than the live end. The tokens and pictures are borrowed for the callback.
+    void each_checkpoint(uint64_t adapter, const std::function<void(std::span<const int32_t>,
+                                                                    const std::vector<ConversationImageKey>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -220,7 +225,7 @@ private:
     /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    Entry& place_locked(std::unique_ptr<Entry> e);
+    void stamp_entry_locked(Entry& e);
     void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);

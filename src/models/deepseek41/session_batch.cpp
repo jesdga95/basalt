@@ -182,7 +182,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
 // streams (h_emb4_; row 0's may have been made while the drafter ran) and their Engram reads.
 bool Session::batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only) {
     const size_t n = (size_t) g_.n_embd;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
+    if (!prefillp::may_decode(pos, whole_from_)) return fail(kSkippedRows);
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
     const int c_end = card0_only ? 1 : nc_;
@@ -331,7 +331,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                             nullptr, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        ops_->stage_rows(R, normed_, row_st_);
+        if (!ops_->stage_rows(R, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
             ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
@@ -343,8 +343,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                                      lossy_->route_counts(), st);
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
         ops_->stage_ids(R, ids_, st);
-        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
+        DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
         if (drafter_ && il == feat_last_) {
             // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
@@ -366,6 +366,7 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
                 if (!se.empty()) return fail(se);
             }
         }
+        ops_->set_staged_act(normed_);
         if (!ops_->routed_shared_window(il, R, rw_, ffn_sum_, sh_out_, st, err_)) return false;
     }
     return true;

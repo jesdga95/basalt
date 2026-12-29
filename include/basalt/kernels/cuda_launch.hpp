@@ -184,4 +184,24 @@ inline int persistent_blocks(int dev = -1, cudaError_t* err_out = nullptr) noexc
     return resident;
 }
 
+/// Loads the module that holds `Kernel` on the current device.
+template <auto Kernel>
+inline void load_module() noexcept {
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, reinterpret_cast<const void*>(Kernel)) != cudaSuccess) (void) cudaGetLastError();
+}
+
+/// Kernels of one job that are built as several files are several modules. A module loads at the first use of any of its
+/// kernels, and that waits for the device: a launch that loads one while a kernel waits for the host never returns.
+/// Called at the entry of every function that launches one of them, this loads them all at the first call on a device, as
+/// one file's module would.
+template <void (*... Load)()>
+inline void load_together() noexcept {
+    static std::atomic<uint64_t> loaded{0};
+    const int dev = current_device();
+    if (dev < 0 || (loaded.load(std::memory_order_acquire) >> dev & 1) != 0) return;
+    (Load(), ...);
+    loaded.fetch_or(uint64_t(1) << dev, std::memory_order_release);
+}
+
 }  // namespace basalt::kernels::cuda_launch

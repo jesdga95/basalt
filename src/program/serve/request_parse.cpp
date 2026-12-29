@@ -10,7 +10,6 @@
 namespace basalt::program::serve {
 
 Flow Request::parse() {
-    runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     {
         std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
         runtime_.ram_stop_reason.clear();

@@ -35,6 +35,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/ptx_async.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -42,7 +43,6 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <stdexcept>
 
 namespace basalt::kernels {
 
@@ -390,7 +390,7 @@ template<int CT, int CG, int RW, int MT, class W>
 void launch_q8p_chain_as(const W& w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     if (cuda_launch::ensure_dynamic_smem<native_q8p_chain_kernel<CT, CG, RW, MT, W>>(kQcSmemBytes<CT, CG, RW>) !=
         cudaSuccess)
-        throw std::runtime_error("native MMVQ: shared-memory opt-in failed");
+        basalt::throw_runtime("native MMVQ: shared-memory opt-in failed");
     constexpr int COLS = 8 * CT * CG;
     launch_pdl(native_q8p_chain_kernel<CT, CG, RW, MT, W>, dim3(unsigned((ncols + COLS - 1) / COLS), unsigned(tiles)), dim3(32 * CG * RW / MT),
                kQcSmemBytes<CT, CG, RW>, s, w, a, n_in, ncols, softcap);
@@ -418,7 +418,7 @@ int sm_count() { return cuda_launch::device_sms(); }
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap, bool tiles = false) {
     const bool gemv = ncols <= 3 && !tiles;
-    if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
+    if (n_in % 256 != 0) basalt::throw_invalid("native MMVQ: Q8_0 planes need K a multiple of 256");
     // shape: 0 = 128 x 64, 1 = 64 x 64, 2 = 64 x 32, 3 = 32 x 64 (rows x columns)
     int shape = 3;
     if (ncols > 16) {
@@ -444,9 +444,9 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         a.n_out[i] = n_out[k];
         a.x[i] = x[k];
         a.y[i] = y[k];
-        if (((uintptr_t) x[k] & 15) != 0) throw std::invalid_argument("native MMVQ: Q8_1 columns must be 16-byte aligned");
+        if (((uintptr_t) x[k] & 15) != 0) basalt::throw_invalid("native MMVQ: Q8_1 columns must be 16-byte aligned");
     }
-    if (gemv && !one) throw std::invalid_argument("native MMVQ: the four-row blocks take one matrix's segments");
+    if (gemv && !one) basalt::throw_invalid("native MMVQ: the four-row blocks take one matrix's segments");
     if (gemv) {
         switch (ncols) {
         case 1: launch_pdl(native_q8p_chain_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;

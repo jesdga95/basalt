@@ -22,6 +22,7 @@
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -30,8 +31,6 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <stdexcept>
-#include <string>
 #include <type_traits>
 
 namespace basalt::models::gemma4 {
@@ -63,7 +62,7 @@ struct MmaArgs {
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("gemma4 ") + what + ": " + cudaGetErrorString(e));
+        basalt::throw_runtime("gemma4 %s: %s", what, cudaGetErrorString(e));
 }
 
 constexpr int kKeys = 16;                  // keys a tile
@@ -678,7 +677,7 @@ void launch(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
         bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
     };
     if constexpr (SEG) {
-        if (!direct) throw std::logic_error("gemma4 attention: a pass over planes that are not fp16 keys and values");
+        if (!direct) basalt::throw_invalid("gemma4 attention: a pass over planes that are not fp16 keys and values");
         run(attn_mma_kernel<HD, RG, NS, false, true, false, 1, true>);
     } else if constexpr (!DEC) {
         if (direct) run(attn_mma_kernel<HD, RG, NS, false, true, false, 1, false>);
@@ -696,7 +695,7 @@ void check_shape(const LayerShape& sh) {
     const int G = sh.n_kv > 0 ? sh.n_head / sh.n_kv : 0;
     if ((sh.hd != 256 && sh.hd != 512) || G < 1 || sh.n_head % sh.n_kv || G > kMaxGroup || (G & (G - 1)) || sh.rot < 0 ||
         sh.rot > sh.hd / 2)
-        throw std::invalid_argument("gemma4 attention: unsupported shape");
+        basalt::throw_invalid("gemma4 attention: unsupported shape");
 }
 
 // The keys a pass over the call's planes holds, whole tiles of them; 0: the call runs without planes (it has none or no
@@ -719,7 +718,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const int G = p.sh.n_head / p.sh.n_kv;
     const auto grid = [&](int block_rows) { return dim3((unsigned) ((rows + block_rows / G - 1) / (block_rows / G)), (unsigned) p.sh.n_kv); };
     if (const int64_t room = pass_keys(p, rows); room > 0) {
-        if (reinterpret_cast<uintptr_t>(p.planes) & 15) throw std::invalid_argument("gemma4 attention: planes not 16-byte aligned");
+        if (reinterpret_cast<uintptr_t>(p.planes) & 15) basalt::throw_invalid("gemma4 attention: planes not 16-byte aligned");
         const int64_t keys = p.pos0 + rows;
         a.carry = static_cast<float*>(p.planes);
         __half* k16 = reinterpret_cast<__half*>(static_cast<uint8_t*>(p.planes) + key_plane_bytes(p.sh, rows, 0));
