@@ -64,10 +64,20 @@ struct PanelScreen {
 
 // Load one 128-key panel tile (4096 uint32 codes + 128 fp32 scales) into SMEM.
 __device__ __forceinline__ void cp_async4_full(void* dst, const void* src) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void cp_async16_full(void* dst, const void* src) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 template <PanelMode Mode>
 __device__ __forceinline__ void panel_tile_issue(uint32_t* key_dst, float* scale_dst, const uint32_t* keys,
@@ -105,7 +115,7 @@ __global__ void __launch_bounds__(256, 2) idx_panel_scores_kernel(
     const int r0 = (int) query_tile * 32;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     // Max live key across all 32 rows (handles both monotonic and non-monotonic pos arrays).
-    const int last = __reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
+    const int last = ::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, pos[r0 + lane]) + 1;
     const int tile_count = (Mode == PanelMode::Full && n_tiles > 0) ? n_tiles
                          : (Mode == PanelMode::Filter ? (int) gridDim.y : (int) gridDim.x);
     const int start_ti = (int) tile;
@@ -310,8 +320,8 @@ __device__ void finish_screen_stage(int r, const uint64_t* kept, const uint32_t*
     constexpr uint32_t index_mask = (1u << 20) - 1;
     const int t = threadIdx.x, lane = t & 31;
     const uint32_t size = lane < kStripes ? counts[r * kStripes + lane] : 0;
-    const uint32_t total = __reduce_add_sync(0xffffffffu, size);
-    const uint32_t most = __reduce_max_sync(0xffffffffu, size);
+    const uint32_t total = ::basalt::backend::cuda::turing::reduce_add_sync(0xffffffffu, size);
+    const uint32_t most = ::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, size);
     if (total < K || most > kTopThreads) {
         if (!t) retry[r] = pos[r];
         return;

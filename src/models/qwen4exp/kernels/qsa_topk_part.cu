@@ -12,6 +12,7 @@
 // first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
 // never another kernel. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/backend/cuda/turing/turing_warp_reduce.cuh"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
@@ -95,8 +96,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
 #pragma unroll
     for (int j = 0; j < Items; ++j)
         if (keys[j]) difference |= keys[j] ^ anchor;
-    const unsigned low = __reduce_or_sync(0xffffffffu, (unsigned) difference);
-    const unsigned high = __reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
+    const unsigned low = ::basalt::backend::cuda::turing::reduce_or_sync(0xffffffffu, (unsigned) difference);
+    const unsigned high = ::basalt::backend::cuda::turing::reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
     __syncthreads();
     if (tid % 32 == 0) {
         s.temp.differences[tid / 32] = low;
@@ -104,8 +105,8 @@ __device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& 
     }
     __syncthreads();
     if (tid < 32) {
-        const unsigned lo = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
-        const unsigned hi = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
+        const unsigned lo = ::basalt::backend::cuda::turing::reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
+        const unsigned hi = ::basalt::backend::cuda::turing::reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
         if (tid == 0) {
             s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
             s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));
@@ -169,11 +170,11 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Stor
     unsigned highest = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
-    highest = __reduce_max_sync(~0u, highest);
+    highest = ::basalt::backend::cuda::turing::reduce_max_sync(~0u, highest);
     if (lane == 0) s.temp.differences[tid / 32] = highest;
     __syncthreads();
     if (tid < 32) {
-        highest = __reduce_max_sync(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
+        highest = ::basalt::backend::cuda::turing::reduce_max_sync(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
         if (tid == 0) s.anchor = highest > (4u << 23) ? highest - (4u << 23) : 0u;
     }
     __syncthreads();
@@ -275,8 +276,8 @@ __device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, 
     }
     if (q.last_cells != RB) {
         const unsigned score = (unsigned) (local >> 32);
-        const unsigned best = __reduce_min_sync(~0u, score);
-        const unsigned id = __reduce_min_sync(~0u, score == best ? (unsigned) local : ~0u);
+        const unsigned best = ::basalt::backend::cuda::turing::reduce_min_sync(~0u, score);
+        const unsigned id = ::basalt::backend::cuda::turing::reduce_min_sync(~0u, score == best ? (unsigned) local : ~0u);
         if ((tid & 31) == 0) atomicMin(&low, ((unsigned long long) best << 32) | id);
     }
     __syncthreads();

@@ -94,6 +94,7 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
             *reinterpret_cast<uint4*>(ws + row * kGemmLd + c) = v;
         }
         __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
         for (int kk = 0; kk < kGemmK; kk += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> fh, fm, fl;
@@ -114,6 +115,11 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
                 for (int i = 0; i < part.num_elements; ++i) acc[u].x[i] += part.x[i];
             }
         }
+#else
+        if (tid == 0)
+            printf("basalt-t4: deepseek41 BF16 wmma batch projection requires sm_80+\n");
+        __trap();
+#endif
         __syncthreads();
     }
 #pragma unroll

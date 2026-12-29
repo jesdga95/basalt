@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/qwen4exp/kernels/native_router.hpp"
+#include "basalt/backend/cuda/turing/turing_warp_reduce.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
@@ -64,7 +65,7 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
     for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
     // the warp's largest logit as one integer reduction over the ordered bits (a lane's maximum is never a NaN; +0 and -0
     // subtract alike below)
-    maximum = ordered_float(__reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
+    maximum = ordered_float(::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
@@ -103,8 +104,8 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         // the warp's largest value, the lowest expert on a tie: two integer reductions on the heads' ordered bits (a value
         // here is a softmax probability or -FLT_MAX, never a NaN or a denormal, so the bits order as the floats)
         const uint32_t head = (uint32_t) (key[0] >> 32);
-        const uint32_t top = __reduce_max_sync(0xffffffffu, head);
-        const int expert = (int) __reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
+        const uint32_t top = ::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, head);
+        const int expert = (int) ::basalt::backend::cuda::turing::reduce_min_sync(0xffffffffu, head == top ? ~(uint32_t) key[0] : 0xffffffffu);
         const float best = ordered_float(top);
         if ((expert & 31) == lane) {
 #pragma unroll
@@ -166,7 +167,7 @@ __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __re
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < REG; ++i) maximum = max(maximum, values[i]);
-    maximum = ordered_float(__reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
+    maximum = ordered_float(::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, ordered_bits(maximum)));
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < REG; ++i) {
@@ -192,8 +193,8 @@ __device__ __forceinline__ int route_row_fast(const float* logits, int32_t* __re
                 if (k > lbest) { lbest = k; lidx = i; }
             }
         }
-        const uint32_t top = __reduce_max_sync(0xffffffffu, lbest);
-        const int expert = (int) __reduce_min_sync(0xffffffffu,
+        const uint32_t top = ::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, lbest);
+        const int expert = (int) ::basalt::backend::cuda::turing::reduce_min_sync(0xffffffffu,
                                                    (lbest == top && lidx < REG) ? (lane + lidx * 32) : 0x7fffffff);
         const float best = ordered_float(top);
         if ((expert & 31) == lane) {

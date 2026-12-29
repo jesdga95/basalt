@@ -209,14 +209,32 @@ __global__ void __launch_bounds__(256) screen_cols_kernel(const Q81* __restrict_
 }
 
 __device__ __forceinline__ void screen_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    int d_lo[2] = {0, 0};
+    int d_hi[2] = {0, 0};
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+r"(d_lo[0]), "+r"(d_lo[1]) : "r"(a[0]), "r"(b0));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+r"(d_hi[0]), "+r"(d_hi[1]) : "r"(a[1]), "r"(b0));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+r"(d_lo[0]), "+r"(d_lo[1]) : "r"(a[2]), "r"(b1));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};\n"
+        : "+r"(d_hi[0]), "+r"(d_hi[1]) : "r"(a[3]), "r"(b1));
+    d[0] = d_lo[0]; d[1] = d_lo[1]; d[2] = d_hi[0]; d[3] = d_hi[1];
+#endif
 }
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src)
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
 
 // head_base_kernel's scores for any number of columns on int8 tensor cores, bit for bit: a group's integer dot (its 32 2-bit levels times the
@@ -287,7 +305,9 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
                 if (tid + k * kMmaThreads < kMmaPieces)
                     cp16(dst + (tid + k * kMmaThreads) * 16, src[k] + w4 * w_step[k] + c * c_step[k]);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     };
     pdl_wait();
 #pragma unroll
@@ -298,7 +318,9 @@ __global__ void __launch_bounds__(kMmaThreads, 2) head_base_mma_kernel(const uin
     float acc[kMmaCols / 8][4], tot[kMmaCols / 8][4];
     for (int s = 0; s < steps; ++s) {
         const int w4 = s % kNw4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.wait_group %0;\n" ::"n"(kMmaStages - 2) : "memory");
+#endif
         __syncthreads();
         stage(s + kMmaStages - 1);
         if (w4 == 0) {

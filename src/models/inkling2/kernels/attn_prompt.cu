@@ -90,7 +90,11 @@ using attn_mma::mma16816;
 using attn_mma::smem_u32;
 
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -337,43 +341,67 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_tile_f16(a, sm.tf[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
                 }
             } else {
 #pragma unroll
                 for (int s = 0; s < kFarStages - 1; ++s) {
                     load_raw_tile<K>(a, sm.far_q.raw[s], kvh, k_first + (int64_t) s * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+#endif
                 __syncthreads();
                 unpack_raw_tile<K>(sm.far_q.raw[0], sm.far_q.kt[0], tid);
                 load_raw_tile<K>(a, sm.far_q.raw[3], kvh, k_first + 3 * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
             }
             for (int ti = 0; ti < n_fast; ++ti) {
                 if constexpr (K == KvKind::F16) {
                     const int rem_after = min(kFarStages - 2, (n_fast - 1) - ti);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
                     __syncthreads();
                     if (ti + 3 < n_fast) {
                         load_tile_f16(a, sm.tf[(ti + 3) & 3], kvh, k_first + (int64_t) (ti + 3) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
                     }
                 } else {
                     if (ti + 1 < n_fast) {
                         const int last_issued = min(n_fast - 1, ti + 3);
                         const int rem_after = last_issued - (ti + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         if (rem_after == 2) asm volatile("cp.async.wait_group 2;\n" ::: "memory");
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         else if (rem_after == 1) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
                     }
                     __syncthreads();
                     if (ti + 4 < n_fast) {
                         load_raw_tile<K>(a, sm.far_q.raw[ti & 3], kvh, k_first + (int64_t) (ti + 4) * kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
                     }
                     if (ti + 1 < n_fast) {
                         unpack_raw_tile<K>(sm.far_q.raw[(ti + 1) & 3], sm.far_q.kt[(ti + 1) & 1], tid);
@@ -475,7 +503,9 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
             load_tile_f16(a, sm.near.t0, kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
         else
             load_raw_tile<K>(a, sm.near_q.raw[0], kvh, k_first, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
     }
     for (int64_t k0 = k_first; k0 <= hi; k0 += kKeys) {
         const bool has_next = k0 + kKeys <= hi;
@@ -484,7 +514,9 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 load_tile_f16(a, cur ? sm.near.t0 : sm.near.t1, kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
             else
                 load_raw_tile<K>(a, sm.near_q.raw[cur ^ 1], kvh, k0 + kKeys, lo, hi, tid, cap_pow2, chunk_pow2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
         }
         if (!far(k0)) {
             const int64_t d0 = q0 - k0 - (kKeys - 1) + bb;
@@ -495,8 +527,12 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 band[bb + u][bt] = __float2half_rn(d >= 0 && d < kExtent ? row[d] : 0.f);
             }
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if (has_next) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+#endif
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         else asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+#endif
         __syncthreads();
         if constexpr (K != KvKind::F16) {
             unpack_raw_tile<K>(sm.near_q.raw[cur], sm.near_q.kt, tid);

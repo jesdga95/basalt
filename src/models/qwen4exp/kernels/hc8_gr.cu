@@ -97,6 +97,12 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     constexpr int NW = DOWN_THREADS / 32;
     __shared__ float red[NW][DOWN_ROWS + 1][TT];   // the rows' dot products, then the sum of squares
     __shared__ float part[DOWN_ROWS + 1][TT];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) p; (void) c; (void) grp;
+    if (threadIdx.x == 0)
+        printf("basalt-t4: hc8_down requires thread-block clusters (sm_90+)\n");
+    __trap();
+#else
     cg::cluster_group cl = cg::this_cluster();
     const int D = p.n * p.hc, nrows = p.lr + p.ninj, ns = p.n / 4;
     const int8_t* q[DOWN_ROWS];
@@ -190,6 +196,7 @@ __device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
         p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
+#endif
 }
 template <int TT>
 __global__ void __cluster_dims__(MAX_HC, 1, 1) __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) {

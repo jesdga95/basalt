@@ -40,9 +40,14 @@ __device__ __forceinline__ void ldsm4t(unsigned& r0, unsigned& r1, unsigned& r2,
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(su32(p)));
 }
 __device__ __forceinline__ void mma(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};" : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
 }
 __device__ __forceinline__ unsigned h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -62,32 +67,56 @@ __device__ __forceinline__ float ex2(float x) {
     return y;
 }
 __device__ __forceinline__ void bar_init(uint64_t* b, unsigned n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(su32(b)), "r"(n));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bar_expect(uint64_t* b, unsigned bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(su32(b)), "r"(bytes) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];\n" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bar_wait(uint64_t* b, unsigned parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile(
         "{\n .reg .pred p;\n W: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], %1;\n @!p bra W;\n}\n" ::"r"(su32(b)),
         "r"(parity)
         : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 // a box of the map at (c0, c1, c2) into shared memory, its bytes counted on b
 __device__ __forceinline__ void tma3(void* dst, const void* map, int c0, int c1, int c2, uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
                  " [%0], [%1, {%2, %3, %4}], [%5];\n" ::"r"(su32(dst)),
                  "l"(map), "r"(c0), "r"(c1), "r"(c2), "r"(su32(b))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void tma2(void* dst, const void* map, int c0, int c1, uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes"
                  " [%0], [%1, {%2, %3}], [%4];\n" ::"r"(su32(dst)),
                  "l"(map), "r"(c0), "r"(c1), "r"(su32(b))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 // A tensor map as a kernel argument (as fp4_dense.cu: the bytes at the alignment the hardware needs)
@@ -268,7 +297,11 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         }
         for (int s = 0; s < kRawStages; ++s) bar_init(rfull + s, 1);
         for (int s = 0; s < C::kSlots; ++s) bar_init(scored + s, 32), bar_init(weighted + s, 32);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
     }
     __syncthreads();
     // a tile's first cell: a block's keys span less than a ring and a ring is whole tiles, so a tile is consecutive cells;
@@ -358,7 +391,15 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
             if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
             convert(sm + C::kRawAt + r * C::kRaw, reinterpret_cast<__half*>(sm + s * C::kStage), lane, 32);
             bar_arrive(full + s);   // every lane: its rows written
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // its reads of the raw stage before the refill
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#elif defined(__CUDA_ARCH__)
+            __trap();
+#endif
             __syncwarp();
             if (t0 + i + kRawStages <= t1) fetch(i + kRawStages);
         }
@@ -502,7 +543,15 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
 #pragma unroll
                 for (int j = 0; j < NK; ++j)
                     slot.scores[j][lane] = make_float4(scores[j][0], scores[j][1], scores[j][2], scores[j][3]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#elif defined(__CUDA_ARCH__)
+                __trap();
+#endif
                 bar_arrive(scored + ix);
             } else if (role == 1) {
                 bar_wait(scored + ix, parity);
@@ -530,7 +579,15 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                     const unsigned pa[4] = {v.x, v.y, v.z, v.w};
                     values(kb, pa, keys_of(s) + kKeys * HD);
                 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+#elif defined(__CUDA_ARCH__)
+                __trap();
+#endif
                 bar_arrive(empty + s);
             }
         }
@@ -551,7 +608,11 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 qk(keys_of(s1), sn);
             }
             soft_pv(tile, sc, keys_of(s) + kKeys * HD, nullptr);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
             if constexpr (C::kDirect) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");   // reads before the refill
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
             __syncwarp();
             if (lane == 0) bar_arrive(empty + s);
 #pragma unroll

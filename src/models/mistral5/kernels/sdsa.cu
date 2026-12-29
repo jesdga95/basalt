@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/backend/cuda/turing/turing_warp_reduce.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/throw.hpp"
 #include "sdsa_attend.cuh"

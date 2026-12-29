@@ -7,6 +7,7 @@
 // bulk-copy ring with the same two independent consumer warps. Sparse listed rows and screening survivors use the
 // warp-per-row exact pass.
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
+#include "basalt/backend/cuda/turing/turing_warp_reduce.cuh"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/i8p.cuh"
 #include "basalt/kernels/pdl.hpp"
@@ -158,7 +159,7 @@ __device__ __forceinline__ void row_sums(const i8p::Block (&b)[2], const int4 (&
     for (int j = 0; j < NC; ++j) {
         int v = dot_block(q[0], sx[j][0][lane], sx[j][1][lane], 0);
         v = dot_block(q[1], sx[j][0][lane + 32], sx[j][1][lane + 32], v);
-        s[j] = __reduce_add_sync(0xffffffffu, v);
+        s[j] = ::basalt::backend::cuda::turing::reduce_add_sync(0xffffffffu, v);
     }
 }
 
@@ -321,8 +322,8 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __r
                 sabs = __dp4a((int) __vabs4((unsigned) v), 0x01010101, sabs);
             }
         }
-        sum = __reduce_add_sync(0xffffffffu, sum);
-        sabs = __reduce_add_sync(0xffffffffu, sabs);
+        sum = ::basalt::backend::cuda::turing::reduce_add_sync(0xffffffffu, sum);
+        sabs = ::basalt::backend::cuda::turing::reduce_add_sync(0xffffffffu, sabs);
         if (lane == 0) {
             off[j][0] = -128 * sum + 3 * ((sum - sabs) / 2);
             off[j][1] = -128 * sum + 3 * ((sum + sabs) / 2);
@@ -432,7 +433,7 @@ __global__ void __launch_bounds__(kTcNT, 1) i8p_screen_kernel(const uint8_t* __r
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
+        for (int i = 0; i < VHIST / 32; ++i) tot[i] = ::basalt::backend::cuda::turing::reduce_add_sync(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int rw = -1;
 #pragma unroll

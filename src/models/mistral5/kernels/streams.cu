@@ -4,6 +4,7 @@
 // every stream, so the write and the reads need no other thread until the norms' sums, which add in a fixed order (the
 // blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
+#include <cstdio>
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -113,6 +114,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
     }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     cg::cluster_group cl = cg::this_cluster();
     // Every destination must have started before its first remote write. Send this
     // slice to each block once so all its warps can sum the slices locally.
@@ -123,6 +125,12 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         *cl.map_shared_rank(slice_sum + slice, threadIdx.x) = t;
     }
     cl.sync();
+#else
+    (void) slice;
+    if (threadIdx.x == 0)
+        printf("basalt-t4: mistral5 cluster stream norm requires sm_90+\n");
+    __trap();
+#endif
     float2 tot = make_float2(0.f, 0.f);
     for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};

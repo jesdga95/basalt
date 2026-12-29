@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/deepseek41/attn_index.hpp"
+#include <cstdio>
 #include "basalt/models/deepseek41/prefill_index.hpp"
 #include "basalt/throw.hpp"
 #include "cache_rows.cuh"

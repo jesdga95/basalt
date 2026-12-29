@@ -3,11 +3,16 @@
 
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     constexpr unsigned short z = 0;
-    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0x7Fu), "h"(z), "h"(z), "r"(0x7Fu), "h"(z),
                    "h"(z));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 
 // ---- indexer scores ---------------------------------------------------------------------------------------------------
@@ -49,13 +54,31 @@ __device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKe
 }
 
 __device__ __forceinline__ void cp_async4(void* dst, const void* src, int bytes) {   // a word, or zeros when `bytes` is 0
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void cp_async16(void* dst, const void* src, int bytes) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(bytes));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
-__device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_async_commit() { 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.commit_group;\n" ::);
+#endif
+ }
+__device__ __forceinline__ void cp_async_wait_all() { 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+ }
 
 // Branch-free, div-free tile issue: 16 B cp.async.cg for 16 B-aligned caches (pooled), uniform 4 B cp.async otherwise.
 __device__ __forceinline__ void score_tile_issue(uint8_t (*sb)[kScoreLd], float* sks, const uint8_t* __restrict__ idx, int64_t cs,
@@ -205,7 +228,7 @@ __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const floa
                                         int64_t ld, int r0, int64_t key0) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;
-    const int64_t s_n = (int64_t) __reduce_max_sync(0xffffffffu, last) + 1;
+    const int64_t s_n = (int64_t) ::basalt::backend::cuda::turing::reduce_max_sync(0xffffffffu, last) + 1;
     if (s_n <= top_k || key0 >= s_n) return;
     __shared__ __align__(16) uint8_t sa[kDecScoreRows * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kDecScoreKeys][kScoreLd];

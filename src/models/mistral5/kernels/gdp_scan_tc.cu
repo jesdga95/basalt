@@ -41,32 +41,61 @@ void check_tc(const char* what) {
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t done = 0;
     while (!done)
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 0x989680; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) b; (void) parity;
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)),
                  "l"(src), "r"(bytes), "r"(su32(b))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void consumer_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
@@ -77,10 +106,14 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
 }
 
 __device__ __forceinline__ void mma_bf16(float d[4], const uint32_t a[4], const uint32_t b[2]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void ldsm_x4(uint32_t r[4], const void* p) {
@@ -443,7 +476,11 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
             mbar_init(&sm.full[i], kProdArrivals);
             mbar_init(&sm.empty[i], kTcCWarps);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
     }
     __syncthreads();
 
@@ -624,7 +661,11 @@ gdp_scan_tc_stage_b_kernel(const PackedPre* __restrict__ pre, const float* __res
             mma_bf16(s1, a[s_], b1[s_]);
         }
         // SM120 TMA safety invariant: fence async proxy + syncwarp before releasing empty mbarrier.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[sl]);
         consumer_sync();

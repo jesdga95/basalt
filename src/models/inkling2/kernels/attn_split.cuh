@@ -59,7 +59,9 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = __ldg(vp + i);
@@ -77,7 +79,9 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vbase, false);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
             } else {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) vr[i] = make_uint4(0, 0, 0, 0);
@@ -193,7 +197,9 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
             for (int u = 0; u < 4; ++u) acc[h][u] *= corr;
             m[h] = mn;
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         if constexpr (!FP8 && !INT8 && !NVFP4) asm volatile("cp.async.wait_group 0;" ::: "memory");
+#endif
         __syncwarp();
         for (int j = 0; j < kTile; ++j) {
             const uint2 u = *reinterpret_cast<const uint2*>(&sm.v[w][j][lane * 2]);

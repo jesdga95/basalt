@@ -26,13 +26,31 @@ __device__ __forceinline__ uint32_t tc_smem_u32(const void* p) { return (uint32_
 
 __device__ __forceinline__ void tc_cp_async16(void* dst, const void* src, int src_bytes) {
     // Cache in L2 (.cg) rather than L1 (.ca) for non-contiguous gather loads.
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(tc_smem_u32(dst)), "l"(src), "r"(src_bytes));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(tc_smem_u32(dst)), "l"(src), "r"(src_bytes));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void tc_cp_async4(void* dst, const void* src, int src_bytes) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(tc_smem_u32(dst)), "l"(src), "r"(src_bytes));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(tc_smem_u32(dst)), "l"(src), "r"(src_bytes));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
-__device__ __forceinline__ void tc_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void tc_cp_async_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void tc_cp_async_commit() { 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.commit_group;\n" ::);
+#endif
+ }
+__device__ __forceinline__ void tc_cp_async_wait_all() { 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
+ }
 
 __device__ __forceinline__ float tc_exp2(float x) {
     float r;
@@ -72,18 +90,28 @@ __device__ __forceinline__ float tc_red_sum(float v) {
 }
 
 __device__ __forceinline__ void tc_mma_s8(int32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void tc_mma_u8s8(int32_t (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile(
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200

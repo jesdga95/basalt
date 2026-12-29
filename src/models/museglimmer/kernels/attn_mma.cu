@@ -8,6 +8,7 @@
 // on a fixed grid of positions, the cache rows of the next tile loading while the current one is computed. The softmax
 // is online, in fp32, base 2. (The prompt attention is attn_prompt.cu.)
 #include "attn_split.cuh"
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
 #include "kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -98,23 +99,48 @@ __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& 
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_u32(p)));
 }
 __device__ __forceinline__ void mma16816(float (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
 }
 __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 16 : 0));
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4*>(dst) = ok ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 4 : 0));
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint32_t*>(dst) = ok ? *reinterpret_cast<const uint32_t*>(src) : 0u;
+#endif
 }
 __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint64_t*>(dst) = ok ? *reinterpret_cast<const uint64_t*>(src) : 0ull;
+#endif
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ void cp_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
 template <int Pending>
 __device__ __forceinline__ void cp_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.wait_group %0;\n" :: "n"(Pending));
+#endif
 }
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
@@ -307,8 +333,15 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const unsigned s0 = raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4];
             const unsigned s1 = raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4];
             const __half2 sc_h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (s0 | (s1 << 8)), __NV_E4M3));
-            const unsigned sc2 = *reinterpret_cast<const unsigned*>(&sc_h2);
+            const uint32_t sc_bits =
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                *reinterpret_cast<const uint32_t*>(&sc_h2);
+#else
+                ::basalt::backend::cuda::turing::e4m3x2_to_f16x2_bits(static_cast<uint16_t>(s0 | (s1 << 8)));
+#endif
+            const unsigned sc2 = sc_bits;
             unsigned out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
             asm("{\n"
                 ".reg .b8 b;\n"
                 ".reg .b32 t;\n"
@@ -318,6 +351,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 "}\n"
                 : "=r"(out)
                 : "r"(c0 | (c1 << 4)), "r"(sc2));
+#else
+            const uint32_t t_bits = ::basalt::backend::cuda::turing::e2m1x2_to_f16x2_bits(static_cast<uint8_t>(c0 | (c1 << 4)));
+            const __half2 res = __hmul2(*reinterpret_cast<const __half2*>(&t_bits), *reinterpret_cast<const __half2*>(&sc2));
+            out = *reinterpret_cast<const unsigned*>(&res);
+#endif
             return out;
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];

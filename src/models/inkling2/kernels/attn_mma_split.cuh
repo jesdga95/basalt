@@ -32,8 +32,12 @@ struct MmaRawTile {
 };
 
 __device__ __forceinline__ void mma_copy16(void* dst, const void* src, bool valid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
                  "r"(attn_mma::smem_u32(dst)), "l"(src), "r"(valid ? 16 : 0) : "memory");
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4*>(dst) = valid ? *reinterpret_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
+#endif
 }
 
 __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc, const uint8_t* vc,
@@ -54,21 +58,31 @@ __device__ __forceinline__ void mma_prefetch(MmaRawTile& raw, const uint8_t* kc,
             mma_copy16(&raw.code[1][j][piece], vc + offset + 16 * piece, valid);
             if (piece == 0) {
                 const auto copy_scale = [valid](uint32_t* dst, const uint8_t* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::
                                  "r"(attn_mma::smem_u32(dst)), "l"(src), "r"(valid ? 4 : 0) : "memory");
+#elif defined(__CUDA_ARCH__)
+                    *dst = valid ? *reinterpret_cast<const uint32_t*>(src) : 0u;
+#endif
                 };
                 copy_scale(&raw.scale[0][j], kc + offset + kHeadDim);
                 copy_scale(&raw.scale[1][j], vc + offset + kHeadDim);
             }
         }
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void mma_wait(int outstanding) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (outstanding == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
     else if (outstanding == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
     else asm volatile("cp.async.wait_group 0;" ::: "memory");
+#else
+    (void) outstanding;
+#endif
 }
 
 constexpr int kMmaPieces = kHeadDim / 16;

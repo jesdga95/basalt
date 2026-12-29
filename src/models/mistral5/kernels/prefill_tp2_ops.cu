@@ -75,32 +75,61 @@ constexpr int kScanRec = 16;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     uint32_t done = 0;
     while (!done)
         asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2, 0x989680; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#elif defined(__CUDA_ARCH__)
+    (void) b; (void) parity;
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)),
                  "l"(src), "r"(bytes), "r"(su32(b))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void cp_async16_cg(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void cp_async_mbar_noinc(uint64_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 
 template <int N, int BlkWarps, int LanesRow>
@@ -128,7 +157,11 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
     const int cols = qc + kc + heads * N * kGdpV;
     if (threadIdx.x == 0) {
         for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 2 + RVA), mbar_init(empty + i, BlkWarps);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
     }
     __syncthreads();
     const int full_b = rows / kScanBatchRows;
@@ -266,7 +299,11 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
         const float* bptr = stage + (size_t) sl * StageFloats;
 #pragma unroll 8
         for (int b = 0; b < kScanBatchRows; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + sl);
     }
@@ -276,7 +313,11 @@ gdp_scan_prompt_tp2_kernel(const float* __restrict__ conv, const float* __restri
         const int r0 = full_b * kScanBatchRows;
         const float* bptr = stage + (size_t) sl * StageFloats;
         for (int b = 0; b < rows - r0; ++b) do_row(bptr + (size_t) b * RS, r0 + b);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+        __trap();
+#endif
         __syncwarp();
         if (lane == 0) mbar_arrive(empty + sl);
     }

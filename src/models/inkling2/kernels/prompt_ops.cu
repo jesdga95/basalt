@@ -1,6 +1,7 @@
 // src/models/inkling2/kernels/prompt_ops.cu - the prompt path's small kernels: the staged sliding-window keys moved into
 // the window rings, the rows' positions, the experts' remap and combine.
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include <cstdio>
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/throw.hpp"
 
@@ -79,11 +80,16 @@ __device__ __forceinline__ unsigned tf32_of(float f) {
 }
 
 __device__ __forceinline__ void cp16_cg(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src));
+#elif defined(__CUDA_ARCH__)
+    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+#endif
 }
 
 __device__ __forceinline__ void mma_tf32_2(float (&acc)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
                                            unsigned l0, unsigned l1, unsigned l2, unsigned l3, unsigned wv) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const unsigned b0 = wv << 16, b1 = wv & 0xFFFF0000u;
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
@@ -91,6 +97,12 @@ __device__ __forceinline__ void mma_tf32_2(float (&acc)[4], unsigned a0, unsigne
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) acc; (void) a0; (void) a1; (void) a2; (void) a3;
+    (void) l0; (void) l1; (void) l2; (void) l3; (void) wv;
+    printf("basalt-t4: inkling2 prompt_ops TF32 MMA requires sm_80+\n");
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ float quad_sum_f(float v) {
@@ -124,7 +136,9 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
             const int r = q / (kCdK / 8), k8 = (q % (kCdK / 8)) * 8;
             cp16_cg(&ws[buf][r][k8], w_down + (size_t) min(nb + r, rank - 1) * w_ld + w_col0 + k0 + k8);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         asm volatile("cp.async.commit_group;\n" ::);
+#endif
     };
 
     float acc_d[2][4] = {}, acc_m[2][4] = {};
@@ -135,9 +149,13 @@ __global__ void __launch_bounds__(32 * kCdW) ctrl_down_prompt_kernel(const float
         for (int kc = 0; kc < nkc; ++kc) {
             if (kc + 1 < nkc) {
                 load_stage((kc + 1) & 1, xsrc, w_col0, kc + 1);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
             } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 asm volatile("cp.async.wait_group 0;\n" ::);
+#endif
             }
             __syncthreads();
             const int buf = kc & 1;
@@ -234,7 +252,9 @@ ctrl_up_blend_prompt_kernel(const float* __restrict__ dest, const float* __restr
                 cp16_cg(&wg[r][k8], w_gf + (size_t) (c0 + r) * rank + k0 + k8);
                 cp16_cg(&wf[r][k8], w_gf + (size_t) (kWidth + c0 + r) * rank + k0 + k8);
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::);
+#endif
         } else {
             for (int q = tid; q < kCuT * (kCuK / 4); q += 32 * kCuW) {
                 const int r = q / (kCuK / 4), k4 = (q % (kCuK / 4)) * 4;

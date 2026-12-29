@@ -189,26 +189,50 @@ constexpr int kScanRowsWarp = 4;
 
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void mbar_init(uint64_t* b, int n) {
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su32(b)), "r"(n) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void mbar_expect(uint64_t* b, uint32_t bytes) {
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su32(b)), "r"(bytes) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
-    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(su32(b)) : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t parity) {
     uint32_t done = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     while (!done)
-        asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
+asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }"
                      : "=r"(done)
                      : "r"(su32(b)), "r"(parity)
                      : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t bytes, uint64_t* b) {
-    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(su32(dst)), "l"(src),
                  "r"(bytes), "r"(su32(b))
                  : "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
 }
 
 template <int N, int kScanBlkWarps>
@@ -232,7 +256,12 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             mbar_init(full + i, N + 3);
             mbar_init(empty + i, kScanBlkWarps * 32);
         }
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {
@@ -321,7 +350,12 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
         // Order every consumer's shared reads before the producer refills this slot.
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+
         mbar_arrive(empty + sl);
     }
 #pragma unroll

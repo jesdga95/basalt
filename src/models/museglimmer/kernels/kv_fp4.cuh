@@ -4,6 +4,8 @@
 // exact in fp16, so decoding to fp16 rounds nothing. The format's layout is kernels.hpp's kv_cell_bytes. Device inlines.
 #pragma once
 
+#include "basalt/backend/cuda/turing/turing_fp_cvt.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -39,6 +41,7 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
@@ -58,6 +61,23 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
         : "r"(codes), "r"(sc2));
     return out;
+#else
+    const unsigned short sh = ::basalt::backend::cuda::turing::e4m3_to_f16_bits(static_cast<uint8_t>(scale_code));
+    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
+    const __half2 sc_h2 = *reinterpret_cast<const __half2*>(&sc2);
+    uint32_t d[4];
+    ::basalt::backend::cuda::turing::e2m1x8_to_f16x2_bits(codes, d);
+    uint4 out;
+    const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&d[0]), sc_h2);
+    const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&d[1]), sc_h2);
+    const __half2 v2 = __hmul2(*reinterpret_cast<const __half2*>(&d[2]), sc_h2);
+    const __half2 v3 = __hmul2(*reinterpret_cast<const __half2*>(&d[3]), sc_h2);
+    out.x = *reinterpret_cast<const unsigned*>(&v0);
+    out.y = *reinterpret_cast<const unsigned*>(&v1);
+    out.z = *reinterpret_cast<const unsigned*>(&v2);
+    out.w = *reinterpret_cast<const unsigned*>(&v3);
+    return out;
+#endif
 }
 
 }  // namespace basalt::models::museglimmer
