@@ -87,6 +87,7 @@ private:
     std::vector<Blob> batch_;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
+    std::mutex measured_mu_;      ///< keeps the bytes and nanoseconds of each batch one snapshot
     std::atomic<uint64_t> bytes_done_{0}, ns_done_{0};   ///< the read thread's measured batches, taken by the tier
 };
 

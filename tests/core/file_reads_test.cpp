@@ -59,6 +59,15 @@ int main() {
         CHECK(!reads.busy());
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
+    // The measured pair is drained as one snapshot, including after several completed batches.
+    uint64_t measured_bytes = 0, measured_ns = 0;
+    uint64_t batch_bytes = 0;
+    for (uint64_t len : lens) batch_bytes += len;
+    CHECK(reads.take_measured(measured_bytes, measured_ns));
+    CHECK(measured_bytes == 3 * batch_bytes && measured_ns > 0);
+    CHECK(!reads.take_measured(measured_bytes, measured_ns));
+    CHECK(measured_bytes == 0 && measured_ns == 0);
+
     // a blob past the end of the file fails the batch, and the next batch works again
     std::vector<uint8_t> past(100);
     reads.start({{kBytes - 50, 100, past.data()}});

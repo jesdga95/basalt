@@ -141,8 +141,11 @@ void FileReads::run() {
                                 .count();
         uint64_t bytes = 0;
         for (const Blob& b : batch_) bytes += b.bytes;
-        bytes_done_.fetch_add(bytes, std::memory_order_relaxed);
-        ns_done_.fetch_add(ns, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> g(measured_mu_);
+            bytes_done_.fetch_add(bytes, std::memory_order_relaxed);
+            ns_done_.fetch_add(ns, std::memory_order_relaxed);
+        }
         lk.lock();
         ok_ = ok;
         done_ = true;
@@ -151,6 +154,7 @@ void FileReads::run() {
 }
 
 bool FileReads::take_measured(uint64_t& bytes, uint64_t& ns) {
+    std::lock_guard<std::mutex> g(measured_mu_);
     bytes = bytes_done_.exchange(0, std::memory_order_relaxed);
     ns = ns_done_.exchange(0, std::memory_order_relaxed);
     return bytes > 0;
