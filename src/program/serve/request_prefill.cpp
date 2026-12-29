@@ -118,6 +118,14 @@ Flow Request::read_prompt() {
     }
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
+    // a continued reply starts from prefill state, which carries no edit, so it gets the LPTune edit at the reply boundary,
+    // once the prompt rows up to it are read. No checkpoint past the boundary is mounted (restore) or taken: a later prompt
+    // would start from the edited state.
+    int64_t lptune_at = runtime_.o.lptune && req_reply > 0 && req_reply < n ? req_reply : -1;
+    lptune_stop_at = lptune_at;
+    if (lptune_at >= 0)
+        shared_at.erase(std::remove_if(shared_at.begin(), shared_at.end(), [&](int64_t cut) { return cut > lptune_at; }),
+                        shared_at.end());
     // A checkpoint cannot split projected rows. Keep its boundary before that block.
     for (int64_t& cut : shared_at) {
         for (const auto& image : runtime_.req_imgs) {
@@ -140,11 +148,6 @@ Flow Request::read_prompt() {
         const int64_t from = std::max(at, pictures);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
-    // a continued reply starts from prefill state, which carries no edit, so it gets the edit at the reply boundary, once
-    // the prompt rows up to it are read; only when the read starts at or before the boundary, so a resume past it never
-    // replays at a passed position
-    int64_t lptune_at = runtime_.o.lptune && req_reply > 0 && req_reply < n && req_reply >= resume ? req_reply : -1;
-    lptune_stop_at = lptune_at;
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};
     if (lptune_at >= 0) stops.push_back(lptune_at);
     stops.insert(stops.end(), stride_at.begin(), stride_at.end());

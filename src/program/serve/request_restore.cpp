@@ -281,8 +281,10 @@ Flow Request::restore() {
                 resume = (int64_t) runtime_.live.size();
                 from_live = true;
             }
+            // a checkpoint past the boundary of a continued reply lacks the LPTune edit made there
+            const int64_t most = runtime_.o.lptune && req_reply > 0 ? req_reply : n;
             for (const ConvCheckpoint& c : runtime_.checks)
-                if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
+                if ((int64_t) c.ids.size() > resume && (int64_t) c.ids.size() <= most && starts_with(c.ids, c.imgs)) {
                     resume = (int64_t) c.ids.size();
                     from_live = false;
                 }
