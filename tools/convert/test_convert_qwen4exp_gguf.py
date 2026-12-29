@@ -5,6 +5,7 @@ a dense one has n_expert 0): the weights it merges are split back, a dense model
     python3 -m unittest discover -s tools/convert -p 'test_convert_qwen4exp_gguf.py'
     BASALT_QWEN4_GGUF_DIR=<dir with moe/moe.gguf, nople/nople.gguf, dense/dense.gguf> ...   # also converts the real tiny GGUFs
     (those come from ~/poc/qwen4/mk_gguf.py: tiny transformers checkpoints through llama.cpp's convert_hf_to_gguf.py at 74e7f4465)"""
+import argparse
 import json
 import os
 import subprocess
@@ -258,7 +259,7 @@ class Bf16ProjTest(unittest.TestCase):
                 p.write_bytes(data)
                 files.append(p)
             convert.export_tokenizer = lambda *_: files
-            args = convert.argparse.Namespace(
+            args = argparse.Namespace(
                 gguf=[str(gguf)], mmproj=None, hf_dir=None, dspark=None, dfly=None,
                 out=str(out), mtp_source=None, mtp_dense=None, draft_vocab=None,
                 name="Tiny", compat_bf16=compat_bf16, no_vision=True, force=True,
@@ -268,7 +269,7 @@ class Bf16ProjTest(unittest.TestCase):
             convert.convert(args)
         finally:
             convert.export_tokenizer = orig_exp
-            return out, gguf
+        return out, gguf
 
     def test_bf16_attn_k_and_v_stay_bf16_while_other_native_projs_quantize_to_q8_0(self):
         import verify_pack

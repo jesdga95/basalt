@@ -353,6 +353,22 @@ def _sha256_array(arr: np.ndarray) -> str:
     return h.hexdigest()
 
 
+def q8_0_tensor(raw: np.ndarray, type_name: str) -> tuple[bytes, dict]:
+    """Round a float dense projection tensor to GGUF Q8_0 blocks (blocks of 32, fp16 d = amax / 127)."""
+    values = _dequantize(raw, type_name)
+    if not np.isfinite(values).all():
+        raise ValueError("cannot convert non-finite weights to Q8_0")
+    data = q8_0(values)
+    rec = {
+        "src_type": type_name,
+        "dst_type": "Q8_0",
+        "method": f"{type_name.lower()}->q8_0 (--compat-bf16)",
+        "exact": False,
+        "source_sha256": _sha256_array(raw),
+    }
+    return data, rec
+
+
 class Dense:
     """The `dense` section: `plan` validates every tensor first, `chunks` streams the pool and fills `rows` and `records`,
         `index_text` is the `dense.index`."""
@@ -371,8 +387,11 @@ class Dense:
             if is_expert(name) or name in arch.not_in_dense or (only is not None and not only(name)):
                 continue
             form = arch.form_of(name)
-            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16)
-            native = t.type_name not in FLOAT and arch.native(name, t.type_name)
+            # quantized tensors are served from the source unless the pool needs them dequantized (--compat-bf16);
+            # float dense projections on architectures that only read quantized projections are rounded to Q8_0 under --compat-bf16
+            native = (t.type_name not in FLOAT and arch.native(name, t.type_name)) or (
+                compat_bf16 and arch.needs_q8_proj(name, t.type_name, t.shape)
+            )
             # a row gives the first dimension and the rest flattened; meta.tensors has a served tensor's own shape
             if t.type_name not in FLOAT and not native and not compat_bf16:
                 problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")

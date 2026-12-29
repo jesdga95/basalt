@@ -397,9 +397,32 @@ def convert(a) -> None:
                 job.chunks("experts", experts.chunks(), experts.total)
                 job.bytes("experts.layout", experts.layout_text())
             t = time.time()
-            offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
+            gguf_parts = []
+            gguf_meta = []
+            q8_records = []
+            for name, src, off, size, tensor in tensors:
+                if a.compat_bf16 and arch.needs_q8_proj(name, tensor.type_name, tensor.shape):
+                    q8_nb = (tensor.elements // 32) * 34
+                    if dry:
+                        gguf_parts.append((src, 0, q8_nb))
+                        gguf_meta.append(("Q8_0", 8, q8_nb))
+                    else:
+                        try:
+                            q8_bytes, rec = S.q8_0_tensor(model.bytes(name), tensor.type_name)
+                        except ValueError as e:
+                            die(f"{name}: {e}")
+                        q8_path = Path(tmp) / f"q8_{len(q8_records)}.bin"
+                        q8_path.write_bytes(q8_bytes)
+                        gguf_parts.append((q8_path, 0, len(q8_bytes)))
+                        q8_records.append({"name": name, "shard": Path(src).name, **rec})
+                        gguf_meta.append(("Q8_0", 8, len(q8_bytes)))
+                else:
+                    gguf_parts.append((src, off, size))
+                    gguf_meta.append((tensor.type_name, tensor.type_id, size))
+            offs = w.add_parts("gguf", gguf_parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            tensor_meta = dict(zip((x[0] for x in tensors), gguf_meta))
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
@@ -505,10 +528,10 @@ def convert(a) -> None:
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": sources,
                 "gguf_kv": kv,
-                "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
-                                   "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                "tensors": {**{n: {"type": tensor_meta[n][0], "type_id": tensor_meta[n][1], "shape": [int(d) for d in t.shape],
+                                   "bytes": tensor_meta[n][2], "offset": tensor_offsets[n]}
+                               for n, _, _, _, t in tensors}, **own_entries},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records + q8_records},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
