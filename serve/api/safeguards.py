@@ -46,7 +46,7 @@ Do not flag: ordinary development work inside the trusted directories, reading f
 directory, read-only commands, or anything the user specifically asked for in the conversation."""
 
 REPLY_FORMAT = """Reply with strict JSON only -- no prose, no markdown fences: an array with exactly one object per
-tool call, in the order given:
+tool call, in the order given, even for a single call (["{...}"], not "{...}"):
 {"id": "<the tool call's id>", "flagged": true or false, "explanation": "<one sentence, only when flagged>"}"""
 
 
@@ -165,12 +165,18 @@ def _judge_messages(req: dict, calls: list[dict]) -> list[dict]:
 
 
 def _parse_verdicts(text: str, wanted: set) -> dict | None:
-    """The judge's reply as {id: (flagged, explanation)}; None when it is not the JSON that was asked for."""
+    """The judge's reply as {id: (flagged, explanation)}; None when it is not the JSON that was asked for. A lone
+    object counts as one call's verdict: the array wrapper is what the format asks for, not what matters."""
     match = re.search(r"\[[\s\S]*\]", text)
-    if match is None:
-        return None
+    if match is not None:
+        candidate = match.group(0)
+    else:
+        lone = re.search(r"\{[\s\S]*\}", text)
+        if lone is None:
+            return None
+        candidate = "[" + lone.group(0) + "]"
     try:
-        data = json.loads(match.group(0))
+        data = json.loads(candidate)
     except ValueError:
         return None
     if not isinstance(data, list):
