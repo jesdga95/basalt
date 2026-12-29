@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![Basalt Performance & field report](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-performance.png)
+        ![Basalt Performance & field report](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-performance.png)
 
-        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
 
         Name the model, hardware and main finding in the title. Search for duplicates first.
 
@@ -25,7 +25,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![01. Findings](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-01-findings.png)
+        ![01. Findings](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-findings.png)
   - type: dropdown
     id: kind
     attributes:
@@ -61,7 +61,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![02. Measurement conditions](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-02-measurement-conditions.png)
+        ![02. Measurement conditions](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-measurement-conditions.png)
   - type: textarea
     id: method
     attributes:
@@ -79,7 +79,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-system-environment.png)
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-system-environment.png)
 
         **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
         The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
@@ -165,7 +165,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![04. Model and configuration](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-04-model-and-configuration.png)
+        ![04. Model and configuration](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-04-model-and-configuration.png)
   - type: dropdown
     id: origin
     attributes:
@@ -195,7 +195,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![05. Results and evidence](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-05-results-and-evidence.png)
+        ![05. Results and evidence](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-05-results-and-evidence.png)
   - type: textarea
     id: results
     attributes:
@@ -233,7 +233,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-06-final-checks.png)
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-06-final-checks.png)
   - type: checkboxes
     id: checks
     attributes:

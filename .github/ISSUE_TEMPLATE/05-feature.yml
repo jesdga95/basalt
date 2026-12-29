@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![Basalt Feature request](https://raw.githubusercontent.com/jesdga95/basalt/9547fa1aab777d9d9a438ed0f5bed3881c7f17ea/assets/issue-forms/header-feature.png)
+        ![Basalt Feature request](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-feature.png)
 
-        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/95850f83eef84289d8f43ab5f455bdd95b467699/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
 
         Describe the requested capability in the title. Search for duplicates first.
 
@@ -25,7 +25,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![01. Problem and proposal](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-01-problem-and-proposal.png)
+        ![01. Problem and proposal](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-problem-and-proposal.png)
   - type: textarea
     id: problem
     attributes:
@@ -47,7 +47,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![02. Alternatives and scope](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-02-alternatives-and-scope.png)
+        ![02. Alternatives and scope](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-alternatives-and-scope.png)
   - type: textarea
     id: alternatives
     attributes:
@@ -61,7 +61,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        ![03. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/8870f4b95157140105aae98f551889f5844870a4/assets/issue-forms/sections/section-03-final-checks.png)
+        ![03. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-final-checks.png)
   - type: checkboxes
     id: checks
     attributes:
