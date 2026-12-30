@@ -2,7 +2,7 @@
 // pointer into the section (host only): the DFlash 2 span check, and the drafter's own bounds with its hyper-connections.
 #pragma once
 
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/spec/dflash2_checks.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cstdint>
