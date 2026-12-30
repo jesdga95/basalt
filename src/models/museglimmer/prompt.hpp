@@ -12,6 +12,7 @@
 
 #include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
@@ -110,6 +111,8 @@ public:
 private:
     void check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse = false);
     const int32_t* stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    /// y [rows][ld] = the int8 rows `act` of w.K values times w, FP32 or BF16
+    void w8a8(const Mat& w, const void* act, void* y, int64_t ld, int rows, prefill::i8::Epilogue epi, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
