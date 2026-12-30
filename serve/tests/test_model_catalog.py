@@ -557,6 +557,37 @@ class Api(unittest.TestCase):
         finally:
             self._restore_config(shared, old)
 
+    def test_deleting_a_pack_the_whole_config_names_refuses_before_any_file_goes(self):
+        pack = Path(self.tmp.name) / "Sole-Pack.basalt"
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"model": str(pack), "alias": "sole-a"},
+                                                 {"model": str(pack), "alias": "sole-b"}])
+        try:
+            before = config.read_text(encoding="utf-8")
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 400, body)
+            self.assertIn("only model", body["error"]["message"])
+            self.assertTrue(pack.exists(), "no file goes when the config cannot let every entry of the pack go")
+            self.assertEqual(config.read_text(encoding="utf-8"), before)
+        finally:
+            self._restore_config(shared, old)
+
+    def test_deleting_a_pack_named_by_two_aliases_takes_both_entries(self):
+        keep, pack = Path(self.tmp.name) / "Twin-Keep.basalt", Path(self.tmp.name) / "Twin-Pack.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"model": str(keep), "alias": "twin-keep"},
+                                                 {"model": str(pack), "alias": "twin-a"},
+                                                 {"model": str(pack), "alias": "twin-b"}])
+        try:
+            status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(pack.exists())
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["models"],
+                             [{"model": str(keep), "alias": "twin-keep"}])
+        finally:
+            self._restore_config(shared, old)
+
     def test_the_delete_guard_knows_a_pack_served_under_a_bare_file_name(self):
         # the served model's file is recorded as a bare name, which resolves against the process's working directory
         # and never equals the pack's path: the guard matches the file's own name, so the loaded pack stays protected

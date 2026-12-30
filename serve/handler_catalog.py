@@ -218,7 +218,8 @@ def catalog_routes(router, shared):
             from serve.config_edit import Conflict
             editor = getattr(shared, "config_editor", None)
             while True:
-                hits = model_catalog.naming_entries(self._named_entries(entries), base, path)
+                named = self._named_entries(entries)
+                hits = model_catalog.naming_entries(named, base, path)
                 if not hits:
                     return None
                 if editor is None:
@@ -233,6 +234,9 @@ def catalog_routes(router, shared):
                 if "revision" not in proposal:
                     return 409, "the config file can't be written here: it is read-only"
                 if not commit:
+                    if len(hits) == len(named):        # the editor would refuse the last of them after the files went
+                        return 400, ("this is the only model, and the server does not start without one: "
+                                     "add another first")
                     return None
                 try:
                     editor.save(target, None, proposal["revision"], remove=True)
