@@ -50,9 +50,10 @@ void PromptPath::routed_measure() {
                           (unsigned long long) ((ram > taken ? ram - taken : 0) >> 20));
         return;
     }
-    all_locked_ = true;
+    layer_locked_.assign((size_t) g.n_moe, 1);
     for (int l = 0; l < g.n_moe; ++l)
-        for (int e = 0; e < g.n_expert && all_locked_; ++e) all_locked_ = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
+        for (int e = 0; e < g.n_expert && layer_locked_[(size_t) l]; ++e) layer_locked_[(size_t) l] = m_.tier()->locate(l, e).dev || m_.tier()->pinned_blob(l, e);
+    all_locked_ = std::find(layer_locked_.begin(), layer_locked_.end(), 0) == layer_locked_.end();
     const uint64_t need = routed_pin_need(room, core::kLinkProbeBytes);
     uint64_t left = 0;
     const bool told = routed_pins_left(left);
@@ -147,8 +148,8 @@ int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(o
 void PromptPath::plan_ahead(int rows) {
     const int layers = m_.geo().n_moe;
     routed_stage_.ahead.assign((size_t) layers + 1, 0);
-    for (int l = 0; l < layers && rows > 0 && link_free(); ++l)
-        routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_));
+    for (int l = 0; l < layers && rows > 0; ++l)
+        if (link_free(l)) routed_stage_.ahead[(size_t) l] = std::min(off_most_, choices_.ahead(l, rows, pass_copy_ms_));
 }
 
 // Layer `l`'s to the card, the likeliest first, once the link is free.
@@ -228,7 +229,7 @@ bool PromptPath::routed_pays(int rows) {
         for (int e = 0; e < g.n_expert; ++e)
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
-        const int early = link_free() ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_)) : 0;
+        const int early = link_free(l) ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_)) : 0;
         const RoutedSplit s = choices_.expect(l, off.data(), rows, std::min(n, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, early);
         routed_stage_.own[(size_t) l] = RoutedStage::own_for(s.copies);
         split += routed_layer_ms(s, copy_ms, job_ms_);

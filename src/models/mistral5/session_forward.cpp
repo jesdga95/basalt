@@ -740,7 +740,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
         // A routed read's experts are still on their way while the mixer runs; their products come where scan_beside collects its rows.
-        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first() && !touched(w, At::Up) && !touched(w, At::Down);
+        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first(b.moe.layer) && !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
