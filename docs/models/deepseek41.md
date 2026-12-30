@@ -243,7 +243,9 @@ temperature and verified as DSpark's are, so the output distribution is the targ
 It takes the section's size in VRAM (4.5 GiB with 64 MXFP4 experts per stage, 7.8 GiB with all 128, 2.9 GiB with
 64 as `--expert-type q2_0`) and 1.3 GB of pinned RAM for the token table, which is BF16 whatever the pack stores; a
 quantized one is decoded when the model starts. `--draft-experts` does not apply: `--keep-experts`
-chose them. It needs `--kv fp8` and the main card, and does not run with `--gpu-mode split`; such a start says so and drafts with DSpark.
+chose them. On 16 GB cards try `--keep-experts 48 --expert-type q2_0 --tail-type iq4_nl`: 2.45 GiB against 2.90 with 64, and on
+two 16 GB cards it was as fast (one run, tok/s 48 against 64: `struct` 80.1 / 78.8, `conv` 37.0 / 36.3, `prose` 35.4 / 35.4).
+It needs `--kv fp8` and the main card, and does not run with `--gpu-mode split`; such a start says so and drafts with DSpark.
 On a Q6_K output head the section must carry `shortlist.weight`, as `--into` writes it; an `--out` file has none.
 
 ### What it costs
