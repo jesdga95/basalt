@@ -111,7 +111,7 @@ template<int N, int W = 16>
 struct FastPairLaneWin {
     static constexpr int TW = N >> 1;
     static constexpr int kind = LaneWin<0, N, W>::kind;
-    // Certified fast paths for W18 and W16: N=64 reads two words (one LDS + warp shuffle); N=48 (and W16 N=44)
+    // Certified fast paths for W18 and W16: N=64 uses one LDS and a warp shuffle; N=48 (and W16 N=44)
     // keeps both windows in one adjacent word pair {hi1-1, hi1} (2 LDS instead of 4, bit-identical); all other
     // KIND=2 rates read three words {hi0, hi0-1, hi1} (3 LDS instead of 4, bit-identical).
     static constexpr bool kOpt = (W == 18 || W == 16);

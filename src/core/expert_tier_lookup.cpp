@@ -55,6 +55,7 @@ void ExpertTier::apply(const PeerMove& m) {
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     ram_idx_[base + m.out] = m.place;
+    if (m.upgrade_hint) last_miss_[base + m.out] = token_ + 1;
     if (ram_idx_[base + m.in] >= 0) free_places_[(size_t) m.layer].push_back(ram_idx_[base + m.in]);
     ram_idx_[base + m.in] = -1;
     // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
@@ -185,6 +186,7 @@ void ExpertTier::begin_token(int n_tokens) {
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    peer_gate_.next_window();
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -195,6 +197,7 @@ void ExpertTier::forget_use() {
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
+    peer_gate_.reset();
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -259,6 +262,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
         ema_main_[(size_t) layer] += alpha * ((float) n_main_hits - ema_main_[(size_t) layer]);
         ema_peer_[(size_t) layer] += alpha * ((float) n_peer_hits - ema_peer_[(size_t) layer]);
         rebalance_peer(layer, ids, k);
+        upgrade_peer_to_main(layer, ids, k);
     }
     return true;
 }

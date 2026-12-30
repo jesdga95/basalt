@@ -94,6 +94,55 @@ static void early_experts() {
     CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
+static void cpu_small() {
+    using Ids = std::vector<int>;
+    static const uint8_t blob[100] = {};
+    const auto ram = [](int e) { return blob + e; };
+    const auto rows = [](std::initializer_list<int> n) {
+        std::vector<std::vector<int32_t>> by;
+        for (int c : n) by.emplace_back((size_t) c);
+        return by;
+    };
+    const Ids used = {0, 1, 2, 3, 4, 5};
+    const auto by = rows({1, 1, 3, 9, 9, 9});
+    const auto take = [&](int pinned, int cap, int most, const EarlyExperts* early = nullptr) {
+        return cpu_small_experts(used, by, pinned, cap, most, early, ram);
+    };
+    // Two experts with 2 rows leave 4 of 6 on the bus. The third would bring 5 rows for 3.
+    CHECK(take(6, 100, 8) == Ids({0, 1}));
+    CHECK(take(7, 100, 8) == Ids({0, 1}));
+    CHECK(take(8, 100, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 4, 8) == Ids({0, 1}));
+    CHECK(take(100, 5, 8) == Ids({0, 1, 2}));
+    CHECK(take(100, 100, 9).size() == 6);
+    CHECK(take(100, 100, 0).empty());
+    // One already on its way to the card is left out, and the next smallest takes the room. A copy of another blob counts for nothing.
+    EarlyExperts early;
+    early.slots[5].expert = 0;
+    early.slots[5].src = blob;
+    CHECK(take(6, 100, 8, &early) == Ids({1, 2}));
+    early.slots[5].src = blob + 1;
+    CHECK(take(6, 100, 8, &early) == Ids({0, 1}));
+    // Its place in the list does not matter: the second card's experts ahead of it leave the list later.
+    Ids many;
+    for (int e = 0; e < 100; ++e) many.push_back(e);
+    std::vector<std::vector<int32_t>> one(100, std::vector<int32_t>(9));
+    one[80].resize(1);
+    one[90].resize(1);
+    early.slots[5].expert = 80;
+    early.slots[5].src = blob + 80;
+    CHECK(cpu_small_experts(many, one, 100, 100, 8, &early, ram) == Ids({90}));
+    // Both groups have a copy in flight. A third expert sharing the same source is still eligible,
+    // and the skipped copies must not use any of the two-row CPU budget.
+    EarlyExperts both;
+    both.slots[0] = {0, blob, nullptr};
+    both.slots[EarlyExperts::kSlots - 1] = {2, blob, nullptr};
+    const auto shared = [](int) { return blob; };
+    CHECK(cpu_small_experts({0, 1, 2, 3}, rows({1, 1, 1, 1}), 4, 2, 1, &both, shared) == Ids({1, 3}));
+    // An expert the RAM does not hold is never taken, and the fewest rows go first whatever the expert's number.
+    CHECK(cpu_small_experts({0, 1, 2}, rows({3, 2, 1}), 100, 100, 8, nullptr, [&](int e) { return e == 1 ? nullptr : ram(e); }) == Ids({2, 0}));
+}
+
 static void file_predictions() {
     const auto rank = [](int r) { return 63 - r; };
     auto predict = [&](int rows, size_t places, const std::vector<int>& recent) {
@@ -202,6 +251,7 @@ static void prediction_recovery() {
 
 int main() {
     early_experts();
+    cpu_small();
     file_predictions();
     prediction_recovery();
     constexpr uint64_t GiB = 1ull << 30;

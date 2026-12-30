@@ -69,7 +69,8 @@ void PeerExperts::close() {
         if (evict_ev_) cudaEventDestroy(evict_ev_);
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
-        for (cudaEvent_t e : marks_) cudaEventDestroy(e);
+        for (cudaEvent_t e : marks_)
+            if (e) cudaEventDestroy(e);
         if (fetch_) cudaStreamSynchronize(fetch_);
         if (scratch_base_) cudaFree(scratch_base_);
         if (d_fplan_) cudaFree(d_fplan_);
@@ -218,6 +219,13 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
 bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, float* rows,
                              std::string& err) {
     close();
+    int count = 0;
+    if (!ck(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err)) return false;
+    if (device < 0 || device >= count) {
+        err = "peer experts: CUDA device " + std::to_string(device) + " is not visible (" + std::to_string(count) +
+              " devices; set CUDA_VISIBLE_DEVICES)";
+        return false;
+    }
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     n_embd_ = n_embd;
@@ -230,10 +238,16 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     const size_t scratch = basalt::kernels::native_expert_scratch_bytes((int) g_cap, n_ff);
     constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
     marks_.assign(kMarks, nullptr);
-    bool made = true;
-    for (cudaEvent_t& e : marks_) made = made && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    cudaError_t mark_err = cudaSuccess;
+    for (cudaEvent_t& e : marks_) {
+        const cudaError_t st = cudaEventCreateWithFlags(&e, cudaEventDisableTiming);
+        if (st != cudaSuccess) {
+            mark_err = st;
+            break;
+        }
+    }
     const bool ok =
-        ck(made ? cudaSuccess : cudaErrorMemoryAllocation, "exchange marks", err) &&
+        ck(mark_err, "exchange marks", err) &&
         ck(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "stream", err) &&
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "read stream", err) &&
         ck(rows ? cudaHostGetDevicePointer((void**) &rows_map_, rows, 0) : cudaSuccess, "mapped rows", err) &&

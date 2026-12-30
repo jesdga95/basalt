@@ -140,16 +140,16 @@ def _schemas() -> dict:
                        "description": "the raw prompt the model continues: a string, or a list of exactly one"},
             "suffix": {"type": "string", "description": "the text the model reads after the prompt"},
             "echo": {"type": "boolean"},
-            "stream": {"type": "boolean"},
-            "stream_options": {"type": "object"},
+            "stream": {"type": "boolean", "description": "The last chunk carries `usage` and the finish reason before `[DONE]`."},
             "max_tokens": {"type": "integer"}, "max_completion_tokens": {"type": "integer"},
             "stop": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "temperature": {"type": "number"}, "top_p": {"type": "number"}, "top_k": {"type": "integer"},
             "min_p": {"type": "number"}, "seed": {"type": "integer"},
             "presence_penalty": {"type": "number"}, "frequency_penalty": {"type": "number"},
             "repetition_penalty": {"type": "number"}, "penalty_last_n": {"type": "integer"},
-            "logprobs": {"type": "boolean"}, "top_logprobs": {"type": "integer", "maximum": 20},
             "grammar": {"type": "string"}, "grammar_schema": {"type": "object"}},
+            "description": "Raw completions ignore `logprobs`, `top_logprobs` and `stream_options`. "
+                           "Use `/v1/chat/completions` for these options.",
             "required": ["prompt"], "additionalProperties": True},
         # /v1/completions/stream's first body line: what /v1/completions takes, less the prompt - the input
         # arrives as the lines after it. The raw samplers /v1/completions takes are taken as well.

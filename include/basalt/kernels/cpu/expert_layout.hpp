@@ -77,6 +77,8 @@ bool cpu_avx512_novbmi_ok();
 bool cpu_avx2_ok();
 /// Whether this CPU (and its OS) also has the 256-bit AVX-VNNI instructions (`vpdpwssd`, `vpdpbusd`) and BMI2.
 bool cpu_avxvnni_ok();
+/// Whether AVX2 code can use GFNI byte transforms.
+bool cpu_gfni_ok();
 /// Whether AVX2 and BMI2 are available with the hardware-fast PDEP/PEXT implementation. Unknown processors and
 /// processors with the older microcoded implementation return false.
 bool cpu_bmi2_fast_ok();
