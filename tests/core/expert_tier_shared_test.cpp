@@ -40,8 +40,8 @@ static int g_fail = 0;
 namespace {
 
 constexpr int kLayers = 3, kExperts = 32, kDim = 256, kQ4K = 12;
-// 32 experts x 64 KiB = exactly 2 MiB per layer (the shared probe requires 2 MiB-multiple layer spans).
-constexpr uint64_t kBlob = 64ull << 10;
+// 32 experts x 128 KiB = exactly 4 MiB per layer (the shared probe requires 2 MiB-multiple layer spans).
+constexpr uint64_t kBlob = 128ull << 10;   // the Q4_K format needs 108 KiB
 
 struct Lcg {
     uint64_t s;

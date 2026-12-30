@@ -127,7 +127,7 @@ if(BUILD_TESTING)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)
-    if(BASALT_MODEL_QWEN4EXP)
+    if(BASALT_MODEL_QWEN4EXP AND BASALT_CUDA_CC GREATER_EQUAL 90)   # no programmatic dependents below
       add_test(NAME pdl_order COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_pdl_order.py
                --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump
                $<TARGET_OBJECTS:kernels> $<TARGET_OBJECTS:kernels_tile> $<TARGET_OBJECTS:model_qwen4exp_kernels>
