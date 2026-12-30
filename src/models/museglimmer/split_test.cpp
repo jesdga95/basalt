@@ -512,8 +512,8 @@ int main() {
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
-    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
-    check(prompt_grid(pack, cut, 0) == 4096 && prompt_grid(pack, cut, 2048) == 2048, "chunks that do not overlap keep their length");
+    check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "STQ overlaps plain reads but keeps its normed inputs for drafted taps");
+    check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 2048) == 2048, "STQ chunks overlap on two cards");
     pack.has_stq = false;
     pack.mx8 = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
