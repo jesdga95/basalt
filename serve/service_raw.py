@@ -29,6 +29,9 @@ class ServiceRaw:
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path.
         `generated`, when a list, collects the reply's token ids (the stop token excluded) as they are generated -
         the streaming session continues its context with them."""
+        max_new = self.output_cap(max_new)
+        if isinstance(text, PromptText):
+            text.max_new = max_new
         sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status

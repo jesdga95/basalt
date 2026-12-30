@@ -173,6 +173,14 @@ class StreamSession(unittest.TestCase):
                     self.assertEqual(caps, [req.get("max_tokens", room - 1), room - 5,
                                             req.get("max_tokens", room - 9)])
 
+    def test_model_ceiling_also_limits_chunk_overrides(self):
+        self.svc.max_output_tokens = 2
+        for chunk in ({"prompt": "A"}, {"prompt_tokens": [65]}):
+            body = ndjson({"stream": False}, chunk, {**chunk, "max_tokens": 999999}, {**chunk, "max_tokens": 1})
+            status, _, rest = self.post(body)
+            self.assertEqual(status, 200, rest)
+            self.assertEqual(json.loads(rest)["usage"]["completion_tokens"], 5)
+
     def test_an_explicit_id_cap_is_strict_unless_fitting_is_enabled(self):
         self.engine.max_context = CTX_SLACK + 3
         body = ndjson(REQUEST, {"prompt_tokens": [65]})

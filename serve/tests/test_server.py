@@ -165,6 +165,25 @@ class MaxTokens(unittest.TestCase):
                     self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
                     self.assertGreater(ct, 1024)          # the whole answer, not cut
 
+    def test_model_output_ceiling(self):
+        self.enterContext(mock.patch.object(self.svc, "max_output_tokens", 32))
+        for api in ("openai", "anthropic"):
+            for value in (None, -1, 0, 10, CTX * 2):
+                with self.subTest(api=api, value=value):
+                    status, body, _, count = self.call(api, **({} if value is None else {"max_tokens": value}))
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(count, 10 if value == 10 else 32)
+        self.assertEqual(self.call("openai", max_completion_tokens=256)[3], 32)
+
+    def test_model_ceiling_preserves_strict_context_checks(self):
+        self.enterContext(mock.patch.object(self.svc, "max_output_tokens", 32))
+        ids = [1] * (CTX - CTX_SLACK - 4)
+        self.assertEqual(self.svc._fit(ids, {}, None)[2], 4)
+        with self.assertRaises(ValueError):
+            self.svc._fit(ids, {}, 100)
+        self.enterContext(mock.patch.object(self.svc, "fit_max_tokens", True))
+        self.assertEqual(self.svc._fit(ids, {}, 100)[2], 4)
+
     def test_explicit_budget_is_honoured(self):
         for api, budget in [("openai", {"max_tokens": 50}), ("openai", {"max_completion_tokens": 50}),
                             ("openai", {"max_completion_tokens": 50, "max_tokens": 9}),

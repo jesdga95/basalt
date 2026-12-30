@@ -107,6 +107,13 @@ class TextService(unittest.TestCase):
             self.assertEqual(usage["input_tokens"], len(ByteTokenizer().encode(self.engine.seen_text, parse_special=True)))
             self.assertEqual(usage["total_tokens"], usage["input_tokens"] + usage["output_tokens"])
 
+    def test_ceiling_before_engine_tokenization(self):
+        with mock.patch.object(self.svc, "max_output_tokens", 1):
+            for args in ({}, {"max_tokens": CTX * 2}):
+                status, body = self.post("/v1/chat/completions", self.chat("hi", **args))
+                self.assertEqual(status, 200, body)
+                self.assertEqual(json.loads(body)["usage"]["completion_tokens"], 1)
+
     def test_a_prompt_over_the_context_is_a_400_before_streaming(self):
         for stream in (False, True):
             status, body = self.post("/v1/chat/completions", self.chat("y" * (CTX + 10), max_tokens=8, stream=stream))

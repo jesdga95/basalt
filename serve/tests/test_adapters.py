@@ -41,6 +41,13 @@ class Files(unittest.TestCase):
 
 
 class Config(Files):
+    def test_adapter_output_limit_inherits_from_engine(self):
+        path = self.file({**BASE, "max-output-tokens": 16},
+                         {"alias": "brief", "base": "Qwen4", "adapter": "a", "max-output-tokens": 4},
+                         {"alias": "normal", "base": "Qwen4", "adapter": "b"}, engine={"max-output-tokens": 32})
+        a, _, _, _ = model_settings(build_parser(), ["--config", path])[0]
+        self.assertEqual([own.max_output_tokens for _, own in a.adapters], [4, 32])
+
     def test_the_base_engine_gets_every_entry_by_name(self):
         path = self.file({"alias": "tone/1, new", "base": "Qwen4", "adapter": ["a", {"file": "b.gguf", "scale": 0.8}]},
                          {**BASE, "adapter": "always"},
@@ -123,6 +130,11 @@ class Requests(unittest.TestCase):
 
     def chat(self, model, **extra):
         return self.ask("POST", "/v1/chat/completions", {"model": model, "messages": MSGS, "max_tokens": 8, **extra})
+
+    def test_adapter_output_limit_leaves_base_requests_alone(self):
+        self.view.max_output_tokens = 2
+        self.assertEqual(self.chat("Qwen4 pi")[1]["usage"]["completion_tokens"], 2)
+        self.assertEqual(self.chat("Qwen4")[1]["usage"]["completion_tokens"], 6)
 
     def test_the_name_picks_the_adapter_and_its_settings(self):
         for name, adapter, temperature in (("Qwen4", None, 0.9), ("Qwen4 pi", "Qwen4%20pi", 0.2), ("q.basalt", None, 0.9)):
