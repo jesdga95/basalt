@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "busy_scope.hpp"
 #include "err_line.hpp"
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
@@ -161,6 +162,11 @@ constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
 }
 
 bool SessionRuntime::next_batch_window() {
+    bool job_at_entry = false;
+    for (int s = 0; s < (int) bs.size() && !job_at_entry; ++s) job_at_entry = pipeline_slot_inflight(s);
+    // also runs between prompt chunks and beside a disk write: their stage comes back
+    const StageScope stage_scope("batch window:", "after a batch window (back in the step that ran it)", !job_at_entry);
+    basalt::core::progress_at("batch window: partial releases, slots coming back");
     drain_partial_releases();
     struct InWindow {
         bool& on;
@@ -176,9 +182,11 @@ bool SessionRuntime::next_batch_window() {
         BSlot& sl = bs[(size_t) b];
         if (!sl.swapped) continue;
         if (sl.stop) {   // a stopped request ends without coming back (end_slot drops its swapped state and cache)
+            basalt::core::progress_at("batch window: ending the stopped slot", b);
             end_slot(b, "cancel");
             continue;
         }
+        basalt::core::progress_at("batch window: swapping in slot", b);
         if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
@@ -197,6 +205,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
+        basalt::core::progress_at("batch window: KV pages for slot", b);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
         for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
@@ -206,11 +215,15 @@ bool SessionRuntime::next_batch_window() {
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
+            basalt::core::progress_at("batch window: KV pages for slot", b);
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
                 if (r.status != basalt::model::Status::Refused) continue;
             }
-            if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
+            if (y.active) basalt::core::progress_at("batch window: swapping out slot", *it);
+            const bool out = y.active && swap_out(*it);   // the drain may have ended this slot
+            basalt::core::progress_at("batch window: KV pages for slot", b);
+            if (!out) continue;
             r = pool_back(b, want, true);
         }
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
@@ -224,6 +237,7 @@ bool SessionRuntime::next_batch_window() {
             return false;
         }
         if (sl.stop) {   // a stopped request that cannot run its window ends here
+            basalt::core::progress_at("batch window: ending the stopped slot", b);
             end_slot(b, "cancel");
             continue;
         }
@@ -235,6 +249,7 @@ bool SessionRuntime::next_batch_window() {
     // Every active slot is swapped and none could resume: no running slot can give room back, so this is the same
     // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`), after a
     // bounded grace so a pending PFREE/release can free a partial or idle holder first.
+    basalt::core::progress_at("batch window: after the KV pages");
     const bool all_swapped_blocked = ready == 0 && newest < 0 && newest_swapped >= 0;
     if (all_swapped_blocked) newest = newest_swapped;
     if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
@@ -277,6 +292,7 @@ bool SessionRuntime::next_batch_window() {
         sched_note();
         return true;
     }
+    basalt::core::progress_at("batch window: the round (ending stopped slots, planning; on two cards also the first card's window)");
     const bool ok = batch_round();
     sched_note();
     return ok;

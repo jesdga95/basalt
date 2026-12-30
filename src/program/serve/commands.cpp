@@ -187,11 +187,13 @@ Flow Runtime::dispatch() {
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
             if (bs.size() == 1) {
+                basalt::core::progress_at("batch window: conversation prefault");
                 const auto& sl = bs.front();
                 if (!sl.swapped && sl.pend.empty() && !sl.stop) prefault_during_decode(sl.p);
                 else finish_park_prefault(true);
             }
             if (!next_batch_window()) return Flow::error;
+            basalt::core::progress_at("batch window: after the round (parked conversations, statistics)");
             if (park_pool_active()) shed_if_low();
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));

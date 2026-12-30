@@ -114,6 +114,7 @@ struct Runtime::SplitPipe {
     }
 
     std::unique_ptr<SplitPipeJob> wait_stage1() {
+        basalt::core::progress_at("batch window: waiting for the split pipeline's second stage");
         std::unique_ptr<SplitPipeJob> out;
         {
             std::unique_lock<std::mutex> lk(mu);
@@ -164,6 +165,7 @@ bool Runtime::drain_split_pipeline() {
     if (!split_pipe_ || !split_pipe_->has_inflight()) return true;
     std::unique_ptr<SplitPipeJob> job = split_pipe_->wait_stage1();
     if (!job) return true;
+    basalt::core::progress_at("batch window: the split pipeline's landed window (accepting tokens, drafts)");
     if (!job->res.ok()) {
         emit_err("%s", job->res.message.c_str());
         return false;
@@ -355,6 +357,7 @@ bool Runtime::batch_round() {
     };
     // Phase A of completing a finished stage-1 job (runs while card 1 is idle, so grammar/logprobs/decode_kept are race-free).
     const auto accept_job = [&](SplitPipeJob& job, DraftPlan& dp) -> bool {
+        basalt::core::progress_at("batch window: the split pipeline's landed window (accepting tokens)");
         if (!job.res.ok()) return failed(job.res.message);
         std::vector<int> kept;
         kept.reserve(job.slots.size());
@@ -383,6 +386,7 @@ bool Runtime::batch_round() {
     };
     // Phase B of completing a finished stage-1 job (runs on card 0 concurrently with the next microbatch's card-1 stage 1).
     const auto draft_and_end_job = [&](SplitPipeJob& job, DraftPlan& dp, bool card1_busy) -> bool {
+        basalt::core::progress_at("batch window: the split pipeline's landed window (drafts, ending slots)");
         if (!dp.ds.empty()) {
             for (basalt::model::ModelSession* s : dp.ds) s->set_split_pipeline_overlap(card1_busy);
             const basalt::model::Result r =
@@ -484,6 +488,7 @@ bool Runtime::batch_round() {
         }
         // Fallback / drain: finish the in-flight microbatch cleanly, then handle remaining slots normally below.
         if (!drain_split_pipeline()) return false;
+        basalt::core::progress_at("batch window: the round (ending stopped slots, planning; on two cards also the first card's window)");
     }
 
     std::vector<int> act;
@@ -558,10 +563,12 @@ bool Runtime::batch_round() {
             w.tw0 = Clock::now();
             {
                 const basalt::core::window_clock::Owner owner;   // this thread owns the window: its timers fill the parts
+                basalt::core::progress_at("batch window: decode window of slot", b);
                 {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
                 }
+                basalt::core::progress_at("batch window: the round (accepting tokens, drafts) after the window of slot", b);
                 w.tw1 = Clock::now();
                 if (w.have_parts) slot_session(b).window_parts(wp1);   // while the window is still owned: the parts are this thread's own
             }
@@ -704,6 +711,7 @@ bool Runtime::batch_round() {
         {
             const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
             {
+                basalt::core::progress_at("batch window: decode window of a group, first slot", act[group[0]]);
                 if (group.size() == 1) {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_window(wins[group[0]].d); !r.ok()) return failed(r.message);
@@ -713,6 +721,7 @@ bool Runtime::batch_round() {
                     const basalt::core::trace::Scope ws(basalt::core::trace::Site::batch_window, &win_ms);
                     if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
                 }
+                basalt::core::progress_at("batch window: the round (accepting tokens, drafts) after the window of a group, first slot", act[group[0]]);
             }
             tw1 = Clock::now();
             if (have_parts) ss[0]->window_parts(wp1);   // while the window is still owned: the parts are this thread's own

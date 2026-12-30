@@ -785,6 +785,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         ses.beside_service();
         if (!paced) {
             if (!failed && rt_.beside_window_ready()) {
+                basalt::core::progress_at("reading the prompt beside the slots' windows");   // (the reader's layers refine it)
                 if (!rt_.next_batch_window()) failed = true;
                 basalt::core::progress_beat();
             } else {
@@ -802,6 +803,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
                 continue;
             }
+            basalt::core::progress_at("reading the prompt beside the slots' windows");   // (the reader's layers refine it)
             const auto t0 = Clock::now();
             if (!rt_.next_batch_window()) failed = true;
             const auto t1 = Clock::now();
