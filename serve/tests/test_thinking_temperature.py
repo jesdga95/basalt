@@ -158,6 +158,33 @@ class ThinkingTemperatureKeys(unittest.TestCase):
         text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind) for kind in ("reasoning", "content")}
         self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
 
+    def test_mistral5_direct_answer_keeps_the_first_piece_across_the_switch(self):
+        # Thinking stays on, but the model answers without [THINK]. The first piece is the think pass;
+        # it is kept once, and the rest of the answer is the next pass.
+        from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
+
+        class Tok(ByteTokenizer):
+            SPECIALS = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", EOS]
+
+        tok = Tok()
+        engine = MockEngine(tok, ["x", "answer" + EOS])
+        svc = Service(engine, tok, Mistral5Template(), dialect=Mistral5())
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 64, request, threading.Event()))
+        self.assertEqual(len(engine.requests), 2)
+        first, second = engine.requests[0][1], engine.requests[1][1]
+        self.assertEqual(first["temperature"], 0.9)
+        self.assertEqual(first["thinking_temperature"], 0.9)
+        self.assertIn("think_close", first)
+        self.assertEqual(second["temperature"], 0.2)
+        self.assertNotIn("thinking_temperature", second)
+        self.assertNotIn("think_close", second)
+        self.assertNotIn("think_close_seq", second)
+        content = "".join(e.text for k, e in events if k == "event" and e.kind == "content")
+        self.assertEqual(content, "xanswer")
+        self.assertEqual(content.count("x"), 1)
+        self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "reasoning"), "")
+
     def test_content_after_thinking_is_answering_before_the_first_answer_token(self):
         # Other dialects sit in "content" after the close. That is the answer, even before its first token.
         tok = ByteTokenizer()
