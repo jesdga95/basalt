@@ -661,15 +661,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
+    if (tp_sync_ == nullptr && !dm_init(err)) return false;
     // without the counter the router and the plan stay two launches
-    if (all_resident_ && route_done_ == nullptr &&
+    if ((all_resident_ || dm_ != nullptr) && route_done_ == nullptr &&
         (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
          cudaMemset(route_done_, 0, sizeof(uint32_t)) != cudaSuccess)) {
         cudaGetLastError();
         if (route_done_) cudaFree(route_done_);
         route_done_ = nullptr;
     }
-    if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")

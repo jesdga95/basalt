@@ -94,9 +94,9 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // layer's activation kind (as native_expert_act_rows)
         const void* gx = f.gu_act == basalt::kernels::cpu::kNativeActF32 ? (const void*) v_.mixed_ : (const void*) v_.nat_xq_;
         DmPlan* P = v_.dm_->plan;
-        if (tty != 0) {   // MXFP8: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
+        if (tty != 0) {   // MXFP8/NVFP4: CUDA0's groups (P->counts[0]) on the tiles, from the layer input's float rows
             v_.landed_glue_ = false;
-            PdlScope ps(pdl, true);   // the route's kernel finishes before the first tile launch; the tile kernels chain by PDL (moe_tile.cu)
+            PdlScope ps(pdl, !dm_fused);   // fused router triggers PDL directly; plain route finishes before the first tile launch
             tiles(P->ptr, P->start, P->counts, P->dst, P->tok, parts_out);
         } else if (glue_on) {
             DmGlueArgs ga;
@@ -244,7 +244,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         try {
             dec_moe_combine(v_.parts_, v_.dm_->m_rows, v_.m_ymiss_, v_.dm_->plan, v_.w_, v_.shared_, v_.bo_, N, K, n, nullptr, nullptr,
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
-                            sh_read ? v_.sh_g_ : nullptr);
+                            (sh_read || sh_gate_late) ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else if (v_.tp_sync_ != nullptr) {
         try {
