@@ -324,6 +324,17 @@ class NgramSourceTest(unittest.TestCase):
 
 
 class Exl3CheckpointTest(unittest.TestCase):
+    def test_model_q_model_shards_are_refused(self):
+        for renamed in ((1, 2), (2,)):
+            with self.subTest(renamed=renamed), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                make(d)
+                for i in renamed:
+                    shard = d / f"model-{i:05d}-of-00002.safetensors"
+                    shard.rename(d / shard.name.replace("model-", "model-q-model-"))
+                with self.assertRaises(S.ConvertError):
+                    E.Exl3Checkpoint(d)
+
     def test_blobs_hold_the_checkpoint_weights(self):
         with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(2) as pool:
             d = Path(tmp)

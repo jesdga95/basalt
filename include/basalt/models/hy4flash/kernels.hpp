@@ -104,6 +104,11 @@ struct Q8xMat {
 /// bit-for-bit identical to calling kernels::native_q8_0_mmvq on each matrix.
 void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 
+/// Small windows: gate and project to 3072 outputs using standalone Q8_0 planes.
+/// scratch holds native_q8_1_bytes(cols, rows). False leaves the buffers untouched.
+bool try_output_q8(const void* planes, const float* gate, const float* x, void* scratch, float* y,
+                   int rows, int cols, int outputs, void* stream);
+
 /// x[i] *= sigmoid(g[i]).
 void mul_sigmoid(const float* g, float* x, int n, void* stream);
 

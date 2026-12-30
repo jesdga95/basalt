@@ -18,6 +18,7 @@
 #include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include "qsa_stream.cuh"
 
@@ -399,26 +400,113 @@ bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, 
                        void* scratch, uint64_t bytes, void* stream) {
     namespace qs = qsa_stream;
     static_assert(kStepCount == 4 && kStepNKv == 1 && kStepNBid == 2 && kStepWidth == 3);
-    if (!scratch || bytes < sizeof(qs::Buffer) || !host || !pooled || !query || !steps || !scores || !ids ||
-        (uintptr_t) scratch % alignof(qs::Buffer) || (uintptr_t) pooled % 16 || (uintptr_t) query % 8 ||
-        stride != qs::LD || cap != qs::W || s.idx_n_head != 4 || s.idx_dim != 128 || s.idx_block != 4 || s.idx_top_k != 2048 ||
-        rows < 128 || rows > qs::MaxQ || pitch > qs::MaxB + 2 || pitch <= 16384) return false;
-    for (int i = 0; i < rows; ++i) {
+    if (!scratch || !host || !pooled || !query || !steps || !scores || !ids ||
+        (uintptr_t) scratch % 16 != 0 || (uintptr_t) pooled % 16 != 0 || (uintptr_t) query % 8 != 0 ||
+        stride < 128 || stride % 4 != 0 || cap != qs::W || s.idx_n_head != 4 || s.idx_dim != 128 || s.idx_block != 4 ||
+        s.idx_top_k != 2048 || rows < 64 || pitch <= 16384) return false;
+    int max_nbid = 0;
+    for (int64_t i = 0; i < rows; ++i) {
         const auto* row = host + i * kStepCount;
         const int n = row[kStepNKv];
-        if (n <= qs::W || n > 4 * qs::MaxB || n != host[kStepNKv] + i || row[kStepPos] != n - 1 ||
-            row[kStepNBid] != n / 4 || n / 4 >= pitch || row[kStepWidth] != qsa_selection_width(n, s)) return false;
+        if (n <= qs::W || n != host[kStepNKv] + i || row[kStepPos] != n - 1 ||
+            row[kStepNBid] != n / 4 || row[kStepNBid] >= pitch || row[kStepWidth] != qsa_selection_width(n, s)) return false;
+        if (row[kStepNBid] > max_nbid) max_nbid = row[kStepNBid];
     }
-    auto& buf = *static_cast<qs::Buffer*>(scratch);
-    const int n = (int) rows, tiles = (n + 31) / 32;
+    if (max_nbid < 16384) return false;
+
+    // Pick pilot/pair capacities and slice width dynamically to fit caller's scratch.
+    // <= 128K uses 2048/2048 (~24 KiB/row, 6 MiB for 256 rows); > 128K widens pair_cap (and pilot_cap when scratch allows)
+    // so adaptive 1-in-S strided sampling keeps both TooFew and RowFull replay rates near zero up to 1M+ tokens.
+    int pilot_cap = max_nbid > 32768 ? 4096 : 2048;
+    int pair_cap = max_nbid > 32768 ? 4096 : 2048;
+    auto slice_bytes = [](int n, int pc, int rc) -> uint64_t {
+        const uint64_t b0 = ((uint64_t) n * (uint64_t) pc * sizeof(float) + 255u) & ~uint64_t(255u);
+        const uint64_t b1 = ((uint64_t) n * (uint64_t) rc * sizeof(uint2) + 255u) & ~uint64_t(255u);
+        const uint64_t b2 = ((uint64_t) n * sizeof(qs::State) + 255u) & ~uint64_t(255u);
+        return b0 + b1 + b2;
+    };
+    int slice_q = (int) (rows < qs::MaxQ ? rows : qs::MaxQ);
+    if (slice_bytes(slice_q, pilot_cap, pair_cap) > bytes) {
+        if (max_nbid > 32768 && slice_bytes(slice_q, 2048, 4096) <= bytes) {
+            pilot_cap = 2048;
+        } else if (slice_bytes(slice_q, 2048, 2048) <= bytes) {
+            pilot_cap = 2048;
+            pair_cap = 2048;
+        } else {
+            // Shrink slice_q in multiples of 32 (one CTA query tile) to fit smaller scratch buffers.
+            pilot_cap = 2048;
+            pair_cap = max_nbid > 32768 ? 4096 : 2048;
+            int fit = (int) (bytes / (uint64_t) (pilot_cap * sizeof(float) + pair_cap * sizeof(uint2) + 256u));
+            fit = (fit / 32) * 32;
+            if (fit < 64 && pair_cap > 2048) {
+                pair_cap = 2048;
+                fit = (int) (bytes / (uint64_t) (pilot_cap * sizeof(float) + pair_cap * sizeof(uint2) + 256u));
+                fit = (fit / 32) * 32;
+            }
+            if (fit < 64) return false;
+            slice_q = fit < slice_q ? fit : slice_q;
+            while (slice_q >= 64 && slice_bytes(slice_q, pilot_cap, pair_cap) > bytes) slice_q -= 32;
+            if (slice_q < 64) return false;
+        }
+    }
+    if (((max_nbid + (1 << 12) - 1) >> 12) > pilot_cap) return false;
+
+    static std::atomic<int> cached_sms[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    int sms = (dev >= 0 && dev < 64) ? cached_sms[dev].load(std::memory_order_relaxed) : 0;
+    if (sms <= 0) {
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 48;
+        if (dev >= 0 && dev < 64) cached_sms[dev].store(sms, std::memory_order_relaxed);
+    }
+
     const auto st = (cudaStream_t) stream;
-    qs::Data d{pooled, query, steps, scores, buf.pilot, buf.pairs, buf.states, n, (int) pitch};
-    qs::score<qs::Pilot><<<dim3(8, tiles), 256, 0, st>>>(d);
-    qs::gate_rows<<<n, 256, 0, st>>>(d);
-    qs::score<qs::Stream><<<dim3(qs::Stripes, tiles), 256, 0, st>>>(d);
-    qs::merge_rows<<<n, 512, 0, st>>>(d, ids);
-    qs::score<qs::Replay><<<dim3(qs::Stripes, tiles), 256, 0, st>>>(d);
-    qs::recovery<1024, 32><<<n, 1024, 0, st>>>(scores, steps, (int) pitch, ids, nullptr, buf.states);
+    uint8_t* base_ptr = static_cast<uint8_t*>(scratch);
+    for (int64_t q0 = 0; q0 < rows; q0 += slice_q) {
+        const int n = (int) (rows - q0 < slice_q ? rows - q0 : slice_q);
+        const int slice_max_nbid = host[(q0 + n - 1) * kStepCount + kStepNBid];
+        int shift = 4;   // S = 16
+        while (shift < 12 && ((slice_max_nbid + (1 << shift) - 1) >> shift) > pilot_cap) ++shift;
+        const int S = 1 << shift;
+        const int sm1 = S - 1;
+        const uint32_t sm1_mul = static_cast<uint32_t>(0x100000000ull / static_cast<uint64_t>(sm1));
+        // Pilot rank target: ~5.5 sigma above expected top-513 pilot hits (513 / S), capped below pair_cap / (2*S).
+        int target = 64;
+        if (S == 32) target = 38;
+        else if (S == 64) target = 24;
+        else if (S == 128) target = 16;
+        else if (S >= 256) target = 10;
+
+        const uint64_t pilot_bytes = ((uint64_t) n * (uint64_t) pilot_cap * sizeof(float) + 255u) & ~uint64_t(255u);
+        const uint64_t pair_bytes = ((uint64_t) n * (uint64_t) pair_cap * sizeof(uint2) + 255u) & ~uint64_t(255u);
+        float* pilot_buf = reinterpret_cast<float*>(base_ptr);
+        uint2* pairs_buf = reinterpret_cast<uint2*>(base_ptr + pilot_bytes);
+        qs::State* states_buf = reinterpret_cast<qs::State*>(base_ptr + pilot_bytes + pair_bytes);
+
+        const int tiles = (n + 31) / 32;
+        const int pilot_hi = (slice_max_nbid + sm1) >> shift;
+        const int stream_hi = slice_max_nbid - pilot_hi;
+        const int pilot_stages = (pilot_hi + 31) / 32;
+        const int stream_stages = (stream_hi + 31) / 32;
+        int pilot_stripes = (2 * sms + tiles - 1) / tiles;
+        if (pilot_stripes > pilot_stages / 2) pilot_stripes = pilot_stages / 2;
+        if (pilot_stripes > 32) pilot_stripes = 32;
+        if (pilot_stripes < 1) pilot_stripes = 1;
+        int stream_stripes = (4 * sms + tiles - 1) / tiles;
+        if (stream_stripes > stream_stages / 8) stream_stripes = stream_stages / 8;
+        if (stream_stripes > 64) stream_stripes = 64;
+        if (stream_stripes < 1) stream_stripes = 1;
+
+        qs::Data d{pooled, query + q0 * 512, steps + q0 * kStepCount, scores + q0 * pitch, pilot_buf, pairs_buf,
+                   states_buf, n, (int) pitch, stride, pilot_cap, pair_cap, shift, sm1, sm1_mul, target};
+        qs::score<qs::Pilot><<<dim3((unsigned) pilot_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::gate_rows<<<(unsigned) n, 256, 0, st>>>(d);
+        qs::score<qs::Stream><<<dim3((unsigned) stream_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::merge_rows<<<(unsigned) n, 512, 0, st>>>(d, ids + q0 * cap);
+        qs::score<qs::Replay><<<dim3((unsigned) stream_stripes, (unsigned) tiles), 256, 0, st>>>(d);
+        qs::recovery_wide<<<(unsigned) n, 512, 0, st>>>(d.scores, d.step, (int) pitch, ids + q0 * cap, d.state);
+    }
     if (const auto e = cudaGetLastError(); e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_stream: %s", cudaGetErrorString(e));
         core::end_engine(1);

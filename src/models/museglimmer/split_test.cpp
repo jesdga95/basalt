@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <vector>
@@ -33,6 +34,8 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 void check_split_pipeline(void (*check)(bool, const char*));
+void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvType kv, int64_t ctx, uint64_t gran, int rows);
+uint64_t least_room(const std::function<bool(uint64_t)>& fits);
 
 namespace {
 #include "split_quant_sizing.inc"
@@ -462,8 +465,8 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
-    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
-    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
+    check(prompt_grid(0, kChunk) == 4096 && prompt_grid(8192, kChunk) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048, kChunk) == 2048 && prompt_grid(6144, kChunk) == 2048, "each checkpoint ends a chunk");
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
@@ -612,6 +615,8 @@ int main() {
         check(fits(s_dev, 0, shared_edge), "many slots share one pool and one attach margin");
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
+
+        check_prompt_chunk(check, mp, kv, ctx, gran, rows);
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
         const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {
