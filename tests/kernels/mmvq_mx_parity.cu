@@ -610,15 +610,18 @@ int main(int argc, char** argv) {
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
     edge_scale_case();
     // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
-    native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
+    // Pin Ada to the original generic projection (67cd58df6^), before the
+    // K=3072 specialization and 8-row tiles. Keep the newer GPU references.
+    constexpr bool ada = BASALT_CUDA_CC == 89;
+    native_case(make_matrix(46, 4096, 3072, 16), 9, false, ada ? 0xe6457130d936a96fULL : 0xbd55a2ab3fcffc45ULL);
     // The mixer output and the down projections. K=1536 uses 16 warps (frozen hash) when 192 blocks fit in 3*sms;
     // K=4096 and K=6144 switch from 8-row to 16-row tiles past four columns.
     cudaDeviceProp prop{};
     const bool k1536_16w = cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.multiProcessorCount >= 64;
-    native_case(make_matrix(46, 3072, 1536, 15), 9, false, k1536_16w ? 0x88ee3991b5bb9a72ULL : 0ULL);
-    native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
+    native_case(make_matrix(46, 3072, 1536, 15), 9, false, ada ? 0xe0a7aea43e14fe54ULL : (k1536_16w ? 0x88ee3991b5bb9a72ULL : 0ULL));
+    native_case(make_matrix(46, 3072, 4096, 17), 9, false, ada ? 0x7a917579b0e380c3ULL : 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 6144, 22), 9, false);
-    native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
+    native_case(make_matrix(46, 3072, 12288, 20), 9, false, ada ? 0x0e155b397fb260f9ULL : 0x4e87363ef64baf9dULL);
     ext_parity_cases();
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
