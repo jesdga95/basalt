@@ -29,6 +29,10 @@ set_tests_properties(ram_table_shared_processes_test PROPERTIES TIMEOUT 900)
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
 basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
+# CUDA error text and message formatting (CPU only).
+add_executable(cuda_error_test tests/core/cuda_error_test.cpp)
+target_link_libraries(cuda_error_test PRIVATE core ${_gpu_runtime_target})
+basalt_cpu_test(NAME cuda_error_test COMMAND cuda_error_test)
 # a window's work captured as a graph, or run direct when the graph finds no device memory (CPU only).
 add_executable(capture_or_direct_test tests/core/capture_or_direct_test.cpp)
 target_link_libraries(capture_or_direct_test PRIVATE core ${_gpu_runtime_target})
