@@ -233,10 +233,14 @@ twice and the two runs are averaged:
 |---|---:|---|---|---|
 | moving | 3 | +0.000084 (-0.001419 to +0.001754) | +0.093 (-0.127 to +0.308) | 1.00017 (0.99744 to 1.00290) |
 | moving | 6 | +0.000409 (-0.001403 to +0.002186) | +0.181 (-0.054 to +0.440) | 0.99968 (0.99698 to 1.00232) |
-| frozen | 16 | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) |
+| frozen | 16 requested | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) |
 
 Main's second run against its first moved top-1 by -0.333 points (-0.597 to -0.078) at width 3 and -0.284 (-0.597 to
--0.000) at width 6. In the frozen pair one main-card copy in layer 19 also differed.
+0.000) at width 6. Single pairs of runs passed or held depending on which main run they were paired with. The rule for
+these runs, fixed before the first comparison: pass if the mean KLD upper bound is at most +0.003, the top-1 lower bound
+is at least -0.50 points, the PPL ratio upper bound is at most 1.010, and neither KLD nor top-1 is worse than main by more
+than one standard error. Both moving rows pass. The frozen row is held: its top-1 lower bound is below -0.50, and its
+top-1 mean is more than one standard error below main's. In the frozen pair one main-card copy in layer 19 also differed.
 
 ### 1214 STQ packs
 
