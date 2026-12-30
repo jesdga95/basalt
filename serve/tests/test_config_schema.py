@@ -11,7 +11,6 @@ import io
 import json
 import re
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +20,8 @@ from serve import flag_table  # noqa: E402
 from serve.config import build_parser, check_engine_flags, model_settings  # noqa: E402
 
 SCHEMA = json.loads((ROOT / "docs/configuration/basalt_config.schema.json").read_text(encoding="utf-8"))
+PARSER = build_parser()
+ENGINE_NAMES = {"--" + key for key in flag_table.load()["engine"]}
 TYPES = {"object": dict, "array": list, "string": str, "boolean": bool, "number": (int, float), "integer": int, "null": type(None)}
 VALUES = [True, False, 1, 0, 1.5, 200, "1", "x", "on", "off", "full", "auto", "LOW", "503", [1], ["a", "b"], [1, 2], {}, None]
 
@@ -63,18 +64,13 @@ def errors(schema: dict, value, seen: set | None = None) -> list[str]:
 
 def server_takes(config: dict) -> bool:
     """Whether the server starts from this file, as far as it can tell without an engine."""
-    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
-        json.dump(config, f)
-    engine_names = {"--" + key for key in flag_table.load()["engine"]}
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            for _, _, file_words, _ in model_settings(build_parser(), ["--config", f.name]):
-                check_engine_flags(file_words, engine_names, "config")
+            for _, _, file_words, _ in model_settings(PARSER, ["--config", "config.json"], text=json.dumps(config)):
+                check_engine_flags(file_words, ENGINE_NAMES, "config")
         return True
     except (ValueError, SystemExit):
         return False
-    finally:
-        Path(f.name).unlink()
 
 
 def at(place: str, key: str, value) -> dict:
