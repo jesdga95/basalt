@@ -33,7 +33,7 @@ __global__ void __launch_bounds__(kDmThreads, MIX ? (TILE ? 1 : 2) : ((TILE || E
     __shared__ int32_t s_ok;
     __shared__ float s_part[MIX ? kDmMixMaxT : 1][kDmThreads / 32];
 #ifdef DM_PEER_EXL3
-    __shared__ alignas(16) uint32_t exl_wsmem[8][2][4][32];   // EXL: each warp's cp.async staging for the PAIR1 band products
+    __shared__ alignas(16) uint32_t exl_wsmem[8][2][4][32];   // EXL: each warp's cp.async staging for the PAIR1 band products (sm_90 and later; unused below)
 #endif
     const int tid = threadIdx.x;
     const int nb = gridDim.x;

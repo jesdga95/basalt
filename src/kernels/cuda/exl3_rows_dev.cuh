@@ -59,11 +59,6 @@ __device__ __forceinline__ void mma16816(float (&d)[4], const uint32_t (&a)[4], 
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-// One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
-// l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
-// 2 t + 1, 2 t + 8, 2 t + 9.  A weight is the mul1 codebook's fp16 value, two to an hfma2.  PAIR1: lane l's pairs
-// 4 l .. 4 l + 3 are its odd steps 8 l + 1, + 3, + 5, + 7; pair 4 l + i decodes to inputs 2 (l % 4) + 8 (i % 2) and
-// + 1 at output l / 4 + 8 (i / 2), so register r holds the pair's two weights at the same fragment slot.
 // Whether the PAIR1 rows kernels stage their tiles in shared memory a half block ahead (cp.async). The first half is
 // loaded while the previous kernel of the chain still runs, which needs programmatic dependent launch (sm_90 and later).
 // Below that each lane reads its own words from global memory.
@@ -73,6 +68,11 @@ constexpr bool kRowsStaged = false;
 constexpr bool kRowsStaged = true;
 #endif
 
+// One tile's A fragment from lane l's eight states.  mul1: lane l's eight steps are outputs l / 4 (steps 0..3) and
+// l / 4 + 8 (steps 4..7) against inputs 2 (l % 4) + {0, 1, 8, 9}, the fragment's rows g, g + 8 and columns 2 t,
+// 2 t + 1, 2 t + 8, 2 t + 9.  A weight is the mul1 codebook's fp16 value, two to an hfma2.  PAIR1: lane l's pairs
+// 4 l .. 4 l + 3 are its odd steps 8 l + 1, + 3, + 5, + 7; pair 4 l + i decodes to inputs 2 (l % 4) + 8 (i % 2) and
+// + 1 at output l / 4 + 8 (i / 2), so register r holds the pair's two weights at the same fragment slot.
 template<int K2, int N = 0>
 __device__ __forceinline__ void tile_frag(const uint32_t (&st)[8], uint32_t (&a)[4]) {
     if constexpr (N) {
