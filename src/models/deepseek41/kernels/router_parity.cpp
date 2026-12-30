@@ -247,7 +247,13 @@ int main(int argc, char** argv) {
     // ---- frozen: the ids and weights of many tokens hash to the bits of the kernel the selection replaced, here and
     // with every expert twinned (ties everywhere)
     {
+        // std::normal_distribution produces different inputs with the MSVC STL.
+        // Replay the af48c2b2b^ kernel on those inputs to reproduce this reference.
+#ifdef _MSVC_STL_VERSION
+        constexpr uint64_t kFrozen = 0xf4ec7c76f483174cull;
+#else
         constexpr uint64_t kFrozen = 0x3634b0999cf64e2aull;
+#endif
         uint64_t h = 1469598103934665603ull;
         const auto fnv = [&](const void* p, size_t n) {
             const uint8_t* b = static_cast<const uint8_t*>(p);
