@@ -69,7 +69,7 @@ bool Verifier::WindowRecorder::inputs() {
     // ---- the window's inputs, from mapped staging
     {   // the window's rows of each section only (the position sections are MT rows apart)
         MappedSegs sg;
-        sg.add(v_.tok_, v_.m_tok_, T);
+        sg.add(v_.tok_, v_.m_tok_, v_.fork_offsets(T) ? 2 * T : T);
         sg.add(v_.step_, v_.m_step_, (int64_t) T * kStepCount);
         sg.add(v_.pos_, v_.m_pos_, (int64_t) T * NH);
         sg.add(v_.pos_ + MT * NH, v_.m_pos_ + MT * NH, (int64_t) T * NKV);

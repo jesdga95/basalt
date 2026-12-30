@@ -71,6 +71,19 @@ __global__ __launch_bounds__(256, 2) void grouped_up_kernel(const std::uint8_t* 
     }
     cp_commit();
     if (tid == 0) trigger_dependents();
+    // On the small encoded path all of W fits in registers. Form its MMA fragments
+    // while the preceding grid finishes the activations, in the same K order.
+    unsigned a[Group / 32][4];
+    if constexpr (Compact && !Latent) {
+        cp_wait<0>();
+        __syncthreads();
+        const int row = warp * 16 + (lane & 15);
+#pragma unroll
+        for (int m = 0; m < Group / 32; ++m) {
+            const int wk = fp8_mma_shared_byte<S>(row, m * 32 + (lane >> 4) * 16);
+            ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3], smem_addr(w + row * Group + wk));
+        }
+    }
     wait_for_dependencies();
 
     {
@@ -103,7 +116,7 @@ __global__ __launch_bounds__(256, 2) void grouped_up_kernel(const std::uint8_t* 
         for (int k = 0; k < 2; ++k) {
             if (k < cols) {
                 lv[k] = latent[(std::size_t) k * Sg::kRank + tid];
-                const float m = warp_max(fabsf(lv[k]));
+                const float m = warp_magnitude_max(fmaxf(0.F, fabsf(lv[k])));
                 if (lane == 0) maxima[k][warp] = m;
             }
         }
@@ -139,7 +152,18 @@ __global__ __launch_bounds__(256, 2) void grouped_up_kernel(const std::uint8_t* 
         // Keep gates separate from the MMA operands until every warp has consumed the weights.
         __shared__ float gates[8 * Rows];
         float v[4]{};
-        fp8_mma_compute_stage_compact_x<S>(x, w, v, warp, lane);
+        if constexpr (Latent) {
+            fp8_mma_compute_stage_compact_x<S>(x, w, v, warp, lane);
+        } else {
+#pragma unroll
+            for (int m = 0; m < Group / 32; ++m) {
+                const int token = lane & 7;
+                const int xk = fp8_mma_shared_byte<S>(token, m * 32 + ((lane >> 3) & 1) * 16);
+                unsigned b0, b1;
+                ldmatrix_x2(b0, b1, smem_addr(x + token * Group + xk));
+                mma_fp8_e4m3(v[0], v[1], v[2], v[3], a[m][0], a[m][1], a[m][2], a[m][3], b0, b1);
+            }
+        }
         const int r0 = warp * 16 + (lane >> 2);
         const int t0 = 2 * (lane & 3);
 #pragma unroll

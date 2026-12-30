@@ -57,8 +57,20 @@ struct CheckpointPool {
     static bool reserve(size_t bytes, size_t count, const HostPin* pin = nullptr);
     /// Frees the blocks the pool keeps beyond the reserved ones; returns their bytes.
     static size_t release_pooled();
+    /// How many simultaneous allocations of `bytes` fit in one free reserved piece of `piece_bytes`, matching
+    /// `take`'s kAlign rounding and kMinBytes split-tail rules.
+    static constexpr size_t states_in_piece(size_t piece_bytes, size_t bytes) noexcept {
+        if (bytes == 0 || piece_bytes < bytes) return 0;
+        const size_t tail = bytes > kMinBytes ? bytes : kMinBytes;
+        if (piece_bytes < tail) return 1;
+        if (bytes > ~size_t(0) - (kAlign - 1)) return 1;
+        const size_t step = (bytes + kAlign - 1) / kAlign * kAlign;
+        return 1 + (piece_bytes - tail) / step;
+    }
     /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
     static size_t reserved_bytes();
+    /// How many simultaneous allocations of `bytes` fit in the pool's free reserved pieces (matching `take`).
+    static size_t reserved_states(size_t bytes);
     /// The bytes of the blocks page-locked now, in the pool or held by checkpoints.
     static size_t locked_bytes();
 };
