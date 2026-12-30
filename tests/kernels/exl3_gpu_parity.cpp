@@ -90,6 +90,15 @@ bool fmt_of(int k2, cpu::NativeFmt& f, int dk2 = 0) {
 }
 
 // a PAIR1 type id from its rate n and codeword window (16 or 18)
+// A hash of an output as the card wrote it: two builds whose lines match gave the same bits.
+template<class V>
+unsigned long long out_hash(const V& v) {
+    const uint8_t* b = (const uint8_t*) v.data();
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < v.size() * sizeof(v[0]); ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
 inline int pair_type(int n, int window = 16) {
     return window == cpu::kStqPairW18Window ? cpu::kStqPairW18TypeBase + (n - cpu::kStqPairW18MinN) / 2
                                              : cpu::stq_pair_type_from_n(n);
@@ -174,6 +183,7 @@ struct Gpu {
         res.resize(n * H);
         CK(cudaMemcpyAsync(res.data(), out, res.size() * 4, cudaMemcpyDeviceToHost, s));
         CK(cudaStreamSynchronize(s));
+        std::printf("  output hash: %016llx\n", out_hash(res));
     }
 };
 
@@ -611,6 +621,7 @@ int pair_clamped_gpu_check(cudaStream_t s) {
     std::vector<float> got((size_t) 2 * H);
     CK(cudaMemcpyAsync(got.data(), gpu.out, got.size() * 4, cudaMemcpyDeviceToHost, s));
     CK(cudaStreamSynchronize(s));
+    std::printf("  output hash: %016llx\n", out_hash(got));
 
     // also verify unclamped differs
     std::vector<float> plain;
