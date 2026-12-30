@@ -333,6 +333,17 @@ void test_gdp() {
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
         const auto whole = host(d_o2, oref.size());
         const auto whole_S = host(d_S2, S.size());
+        const auto against = [](const char* what, const std::vector<float>& got, const std::vector<float>& ref) {
+            double abs = 0., rel = 0.;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double e = std::abs((double) ref[i] - got[i]);
+                abs = std::max(abs, e);
+                if (ref[i] != 0.f) rel = std::max(rel, e / std::abs((double) ref[i]));
+            }
+            std::printf("%s vs the window's scan: max abs %.3e relative %.3e\n", what, abs, rel);
+        };
+        against("prompt scan output", whole, out);
+        against("prompt scan state", whole_S, host(d_S, S.size()));
         for (int first : {1, 2, 3, 4, 5, R - 1}) {   // slices shorter and longer than the ring: a row's bits do not depend on the cut
             float* d_S3 = dev(S0);
             float* d_o3 = zeros<float>(oref.size());

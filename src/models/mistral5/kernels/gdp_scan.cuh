@@ -183,7 +183,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
-// Below sm_90 (no bulk copies) there is no producer warp: each thread copies its one or two 16-byte pieces of a row
+// Without bulk copies there is no producer warp: each thread copies its one or two 16-byte pieces of a row
 // kScanStages - 1 rows ahead with cp.async, and one barrier a row covers the row's arrival and the freed slot's last reads.
 #if BASALT_CUDA_CC >= 90
 constexpr int kScanStages = 8, kScanFeedWarps = 1;
