@@ -72,6 +72,12 @@ def _schemas() -> dict:
                                                                        "reasoning_wrap_up": _WRAP_UP}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
+        "InputAudio": {"type": "object", "required": ["data", "format"], "additionalProperties": False,
+                       "properties": {"data": {"type": "string", "contentEncoding": "base64"},
+                                      "format": {"enum": ["wav", "mp3"]}}},
+        "AudioPart": {"type": "object", "required": ["type", "input_audio"],
+                      "description": "Speech is projected in place by the served model. Up to four clips, 25 MiB total.",
+                      "properties": {"type": {"const": "input_audio"}, "input_audio": _ref("InputAudio")}},
         "ImageUploadPart": {"type": "object", "properties": {
             "type": {"enum": ["image_url", "input_image"]}, "image_url": image_url, "uuid": image_uuid},
             "required": ["type", "image_url"],
@@ -95,7 +101,7 @@ def _schemas() -> dict:
             "required": ["type", "uuid"], "examples": [{"type": "image", "uuid": "frame-1"}]},
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
         # refuse it for matching twice
-        "ContentPart": {"anyOf": [text_part, image_part, {"type": "object", "properties": {
+        "ContentPart": {"anyOf": [text_part, image_part, _ref("AudioPart"), {"type": "object", "properties": {
             "type": {"type": "string"},
             "video_url": {"oneOf": [{"type": "string"},
                                     {"type": "object", "properties": {"url": {"type": "string"}}}]},
@@ -281,6 +287,12 @@ def _schemas() -> dict:
             "usage": _ref("Usage"), "timings": _ref("ResponseTimings"), "store": {"type": "boolean"}}},
         "MessagesBlock": {"oneOf": [
             {"type": "object", "properties": {"type": {"const": "text"}, "text": {"type": "string"}}},
+            _ref("AudioPart"),
+            {"type": "object", "required": ["type", "source"], "properties": {
+                "type": {"const": "audio"}, "source": {"type": "object", "additionalProperties": False,
+                    "required": ["type", "media_type", "data"], "properties": {
+                        "type": {"const": "base64"}, "data": {"type": "string", "contentEncoding": "base64"},
+                        "media_type": {"enum": ["audio/wav", "audio/x-wav", "audio/wave", "audio/mpeg", "audio/mp3"]}}}}},
             {"type": "object", "properties": {"type": {"const": "thinking"}, "thinking": {"type": "string"},
                                               "signature": {"type": "string"}}},
             {"type": "object", "properties": {"type": {"const": "tool_use"}, "id": {"type": "string"},
@@ -402,7 +414,27 @@ def _paths() -> dict:
             out.update(extra)
         return out
 
+    def transcriptions():
+        fields = {"model": {"type": "string", "description": "Served model name with embedded audio"},
+                  "response_format": {"enum": ["json", "text"], "default": "json"}}
+        content = {}
+        for media, key, schema in (("multipart/form-data", "file", {"type": "string", "format": "binary"}),
+                                   ("application/json", "input_audio", _ref("InputAudio"))):
+            content[media] = {"schema": {"type": "object", "required": ["model", key], "additionalProperties": False,
+                                         "properties": {**fields, key: schema}}}
+        success = {"description": "the transcript", "content": {
+            "application/json": {"schema": {"type": "object", "required": ["text"],
+                                              "properties": {"text": {"type": "string"}}}},
+            "text/plain": {"schema": {"type": "string"}}}}
+        return {"post": {"tags": ["Audio"], "operationId": "createTranscription",
+                         "summary": "Transcribe speech with the served model",
+                         "description": "Upload PCM WAV (optional soundfile: MP3, FLAC, Ogg) or inline WAV/MP3. Up to 25 MiB and 30 seconds.",
+                         "requestBody": {"required": True, "content": content},
+                         "responses": {"200": success, **{str(code): _err() for code in
+                                                          (400, 401, 403, 404, 413, 415, 429, 501, 503, 504)}}}}
+
     return {
+        "/v1/audio/transcriptions": transcriptions(),
         "/v1/chat/completions": {"post": post(
             "Chat", "createChatCompletion", "one answer, streamed or not", "ChatRequest",
             {"parameters": [image_session_parameter],
@@ -520,7 +552,7 @@ def spec(version: str | None = None) -> dict:
         "servers": [{"url": "./"}],   # the document's own place: a proxy prefix keeps every API call under it
         "security": [{"bearerAuth": []}, {"apiKey": []}],
         "tags": [{"name": t} for t in ("Chat", "Messages", "Responses", "Models", "Tokenization", "Server",
-                                       "Control", "Compat")],
+                                       "Control", "Compat", "Audio")],
         "paths": _paths(),
         "components": {"schemas": _schemas(), "securitySchemes": {
             "bearerAuth": {"type": "http", "scheme": "bearer", "description": "`--api-key KEY`"},

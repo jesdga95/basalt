@@ -107,14 +107,17 @@ Flow Request::read_prompt() {
     const auto is_pad = [&](int64_t id) {
         return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
     };
-    if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
-        int64_t end = runtime_.req_imgs.back().start;
-        while (end < n && is_pad(ids[(size_t) end])) ++end;
+    // Sparse text rows share the cache identity, but only pad runs constrain where an image read may stop.
+    std::vector<ImgKey> pictures;
+    if (runtime_.o.prompt_cache > 0)
+        for (const auto& key : runtime_.req_imgs) if (is_pad(ids[(size_t) key.start])) pictures.push_back(key);
+    const int64_t picture_end = media_end_boundary(pictures, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
+    if (!pictures.empty()) {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
-        media_prefix_at = media_prefix_boundary(runtime_.req_imgs, std::max(resume, root_at), last);
+        media_prefix_at = media_prefix_boundary(pictures, std::max(resume, root_at), last);
         // exactly where the picture's rows end: a model that reads a picture as one block of rows can stop a read only
         // at a picture's edge
-        if (end > std::max(resume, root_at) && end < last) media_at = end;
+        if (picture_end > std::max(resume, root_at) && picture_end < last) media_at = picture_end;
     }
     limit_parts();
     shared_at = runtime_.shared_prompt_cuts(ids32);
@@ -136,8 +139,7 @@ Flow Request::read_prompt() {
     stride_at.clear();
     if (runtime_.o.prompt_cache > 0 && ppl == nullptr) {
         const int64_t last = turn_at > 0 ? turn_at : n - 1;
-        const int64_t pictures = media_end_boundary(runtime_.req_imgs, ids, runtime_.o.image_pad_id, runtime_.o.video_pad_id);
-        const int64_t from = std::max(at, pictures);
+        const int64_t from = std::max(at, picture_end);
         stride_at = stride_stops(from, last, root_at, prompt_checkpoint_rows(), basalt::program::conv_cache::kStrides);
     }
     std::vector<int64_t> stops{root_at, document_at, media_prefix_at, media_at, turn_at, n - 1};

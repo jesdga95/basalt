@@ -302,6 +302,9 @@ def from_checkpoint(a) -> None:
                     "path": src.name, "size": src.stat().st_size,
                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(src),
                     "copied": kept}}
+            copied_audio = job.audio(a, base)
+            if base is not None:
+                meta["checkpoint"]["sections_from"]["copied"].extend(copied_audio)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True

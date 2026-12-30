@@ -21,7 +21,11 @@
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
         [--name NAME] [--workers N] [--force]
 
+    python3 tools/convert/convert.py --gguf MODEL.gguf --mmproj VISION.gguf --audio AUDIO.gguf --out MODEL.basalt
+
 Inputs
+  --audio DIR_OR_GGUF  audio projector from patch_audio.py or its patched checkpoint directory.
+                     A combined GGUF or patched checkpoint supplies audio automatically before --sections-from.
   --gguf FILE        the model's GGUF: shard 1 of a split model (the others are found beside it) or --gguf per shard
   --sections-from BASE.basalt  with --gguf: the drafter, DSpark and vision sections are copied from BASE byte for byte
                      (BASE's vocabulary must be the GGUF's; an unused id may be [PADn] in one and <|reserved_token_n|> in
@@ -180,7 +184,6 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
-import math
 import re
 import sys
 import tempfile
@@ -192,25 +195,17 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
+from pack_audio import prepare_audio  # noqa: E402
 import qwen4moe_spec as Q4  # noqa: E402
 import tiktoken_tokenizer as TT  # noqa: E402
 from model_file import TENSOR_ALIGN, ModelFile  # noqa: E402
 from convert_args import checkpoint_model_type, parse_args  # noqa: E402
 from convert_job import (DryWriter, Job, MTP_LAYER_SECTIONS, die, fingerprint, mtp_lost_matrices,  # noqa: E402
-                         mtp_lost_note, source_record)
+                         json_safe, mtp_lost_note, source_record)
 from convert_splice import (add_dense_i8, add_dspark, check_dspark, dspark_record, splice_dense_i8,  # noqa: E402
                             splice_experts_mxfp8, splice_head_i8, splice_mtp, splice_one_copy, splice_ple)
 from convert_sources import from_checkpoint, from_exl3, requant_dense  # noqa: E402
 from convert_sources import exl3_meta  # noqa: E402,F401
-
-
-def json_safe(v):
-    """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
-    if isinstance(v, float) and not math.isfinite(v):
-        return repr(v)
-    if isinstance(v, list):
-        return [json_safe(x) for x in v]
-    return v
 
 
 def load_vision_helper():
@@ -322,6 +317,8 @@ def convert(a) -> None:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
+        if model.audio and getattr(a, "audio", None):
+            die("the GGUF already contains audio; omit --audio")
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
@@ -533,6 +530,7 @@ def convert(a) -> None:
                 meta["sources"] += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
                                      "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
                                     for n in ("config.json", "LICENSE")]
+            copied.extend(job.audio(a, base, model.audio))
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
@@ -583,6 +581,7 @@ def warn_unofficial():
 def main():
     global _PART_CUT
     ap, a = parse_args(__doc__)
+    prepare_audio(ap, a)
     _PART_CUT = (a.out, int(a.max_part_gb * 1e9)) if a.out and not (a.into or a.dry_run or a.verify) else None
     if a.mtp:
         if not a.splice or not a.checkpoint or not a.out or a.one_copy or a.ple_q or a.head_i8 or a.hc_fp8 or a.drafter \
@@ -700,7 +699,7 @@ def main():
         return
     if a.sections_from and a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
-            ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
+            ap.error("--checkpoint with --sections-from takes only --out, --name, --audio, --mtp-dense, --dense-q8-0, "
                      "--workers and --force")
         if not Path(a.checkpoint).is_dir():
             ap.error(f"missing input: {a.checkpoint}")
@@ -715,7 +714,7 @@ def main():
         qwen4 = Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) in Q4.TEXT_TYPES
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or (a.dense_q8_0 and not qwen4) \
                 or a.stream_shards or a.dry_run:
-            ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
+            ap.error("--checkpoint without --sections-from takes only --out, --name, --audio, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force (a Qwen4 checkpoint also --dense-q8-0, "
                      "--ple-q, --head-i8, --expert-stats, --no-checkpoint-mtp and the --dense-i8 options)")
         if a.head_i8 and not qwen4:
@@ -790,6 +789,8 @@ def main():
     from arch.hy4flash import Hy4Flash
     first = GGUFFile(Path(a.gguf[0]))
     src_arch = first.metadata.get("general.architecture")
+    if a.audio and src_arch != "qwen4exp":
+        ap.error("--audio needs a Qwen Flash Next GGUF")
     if a.nvfp4 or (Hy4Flash.is_hy41(first, a.name) and Hy4Flash.is_bf16(map(GGUFFile, source_paths(a.gguf)))):
         if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
             ap.error("Hy4 BF16 conversion cannot reuse sections or attach MTP or DSpark")

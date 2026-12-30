@@ -190,6 +190,7 @@ class MediaFile(os.PathLike):
 
     def __init__(self, vision, jobs: list, media: list[Media], handles: dict | None = None):
         self.vision, self.jobs, self.path = vision, jobs, None
+        self.speech = b""
         self.handles = handles
         self._write(media)
 
@@ -220,6 +221,7 @@ class MediaFile(os.PathLike):
                     if m.blob is not None:
                         spans[i] = (size, len(m.blob))
                         size += f.write(m.blob)
+                size += f.write(self.speech)
         except BaseException:
             _unlink_quietly(path)
             raise
@@ -257,6 +259,12 @@ class MediaFile(os.PathLike):
         """The engine has read this request's prompt: from now on its media can be named."""
         if (seen := getattr(self.vision, "seen", None)) is not None:
             seen.note(self.media)
+
+    def append_speech(self, records: bytes) -> None:
+        """Keep the speech tail across a retry and count it when recovering verified rows."""
+        with self.path.open("ab") as out:
+            self.size += out.write(records)
+        self.speech = records
 
     def supply(self, error: str) -> bool:
         """Put the rows `error` (the engine's refusal) asks for in the file; False when it asks for none this file lacks."""
@@ -302,6 +310,7 @@ class MediaManifest(os.PathLike):
 
     def __init__(self, path: Path, blobs: list[bytes], invalidate):
         self.path, self.blobs = path, blobs
+        self.speech = b""
         self.invalidate = invalidate
 
     def __fspath__(self):
@@ -315,4 +324,5 @@ class MediaManifest(os.PathLike):
         with open(self.path, "wb") as f:
             for blob in self.blobs:
                 f.write(blob)
+            f.write(self.speech)
         return self.path

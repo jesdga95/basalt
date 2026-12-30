@@ -29,11 +29,11 @@ void Prefill::Run::Chunk::adapt_streams(int64_t l) {
     r_narrow(m.Rb, T * D, m.cs);
 }
 
-void Prefill::Run::Chunk::adapt_embedding(int64_t t, int64_t rows) {
+void Prefill::Run::Chunk::adapt_embedding(const int32_t* ids, float* out, int64_t rows) {
     const int place = basalt::models::qwen4exp::embed_place(g);
     if (owner.adapter_ < 0 || g.adapters->host(place, owner.adapter_) == nullptr) return;
-    basalt::kernels::adapter::embed_chunk(m.tok_dev + t, basalt::models::qwen4exp::kVocabRows,
-                                          {g.adapters->slots(place, m.device) + (size_t) owner.adapter_ * g.adapters->stride(), m.emb + t * N, N, (int) N},
+    basalt::kernels::adapter::embed_chunk(ids, basalt::models::qwen4exp::kVocabRows,
+                                          {g.adapters->slots(place, m.device) + (size_t) owner.adapter_ * g.adapters->stride(), out, N, (int) N},
                                           rows, m.cs);
 }
 

@@ -174,6 +174,14 @@ class SourceModel:
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
+        self.audio = None
+        if any(any(k.startswith("basalt_audio.") for k in g.metadata)
+               or any(t.name.startswith("basalt_audio.") for t in g.tensors) for g in self.files):
+            from audio_gguf import split_audio
+            try:
+                self.audio = split_audio(self.files)
+            except ValueError as e:
+                raise ConvertError(str(e)) from e
         arch_name = self.files[0].metadata.get("general.architecture")
         arch = for_architecture(arch_name)
         allowed_prefixes = STANDARD_META_PREFIXES | {arch.name} | \

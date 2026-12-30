@@ -266,6 +266,13 @@ def _verify(pack: str, first_gguf, workers: int, max_ram: int | None, m, meta) -
         if not ok:
             bad(f"section {name}: " + ("checksum differs" if not sums[name] else "not 2 MiB aligned"))
 
+    if src.audio:
+        audio_hash = hashlib.sha256()
+        for chunk in src.audio.chunks(src.audio.header()):
+            audio_hash.update(chunk)
+        if "audio/mmproj" not in m.sections or m.sections["audio/mmproj"][2] != audio_hash.digest():
+            bad("audio/mmproj differs from the embedded GGUF projector")
+
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
     # in the dense pool; any other second place is an error)

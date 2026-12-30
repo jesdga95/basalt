@@ -32,18 +32,20 @@ def small_ints(rng, shape):
     return rng.integers(-8, 9, size=shape).astype(np.float32)
 
 
-class ConvertTest(unittest.TestCase):
+class TinyConversion(unittest.TestCase):
+    arch_name = "qwen"
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.t = t
         rng = np.random.default_rng(0)
         g = GGUFWriter()
-        g.add("general.architecture", "qwen")
+        g.add("general.architecture", self.arch_name)
         g.add("general.quantized_by", "Someone")
-        g.add("qwen.block_count", N_LAYERS, "u32")
-        g.add("qwen.rope.freqs", [0.5, 1.5], "array:f32")
-        g.add("qwen.nan", float("inf"), "f32")
+        g.add(self.arch_name + ".block_count", N_LAYERS, "u32")
+        g.add(self.arch_name + ".rope.freqs", [0.5, 1.5], "array:f32")
+        g.add(self.arch_name + ".nan", float("inf"), "f32")
         g.add("tokenizer.ggml.tokens", TOKENS)
         self.router = small_ints(rng, (8, N_EXPERT))
         self.attn = rng.standard_normal((3, 8)).astype(np.float32)
@@ -107,7 +109,8 @@ class ConvertTest(unittest.TestCase):
             convert.convert(self.args(dry_run=True, **kw))
         return {m.group(1): int(m.group(3)) for m in re.finditer(r"^ {9}(\S+) +(\d+) +(\d+)$", out.getvalue(), re.M)}
 
-    # ---------------------------------------------------------------- sections
+
+class ConvertTest(TinyConversion):
     def test_sections(self):
         convert.convert(self.args())
         m = self.model()

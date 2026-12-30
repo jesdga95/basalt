@@ -247,6 +247,8 @@ class Router(RouterQueue, RouterStatus):
     def _row(self, svc) -> dict:
         model = svc.model_entry()
         svc = base_of(svc)
+        if getattr(svc, "audio", None) is not None:
+            model["architecture"]["input_modalities"].append("audio")
         if svc in self.pools and any(r.loading for r in self.pools[svc]):
             model["status"] = {"value": "loading"}
         elif svc in self.pools and any(r.loaded() for r in self.pools[svc]):

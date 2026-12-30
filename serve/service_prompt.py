@@ -223,7 +223,10 @@ class ServicePrompt:
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
             prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
-        if not plain and not cuts:
+        if spans := getattr(self.request_ctx, "audio", None):
+            from serve.audio_input import encode_projected
+            ids = encode_projected(self.tok, prompt, plain, spans, cuts)
+        elif not plain and not cuts:
             ids = self.tok.encode(prompt, parse_special=True)
         else:
             ids = self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
@@ -347,9 +350,12 @@ class ServicePrompt:
 
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
-        if not media and getattr(self.engine, "takes_text", False):
+        if not media and getattr(self.engine, "takes_text", False) and not getattr(self.request_ctx, "audio", None):
             return self._prepare_text(messages, tools, kwargs, max_new, force)
         ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
+        if getattr(self.request_ctx, "audio", None):
+            from serve.engine.audio import attach_rows
+            attach_rows(ids, self.embeddings)
         return self._fit(ids, kwargs, max_new, force=force)
 
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, retry=True):
@@ -386,7 +392,8 @@ class ServicePrompt:
                         times = [t + offset for t in result.times] if offset else result.times
                         spliced.append(self.dialect.video_text(times, result.rows))
         img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
-        if media and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
+        if (media and not getattr(self.request_ctx, "audio", None)
+                and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__):
             return self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts)
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
         if images:

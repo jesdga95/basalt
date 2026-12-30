@@ -10,6 +10,8 @@
 // Requires the native weights: every quantized projection must carry its GGUF blocks.
 #pragma once
 
+#include "basalt/core/token_mixture.hpp"
+
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -292,6 +294,7 @@ public:
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
     const float* const* embd_rows = nullptr;
+    core::TokenMixtures mixtures{};
 
     /// LAYER SPLIT (multi-GPU): this prompt path runs layers [layer_begin, layer_end) (-1: to the last) on the
     /// device `init` runs on.  A stage that does not start at layer 0 reads each chunk's residual rows from the

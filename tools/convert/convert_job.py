@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import struct
 import sys
@@ -13,11 +14,21 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file, gguf_reader, tokenizer
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
+from pack_audio import add_audio  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream  # noqa: E402
 
 
 FINGERPRINT_BYTES = 64 << 20
 MTP_LAYER_SECTIONS = ("mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout")
+
+
+def json_safe(v):
+    """GGUF metadata as JSON: non-finite floats become strings, which JSON cannot carry."""
+    if isinstance(v, float) and not math.isfinite(v):
+        return repr(v)
+    if isinstance(v, list):
+        return [json_safe(x) for x in v]
+    return v
 
 
 def die(msg: str):
@@ -116,6 +127,9 @@ class Job:
         t = time.time()
         n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks)
         self._report(name, n, time.time() - t)
+
+    def audio(self, args, base=None, embedded=None) -> list[str]:
+        return add_audio(self, args, base, embedded)
 
     def hc8(self):
         """The `hc8` section, from the `dense` and `mtp/dense` sections already written."""

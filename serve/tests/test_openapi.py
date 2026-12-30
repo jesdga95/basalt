@@ -56,7 +56,8 @@ class Spec(unittest.TestCase):
             self.assertIn(ref.rsplit("/", 1)[1], s["components"]["schemas"], ref)
 
     def test_messages_tool_result_error_flag(self):
-        blocks = openapi.spec()["components"]["schemas"]["MessagesBlock"]["oneOf"]
+        schemas = openapi.spec()["components"]["schemas"]
+        blocks = (schemas[b["$ref"].rsplit("/", 1)[1]] if "$ref" in b else b for b in schemas["MessagesBlock"]["oneOf"])
         result, = [b["properties"] for b in blocks if b["properties"]["type"]["const"] == "tool_result"]
         self.assertEqual(result["is_error"]["type"], "boolean")
 

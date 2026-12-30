@@ -3,6 +3,7 @@
 #include "err_line.hpp"
 #include "session_runtime.hpp"
 #include "prompt_window.hpp"
+#include "token_mixture.hpp"
 
 #include <array>
 #include <exception>
@@ -166,6 +167,7 @@ Flow SessionRequest::prepare_image() {
     int part = 0, item = -1;
     for (int64_t i = 0; bad.empty() && i < n;) {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
+        if (!runtime_.o.vision) { bad = "this engine was started without --vision or --vision-external"; break; }
         Block b;
         bool retained = false;
         int32_t hdr[5] = {};
@@ -242,9 +244,22 @@ Flow SessionRequest::prepare_image() {
         blocks_.push_back(std::move(b));
         i += run;
     }
-    if (bad.empty() && (part != head.parts || std::fgetc(ef) != EOF))
-        bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
+    if (bad.empty() && part != head.parts) bad = "the prompt and its images do not match";
+    while (bad.empty()) {
+        int32_t hdr[5];
+        const size_t got = std::fread(hdr, 1, sizeof hdr, ef);
+        if (!got && std::feof(ef)) break;
+        if (got != sizeof hdr || hdr[0] != kMixtureMagic) {
+            bad = manifest ? "extra media manifest records" : "the prompt and its images do not match";
+            break;
+        }
+        if (!rt_.session().prefill_token_mixtures()) { bad = "model does not accept token mixtures"; break; }
+        if (!read_mixture(ef, hdr, ids, runtime_.n_vocab, runtime_.o.image_pad_id, vpad, mixtures_))
+            bad = "bad token mixture";
+    }
     if (ef != nullptr) std::fclose(ef);
+    if (bad.empty() && !runtime_.o.vision && mixtures_.empty()) bad = "missing token mixtures";
+    if (bad.empty()) add_mixture_keys(runtime_.req_imgs, mixtures_, fnv1a);
     if (bad.empty() && is_pad(ids[(size_t) (n - 1)])) bad = "the prompt must end with text";
     if (bad.empty() && std::any_of(blocks_.begin(), blocks_.end(), [](const Block& b) { return !b.rows; })) {
         ids32.assign(ids.begin(), ids.end());
@@ -319,6 +334,8 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     int fw = rt_.session().prompt_fold_window();
     const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);
+    const bool can_fold = next_block_ >= blocks_.size() && ppl == nullptr &&
+                          (mixtures_.empty() || mixtures_.back().pos < at);
     if (fw > 1 && rt_.session().prompt_fold_with_company()) {   // alone, the prompt reads in one go: sharing windows pays beside other requests
         bool company = runtime_.admit_hold;   // BGEN more=1: the server has another request waiting for admission
         for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
@@ -326,14 +343,13 @@ Flow SessionRequest::read_to(int64_t to) {
     }
     // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
     // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
-    if (fw <= 1 && !req_decode_only && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
-        next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
+    if (can_fold && fw <= 1 && !req_decode_only && !batch_first && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows())) {
         fold_p0 = at;
         at = to;
         return Flow::proceed;
     }
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
-    if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
+    if (can_fold && fw > 1 && to > at && n - 1 - at <= fold_max) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         if (batch && !req_decode_only &&
             (to == n - 1 || fold_turn_prefix(at, to, turn_at, rt_.session().prompt_fold_turn_limit(),
@@ -457,6 +473,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.more = end < n - 1;
             pr.images = spans.data();
             pr.n_images = (int) spans.size();
+            pr.mixtures = core::mixtures_in(mixtures_, at, end);
             pr.others = rt_.batch_running();
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
@@ -541,6 +558,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
+            pr.mixtures = core::mixtures_in(mixtures_, at, end);
             pr.rows_after = to - end;
             pr.more = end < n - 1;
             if (as_text || next_block_ >= blocks_.size()) pr.rows_after = part_end - end;   // a stride does not end the part

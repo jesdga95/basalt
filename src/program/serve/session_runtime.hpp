@@ -476,6 +476,7 @@ private:
     double timing_verify_{}, timing_commit_{}, timing_commit_draft_emit_{};
     SessionRuntime& rt_;
     std::vector<Block> blocks_;
+    std::vector<core::TokenMixture> mixtures_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     int forced_ = 0;   // the window's forced prompt rows before its emitted row

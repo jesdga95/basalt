@@ -6,6 +6,7 @@ gguf-py cannot open these files: its quantization enum has no type 42 (`Q2_0`). 
 from __future__ import annotations
 
 import dataclasses
+import io
 import pathlib
 import struct
 from typing import Any
@@ -73,14 +74,14 @@ class TensorInfo:
 
 
 class GGUFFile:
-    def __init__(self, path: pathlib.Path):
+    def __init__(self, path: pathlib.Path, *, header: bytes | None = None):
         self.path = pathlib.Path(path)
         self.metadata: dict[str, Any] = {}
         self.meta_types: dict[str, str] = {}
         self.tensors: list[TensorInfo] = []
         self.version = 0
         self.alignment = 32
-        with self.path.open("rb") as fh:
+        with (self.path.open("rb") if header is None else io.BytesIO(header)) as fh:
             self._parse(fh)
         self.data_start = self._data_start
 
@@ -92,9 +93,13 @@ class GGUFFile:
         self.version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
         if self.version != 3:
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
+        self.meta_ranges = {}
         for _ in range(n_kv):
+            start = fh.tell()
             key = self._str(fh)
             self.metadata[key], self.meta_types[key] = self._value(fh)
+            self.meta_ranges[key] = (start, fh.tell())
+        self.directory_start = fh.tell()
         for _ in range(n_tensors):
             name = self._str(fh)
             (n_dims,) = struct.unpack("<I", fh.read(4))
@@ -106,6 +111,7 @@ class GGUFFile:
         if isinstance(align, int) and align:
             self.alignment = align
         pos = fh.tell()
+        self.directory_end = pos
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
 
     def _str(self, fh) -> str:

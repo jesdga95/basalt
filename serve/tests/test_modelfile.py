@@ -35,7 +35,7 @@ class Tmp(unittest.TestCase):
         self.engine_bin.parent.mkdir()
         self.engine_bin.write_text("")
 
-    def build(self, vision=False, meta=META):
+    def build(self, vision=False, meta=META, audio=False):
         path = self.dir / "tiny.basalt"
         w = ModelWriter(str(path))
         w.add_bytes("meta", json.dumps(meta).encode())
@@ -44,11 +44,19 @@ class Tmp(unittest.TestCase):
         if vision:
             w.add_bytes("vision/mmproj", b"MMPROJ" * 100)
             w.add_bytes("vision/text_vocab", b"VOCAB")
+        if audio:
+            w.add_bytes("audio/mmproj", b"loaded on first clip")
         w.close()
         return str(path)
 
 
 class Derivation(Tmp):
+    def test_embedded_audio_is_independent_of_vision(self):
+        path = self.build(vision=True, audio=True)
+        cfg = modelfile.model_config(modelfile.ModelSpec(path), str(self.engine_bin))
+        self.assertEqual(cfg["audio"], path)
+        self.assertNotIn("vision", cfg)
+
     def test_a_qwen4_tokenizer_without_the_protocol_key_is_qwen4s_chat(self):
         """A Qwen4 pack converted before the protocol key existed renders with Qwen4's encoder, not the bundled Qwen3.5
         template, whose thinking-off prompt lets the model write its reasoning into the answer."""

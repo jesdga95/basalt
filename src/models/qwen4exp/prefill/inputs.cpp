@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/adapter/bank.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
@@ -87,7 +88,7 @@ bool Prefill::Run::Chunk::inputs() {
                                                   (uint64_t) (wemb->ne0 / (8 / wemb->code_bits)),
                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb + t * N, m.cs);
         }
-        adapt_embedding(t, k);
+        adapt_embedding(m.tok_dev + t, m.emb + t * N, k);
         return true;
     };
     if (batched) {
@@ -122,6 +123,23 @@ bool Prefill::Run::Chunk::inputs() {
                 ++t;
             }
         }
+    }
+    if (first_stage && !owner.mixtures.empty()) {
+        const auto rows = core::mixtures_in(owner.mixtures, p0, p0 + T);
+        const auto gather_term = [&](const int32_t& id, float* x) {
+            if (!core::embed_row(*m.wt, g, id, x, m.cs, err)) return false;
+            if (!adapted_rows) return true;
+            // The text gathers are done on this stream. Reuse their first id for each alternate row.
+            if (cudaMemcpyAsync(m.tok_dev, &id, sizeof id, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                err = "prefill: the mixture token id upload failed";
+                return false;
+            }
+            adapt_embedding(m.tok_dev, x, 1);
+            return true;
+        };
+        if (!core::mix_token_rows(rows, p0, N, m.emb, m.R, gather_term,
+                [&](float* x, float w) { basalt::kernels::scale_inplace(x, N, w, m.cs); },
+                [&](float* x, const float* y) { basalt::kernels::add_inplace(x, y, N, m.cs); })) return false;
     }
     if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);
     else if (owner.hand_in_ == nullptr || !owner.hand_in_bf16_)

@@ -7,6 +7,7 @@
 
 #include "basalt/adapter/adapter.hpp"
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/token_mixture.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/decode_host_timing.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -234,6 +235,7 @@ struct PrefillRequest : PrefillCallbacks {
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
     const PrefillImageSpan* images = nullptr; ///< optional: sorted image blocks inside [pos, pos + n_tokens)
     int n_images = 0;                    ///< count of image blocks in `images`
+    core::TokenMixtures mixtures{};        ///< sorted alternatives at absolute text positions in this span
     /// Optional, at a settled interior pass boundary. The absolute position and running state are valid for this
     /// call only. A model may skip it and must keep its normal partition of the read.
     std::function<bool(int64_t, const core::RunningState&, std::string&)> checkpoint;
@@ -297,6 +299,7 @@ public:
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
     virtual bool prefill_mixed_images() const { return false; }
+    virtual bool prefill_token_mixtures() const { return false; }
     /// True when the session may accept groups of complete pictures. Each kind of group may decline independently.
     virtual bool prefill_image_groups() const { return false; }
     /// Preferred token span when coalescing mixed text + image blocks (0: engine default).

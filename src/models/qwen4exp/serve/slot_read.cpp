@@ -153,11 +153,13 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
         }
         sp.embd_rows = row_ptr.data();
     }
+    sp.mixtures = r.mixtures;
     struct MixedRowsGuard {
         Engine& eng;
         const basalt::model::PrefillRequest& req;
         bool active;
         ~MixedRowsGuard() {
+            eng.sp.mixtures = {};
             if (!active) return;
             for (int k = 0; k < req.n_images; ++k) {
                 const basalt::model::PrefillImageSpan& spn = req.images[k];
@@ -169,7 +171,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     } mixed_rows_guard{*this, r, has_mixed_images};
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // vis_set sets the slot store's offset
-    read_no_split_ = own_table || sp.embd_rows != nullptr;
+    read_no_split_ = own_table || sp.embd_rows != nullptr || !r.mixtures.empty();
     make_view(view, b);
     sp.set_adapter(adapter_of(b));
     for (auto& st : stages) st->sp.set_adapter(adapter_of(b));
@@ -210,7 +212,7 @@ int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::st
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    const bool window = self != nullptr && !has_mixed_images && r.n_tokens <= o.short_read &&
+    const bool window = self != nullptr && !has_mixed_images && r.mixtures.empty() && r.n_tokens <= o.short_read &&
                         read_windows_ok(r.pos, r.pos + r.n_tokens);
     if (!mrope_host.empty() && vis_slot[(size_t) b].range != 0 &&
         !vis_ensure(b, r.pos + r.n_tokens, window, e)) {

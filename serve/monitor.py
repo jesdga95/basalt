@@ -136,6 +136,8 @@ class Monitor:
             raw = json.dumps(req, ensure_ascii=False, indent=2)
         except (TypeError, ValueError):
             raw = repr(req)
+        for marker in getattr(getattr(self.svc, "request_ctx", None), "audio", None) or ():
+            raw = raw.replace(marker, "[audio]")
         text, cut = _truncate(raw)
         fmt = req.get("response_format")
         record = {"id": uuid.uuid4().hex[:12], "path": path, "model": req.get("model") or self.svc.model,
