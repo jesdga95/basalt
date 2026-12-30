@@ -92,6 +92,7 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 
 Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
 (the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+The following limits apply to still images only.
 
 - In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
   free VRAM on the second card for each image. It keeps the vision weights on the card when they fit alongside the
@@ -99,10 +100,12 @@ Images need `--vision dynamic` (`basalt serve` starts with vision off). Each ima
   copying the next layer while the current one runs. This leaves more room for pixels. A larger canvas can take longer
   to encode and add more prompt tokens. If the largest image would not fit at startup, larger images are scaled
   down to what does, and a warning gives that limit in merged tokens and square pixels. Lower `--max-running` or
-  `--max-context` to read them at full size. The limit is set once per start and does not apply to video.
-- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
-  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
-  picture's rows go across both cards.
+  `--max-context` to read them at full size. The limit is set once per start.
+- Otherwise the encoder borrows expert-cache slots on the main card. If the full cache holds only a smaller canvas,
+  a startup warning gives the limit in merged tokens. Only images that exceed it are scaled down. This limit stays
+  fixed across turns. The encoder can reclaim spare KV backing while preserving resident tokens and active decode
+  windows. If the live slots still cannot hold the image, the request fails. On a layer split the encoder returns
+  the slots before a window reads, and the picture's rows go across both cards.
 
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
@@ -229,6 +232,13 @@ listed tokens' rows on the card. The other tokens use the full codebooks in pinn
 out of pinned memory during startup, Basalt tries to move the full tables to the main card (about 243 MiB on the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
+
+On one card with all experts resident and an INT8 cache, a short DFlash 2 window can use a spare row to
+verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
+with a discount for each extra step. The target evaluates both continuations at the same logical position
+and samples with the usual counter.
+If the alternate wins, its state replaces the corresponding primary row before commit. This applies only while
+attention reads the full prefix. Sparse attention, penalty histories and rejection sampling keep the linear window.
 
 A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
 the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or

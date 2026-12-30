@@ -171,6 +171,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     int width = sl.n_dr + 1;
     if (!is_tree && !w.cost_planned) {
         if (own > 0) width = own;
+        else if (!w.confident && w.packed_rows) width = w.packed_rows;
         else if (!w.confident) width = greedy ? bpolicy->window(sl.dprob, sl.n_dr)
                                               : bpolicy->window_with_tail(sl.dprob, sl.n_dr_neural, sl.n_dr);
     }
@@ -183,8 +184,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const bool constrained = sl.guard && sl.guard->on();
         const bool fields = lone_round && !w.confident && sl.imgs.empty() && sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty();
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
-        const int widest = lone_round ? s.batch_lookup_window(sl.p) : s.max_lookup_window();
-        const bool borrowing = widest > s.max_lookup_window();
+        const int batch = lone_round ? s.batch_lookup_window(sl.p) : s.max_lookup_window();
+        const bool borrowing = batch > s.max_lookup_window();
+        const int widest = !borrowing && greedy && !constrained && !sl.script_guard.on ? s.max_greedy_lookup_window() : batch;
         Copy copy;
         if (borrowing && available > s.max_window())
             copy = borrowed_copy(*this, b, s.max_window(), (int) std::min<int64_t>(widest, available), fields);

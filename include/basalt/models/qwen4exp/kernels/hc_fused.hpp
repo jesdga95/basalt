@@ -86,6 +86,9 @@ struct HcFusedArgs {
     /// products over the whole window (xn its up logits), the same bits. Without a router.
     const int8_t* i8_down = nullptr;    ///< [hc_lr][hc * n_embd], scales [hc_lr] right after
     const int8_t* i8_up = nullptr;      ///< [hc * n_embd][hc_lr], scales [hc * n_embd] right after
+    /// Optional BF16 tap output ([T][tap_ld], written at offset 0 of each row) fused into the mixed epilogue.
+    uint16_t* tap_bf16 = nullptr;
+    int64_t tap_ld = 0;
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and

@@ -245,18 +245,56 @@ static int a3b_parity() {
                     }
                 };
                 // two consecutive launches: the first zeroes both counter sets and uses one, the second uses the other
-                for (int ord = 0; ord < 2; ++ord) {
+                const bool flags = grid == 0 && l.ty == K::kNativeI8Row;
+                for (int i = 0; i < (flags ? 4 : 2); ++i) {
                     clear();
                     {
                         K::PdlScope ps(false);
                         K::MidChainArgs a = margs(T, grid);
-                        a.ord = ord;
+                        a.ord = i % 2;
+                        a.rec_flags = i >= 2;
                         K::mid_chain(a, s);
                     }
                     CK(cudaStreamSynchronize(s));
-                    check(ord ? "second launch" : "first launch");
+                    check(i >= 2 ? "per-head flags" : i ? "second launch" : "first launch");
                 }
                 got_t[T] = snap(T);
+                // Compare both paths with independent linear windows for every split.
+                if (flags && T >= 3) {
+                    const size_t B = (N / 32) * 36;
+                    std::vector<float> hx(TM * N);
+                    CK(cudaMemcpy(hx.data(), x, hx.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    int32_t* depth = nullptr;
+                    CK(cudaMalloc(&depth, sizeof(*depth)));
+                    for (int j = 1; j < T - 1; ++j) {
+                        CK(cudaMemcpyAsync(depth, &j, sizeof(j), cudaMemcpyHostToDevice, s));
+                        auto a = margs(T, grid);
+                        a.last_depth = depth;
+                        clear();
+                        { K::PdlScope ps(false); K::mid_chain(a, s); }
+                        CK(cudaStreamSynchronize(s));
+                        const auto branch = snap(T);
+                        CK(cudaMemcpy(x + j * N, x + (T - 1) * N, N * sizeof(float), cudaMemcpyDeviceToDevice));
+                        CK(cudaMemcpy(xq + j * B, xq + (T - 1) * B, B, cudaMemcpyDeviceToDevice));
+                        clear();
+                        { K::PdlScope ps(false); K::mid_chain(margs(j + 1, grid), s); }
+                        CK(cudaStreamSynchronize(s));
+                        const auto alt = snap(j + 1);
+                        for (size_t k = 0; k < outs.size(); ++k) {
+                            const size_t st = outs[k].per_row;
+                            if (std::memcmp(branch[k].data(), ref[k].data(), st * (T - 1)) ||
+                                std::memcmp(branch[k].data() + st * (T - 1), alt[k].data() + st * j, st)) {
+                                std::printf("branch T%d j%d %s failed\n", T, j, outs[k].name);
+                                ++bad;
+                            }
+                        }
+                        ++runs;
+                        CK(cudaMemcpyAsync(x + j * N, hx.data() + j * N, N * 4, cudaMemcpyHostToDevice, s));
+                        CK(cudaMemcpyAsync(xq + j * B, xqh.data() + j * B, B, cudaMemcpyHostToDevice, s));
+                        CK(cudaStreamSynchronize(s));
+                    }
+                    CK(cudaFree(depth));
+                }
                 // the stamping build: the same bits, and every CTA's points inside its own record
                 K::MidChainArgs as = margs(T, grid);
                 as.stamps = sd;

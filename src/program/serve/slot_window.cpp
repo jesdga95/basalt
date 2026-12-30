@@ -20,6 +20,7 @@
 
 namespace basalt::program::serve {
 
+
 // The slot's window is drawn: the accepted drafts, the grammar's mask, the logprobs, the tokens out, the rows it keeps, the
 // slot's next drafts (made while the tokens go out), and its end.
 bool Runtime::slot_window_finish(int b, SlotWin& w) {

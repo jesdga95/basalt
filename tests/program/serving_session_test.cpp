@@ -4,6 +4,7 @@
 using namespace serving_session_test;
 void serving_session_edges();
 void serving_session_lifetime();
+void serving_session_greedy_lookup();
 
 static void shared_lookup_tail() {
     Fixture fixture(false, 16 << 20, 2);
@@ -15,8 +16,9 @@ static void shared_lookup_tail() {
     std::vector<int> rows(2);
     for (size_t i = 0; i < slots.size(); ++i) {
         const int b = slots[i];
-        fixture.sessions[(size_t) b]->neural_rows = 4;
-        fixture.sessions[(size_t) b]->lookup_rows = 8;
+        auto& session = *fixture.sessions[(size_t) b];
+        session.max_win = session.max_lookup = session.max_greedy_lookup = 4;
+        session.lookup_rows = 8;
         auto& sl = rt.bs[(size_t) b];
         sl.active = true;
         sl.drawn0 = 10 + b;
@@ -190,6 +192,7 @@ int main(int argc, char** argv) {
     shared_lookup_tail();
     serving_session_edges();
     serving_session_lifetime();
+    serving_session_greedy_lookup();
     std::printf("serving_session_test: %d checks passed\n", assertions);
     return 0;
 }

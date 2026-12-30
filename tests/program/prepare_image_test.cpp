@@ -693,7 +693,8 @@ int main() {
     // 12. The reply after a picture comes back in the tokenizer's pieces: the conversation still holds the picture, so its
     // name is enough, and only the new picture is read, where the held ids put it. The same from a parked conversation's
     // checkpoint, whose live end the prompt leaves.
-    for (const bool parked : {false, true}) {
+    enum class HeldIn { Live, Ram, Disk };
+    for (const HeldIn where : {HeldIn::Live, HeldIn::Ram, HeldIn::Disk}) {
         const auto file = dir / "respelled.sve";
         Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
         std::string terr;
@@ -707,7 +708,7 @@ int main() {
             CHECK(first.run_geni(file, {7, kImagePad, kImagePad, kImagePad, 6}) == Flow::next);
             h.rt->live_imgs = first.rt->req_imgs;
         }
-        if (parked) {
+        if (where != HeldIn::Live) {
             basalt::core::SavedConversation s;
             s.live.ids = h.rt->live;
             s.live.imgs = h.rt->live_imgs;
@@ -717,8 +718,18 @@ int main() {
             root.ids = {7};
             root.imgs.clear();
             s.checkpoints = {root, s.live};
-            s.live.ids.insert(s.live.ids.end(), {8, 8, 8});
-            h.rt->conversations->put(std::move(s));
+            if (where == HeldIn::Disk) {
+                const auto utf8 = (dir / "respell-cache").u8string();
+                constexpr uint64_t budget = 8u << 20;
+                CHECK(h.rt->disk.open(std::string(utf8.begin(), utf8.end()), 1, budget, h.err));
+                s.live.ids.insert(s.live.ids.end(), 4097, 8);  // Keep a live end past the checkpoint.
+                CHECK(h.rt->disk.put(std::move(s), budget));
+                h.rt->disk.flush();
+                CHECK(h.rt->disk.stats().written == 1);
+            } else {
+                s.live.ids.insert(s.live.ids.end(), {8, 8, 8});
+                h.rt->conversations->put(std::move(s));
+            }
             h.rt->live.clear();
             h.rt->live_imgs.clear();
             h.rt->live_ok = false;
@@ -729,6 +740,7 @@ int main() {
         if (h.sess->embeds.size() == 1)
             CHECK(h.sess->embeds[0].pos == 7 && h.sess->embeds[0].n_rows == 2 && h.sess->embeds[0].first == 2.0f);
         CHECK(h.rt->req_imgs.size() == 2 && h.rt->req_imgs[0].start == 1 && h.rt->req_imgs[1].start == 7);
+        if (where == HeldIn::Disk) CHECK(h.rt->disk.stats().restored == 1);
     }
 
     // The live conversation and a parked checkpoint both meet the prompt, and only the checkpoint read the picture: its
