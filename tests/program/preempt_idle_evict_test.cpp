@@ -141,7 +141,11 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
-        if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) return {basalt::model::Status::Refused, "no room"};
+        if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) {
+            sh->events.push_back("refused:" + std::to_string(slot));
+            sh->slot_kv_bytes[(size_t) slot] = 0;   // as a model that unmaps a shared prefix before it is refused
+            return {basalt::model::Status::Refused, "no room"};
+        }
         ++mounts;
         if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
