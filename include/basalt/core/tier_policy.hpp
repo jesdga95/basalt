@@ -2,6 +2,8 @@
 // CPU test can drive them with synthetic id streams.
 #pragma once
 
+#include "basalt/platform/direct_file.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -108,6 +110,14 @@ inline uint64_t split_ram_share(uint64_t whole_room, int n_layers, int total_lay
     if (n_layers <= 0 || total_layers <= n_layers) return whole_room;
     const uint64_t n = (uint64_t) n_layers, t = (uint64_t) total_layers;
     return (whole_room / t) * n + (whole_room % t) * n / t;
+}
+
+/// How the tier refills experts from the file. Beside a given budget they go through the file cache when `room`, the RAM
+/// left for it, holds all the `spilled` bytes: a cache that keeps evicting them is slower than reading around it. An
+/// automatic tier of several cards may use all the RAM above the reserve, so its refills keep the cache out of that.
+inline platform::FileCache refill_cache(bool ram_given, bool several_cards, uint64_t spilled, uint64_t room) {
+    if (ram_given && spilled <= room) return platform::FileCache::Use;
+    return several_cards && !ram_given ? platform::FileCache::Bypass : platform::FileCache::BypassOnLinux;
 }
 
 /// Demand of one split stage when dividing a shared host RAM pool across stages: `demand_bytes` is the bytes the stage
@@ -654,6 +664,13 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
     const uint64_t acc_budget = avail > base_keep ? avail - base_keep : 0;
     const uint64_t grow_budget = avail > grow_keep ? avail - grow_keep : 0;
     return std::min(acc_budget, std::max(base_peer, grow_budget));
+}
+
+/// True when an explicit --resident-budget-gib was lowered by the free RAM above the floor
+/// and left off-card experts outside RAM (file-backed).
+inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t avail_room,
+                                           int file_experts, bool diag_ram_given = false) {
+    return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
 }
 
 }  // namespace basalt::core::policy

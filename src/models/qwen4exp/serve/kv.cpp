@@ -297,6 +297,12 @@ bool Engine::kv_drain(std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     if (!vis_loan_return(e)) return false;
+    bool any_lent = false;
+    for (const PfPart& p : pf_parts) any_lent = any_lent || !p.lent.empty();
+    if (any_lent) {
+        loan_part_complete_ = false;
+        if (!loan_release({}, false, e)) return false;
+    }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -431,7 +437,7 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
         return pick;
     };
     auto queue = [&](const RegrowFills& fills, std::string& ferr) { return xc.refill_queued(*srcp, fills, ferr); };
-    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr); };
+    auto sync = [&](std::string& ferr) { return xc.sync_queued(ferr, /*drain_on_failure=*/true); };
     RegrowFills refilled;
     // a failure publishes nothing: host_res and the eviction list stay as they were, and the next regrow (the cache is
     // grown by then, `owed` above) refills the same slots

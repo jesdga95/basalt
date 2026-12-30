@@ -182,7 +182,7 @@ int test_formats_and_invariants(cudaStream_t st) {
     const int64_t total_blocks = 6000;
     const int64_t n_slots = 1536;
     const int64_t n_rows = 64;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
 
     // Build deterministic selections across 64 trailing rows:
     //  - blocks 100..299 selected by ALL 64 rows (highest frequency)
@@ -308,7 +308,7 @@ int test_e2e_disk_parity(cudaStream_t st, const std::string& dir, int fmt) {
     const int64_t n_blocks = 4096;
     const int64_t n_slots = 1536;
     const int64_t ring_blocks = 256;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
 
     kvtest::Pools stage, slots_cold, slots_warm, ring_cold, ring_warm;
     stage.alloc(n_blocks, s, false, 0, fmt);
@@ -444,7 +444,7 @@ void run_bench(cudaStream_t st, int iters) {
     const int64_t n_slots = 5120;
     const int64_t max_blocks = 131072;   // 512K context
     const int64_t n_rows = 512;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t cap = k::qsa_selection_capacity(s);
 
     std::vector<int32_t> h_ids((size_t) (n_rows * cap), 0);
     std::vector<int32_t> h_steps((size_t) (n_rows * k::kStepCount), 0);
