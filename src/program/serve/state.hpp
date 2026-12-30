@@ -174,7 +174,12 @@ public:
     /// and with `floor` left free after it (the disk tier's floor sits above the guard's). `verdict` gets the check
     /// that decided and the host RAM available at that instant.
     bool capture_admit(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);
-    /// capture_admit, and when RAM is short (not when it cannot be told) the cached conversations are shed, each pass
+    /// capture_admit, and when RAM is short (not when it cannot be told) once more with the mapped experts view and the
+    /// heap's free pages given back, which loses no conversation. `what` names the step in the log line that says it
+    /// was enough ("parking", "a disk read").
+    bool capture_admit_reclaiming(uint64_t need, basalt::core::ConversationFloor floor, const char* what,
+                                  basalt::core::Admission* verdict = nullptr);
+    /// capture_admit_reclaiming, and when RAM is still short the cached conversations are shed, each pass
     /// rechecking physical RAM and handing the evicted parks of a spilling cache to the disk tier, until it fits.
     /// `verdict` gets the check that decided, as capture_admit's.
     bool capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict = nullptr);

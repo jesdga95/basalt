@@ -69,7 +69,8 @@ moves the conversation it displaces to RAM, one at a time, if free RAM stays abo
 (default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
-A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
+A park short of physical RAM first gives back the pages of the mapped experts view, which Windows does not count as free.
+A park the RAM tier still has no room for sheds parked conversations, the ones the eviction policy picks, until its own physical-RAM
 check passes; it is refused only when even an empty tier leaves too little free. The same shed serves an idle slot's conversation
 leaving VRAM. A conversation written to the disk tier is preferred over shedding a park in RAM.
 

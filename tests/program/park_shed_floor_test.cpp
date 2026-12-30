@@ -1,6 +1,10 @@
-// tests/program/park_shed_floor_test.cpp - Runtime::capture_admit_shedding's log line (CPU only): the floor it names is
-// the one the admission applied, also when that is not --conversation-cache-min-free-mib.
+// tests/program/park_shed_floor_test.cpp - Runtime::capture_admit_shedding (CPU only): the floor its log line names is
+// the one the admission applied, also when that is not --conversation-cache-min-free-mib, and where the
+// OS does not count a mapped view's read pages as available, the view is given back before a parked conversation is shed.
 #include "state.hpp"
+
+#include "basalt/platform/mapped_file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cstdio>
 #include <filesystem>
@@ -93,9 +97,66 @@ void test_shed_line_names_the_applied_floor() {
     if (g_fail) std::printf("want: %s\ngot:  %s", want.c_str(), log.c_str());
 }
 
+// RAM short by less than the pages of a mapped view this process has read: giving them back admits the capture, and the
+// parked conversation stays. Nothing to check where the OS counts those pages as available already. Tried again with a
+// fresh reading, since other processes move the free RAM.
+void test_mapped_view_goes_before_a_parked_conversation() {
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kView = 512 * kMiB;
+    const std::filesystem::path path = std::filesystem::current_path() / "park_shed_floor_test_view.bin";
+    { std::ofstream f(path, std::ios::binary); }
+    std::filesystem::resize_file(path, kView);
+    auto view = basalt::platform::MappedFile::open_ro(path.string(), nullptr);
+    CHECK(view.has_value());
+    if (view) {
+        basalt::program::CommonOptions opts{};
+        basalt::core::ModelFile model_file{};
+        std::string err_s{};
+        int64_t nv = 0;
+        std::optional<basalt::program::grammar::PackVocab> pv{};
+        TestRuntime rt(opts, model_file, err_s, nv, pv);
+        rt.conversations.emplace((size_t) (2048 * kMiB), 1);
+        basalt::platform::ram_guard_reclaim_view(view->data(), kView);
+        const auto available = [&](bool read_view) -> uint64_t {
+            volatile uint8_t sink = 0;
+            for (uint64_t off = 0; read_view && off < kView; off += 4096) sink = (uint8_t) (sink + view->data()[off]);
+            const auto reading = basalt::core::conversation_memory_reading(basalt::core::ConversationFloor{});
+            return reading ? reading->available : 0;
+        };
+        bool admitted = false, kept = false;
+        int counted = 0;   // the readings that rose by the view's pages once they were given back
+        for (int i = 0; i < 20 && !(admitted && kept) && (counted > 0 || i < 3); ++i) {
+            const uint64_t held = available(true);
+            basalt::platform::ram_guard_reclaim_now();
+            if (held == 0 || available(false) < held + kView * 3 / 4) continue;
+            ++counted;
+            if (rt.conversations->size() == 0) {
+                basalt::core::SavedConversation image;
+                image.live.ids = {1, 2, 3};
+                CHECK(rt.conversations->put(std::move(image)));
+            }
+            const auto floor = basalt::core::ConversationFloor::exact(available(true) + kView / 2);
+            if (rt.capture_admit(kMiB, floor)) continue;   // another process freed RAM meanwhile
+            admitted = rt.capture_admit_shedding(kMiB, floor);
+            kept = rt.conversations->size() == 1;
+        }
+        if (counted > 1 || (admitted && kept)) {
+            CHECK(admitted);
+            CHECK(kept);
+        } else {
+            std::printf("park_shed_floor_test: a mapped view's read pages count as available here, its case is skipped\n");
+        }
+        basalt::platform::ram_guard_reclaim_view(nullptr, 0);
+        view->reset();
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
 }  // namespace
 
 int main() {
+    test_mapped_view_goes_before_a_parked_conversation();
     test_shed_line_names_the_applied_floor();
     if (g_fail) return 1;
     std::printf("park_shed_floor_test: ok\n");
