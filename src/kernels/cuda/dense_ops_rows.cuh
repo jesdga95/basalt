@@ -136,7 +136,8 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
     const uint16_t* wr[RD_N / 8];
 #pragma unroll
     for (int j = 0; j < RD_N / 8; ++j) wr[j] = w + min(n0 + 8 * j + g, N - 1) * K + 2 * c;
-    float acc[RD_N / 8][4] = {};
+    // Sum the residual separately so it is not rounded away by the running high part.
+    float acc[RD_N / 8][4] = {}, low[RD_N / 8][4] = {};
     for (int64_t k = 0; k < K; k += 8) {
         const float2 fa = *reinterpret_cast<const float2*>(xa + k), fb = *reinterpret_cast<const float2*>(xb + k);
         const unsigned a0 = tf32_of(fa.x), a1 = tf32_of(fb.x), a2 = tf32_of(fa.y), a3 = tf32_of(fb.y);
@@ -146,7 +147,7 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
         for (int j = 0; j < RD_N / 8; ++j) {
             const unsigned wv = *reinterpret_cast<const unsigned*>(wr[j] + k);
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                         : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
+                         : "+f"(low[j][0]), "+f"(low[j][1]), "+f"(low[j][2]), "+f"(low[j][3])
                          : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
             asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                          : "+f"(acc[j][0]), "+f"(acc[j][1]), "+f"(acc[j][2]), "+f"(acc[j][3])
@@ -158,7 +159,7 @@ __global__ void __launch_bounds__(32) bf16_rows_dot_kernel(const float* __restri
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 8 * j + 2 * c + (i & 1);
-            if (t < T && n < N) y[t * N + n] = acc[j][i];
+            if (t < T && n < N) y[t * N + n] = acc[j][i] + low[j][i];
         }
 }
 
@@ -191,7 +192,8 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    float acc[4] = {};
+    // Sum the residual separately so it is not rounded away by the running high part.
+    float acc[4] = {}, low[4] = {};
     load(0, 0);
     for (int kc = 0; kc < nkc; ++kc) {
         if (kc + 1 < nkc) {
@@ -214,7 +216,7 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
                 const unsigned l0 = tf32_of(fa.x - __uint_as_float(a0)), l1 = tf32_of(fb.x - __uint_as_float(a1));
                 const unsigned l2 = tf32_of(fa.y - __uint_as_float(a2)), l3 = tf32_of(fb.y - __uint_as_float(a3));
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                             : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+                             : "+f"(low[0]), "+f"(low[1]), "+f"(low[2]), "+f"(low[3])
                              : "r"(l0), "r"(l1), "r"(l2), "r"(l3), "r"(wv << 16), "r"(wv & 0xFFFF0000u));
                 asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                              : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
@@ -227,7 +229,7 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int64_t t = t0 + g + (i >> 1) * 8, n = n0 + 2 * c + (i & 1);
-        if (t < T && n < N) y[t * N + n] = acc[i];
+        if (t < T && n < N) y[t * N + n] = acc[i] + low[i];
     }
 }
 
