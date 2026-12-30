@@ -16,12 +16,18 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
-constexpr int kDmSpan = 64;               // down rows per work item
-
+// These counters are local to a single device. The producers fence before atomicAdd.
 __device__ __forceinline__ unsigned int dm_ld(const unsigned int* word) {
     return device_load_relaxed(word);
 }
+
+__device__ __forceinline__ void dm_wait_count(const unsigned int* word, unsigned int want) {
+    while (dm_ld(word) < want) __nanosleep(20);
+    fence_acquire_device();
+}
+
+constexpr int kDmTileEnt = 12;            // entries of one group the down phase holds at a time (a group has at most one per token; more run as tiles)
+constexpr int kDmSpan = 64;               // down rows per work item
 
 constexpr int kDmTileEnt8 = 8;   // entries of one expert an item of the tensor-core experts takes (dm_tile_experts)
 
@@ -95,7 +101,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
                                            unsigned int want, uint32_t phase, int g, bool limit) {
     unsigned int v, spins = 0;
     unsigned long long t0 = 0;
-    while ((v = *(const volatile unsigned int*) word) < want) {
+    while ((v = dm_ld(word)) < want) {
         __nanosleep(20);
         if ((++spins & 255u) != 0u) continue;
         if (dm_ld(w.abort) != 0u) return false;
@@ -105,7 +111,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
         if (t0 == 0) t0 = t;
         else if (t - t0 > kDmWaitLimitNs) { dm_abort(w, sm, 1u, phase, g, v, want); return false; }
     }
-    __threadfence();
+    fence_acquire_device();
     return true;
 }
 
@@ -182,8 +188,7 @@ __device__ __forceinline__ void dm_experts_down(DmShared& sm, const NativeExpert
         if (g != g_waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nrb) __nanosleep(20);
-                    __threadfence();
+                    dm_wait_count(done + g, nrb);
                 } else if (!dm_wait_ge(*watch, &sm, done + g, (unsigned int) nrb, 1u, g, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed
                 }

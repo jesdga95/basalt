@@ -71,12 +71,15 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use
+  chunks and a grid of 2,048. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. The chunk does not run the head.
+- **Chunk of a `--kv-resident auto` start:** 4,096 positions, or 2,048 where only the smaller chunk's buffers and rings
+  leave room for every global layer in VRAM. The start log says when it takes the smaller one.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -95,7 +98,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 4,128 with the smaller one, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -213,8 +216,11 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
 request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
 lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
-without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
-make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
+without its call. With tools offered every message begins with its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call, or writes the call's arguments as its answer. A reply ends only after it has begun a message to
+the user or a tool, and not in an open header, where the model stops now and then after announcing a call. Fine-tunes need this most: in 256
+tasks with a tool an abliterated one broke the form in 135 replies and ended 44 with neither an answer nor a call, and in none with the
+grammar; the release pack keeps the form by itself. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 

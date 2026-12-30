@@ -75,6 +75,17 @@ class Gate(unittest.TestCase):
                     self.assertEqual(g.status, "fail")
                     self.assertTrue(any(f"gpus[0].{key} must be an integer > 0" in reason for reason in g.reasons), g.reasons)
 
+    def test_optional_ple_io_modes(self):
+        for mode in ("direct", "ram"):
+            with self.subTest(ple_io=mode):
+                g = run([good_row(ple_io=mode)])
+                self.assertEqual((g.status, g.reasons), ("pass", []))
+        for bad in ("ssd", "", 1):
+            with self.subTest(bad_ple_io=bad):
+                g = run([good_row(ple_io=bad)])
+                self.assertEqual(g.status, "fail")
+                self.assertTrue(any("ple_io must be one of" in reason for reason in g.reasons), g.reasons)
+
     def owned(self):
         """An existing run file, its row and its submitter's login."""
         path, r = next((p, x) for p, x in BASE_ROWS.items() if cb.is_pos(x.get("decode_tps")))

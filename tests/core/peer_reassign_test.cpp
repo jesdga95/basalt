@@ -56,6 +56,11 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
         check(peer.fetch(3, src.blob(0, 3), bytes) && peer.fetched(3), "could not reuse peer scratch");
     }
     check(peer.slot_stats().unaccounted == 2, "slots without an owner");
+    // A slot copy refused at submission says so, and leaves no pending error behind.
+    check(peer.slot_in(0, nullptr, 0, bytes) != cudaSuccess, "a rejected slot_in reported success");
+    check(cudaGetLastError() == cudaSuccess, "a rejected slot_in left a pending CUDA error");
+    check(peer.slot_out(0, nullptr, 0, bytes) != cudaSuccess, "a rejected slot_out reported success");
+    check(cudaGetLastError() == cudaSuccess, "a rejected slot_out left a pending CUDA error");
     for (int e = 0; e < 2; ++e) {
         peer.admit(0, e, e);
         peer.slot_in(e, src.blob(0, e), 0, bytes);
