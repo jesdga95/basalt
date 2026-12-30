@@ -278,7 +278,11 @@ public:
         }
         return (size_t) positions * (size_t) (cs_ + idx_cs_);
     }
+    size_t cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool reuses_restored_cells() const override { return true; }
+    model::Result save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                     core::ConversationKvReuse& reuse, size_t* reused_bytes) override;
     std::vector<size_t> park_prefault_sizes(int64_t positions) const override;
     model::Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                   core::ConversationSegmentPool* pool) override;

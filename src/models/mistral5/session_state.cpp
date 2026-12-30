@@ -524,8 +524,72 @@ bool Session::disk_identity_extra(std::string& out) const {
     return true;
 }
 
+size_t Session::cells_capture_bytes(int64_t positions, const core::ConversationKvReuse* reuse) const {
+    const size_t full = cells_bytes(positions);
+    if (!reuse) return full;
+    const int64_t keep = std::max<int64_t>(0, std::min({positions, reuse->captured_tokens, reuse->unchanged_tokens}) - 16);
+    if (keep <= 0) return full;
+    const size_t kept = cells_bytes(keep);
+    return full > kept ? full - kept : 0;
+}
+
 model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) {
     return save_park_cells(kv, positions, nullptr);
+}
+
+model::Result Session::save_reusing_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
+                                          core::ConversationKvReuse& reuse, size_t* reused_bytes) {
+    if (reused_bytes) *reused_bytes = 0;
+    if (positions < 0 || positions > backed_) return {model::Status::Error, "mistral5: positions that were never run"};
+    const size_t n_kv = kv_layers_.size();
+    const size_t want_n = n_kv > 0 ? n_kv + (idx_cells_ ? 1 : 0) : 1;
+    // Keep a 16-token overlap before the old tail so only the new delta and small tail are copied.
+    const int64_t copy_from = std::max<int64_t>(0, std::min({positions, reuse.captured_tokens, reuse.unchanged_tokens}) - 16);
+    bool can_reuse = copy_from > 0 && reuse.kv.size() == want_n;
+    if (can_reuse) {
+        if (n_kv > 0) {
+            for (size_t i = 0; i < n_kv && can_reuse; ++i)
+                can_reuse = reuse.kv[i].format == kCellFormat && reuse.kv[i].head_dim == kv_layer_cs_[i] &&
+                            reuse.kv[i].k.size() >= (size_t) copy_from * (size_t) kv_layer_cs_[i];
+            if (can_reuse && idx_cells_)
+                can_reuse = reuse.kv[n_kv].format == kCellFormat && reuse.kv[n_kv].head_dim == idx_cs_ &&
+                            reuse.kv[n_kv].k.size() >= (size_t) copy_from * (size_t) idx_cs_;
+        } else {
+            can_reuse = reuse.kv[0].format == kCellFormat && reuse.kv[0].head_dim == cs_ &&
+                        reuse.kv[0].k.size() >= (size_t) copy_from * (size_t) cs_;
+        }
+    }
+    if (!can_reuse) return save_park_cells(kv, positions, nullptr);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    kv = std::move(reuse.kv);
+    const bool host = pk_.host_vmm(n_kv);
+    size_t kept_total = 0;
+    auto update_one = [&](size_t idx, const uint8_t* ptr, int64_t stride, bool host_rows, const char* what) -> model::Result {
+        core::ConversationKv& k = kv[idx];
+        k.cells = positions;
+        const size_t new_bytes = (size_t) positions * (size_t) stride;
+        const size_t keep_bytes = (size_t) copy_from * (size_t) stride;
+        k.k.resize_for_overwrite(new_bytes);
+        const size_t delta = new_bytes - keep_bytes;
+        if (delta > 0 && !k.k.visit(keep_bytes, delta, [&](uint8_t* p, size_t n, size_t at) {
+                if (host_rows) return std::memcpy(p, ptr + at, n) != nullptr;
+                core::map_copy_target(p, n);
+                return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+            }))
+            return {model::Status::Error, std::string("mistral5: reading the ") + what + " delta failed"};
+        kept_total += keep_bytes;
+        return {};
+    };
+    if (n_kv > 0) {
+        for (size_t i = 0; i < n_kv; ++i)
+            if (model::Result r = update_one(i, kv_layers_[i], kv_layer_cs_[i], host, "cells"); !r.ok()) return r;
+        if (idx_cells_)
+            if (model::Result r = update_one(n_kv, idx_cells_, idx_cs_, false, "indexer cells"); !r.ok()) return r;
+    } else {
+        if (model::Result r = update_one(0, cells_, cs_, false, "cells"); !r.ok()) return r;
+    }
+    if (reused_bytes) *reused_bytes = kept_total;
+    return {};
 }
 
 std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
