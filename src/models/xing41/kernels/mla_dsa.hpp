@@ -155,6 +155,20 @@ void dsa_indexer_topk(const float* iq, const float* iweights, const uint8_t* idx
                       int n_tokens, int idx_heads, int idx_dim, int top_k, bool fp8, float* scores_buf,
                       int scores_stride, int32_t* out_idx, void* stream);
 
+/// Dequantizes `n_keys` rows of `idx_k_cache[k0 .. k0 + n_keys)` into BF16 `[n_keys, idx_dim]` for Tensor-Core GEMM.
+void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
+                            void* stream);
+
+/// Reduces BF16 cuBLAS dot products `dots[(t * idx_heads + h) * tile_k + j]` across heads (ReLU + weighted sum)
+/// into `scores_buf[t * scores_stride + k0 + j]` for causal keys `k0 + j <= pos[t]`.
+void dsa_indexer_reduce_tile(const float* dots, const float* iweights, const int32_t* pos, int n_tokens, int idx_heads,
+                             int idx_dim, int top_k, int k0, int tile_k, float* scores_buf, int scores_stride,
+                             void* stream);
+
+/// Selects causal top-K indices from precomputed `scores_buf` (lower index wins ties, -1 padded when seq_len < top_k).
+void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const int32_t* pos, int n_tokens, int top_k,
+                               int32_t* out_idx, void* stream);
+
 /// Maximum Split-K partitions for pre-absorbed MLA FlashDecoding.
 inline constexpr int kMlaMaxSplits = 8;
 
@@ -171,5 +185,11 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
                                    float attn_scale, bool fp8, float* o_lat, void* stream,
                                    float* split_ws = nullptr, int max_splits = 0);
+
+/// Tensor-Core FP16 MMA pre-absorbed sparse MLA attention (sm_80+, writes FP16 `o_lat_f16` [n_heads, T, 512]).
+/// Returns true if the MMA kernel launched; returns false on pre-sm_80 GPUs so caller can fall back to FP32 + f32_to_f16.
+bool dsa_mla_attention_preabsorbed_f16(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
+                                       const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
+                                       float attn_scale, bool fp8, uint16_t* o_lat_f16, void* stream);
 
 }  // namespace basalt::models::xing41

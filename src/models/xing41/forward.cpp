@@ -45,12 +45,14 @@ uint64_t align256(uint64_t n) { return (n + 255ull) & ~255ull; }
 
 struct ScratchPlan {
     uint64_t total = 0;
-    uint64_t off_pos = 0, off_x = 0, off_normed = 0, off_sub_out = 0, off_ffn_out = 0;
+    uint64_t off_pos = 0, off_x = 0, off_normed = 0, off_ffn_out = 0;
     uint64_t off_q_a = 0, off_q_resid = 0, off_q = 0, off_kv_a = 0;
     uint64_t off_q_nope_ht = 0, off_q_lat = 0, off_o_lat = 0, off_o_ht = 0, off_o_th = 0;
     uint64_t off_iq = 0, off_ik = 0, off_iw = 0, off_sel_idx = 0;
+    uint64_t off_idx_q_bf16 = 0, off_idx_k_bf16 = 0, off_idx_dots = 0;
     uint64_t off_ff_g = 0, off_ff_u = 0, off_ff_h = 0, off_sh_out = 0;
     uint64_t off_rlogits = 0, off_rids = 0, off_rweights = 0;
+    bool has_tc_idx = false;
 };
 
 ScratchPlan plan_scratch(const Geometry& g, int T) {
@@ -61,37 +63,47 @@ ScratchPlan plan_scratch(const Geometry& g, int T) {
         return off;
     };
     const uint64_t t = (uint64_t) std::max(T, 1);
+    const uint64_t a = (uint64_t) std::min(std::max(T, 1), kAttStripe);
     const uint64_t E = (uint64_t) g.n_embd;
     const uint64_t H = (uint64_t) g.n_head;
     const uint64_t max_ff = (uint64_t) std::max(g.n_ff, std::max(1, g.n_shared) * g.n_ff_exp);
 
+    // Full-chunk buffers (live across attention / MoE / split handoff). sub_out aliases ffn_out.
     p.off_pos = take(t * sizeof(int32_t));
     p.off_x = take(t * E * sizeof(float));
     p.off_normed = take(t * E * sizeof(float));
-    p.off_sub_out = take(t * E * sizeof(float));
     p.off_ffn_out = take(t * E * sizeof(float));
-
-    p.off_q_a = take(t * (uint64_t) g.q_lora * sizeof(float));
-    p.off_q_resid = take(t * (uint64_t) g.q_lora * sizeof(float));
-    p.off_q = take(t * H * (uint64_t) g.qk_head_dim() * sizeof(float));
-    p.off_kv_a = take(t * (uint64_t) (g.kv_lora + g.qk_rope) * sizeof(float));
-    p.off_q_nope_ht = take(H * t * (uint64_t) g.qk_nope * sizeof(uint16_t));
-    p.off_q_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
-    p.off_o_lat = take(H * t * (uint64_t) g.kv_lora * sizeof(float));
-    p.off_o_ht = take(H * t * (uint64_t) g.v_dim * sizeof(float));
-    p.off_o_th = take(t * H * (uint64_t) g.v_dim * sizeof(float));
-    p.off_iq = take(t * (uint64_t) g.idx_heads * (uint64_t) g.idx_dim * sizeof(float));
-    p.off_ik = take(t * (uint64_t) g.idx_dim * sizeof(float));
-    p.off_iw = take(t * (uint64_t) g.idx_heads * sizeof(float));
     p.off_sel_idx = take(t * (uint64_t) g.idx_top_k * sizeof(int32_t));
-
-    p.off_ff_g = take(t * max_ff * sizeof(float));
-    p.off_ff_u = take(t * max_ff * sizeof(float));
-    p.off_ff_h = take(t * max_ff * sizeof(float));
-    p.off_sh_out = take(t * E * sizeof(float));
-    p.off_rlogits = take(t * (uint64_t) g.n_expert * sizeof(float));
     p.off_rids = take(t * (uint64_t) g.n_used * sizeof(int32_t));
     p.off_rweights = take(t * (uint64_t) g.n_used * sizeof(float));
+
+    // Striped A = min(T, kAttStripe) attention + dense/shared MLP buffers.
+    p.off_q_a = take(a * (uint64_t) g.q_lora * sizeof(float));
+    p.off_q_resid = take(a * (uint64_t) g.q_lora * sizeof(float));
+    p.off_q = take(a * H * (uint64_t) g.qk_head_dim() * sizeof(float));
+    p.off_kv_a = take(a * (uint64_t) (g.kv_lora + g.qk_rope) * sizeof(float));
+    p.off_q_nope_ht = take(H * a * (uint64_t) g.qk_nope * sizeof(uint16_t));
+    p.off_q_lat = take(H * a * (uint64_t) g.kv_lora * sizeof(float));
+    p.off_o_lat = take(H * a * (uint64_t) g.kv_lora * sizeof(float));
+    p.off_o_ht = take(H * a * (uint64_t) g.v_dim * sizeof(float));
+    p.off_o_th = take(a * H * (uint64_t) g.v_dim * sizeof(float));
+    p.off_iq = take(a * (uint64_t) g.idx_heads * (uint64_t) g.idx_dim * sizeof(float));
+    p.off_ik = take(a * (uint64_t) g.idx_dim * sizeof(float));
+    p.off_iw = take(a * (uint64_t) g.idx_heads * sizeof(float));
+    if (T > kMmvqCols && g.idx_dim == 128 && g.idx_heads <= 64) {
+        p.has_tc_idx = true;
+        const uint64_t tc_rows = (uint64_t) std::min<uint64_t>(a, (uint64_t) kIdxTcRows);
+        p.off_idx_q_bf16 = take(a * (uint64_t) g.idx_heads * (uint64_t) g.idx_dim * sizeof(uint16_t));
+        p.off_idx_k_bf16 = take((uint64_t) kIdxKeyTile * (uint64_t) g.idx_dim * sizeof(uint16_t));
+        p.off_idx_dots = take(tc_rows * (uint64_t) g.idx_heads * (uint64_t) kIdxKeyTile * sizeof(float));
+    }
+
+    p.off_ff_g = take(a * max_ff * sizeof(float));
+    p.off_ff_u = take(a * max_ff * sizeof(float));
+    p.off_ff_h = take(a * max_ff * sizeof(float));
+    // sh_out is only needed in the decode path (T <= kExpertRows); prefill writes shared_experts directly to ffn_out.
+    p.off_sh_out = take((uint64_t) std::min(std::max(T, 1), kExpertRows) * E * sizeof(float));
+    p.off_rlogits = take(a * (uint64_t) g.n_expert * sizeof(float));
     return p;
 }
 
@@ -129,23 +141,29 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     return bytes;
 }
 
-uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens) {
+uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens, bool peer_share) {
     const Geometry& g = pack.geo;
     const ScratchPlan p = plan_scratch(g, tokens);
-    const int srows = std::min(std::max(tokens, 1), kIdxScoreRows);
+    const int a = std::min(std::max(tokens, 1), kAttStripe);
+    const int srows = (tokens > kMmvqCols) ? std::min(a, kIdxTcRows) : std::min(std::max(tokens, 1), kIdxScoreRows);
     const uint64_t scores = (uint64_t) srows * std::max<uint64_t>(context, 1) * sizeof(float);
     const int kmax = std::max({g.n_embd, g.n_ff, g.n_head * g.v_dim});
-    const uint64_t mmq = (tokens > kMmvqCols) ? prefill::mmq::q8_bytes(tokens, kmax) : 0;
+    const uint64_t mmq = (tokens > kMmvqCols) ? prefill::mmq::q8_bytes(a, kmax) : 0;
     const uint64_t kvb_f16 = (tokens > kMmvqCols)
                                  ? (uint64_t) g.n_head * (uint64_t) (g.qk_nope + g.v_dim) *
                                        (uint64_t) g.kv_lora * sizeof(uint16_t)
                                  : 0;
-    const uint64_t pmoe = prompt_moe_window_bytes(pack, tokens);
+    const uint64_t pmoe = prompt_moe_window_bytes(pack, tokens, peer_share);
     return p.total + scores + mmq + kvb_f16 + pmoe;
 }
 
 uint64_t XingForward::scratch_bytes() const {
-    return scratch_bytes_ + prefill_kvb_bytes_ + (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
+    const uint64_t sc_b = idx_scores_ ? idx_scores_floats_ * sizeof(float) : 0;
+    const uint64_t mmq_b =
+        (mmq_cap_ > 0 && kqmax_ > 0)
+            ? (prefill::mmq::q8_bytes(mmq_cap_, kqmax_) + (uint64_t) mmq_cap_ * sizeof(int32_t))
+            : 0;
+    return scratch_bytes_ + prefill_kvb_bytes_ + sc_b + mmq_b + (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
 }
 
 XingForward::XingForward(XingSession& session, int card, std::string& err)
@@ -339,7 +357,7 @@ bool XingForward::grow_scratch(int T, std::string& err) {
     s_.pos = at_i(p.off_pos);
     s_.x = at_f(p.off_x);
     s_.normed = at_f(p.off_normed);
-    s_.sub_out = at_f(p.off_sub_out);
+    s_.sub_out = at_f(p.off_ffn_out);
     s_.ffn_out = at_f(p.off_ffn_out);
 
     s_.q_a = at_f(p.off_q_a);
@@ -354,6 +372,9 @@ bool XingForward::grow_scratch(int T, std::string& err) {
     s_.iq = at_f(p.off_iq);
     s_.ik = at_f(p.off_ik);
     s_.iw = at_f(p.off_iw);
+    s_.idx_q_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_q_bf16) : nullptr;
+    s_.idx_k_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_k_bf16) : nullptr;
+    s_.idx_dots = p.has_tc_idx ? at_f(p.off_idx_dots) : nullptr;
     s_.sel_idx = at_i(p.off_sel_idx);
 
     s_.ff_g = at_f(p.off_ff_g);
@@ -380,6 +401,11 @@ void XingForward::release_wide_window() {
         free_scratch();
     }
     free_prefill_kvb();
+    if (idx_scores_ && idx_scores_floats_ > (size_t) kIdxScoreRows * 4096u) {
+        cudaFree(idx_scores_);
+        idx_scores_ = nullptr;
+        idx_scores_floats_ = 0;
+    }
     if (mmq_cap_ > 0) {
         if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; }
         if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; }
@@ -411,7 +437,7 @@ bool XingForward::ensure_host_rows(int T, std::string& err) {
     if (h_x_) { cudaFreeHost(h_x_); h_x_ = nullptr; }
     h_cap_ = 0;
     const size_t ids_b = (size_t) T * (size_t) geo_.n_used * sizeof(int32_t);
-    const size_t x_b = (size_t) T * (size_t) geo_.n_embd * sizeof(float);
+    const size_t x_b = (size_t) std::min(T, kExpertRows) * (size_t) geo_.n_embd * sizeof(float);
     if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_ids_), ids_b, cudaHostAllocDefault), "pinned router ids", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_x_), x_b, cudaHostAllocDefault), "pinned router act", err))
         return false;
@@ -425,7 +451,7 @@ bool XingForward::ensure_emb_host(int T, std::string& err) {
     if (h_emb_) { cudaFreeHost(h_emb_); h_emb_ = nullptr; }
     h_emb_cap_ = 0;
     const size_t pos_b = (size_t) T * sizeof(int32_t);
-    const size_t emb_b = (size_t) T * (size_t) geo_.n_embd * sizeof(float);
+    const size_t emb_b = (size_t) std::min(T, kAttStripe) * (size_t) geo_.n_embd * sizeof(float);
     if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_pos_), pos_b, cudaHostAllocDefault), "pinned pos", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_emb_), emb_b, cudaHostAllocDefault), "pinned emb", err))
         return false;
@@ -627,45 +653,51 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
     }
 
     if (te->type != kF32 && h_raw_emb_.size() < (size_t) row) h_raw_emb_.resize((size_t) row);
-    for (int t = 0; t < T; ++t) {
-        const int32_t v = tokens[t];
-        if (v < 0 || v >= geo_.n_vocab) {
-            err = "xing41 forward: token id " + std::to_string(v) + " outside vocab [0, " +
-                  std::to_string(geo_.n_vocab) + ")";
-            return false;
-        }
-        float* dst = h_emb_ + (size_t) t * (size_t) E;
-        void* raw = te->type == kF32 ? static_cast<void*>(dst) : static_cast<void*>(h_raw_emb_.data());
-        if (!platform::pread_all(model_.read_fd(), raw, (size_t) row, te->offset + (uint64_t) v * row)) {
-            err = "xing41 forward: failed reading token_embd row " + std::to_string(v);
-            return false;
-        }
-        const uint8_t* p = h_raw_emb_.data();
-        if (te->type == kBF16) {
-            for (int i = 0; i < E; ++i) {
-                uint16_t u16 = 0;
-                std::memcpy(&u16, p + (size_t) i * 2, 2);
-                const uint32_t bits = static_cast<uint32_t>(u16) << 16;
-                std::memcpy(&dst[i], &bits, 4);
+    cudaStream_t st = session_.stream(card_);
+    for (int t0 = 0; t0 < T; t0 += kAttStripe) {
+        if (t0 > 0 && !ck(cudaStreamSynchronize(st), "embedding stripe sync", err)) return false;
+        const int nt = std::min(kAttStripe, T - t0);
+        for (int t = 0; t < nt; ++t) {
+            const int32_t v = tokens[t0 + t];
+            if (v < 0 || v >= geo_.n_vocab) {
+                err = "xing41 forward: token id " + std::to_string(v) + " outside vocab [0, " +
+                      std::to_string(geo_.n_vocab) + ")";
+                return false;
             }
-        } else if (te->type == kQ8_0) {
-            for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);
-        } else if (te->type == kQ4_K) {
-            for (int b = 0; b < E / 256; ++b) dequantize_q4_K(p + b * 144, dst + b * 256);
-        } else if (te->type == kQ5_K) {
-            for (int b = 0; b < E / 256; ++b) dequantize_q5_K(p + b * 176, dst + b * 256);
-        } else if (te->type == kQ6_K) {
-            for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
+            float* dst = h_emb_ + (size_t) t * (size_t) E;
+            void* raw = te->type == kF32 ? static_cast<void*>(dst) : static_cast<void*>(h_raw_emb_.data());
+            if (!platform::pread_all(model_.read_fd(), raw, (size_t) row, te->offset + (uint64_t) v * row)) {
+                err = "xing41 forward: failed reading token_embd row " + std::to_string(v);
+                return false;
+            }
+            const uint8_t* p = h_raw_emb_.data();
+            if (te->type == kBF16) {
+                for (int i = 0; i < E; ++i) {
+                    uint16_t u16 = 0;
+                    std::memcpy(&u16, p + (size_t) i * 2, 2);
+                    const uint32_t bits = static_cast<uint32_t>(u16) << 16;
+                    std::memcpy(&dst[i], &bits, 4);
+                }
+            } else if (te->type == kQ8_0) {
+                for (int b = 0; b < E / 32; ++b) dequantize_q8_0(p + b * 34, dst + b * 32);
+            } else if (te->type == kQ4_K) {
+                for (int b = 0; b < E / 256; ++b) dequantize_q4_K(p + b * 144, dst + b * 256);
+            } else if (te->type == kQ5_K) {
+                for (int b = 0; b < E / 256; ++b) dequantize_q5_K(p + b * 176, dst + b * 256);
+            } else if (te->type == kQ6_K) {
+                for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
+            }
         }
+        if (!ck(cudaMemcpyAsync(out + (size_t) t0 * (size_t) E, h_emb_, (size_t) nt * (size_t) E * sizeof(float),
+                                cudaMemcpyHostToDevice, st),
+                "embedding upload", err))
+            return false;
     }
-    return ck(cudaMemcpyAsync(out, h_emb_, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyHostToDevice,
-                              session_.stream(card_)),
-              "embedding upload", err);
+    return true;
 }
 
 bool XingForward::run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
     const int E = geo_.n_embd;
-    const int64_t max_pos = pos0 + n_tokens - 1;
     cudaStream_t st = session_.stream(card_);
 
     for (int l = l_begin_; l < l_end_; ++l) {
@@ -673,7 +705,7 @@ bool XingForward::run_layer_range(int n_tokens, int64_t pos0, bool want_logits, 
         if (!attn_norm) return false;
         kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
 
-        if (!attention(l, s_.normed, n_tokens, max_pos, err)) return false;
+        if (!attention(l, s_.normed, n_tokens, pos0, err)) return false;
         kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
 
         const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);

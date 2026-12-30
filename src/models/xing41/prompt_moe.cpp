@@ -1,4 +1,4 @@
-// src/models/xing41/prompt_moe.cpp - batched expert-grouped MMQ + 2-GPU PeerShare prompt prefill for Xing4.1-Flash.
+// src/models/xing41/prompt_moe.cpp - streaming expert-grouped MMQ + PeerShare::Reduce + short-prompt CPU-tail prefill.
 #include "models/xing41/prompt_moe.hpp"
 
 #include "basalt/core/expert_tier.hpp"
@@ -6,13 +6,16 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/model.hpp"
 
 #include <algorithm>
 #include <numeric>
+#include <thread>
 #include <utility>
 
 namespace basalt::models::xing41 {
@@ -34,11 +37,13 @@ size_t read_past(const Pack& p) {
 
 struct ScratchPlan {
     uint64_t total = 0;
-    uint64_t rows = 0, map = 0, ident = 0, tok = 0, gu = 0, h = 0, xq_tok = 0, xq1 = 0, xq2 = 0;
+    uint64_t rows = 0, ident = 0, tok = 0, pair = 0, gu = 0, h = 0, xq_tok = 0, xq1 = 0, xq2 = 0, peer_acc = 0;
     uint64_t ident_n = 0;
+    int launch_cap = 0;
+    bool has_peer_acc = false;
 };
 
-ScratchPlan plan_pmoe_scratch(const Geometry& g, int tokens) {
+ScratchPlan plan_pmoe_scratch(const Geometry& g, int tokens, bool peer_share) {
     ScratchPlan p;
     auto take = [&](uint64_t bytes) {
         const uint64_t off = p.total;
@@ -47,18 +52,40 @@ ScratchPlan plan_pmoe_scratch(const Geometry& g, int tokens) {
     };
     const uint64_t T = (uint64_t) std::max(tokens, 1);
     const uint64_t P = T * (uint64_t) g.n_used;
-    p.ident_n = P + kPromptTilePad;
-    p.rows = take(P * (uint64_t) g.n_embd * sizeof(float));
-    p.map = take(P * sizeof(int32_t));
+    const uint64_t L = std::min<uint64_t>(P, (uint64_t) kPromptLaunchRows);
+    p.launch_cap = (int) L;
+    p.ident_n = L + kPromptTilePad;
+    p.rows = take(L * (uint64_t) g.n_embd * sizeof(float));
     p.ident = take(p.ident_n * sizeof(int32_t));
     p.tok = take(P * sizeof(int32_t));
-    p.gu = take(T * 2ull * (uint64_t) g.n_ff_exp * sizeof(float));
-    p.h = take(T * (uint64_t) g.n_ff_exp * sizeof(float));
+    p.pair = take(P * sizeof(int32_t));
+    p.gu = take(L * 2ull * (uint64_t) g.n_ff_exp * sizeof(float));
+    p.h = take(L * (uint64_t) g.n_ff_exp * sizeof(float));
     p.xq_tok = take(mmq::q8_bytes((int64_t) T, g.n_embd));
-    p.xq1 = take(mmq::q8_bytes((int64_t) T, g.n_embd));
-    p.xq2 = take(mmq::q8_bytes((int64_t) T, g.n_ff_exp));
+    p.xq1 = take(mmq::q8_bytes((int64_t) L, g.n_embd));
+    p.xq2 = take(mmq::q8_bytes((int64_t) L, g.n_ff_exp));
+    if (peer_share) {
+        p.has_peer_acc = true;
+        p.peer_acc = take(T * (uint64_t) g.n_embd * sizeof(float));
+    }
     return p;
 }
+
+struct MainSlice {
+    int e = 0;
+    int32_t off = 0;
+    int32_t cnt = 0;
+};
+
+struct CpuWork {
+    std::vector<kernels::cpu::ExpertJobMulti> jobs;
+    std::vector<int32_t> exp_counts, act_tok, tok, pair;
+    std::thread th;
+    void join() {
+        if (th.joinable()) th.join();
+    }
+    ~CpuWork() { join(); }
+};
 
 }  // namespace
 
@@ -87,13 +114,13 @@ bool prompt_moe_usable(const Pack& p, int l_begin, int l_end) {
         if (L.up_type != L.gu_type || L.up_off != (size_t) p.geo.n_ff_exp * L.gu_row) return false;
         any = true;
     }
-    return any && p.geo.n_used <= kMaxExpertsPerToken;
+    return any && p.geo.n_used <= kMaxExpertsPerToken && (p.geo.n_embd % 4) == 0;
 }
 
-uint64_t prompt_moe_window_bytes(const Pack& p, int tokens) {
+uint64_t prompt_moe_window_bytes(const Pack& p, int tokens, bool peer_share) {
     if (tokens <= kExpertRows || !prompt_moe_usable(p)) return 0;
     const uint64_t stage = (uint64_t) kPromptStages * ((uint64_t) kPromptStageExperts * prompt_stage_stride(p) + read_past(p));
-    return stage + plan_pmoe_scratch(p.geo, tokens).total;
+    return stage + plan_pmoe_scratch(p.geo, tokens, peer_share).total;
 }
 
 PromptMoe::~PromptMoe() {
@@ -112,7 +139,11 @@ PromptMoe::~PromptMoe() {
         if (b.done) cudaEventDestroy(b.done);
     }
     if (tok_pin_) cudaFreeHost(tok_pin_);
-    if (map_pin_) cudaFreeHost(map_pin_);
+    if (pair_pin_) cudaFreeHost(pair_pin_);
+    if (cpu_rows_) cudaFreeHost(cpu_rows_);
+    if (cpu_x_) cudaFreeHost(cpu_x_);
+    if (cpu_act_) platform::free_aligned(cpu_act_);
+    if (x_ready_) cudaEventDestroy(x_ready_);
     if (host_done_) cudaEventDestroy(host_done_);
     if (ids_ready_) cudaEventDestroy(ids_ready_);
     if (ids_done_) cudaEventDestroy(ids_done_);
@@ -135,9 +166,10 @@ bool PromptMoe::init(int max_chunk, std::string& err) {
               cudaEventCreateWithFlags(&ids_ready_, cudaEventDisableTiming) == cudaSuccess &&
               cudaEventCreateWithFlags(&ids_done_, cudaEventDisableTiming) == cudaSuccess &&
               cudaEventCreateWithFlags(&host_done_, cudaEventDisableTiming) == cudaSuccess &&
+              cudaEventCreateWithFlags(&x_ready_, cudaEventDisableTiming) == cudaSuccess &&
               cudaHostAlloc(reinterpret_cast<void**>(&tok_pin_), pairs * sizeof(int32_t), cudaHostAllocDefault) ==
                   cudaSuccess &&
-              cudaHostAlloc(reinterpret_cast<void**>(&map_pin_), pairs * sizeof(int32_t), cudaHostAllocDefault) ==
+              cudaHostAlloc(reinterpret_cast<void**>(&pair_pin_), pairs * sizeof(int32_t), cudaHostAllocDefault) ==
                   cudaSuccess;
     if (ok) cudaEventRecord(host_done_, stream_);
     for (Stage& b : stage_) {
@@ -201,16 +233,18 @@ bool PromptMoe::ensure_staging(std::string& err) {
     return true;
 }
 
-bool PromptMoe::ensure_scratch(int tokens, std::string& err) {
-    if (tokens <= cap_ && scratch_base_) return true;
+bool PromptMoe::ensure_scratch(int tokens, bool peer_share, std::string& err) {
+    if (tokens <= cap_ && scratch_base_ && (!peer_share || peer_acc_)) return true;
     if (scratch_base_) {
         cudaStreamSynchronize(stream_);
         cudaFree(scratch_base_);
         scratch_base_ = nullptr;
         scratch_bytes_ = 0;
         cap_ = 0;
+        launch_cap_ = 0;
+        peer_acc_ = nullptr;
     }
-    const ScratchPlan sp = plan_pmoe_scratch(m_.geo(), tokens);
+    const ScratchPlan sp = plan_pmoe_scratch(m_.geo(), tokens, peer_share);
     if (cudaMalloc(&scratch_base_, (size_t) sp.total) != cudaSuccess) {
         cudaGetLastError();
         err = "xing41 prompt: out of device memory for MMQ prompt scratch";
@@ -218,29 +252,48 @@ bool PromptMoe::ensure_scratch(int tokens, std::string& err) {
     }
     uint8_t* base = static_cast<uint8_t*>(scratch_base_);
     rows_ = reinterpret_cast<float*>(base + sp.rows);
-    map_ = reinterpret_cast<int32_t*>(base + sp.map);
     ident_ = reinterpret_cast<int32_t*>(base + sp.ident);
     tok_ = reinterpret_cast<int32_t*>(base + sp.tok);
+    pair_ = reinterpret_cast<int32_t*>(base + sp.pair);
     gu_ = reinterpret_cast<float*>(base + sp.gu);
     h_ = reinterpret_cast<float*>(base + sp.h);
     xq_tok_ = base + sp.xq_tok;
     xq1_ = base + sp.xq1;
     xq2_ = base + sp.xq2;
+    peer_acc_ = sp.has_peer_acc ? reinterpret_cast<float*>(base + sp.peer_acc) : nullptr;
     mmq::iota(ident_, (int64_t) sp.ident_n, stream_);
     scratch_bytes_ = sp.total;
     cap_ = tokens;
+    launch_cap_ = sp.launch_cap;
     return true;
 }
 
-bool PromptMoe::ensure_buffers(int tokens, std::string& err) {
+bool PromptMoe::ensure_cpu_host(std::string& err) {
+    if (cpu_rows_) return true;
+    const size_t E = (size_t) m_.geo().n_embd;
+    const size_t act_bytes = (size_t) kCpuShortLimit * kernels::cpu::kNativeActBytes;
+    if (cudaHostAlloc(reinterpret_cast<void**>(&cpu_rows_), (size_t) kCpuMaxRows * E * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc(reinterpret_cast<void**>(&cpu_x_), (size_t) kCpuShortLimit * E * sizeof(float),
+                      cudaHostAllocDefault) != cudaSuccess ||
+        !(cpu_act_ = static_cast<uint8_t*>(platform::alloc_aligned(act_bytes, 64)))) {
+        cudaGetLastError();
+        err = "xing41 prompt: out of host memory for short-prompt CPU share";
+        return false;
+    }
+    return true;
+}
+
+bool PromptMoe::ensure_buffers(int tokens, bool peer_share, std::string& err) {
     if (tokens > max_chunk_) {
         err = "xing41 prompt: chunk exceeds max_chunk";
         return false;
     }
-    return ensure_staging(err) && ensure_scratch(tokens, err);
+    return ensure_staging(err) && ensure_scratch(tokens, peer_share, err);
 }
 
 void PromptMoe::release_buffers() {
+    if (core::ExpertTier* tier = m_.tier(card_)) tier->release_peer_reduce();
     if (!stage_[0].blobs && !scratch_base_) return;
     const core::OnDevice here(m_.card_device(card_));
     if (copy_) cudaStreamSynchronize(copy_);
@@ -256,17 +309,19 @@ void PromptMoe::release_buffers() {
         scratch_base_ = nullptr;
     }
     rows_ = nullptr;
-    map_ = nullptr;
     ident_ = nullptr;
     tok_ = nullptr;
+    pair_ = nullptr;
     gu_ = nullptr;
     h_ = nullptr;
     xq_tok_ = nullptr;
     xq1_ = nullptr;
     xq2_ = nullptr;
+    peer_acc_ = nullptr;
     staging_bytes_ = 0;
     scratch_bytes_ = 0;
     cap_ = 0;
+    launch_cap_ = 0;
 }
 
 bool PromptMoe::start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::string& err) {
@@ -301,13 +356,14 @@ void PromptMoe::group_pairs(int T, const int32_t* ids) {
     fill_.assign(start_.begin(), start_.end() - 1);
     pairs_.resize((size_t) P);
     for (int p = 0; p < P; ++p) {
-        map_pin_[p] = -1;
         if (ids[p] >= 0) pairs_[(size_t) fill_[(size_t) ids[p]]++] = p;
     }
 }
 
-bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>& experts, int64_t& at,
-                           std::string& err) {
+bool PromptMoe::start_peer(int il, int T, const float* x, const float* w, const std::vector<int>& experts, int64_t& at,
+                           prefill::PeerShare::Reduce& red, std::vector<int32_t>& peer_counts, std::string& err) {
+    red = prefill::PeerShare::Reduce{};
+    peer_counts.clear();
     if (experts.empty()) return true;
     const Geometry& g = m_.geo();
     const int K = g.n_used;
@@ -315,19 +371,31 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     core::ExpertTier* tier = m_.tier(card_);
     const int tl = m_.tier_layer(il);
-    peer_tok_.resize(experts.size());
+
+    peer_tok_flat_.clear();
+    peer_pair_flat_.clear();
+    int64_t total_peer_rows = 0;
+    for (int e : experts) total_peer_rows += (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]);
+    peer_tok_flat_.reserve((size_t) total_peer_rows);
+    peer_pair_flat_.reserve((size_t) total_peer_rows);
+    peer_counts.reserve(experts.size());
+
     std::vector<prefill::PeerShare::Expert> ex;
     ex.reserve(experts.size());
-    const int64_t first = at;
-    for (size_t j = 0; j < experts.size(); ++j) {
-        const int e = experts[j];
+    for (int e : experts) {
         const core::ExpertTier::Source src = tier->locate(tl, e);
-        std::vector<int32_t>& tk = peer_tok_[j];
-        tk.clear();
+        const size_t off = peer_tok_flat_.size();
+        const int32_t cnt = start_[(size_t) e + 1] - start_[(size_t) e];
         for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
-            tk.push_back(pairs_[(size_t) i] / K);
-            map_pin_[pairs_[(size_t) i]] = (int32_t) at++;
+            const int32_t p = pairs_[(size_t) i];
+            const int32_t tk = p / K;
+            peer_tok_flat_.push_back(tk);
+            peer_pair_flat_.push_back(p);
+            tok_pin_[at] = tk;
+            pair_pin_[at] = p;
+            ++at;
         }
+        peer_counts.push_back(cnt);
         prefill::PeerShare::Expert x1;
         x1.blob = src.peer ? src.peer : src.pinned;
         if (!x1.blob) x1.blob = tier->host_blob(tl, e);
@@ -337,8 +405,9 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
             return false;
         }
         x1.on_peer = src.peer != nullptr;
-        x1.tok = tk.data();
-        x1.n = (int) tk.size();
+        x1.tok = cnt > 0 ? (peer_tok_flat_.data() + off) : nullptr;
+        x1.pair = cnt > 0 ? (peer_pair_flat_.data() + off) : nullptr;
+        x1.n = cnt;
         ex.push_back(x1);
     }
 
@@ -382,7 +451,12 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
             }
         };
     }
-    return tier->share_for(tl)->run(sl, x, T, ex, rows_ + (size_t) first * (size_t) g.n_embd, stream_, err);
+
+    red.w_main = w;
+    red.w_count = (int64_t) T * (int64_t) K;
+    red.acc_dst = peer_acc_;
+    red.active = false;
+    return tier->share_for(tl)->run(sl, x, T, ex, peer_acc_, stream_, err, &red);
 }
 
 bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
@@ -473,7 +547,7 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
     d.n = nb;
     d.xq = xq2_;
     d.bounds = bounds;
-    d.ids = ident_ + pos;
+    d.ids = ident_;
     d.total_rows = rows;
     d.max_rows = max_rows;
     d.dst = rows_;
@@ -483,10 +557,15 @@ void PromptMoe::products(int il, int T, const uint8_t* blobs, const void* const*
 
 bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out,
                        std::string& err) {
-    if (!ensure_buffers(T, err)) return false;
     const Geometry& g = m_.geo();
+    const int E = g.n_embd;
     const int K = g.n_used;
     const int NE = g.n_expert;
+    core::ExpertTier* tier = m_.tier(card_);
+    const int tl = m_.tier_layer(il);
+    prefill::PeerShare* share = tier->share_for(tl);
+    if (!ensure_buffers(T, share != nullptr, err)) return false;
+
     for (int p = 0; p < T * K; ++p) {
         if (ids[p] >= NE) {
             err = "xing41 prompt: router returned out-of-range expert " + std::to_string(ids[p]);
@@ -498,14 +577,12 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
     group_pairs(T, ids);
 
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
-    core::ExpertTier* tier = m_.tier(card_);
-    const int tl = m_.tier_layer(il);
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
 
-    prefill::PeerShare* share = tier->share_for(tl);
+    // Partition active experts between main GPU and Peer GPU (if present).
     std::vector<int> main_e, peer_e;
     {
-        std::vector<int> ram;
+        std::vector<int> ram_all;
         int64_t main_rows = 0, peer_rows = 0;
         double main_bytes = 0.0;
         for (int e = 0; e < NE; ++e) {
@@ -515,58 +592,183 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
                 peer_e.push_back(e);
                 peer_rows += n_rows(e);
             } else if (share && src.pinned) {
-                ram.push_back(e);
+                ram_all.push_back(e);
             } else {
                 main_e.push_back(e);
                 main_rows += n_rows(e);
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }
-        std::reverse(ram.begin(), ram.end());
+        // Interleave heavy and light RAM experts so peer_take balances compute and PCIe bandwidth.
+        std::sort(ram_all.begin(), ram_all.end(), [&](int a, int b) { return n_rows(a) > n_rows(b); });
+        std::vector<int> ram;
+        std::vector<int64_t> rr;
+        ram.reserve(ram_all.size());
+        rr.reserve(ram_all.size());
+        size_t lo = 0, hi = ram_all.size();
+        while (lo < hi) {
+            const int e_hi = ram_all[lo++];
+            ram.push_back(e_hi);
+            rr.push_back(n_rows(e_hi));
+            if (lo < hi) {
+                const int e_lo = ram_all[--hi];
+                ram.push_back(e_lo);
+                rr.push_back(n_rows(e_lo));
+            }
+        }
         int take = 0;
         if (share && !ram.empty()) {
-            std::vector<int64_t> rr;
-            rr.reserve(ram.size());
-            for (int e : ram) rr.push_back(n_rows(e));
-            take = tier->peer_take(tl, rr, main_rows, main_bytes, peer_rows, 0, 0.0);
+            take = tier->peer_take(tl, rr, main_rows, main_bytes, peer_rows, T, 0.0);
         }
-        peer_e.insert(peer_e.end(), ram.begin(), ram.begin() + take);
+        for (int i = 0; i < take; ++i) peer_e.push_back(ram[(size_t) i]);
         for (size_t i = (size_t) take; i < ram.size(); ++i) main_e.push_back(ram[i]);
+
+        // If peer cannot allocate its temporary [T, E] reduction buffer, keep peer rows <= T so raw output fits in peer_acc_.
+        if (share && !peer_e.empty() && !share->can_reduce(T)) {
+            int64_t p_tot = 0;
+            for (int e : peer_e) p_tot += n_rows(e);
+            while (p_tot > (int64_t) T && !peer_e.empty()) {
+                const int e = peer_e.back();
+                peer_e.pop_back();
+                p_tot -= n_rows(e);
+                main_e.push_back(e);
+            }
+        }
         std::sort(main_e.begin(), main_e.end());
     }
 
+    // Optional heterogeneous CPU-tail for short prompts (T <= 256): offload 1..4-row RAM-only experts in parallel.
+    CpuWork cpu;
+    if (T <= kCpuShortLimit && tier->pool()) {
+        int bus = 0;
+        for (int e : main_e) {
+            const core::ExpertTier::Source src = tier->locate(tl, e);
+            bus += (src.pinned && !src.dev);
+        }
+        if (bus > 2 && ensure_cpu_host(err)) {
+            std::vector<int> cand, cand_rows;
+            int crow = 0;
+            for (int c = 1; c <= kCpuMaxRowPerExp; ++c) {
+                for (int e : main_e) {
+                    const core::ExpertTier::Source src = tier->locate(tl, e);
+                    if (!src.pinned || src.dev || n_rows(e) != c || crow + c > kCpuMaxRows) continue;
+                    cand.push_back(e);
+                    cand_rows.push_back(c);
+                    crow += c;
+                }
+            }
+            int take = 0, rsum = 0;
+            while (take < (int) cand.size() && rsum + cand_rows[(size_t) take] <= bus - take - 1) {
+                rsum += cand_rows[(size_t) take++];
+            }
+            if (take > 0) {
+                std::vector<uint8_t> taken((size_t) NE, 0);
+                std::vector<int32_t> tok_slot((size_t) T, -1);
+                int out_row = 0;
+                for (int ci = 0; ci < take; ++ci) {
+                    const int e = cand[(size_t) ci];
+                    const int c = cand_rows[(size_t) ci];
+                    const core::ExpertTier::Source src = tier->locate(tl, e);
+                    kernels::cpu::ExpertJobMulti j;
+                    j.blob = src.pinned;
+                    j.nt = c;
+                    for (int i = 0; i < c; ++i) {
+                        const int32_t p = pairs_[(size_t) (start_[(size_t) e] + i)];
+                        const int32_t t = p / K;
+                        if (tok_slot[(size_t) t] < 0) {
+                            tok_slot[(size_t) t] = (int32_t) cpu.act_tok.size();
+                            cpu.act_tok.push_back(t);
+                        }
+                        j.nact[i] = cpu_act_ + (size_t) tok_slot[(size_t) t] * kernels::cpu::kNativeActBytes;
+                        j.out[i] = cpu_rows_ + (size_t) out_row * (size_t) E;
+                        cpu.tok.push_back(t);
+                        cpu.pair.push_back(p);
+                        ++out_row;
+                    }
+                    cpu.jobs.push_back(j);
+                    cpu.exp_counts.push_back(c);
+                    taken[(size_t) e] = 1;
+                }
+                main_e.erase(std::remove_if(main_e.begin(), main_e.end(), [&](int e) { return taken[(size_t) e] != 0; }),
+                             main_e.end());
+                if (cudaEventRecord(x_ready_, stream_) != cudaSuccess ||
+                    cudaStreamWaitEvent(copy_, x_ready_, 0) != cudaSuccess ||
+                    cudaMemcpyAsync(cpu_x_, x, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost,
+                                    copy_) != cudaSuccess ||
+                    cudaStreamSynchronize(copy_) != cudaSuccess) {
+                    err = std::string("xing41 prompt: short-prompt CPU activation download: ") +
+                          cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                cpu.th = std::thread([this, tier, tl, &cpu, E] {
+                    const kernels::cpu::NativeFmt& f = tier->fmt(tl);
+                    for (size_t i = 0; i < cpu.act_tok.size(); ++i) {
+                        kernels::cpu::native_quant_act(f, cpu_x_ + (size_t) cpu.act_tok[i] * (size_t) E,
+                                                       cpu_act_ + i * kernels::cpu::kNativeActBytes);
+                    }
+                    tier->pool()->run_split_multi_native(f, cpu.jobs.data(), (int) cpu.jobs.size());
+                });
+            }
+        }
+    }
+
+    // Build main GPU slices (splitting any hot expert with > launch_cap_ rows into <= launch_cap_ sub-slices).
+    std::vector<MainSlice> slices;
+    slices.reserve(main_e.size() + 8);
     int64_t at = 0;
     for (int e : main_e) {
+        const int32_t tot = start_[(size_t) e + 1] - start_[(size_t) e];
         for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
-            tok_pin_[at] = pairs_[(size_t) i] / K;
-            map_pin_[pairs_[(size_t) i]] = (int32_t) at;
+            const int32_t p = pairs_[(size_t) i];
+            tok_pin_[at] = p / K;
+            pair_pin_[at] = p;
             ++at;
+        }
+        for (int32_t r0 = 0; r0 < tot; r0 += (int32_t) launch_cap_) {
+            slices.push_back({e, r0, std::min<int32_t>((int32_t) launch_cap_, tot - r0)});
         }
     }
     const int64_t main_rows = at;
-    if (!start_peer(il, T, x, peer_e, at, err)) return false;
-    if (main_rows) {
-        if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) main_rows * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) !=
-            cudaSuccess) {
-            err = "xing41 prompt: row tokens upload failed";
+
+    // Launch Peer GPU asynchronously while main GPU streams its experts.
+    prefill::PeerShare::Reduce peer_red;
+    std::vector<int32_t> peer_counts;
+    if (!start_peer(il, T, x, w, peer_e, at, peer_red, peer_counts, err)) return false;
+    const int64_t peer_end = at;
+
+    // Append CPU-tail (tok, pair) so one single H2D covers main + peer fallback + CPU-tail.
+    const int64_t cpu_off = at;
+    for (size_t i = 0; i < cpu.tok.size(); ++i) {
+        tok_pin_[at] = cpu.tok[i];
+        pair_pin_[at] = cpu.pair[i];
+        ++at;
+    }
+
+    if (at > 0) {
+        if (cudaMemcpyAsync(tok_, tok_pin_, (size_t) at * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) !=
+                cudaSuccess ||
+            cudaMemcpyAsync(pair_, pair_pin_, (size_t) at * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) !=
+                cudaSuccess) {
+            err = "xing41 prompt: row routing upload failed";
             return false;
         }
-        cudaEventRecord(host_done_, stream_);
-        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, g.n_embd, g.n_embd, T, stream_);
+    }
+    if (main_rows > 0) {
+        mmq::quantize(x, nullptr, xq_tok_, el.gu_type, E, E, T, stream_);
     }
 
     const bool nvfp4 = (el.gu_type == GGML_TYPE_NVFP4 || el.d_type == GGML_TYPE_NVFP4);
-    const bool zero_copy = mmq::read_past_bytes(el.gu_type, g.n_embd) == 0 &&
+    const bool zero_copy = mmq::read_past_bytes(el.gu_type, E) == 0 &&
                            mmq::read_past_bytes(el.d_type, g.n_ff_exp) == 0 &&
                            (!nvfp4 || (g.n_ff_exp % 4) == 0);
     const size_t down_off = m_.expert_layout(il).down_off;
     int64_t pos = 0;
-    for (size_t b0 = 0; b0 < main_e.size();) {
+    for (size_t b0 = 0; b0 < slices.size();) {
         int nb = 0;
         int64_t rows = 0, max_rows = 0;
-        while (b0 + (size_t) nb < main_e.size() && nb < kPromptStageExperts) {
-            const int64_t c = n_rows(main_e[b0 + (size_t) nb]);
-            if (nb > 0 && rows + c > cap_) break;
+        while (b0 + (size_t) nb < slices.size() && nb < kPromptStageExperts) {
+            const int64_t c = (int64_t) slices[b0 + (size_t) nb].cnt;
+            if (nb > 0 && rows + c > (int64_t) launch_cap_) break;
             rows += c;
             max_rows = std::max(max_rows, c);
             ++nb;
@@ -575,7 +777,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         cudaEventSynchronize(B.done);
         bool staged = false;
         for (int q = 0; q < nb; ++q) {
-            const int e = main_e[b0 + (size_t) q];
+            const int e = slices[b0 + (size_t) q].e;
             if (zero_copy) {
                 const core::ExpertTier::Source src = tier->locate(tl, e);
                 if (src.dev) {
@@ -594,7 +796,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         }
         if (staged) cudaEventRecord(B.copied, copy_);
         B.host[0] = 0;
-        for (int q = 0; q < nb; ++q) B.host[q + 1] = B.host[q] + (int32_t) n_rows(main_e[b0 + (size_t) q]);
+        for (int q = 0; q < nb; ++q) B.host[q + 1] = B.host[q] + slices[b0 + (size_t) q].cnt;
         cudaMemcpyAsync(B.bounds, B.host, (size_t) (nb + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         if (zero_copy) {
             cudaMemcpyAsync(B.w_gu, B.w_gu_h, (size_t) nb * sizeof(void*), cudaMemcpyHostToDevice, stream_);
@@ -603,23 +805,58 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         if (staged) cudaStreamWaitEvent(stream_, B.copied, 0);
         products(il, T, zero_copy ? nullptr : B.blobs, zero_copy ? B.w_gu : nullptr, zero_copy ? B.w_d : nullptr,
                  B.bounds, nb, pos, rows, max_rows);
+        // Each slice belongs to a single expert -> unique tokens -> race-free accum_weighted_rows.
+        for (int q = 0; q < nb; ++q) {
+            const int32_t q_off = B.host[q];
+            const int32_t q_cnt = B.host[q + 1] - q_off;
+            if (q_cnt > 0) {
+                kernels::accum_weighted_rows(out, rows_ + (size_t) q_off * (size_t) E, tok_ + pos + q_off, w,
+                                             pair_ + pos + q_off, q_cnt, E, stream_);
+            }
+        }
         cudaEventRecord(B.done, stream_);
         b0 += (size_t) nb;
         pos += rows;
     }
-    return finish(il, T, w, out, !peer_e.empty(), err);
-}
 
-bool PromptMoe::finish(int il, int T, const float* w, float* out, bool peer, std::string& err) {
-    const Geometry& g = m_.geo();
-    if (peer && !m_.tier(card_)->share_for(m_.tier_layer(il))->join(stream_, err)) return false;
-    if (cudaMemcpyAsync(map_, map_pin_, (size_t) T * (size_t) g.n_used * sizeof(int32_t), cudaMemcpyHostToDevice,
-                        stream_) != cudaSuccess) {
-        err = "xing41 prompt: row map upload failed";
-        return false;
+    // Join Peer GPU and accumulate its reduced [T, E] (or raw <= T rows) into `out`.
+    if (!peer_e.empty()) {
+        if (!share->join(stream_, err)) return false;
+        if (peer_red.active) {
+            kernels::add_inplace(out, peer_acc_, (int64_t) T * (int64_t) E, stream_);
+        } else {
+            int64_t p_off = 0;
+            for (int32_t cnt : peer_counts) {
+                if (cnt > 0) {
+                    kernels::accum_weighted_rows(out, peer_acc_ + (size_t) p_off * (size_t) E,
+                                                 tok_ + main_rows + p_off, w, pair_ + main_rows + p_off, cnt, E,
+                                                 stream_);
+                }
+                p_off += cnt;
+            }
+        }
     }
+
+    // Join short-prompt CPU-tail, upload <= 64 rows into `rows_`, and accumulate per expert.
+    if (!cpu.jobs.empty()) {
+        cpu.join();
+        const int64_t cpu_n = (int64_t) cpu.tok.size();
+        if (cudaMemcpyAsync(rows_, cpu_rows_, (size_t) cpu_n * (size_t) E * sizeof(float), cudaMemcpyHostToDevice,
+                            stream_) != cudaSuccess) {
+            err = "xing41 prompt: CPU-tail row upload failed";
+            return false;
+        }
+        int64_t c_off = 0;
+        for (int32_t cnt : cpu.exp_counts) {
+            if (cnt > 0) {
+                kernels::accum_weighted_rows(out, rows_ + (size_t) c_off * (size_t) E, tok_ + cpu_off + c_off, w,
+                                             pair_ + cpu_off + c_off, cnt, E, stream_);
+            }
+            c_off += cnt;
+        }
+    }
+    (void) peer_end;
     cudaEventRecord(host_done_, stream_);
-    weighted_sum_map(rows_, map_, w, T, g.n_used, g.n_embd, out, stream_);
     if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
         err = std::string("xing41 prompt: ") + cudaGetErrorString(ce);
         return false;

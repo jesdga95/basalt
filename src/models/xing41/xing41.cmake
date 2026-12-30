@@ -64,7 +64,7 @@ if(BUILD_TESTING)
     target_include_directories(xing41_kernels_parity
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
     )
-    target_link_libraries(xing41_kernels_parity PRIVATE xing41_kernels warnings ${_gpu_runtime_target})
+    target_link_libraries(xing41_kernels_parity PRIVATE xing41_kernels kernels cublas_library warnings ${_gpu_runtime_target})
     basalt_gpu_test(NAME xing41_kernels_parity COMMAND xing41_kernels_parity)
     set_tests_properties(xing41_kernels_parity PROPERTIES SKIP_RETURN_CODE 77)
 

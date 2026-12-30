@@ -149,11 +149,12 @@ int XingSession::window_cap_card(int card, int want_tokens) {
     const uint64_t own = own_all > held ? own_all - held : 0;
     const uint64_t scratch = forward_[card] ? forward_[card]->scratch_bytes() : 0;
 
+    const bool peer_share = model_.tier(card) && model_.tier(card)->peer_share() != nullptr;
     auto fit_cap = [&](uint64_t avail) -> int {
-        if (xing41_window_bytes(pack, context_, goal) <= avail) return goal;
+        if (xing41_window_bytes(pack, context_, goal, peer_share) <= avail) return goal;
         for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {
             if (want >= goal) continue;
-            if (xing41_window_bytes(pack, context_, want) <= avail) return want;
+            if (xing41_window_bytes(pack, context_, want, peer_share) <= avail) return want;
             if (want == 1) break;
         }
         return 0;
@@ -177,7 +178,7 @@ int XingSession::window_cap_card(int card, int want_tokens) {
         } else {
             bool borrowed = false;
             auto try_lend = [&](int want) -> bool {
-                const uint64_t total_need = own + xing41_window_bytes(pack, context_, want) + kWindowMargin;
+                const uint64_t total_need = own + xing41_window_bytes(pack, context_, want, peer_share) + kWindowMargin;
                 const uint64_t need_free = total_need > scratch ? (total_need - scratch) : 0;
                 return t->lend(need_free);
             };

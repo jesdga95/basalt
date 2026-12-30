@@ -60,31 +60,46 @@ bool XingForward::swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* ou
     return proj(w_d, s_.ff_h, out, T, E, ff_dim, err);
 }
 
-bool XingForward::shared_experts(int layer, const float* normed, int T, std::string& err, const void* q8_override) {
+bool XingForward::shared_experts(int layer, const float* normed, int T, float* out, std::string& err,
+                                 const void* q8_override) {
     const int sh = geo_.n_shared * geo_.n_ff_exp;
     if (sh <= 0) return true;
     const int E = geo_.n_embd;
     const DevTensor* w_g = model_.tensor(layer, "ffn_gate_shexp.weight");
-    const void* q8_in = (T <= kMmvqCols) ? q8_override : nullptr;
-    if (!q8_in && !quantize_act(normed, T, E, w_g ? w_g->type : -1, err)) return false;
-    if (!proj(w_g, normed, s_.ff_g, T, sh, E, err, /*q8_ready=*/true, q8_in)) return false;
-    if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s_.ff_u, T, sh, E, err, /*q8_ready=*/true, q8_in))
-        return false;
-    return swiglu_down(model_.tensor(layer, "ffn_down_shexp.weight"), T, sh, s_.sh_out, err);
+    const DevTensor* w_u = model_.tensor(layer, "ffn_up_shexp.weight");
+    const DevTensor* w_d = model_.tensor(layer, "ffn_down_shexp.weight");
+    for (int a0 = 0; a0 < T; a0 += kAttStripe) {
+        const int A = std::min(kAttStripe, T - a0);
+        const float* x_s = normed + (size_t) a0 * (size_t) E;
+        float* y_s = out + (size_t) a0 * (size_t) E;
+        const void* q8_in = (T <= kMmvqCols && a0 == 0) ? q8_override : nullptr;
+        if (!q8_in && !quantize_act(x_s, A, E, w_g ? w_g->type : -1, err)) return false;
+        if (!proj(w_g, x_s, s_.ff_g, A, sh, E, err, /*q8_ready=*/true, q8_in)) return false;
+        if (!proj(w_u, x_s, s_.ff_u, A, sh, E, err, /*q8_ready=*/true, q8_in)) return false;
+        if (!swiglu_down(w_d, A, sh, y_s, err)) return false;
+    }
+    return true;
 }
 
 bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     const int E = geo_.n_embd;
     cudaStream_t st = session_.stream(card_);
 
-    // Leading dense MLP layers (0..n_dense-1).
+    // Leading dense MLP layers (0..n_dense-1), striped by kAttStripe.
     if (geo_.is_dense_mlp(layer)) {
         const DevTensor* w_g = model_.tensor(layer, "ffn_gate.weight");
-        if (!quantize_act(normed, T, E, w_g ? w_g->type : -1, err)) return false;
-        if (!proj(w_g, normed, s_.ff_g, T, geo_.n_ff, E, err, /*q8_ready=*/true)) return false;
-        if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s_.ff_u, T, geo_.n_ff, E, err, /*q8_ready=*/true))
-            return false;
-        return swiglu_down(model_.tensor(layer, "ffn_down.weight"), T, geo_.n_ff, s_.ffn_out, err);
+        const DevTensor* w_u = model_.tensor(layer, "ffn_up.weight");
+        const DevTensor* w_d = model_.tensor(layer, "ffn_down.weight");
+        for (int a0 = 0; a0 < T; a0 += kAttStripe) {
+            const int A = std::min(kAttStripe, T - a0);
+            const float* x_s = normed + (size_t) a0 * (size_t) E;
+            float* y_s = s_.ffn_out + (size_t) a0 * (size_t) E;
+            if (!quantize_act(x_s, A, E, w_g ? w_g->type : -1, err)) return false;
+            if (!proj(w_g, x_s, s_.ff_g, A, geo_.n_ff, E, err, /*q8_ready=*/true)) return false;
+            if (!proj(w_u, x_s, s_.ff_u, A, geo_.n_ff, E, err, /*q8_ready=*/true)) return false;
+            if (!swiglu_down(w_d, A, geo_.n_ff, y_s, err)) return false;
+        }
+        return true;
     }
 
     // MoE layers (n_dense..n_layers-1).
@@ -107,28 +122,30 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     ra.k = K;
     ra.weight_scale = geo_.routed_scale;
     ra.gate = kernels::RouterGate::Sigmoid;
-    kernels::router(normed, gate, bias, T, ra, s_.rlogits, s_.rids, s_.rweights, st);
+    for (int a0 = 0; a0 < T; a0 += kAttStripe) {
+        const int A = std::min(kAttStripe, T - a0);
+        kernels::router(normed + (size_t) a0 * (size_t) E, gate, bias, A, ra, s_.rlogits,
+                        s_.rids + (size_t) a0 * (size_t) K, s_.rweights + (size_t) a0 * (size_t) K, st);
+    }
 
-    // Batched prompt prefill path (T > kExpertRows): group pairs by expert, overlap router-ID D2H with shared experts,
-    // and execute all routed experts via Tensor-Core MMQ + 2-GPU PeerShare.
+    // Batched prompt prefill path (T > kExpertRows): write shared_experts directly into s_.ffn_out (or zero it) while
+    // overlapping router-ID D2H, then stream routed experts directly into s_.ffn_out via accum_weighted_rows.
     if (T > kExpertRows && prompt_moe_) {
         if (!ensure_host_rows(T, err)) return false;
         if (!prompt_moe_->start_ids(s_.rids, h_ids_, T, err)) return false;
-        if (!shared_experts(layer, normed, T, err)) return false;
-        if (!prompt_moe_->wait_ids(err)) return false;
-        if (!prompt_moe_->routed(layer, T, normed, h_ids_, s_.rweights, s_.ffn_out, err)) return false;
         if (geo_.n_shared * geo_.n_ff_exp > 0) {
-            kernels::add_inplace(s_.ffn_out, s_.sh_out, (int64_t) T * E, st);
+            if (!shared_experts(layer, normed, T, s_.ffn_out, err)) return false;
+        } else if (!ck(cudaMemsetAsync(s_.ffn_out, 0, (size_t) T * (size_t) E * sizeof(float), st), "ffn_out clear",
+                       err)) {
+            return false;
         }
-        return true;
+        if (!prompt_moe_->wait_ids(err)) return false;
+        return prompt_moe_->routed(layer, T, normed, h_ids_, s_.rweights, s_.ffn_out, err);
     }
 
     if (!ensure_host_rows(T, err) ||
         !ck(cudaMemcpyAsync(h_ids_, s_.rids, (size_t) T * (size_t) K * sizeof(int32_t), cudaMemcpyDeviceToHost, st),
-            "router ids download", err) ||
-        !ck(cudaMemcpyAsync(h_x_, normed, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, st),
-            "router act download", err) ||
-        !ck(core::window_sync::host_sync(st), "router sync", err))
+            "router ids download", err))
         return false;
 
     core::PeerExperts* peer = tier->peer_for(tl);
@@ -136,9 +153,13 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
 
     for (int t0 = 0; t0 < T; t0 += kExpertRows) {
         const int nt = std::min(kExpertRows, T - t0);
+        if (!ck(cudaMemcpyAsync(h_x_, normed + (size_t) t0 * (size_t) E, (size_t) nt * (size_t) E * sizeof(float),
+                                cudaMemcpyDeviceToHost, st),
+                "router act download", err) ||
+            !ck(core::window_sync::host_sync(st), "router sync", err))
+            return false;
         if (peer) {
-            std::memcpy(model_.host_act(card_), h_x_ + (size_t) t0 * (size_t) E,
-                        (size_t) nt * (size_t) E * sizeof(float));
+            std::memcpy(model_.host_act(card_), h_x_, (size_t) nt * (size_t) E * sizeof(float));
             if (!peer->arm(L, model_.host_act(card_), nt, K, core::policy::peer_groups(nt), err)) return false;
             armed.peer = peer;
         }
@@ -186,7 +207,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
             cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
             reading = reading || lk.reading[i];
         }
-        if (cpu) tier->start_cpu_window(tl, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_));
+        if (cpu) tier->start_cpu_window(tl, h_x_, lk, use, model_.host_rows(card_));
 
         RowPtrs rp{};
         for (int r = 0; r < nt * K; ++r) {
@@ -225,8 +246,8 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (ngh) run_gpu(held, ngh, neh, plan_dev_[0]);
         if (peer && !peer->run_fetched(err)) return false;
         // Run shared experts BEFORE awaiting PCIe expert fetches so GPU 0 overlaps dense work with DMA + CPU + Peer.
-        // When T <= kExpertRows, x_q8_ already holds native_q8_1(normed), avoiding a duplicate quantization kernel.
-        if (t0 == 0 && !shared_experts(layer, normed, T, err, (T == nt) ? x_q8_ : nullptr)) return false;
+        // x_q8_ already holds native_q8_1(normed + t0*E), avoiding a duplicate quantization kernel.
+        if (!shared_experts(layer, normed + (size_t) t0 * (size_t) E, nt, s_.sh_out, err, x_q8_)) return false;
         if (n_fetched) {
             fetched.start[ngf] = nef;
             fetched.ng[0] = ngf;
@@ -244,11 +265,14 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         }
         weighted_sum_block(rp, s_.rweights + (size_t) t0 * (size_t) K, nt, K, E,
                            s_.ffn_out + (size_t) t0 * (size_t) E, st);
+        if (geo_.n_shared * geo_.n_ff_exp > 0) {
+            kernels::add_inplace(s_.ffn_out + (size_t) t0 * (size_t) E, s_.sh_out, (int64_t) nt * E, st);
+        }
 
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(tl, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_),
+            tier->start_cpu_window(tl, h_x_, lk, use, model_.host_rows(card_),
                                    /*reading=*/true);
             tier->finish_cpu();
         }
@@ -258,10 +282,6 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (!peer_ok) return false;
         if (cpu || reading) tier->promote(tl, lk);
         tier->mark_gap(st);
-    }
-
-    if (geo_.n_shared * geo_.n_ff_exp > 0) {
-        kernels::add_inplace(s_.ffn_out, s_.sh_out, (int64_t) T * E, st);
     }
     return true;
 }

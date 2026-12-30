@@ -2,7 +2,9 @@
 #include "models/xing41/kernels/mla_dsa.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/elementwise.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -460,6 +462,191 @@ void test_mla_split_k(bool fp8) {
     }
 }
 
+void test_tc_indexer(bool fp8) {
+    std::mt19937 rng(fp8 ? 9021 : 9022);
+    const int SEQ = 620;
+    const int T = 16;
+    const int IH = 16;
+    const int ID = 128;
+    const int ROPE = 64;
+    const int TOPK = 64;
+    const int TILE = 256;
+
+    const RopeTable rt = make_yarn_rope_table(ROPE, 10000.0f, 32.0f, 4096, 32.0f, 1.0f);
+    DevBuf<float> d_rope_step(32);
+    d_rope_step.upload(std::vector<float>(rt.step, rt.step + 32));
+
+    auto h_iq_all = rand_vec(rng, (size_t) SEQ * IH * ID, 0.4f);
+    auto h_ik_all = rand_vec(rng, (size_t) SEQ * ID, 0.4f);
+    auto h_knw = rand_vec(rng, ID, 0.5f);
+    auto h_knb = rand_vec(rng, ID, 0.1f);
+    auto h_iw = rand_vec(rng, (size_t) T * IH, 0.5f);
+    std::vector<int32_t> pos_all(SEQ);
+    for (int i = 0; i < SEQ; ++i) pos_all[i] = i;
+
+    const size_t idx_row_bytes = fp8 ? (size_t) kIdxFp4RowBytes : (size_t) ID * 2;
+    DevBuf<float> d_iq_all(h_iq_all.size()), d_ik_all(h_ik_all.size()), d_knw(ID), d_knb(ID);
+    DevBuf<int32_t> d_pos_all(SEQ);
+    DevBuf<uint8_t> d_idx_cache((size_t) SEQ * idx_row_bytes);
+    d_iq_all.upload(h_iq_all);
+    d_ik_all.upload(h_ik_all);
+    d_knw.upload(h_knw);
+    d_knb.upload(h_knb);
+    d_pos_all.upload(pos_all);
+    dsa_indexer_prepare(d_iq_all.p, d_ik_all.p, d_knw.p, d_knb.p, d_pos_all.p, SEQ, IH, ID, ROPE, 1e-6f, d_rope_step.p,
+                        d_idx_cache.p, fp8, nullptr);
+
+    // Query last T tokens [SEQ-T .. SEQ-1]
+    const int q0 = SEQ - T;
+    std::vector<int32_t> q_pos(T);
+    for (int t = 0; t < T; ++t) q_pos[t] = q0 + t;
+    DevBuf<int32_t> d_qpos(T);
+    DevBuf<float> d_iw(h_iw.size());
+    d_qpos.upload(q_pos);
+    d_iw.upload(h_iw);
+
+    DevBuf<float> d_sc_ref((size_t) T * SEQ), d_sc_tc((size_t) T * SEQ);
+    DevBuf<int32_t> d_sel_ref((size_t) T * TOPK), d_sel_tc((size_t) T * TOPK);
+    const float* d_iq_q = d_iq_all.p + (size_t) q0 * IH * ID;
+    dsa_indexer_topk(d_iq_q, d_iw.p, d_idx_cache.p, d_qpos.p, T, IH, ID, TOPK, fp8, d_sc_ref.p, SEQ, d_sel_ref.p,
+                     nullptr);
+
+    // BF16 TC-indexer path
+    cublasHandle_t blas = nullptr;
+    check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS, "cublasCreate in tc_indexer test");
+    DevBuf<uint16_t> d_q_bf16((size_t) T * IH * ID), d_k_bf16((size_t) TILE * ID);
+    DevBuf<float> d_dots((size_t) T * IH * TILE);
+    basalt::kernels::f32_to_bf16_bulk(d_iq_q, d_q_bf16.p, (int64_t) T * IH * ID, nullptr);
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int k0 = 0; k0 < SEQ; k0 += TILE) {
+        const int kn = std::min(TILE, SEQ - k0);
+        dsa_dequant_idx_k_bf16(d_idx_cache.p, k0, kn, ID, fp8, d_k_bf16.p, nullptr);
+        check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, kn, T * IH, ID, &alpha, d_k_bf16.p, CUDA_R_16BF, ID,
+                           d_q_bf16.p, CUDA_R_16BF, ID, &beta, d_dots.p, CUDA_R_32F, kn, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP) == CUBLAS_STATUS_SUCCESS,
+              "cublasGemmEx BF16 TC indexer");
+        dsa_indexer_reduce_tile(d_dots.p, d_iw.p, d_qpos.p, T, IH, ID, TOPK, k0, kn, d_sc_tc.p, SEQ, nullptr);
+    }
+    dsa_indexer_select_cached(d_sc_tc.p, SEQ, d_qpos.p, T, TOPK, d_sel_tc.p, nullptr);
+    ck(cudaDeviceSynchronize(), "tc_indexer sync");
+    cublasDestroy(blas);
+
+    const auto sc_ref = d_sc_ref.download();
+    const auto sc_tc = d_sc_tc.download();
+    double num = 0.0, den = 0.0;
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k <= q_pos[t]; ++k) {
+            const double a = sc_tc[(size_t) t * SEQ + k];
+            const double b = sc_ref[(size_t) t * SEQ + k];
+            num += (a - b) * (a - b);
+            den += b * b;
+        }
+    }
+    const double rel = std::sqrt(num / std::max(den, 1e-12));
+    const auto sel_ref = d_sel_ref.download();
+    const auto sel_tc = d_sel_tc.download();
+    int match = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<int32_t> a(sel_ref.begin() + t * TOPK, sel_ref.begin() + (t + 1) * TOPK);
+        std::vector<int32_t> b(sel_tc.begin() + t * TOPK, sel_tc.begin() + (t + 1) * TOPK);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        size_t i = 0, j = 0;
+        while (i < a.size() && j < b.size()) {
+            if (a[i] == b[j]) { ++match; ++i; ++j; }
+            else if (a[i] < b[j]) ++i;
+            else ++j;
+        }
+    }
+    const double overlap = (double) match / (double) (T * TOPK);
+    std::printf("  tc_indexer (%s, SEQ=%d, T=%d, top_k=%d): score_rel_l2=%.3e topk_overlap=%.4f\n",
+                fp8 ? "fp8" : "fp16", SEQ, T, TOPK, rel, overlap);
+    check(rel < 1e-2, "BF16 TC indexer scores match FP32 scorer within 1e-2");
+    check(overlap > 0.98, "BF16 TC indexer top-K overlap > 98%");
+}
+
+void test_mla_mma512(bool fp8) {
+    std::mt19937 rng(fp8 ? 8101 : 8102);
+    const int SEQ = 300;
+    const int T = 4;
+    const int NH = 64;
+    const int NOPE = 128;
+    const int ROPE = 64;
+    const int LORA = 512;
+    const int TOPK = 256;
+    const float attn_scale = yarn_attn_scale(NOPE + ROPE, 32.0f, 1.0f);
+
+    const RopeTable rt = make_yarn_rope_table(ROPE, 10000.0f, 32.0f, 4096, 32.0f, 1.0f);
+    DevBuf<float> d_rope_step(32);
+    d_rope_step.upload(std::vector<float>(rt.step, rt.step + 32));
+
+    auto h_kva = rand_vec(rng, (size_t) SEQ * (LORA + ROPE), 0.35f);
+    auto h_kvnw = rand_vec(rng, LORA, 0.5f);
+    std::vector<int32_t> pos_all(SEQ);
+    for (int i = 0; i < SEQ; ++i) pos_all[i] = i;
+    auto h_q_dummy = rand_vec(rng, (size_t) SEQ * NH * (NOPE + ROPE), 0.1f);
+
+    const size_t kv_row_bytes = fp8 ? (size_t) kDsaFp8RowBytes : (size_t) (LORA + ROPE) * 2;
+    DevBuf<float> d_qd(h_q_dummy.size()), d_kva(h_kva.size()), d_kvnw(LORA);
+    DevBuf<int32_t> d_pos_all(SEQ);
+    DevBuf<uint8_t> d_kv_cache((size_t) SEQ * kv_row_bytes);
+    d_qd.upload(h_q_dummy);
+    d_kva.upload(h_kva);
+    d_kvnw.upload(h_kvnw);
+    d_pos_all.upload(pos_all);
+    dsa_qkv_rope_and_store(d_qd.p, d_kva.p, d_kvnw.p, d_pos_all.p, SEQ, NH, NOPE, ROPE, LORA, 1e-6f, d_rope_step.p,
+                           d_kv_cache.p, fp8, nullptr);
+
+    auto h_q = rand_vec(rng, (size_t) T * NH * (NOPE + ROPE), 0.3f);
+    auto h_qlat = rand_vec(rng, (size_t) NH * T * LORA, 0.25f);
+    std::vector<int32_t> h_sel((size_t) T * TOPK, -1);
+    const int actives[4] = {TOPK, 80, 17, 1};
+    for (int t = 0; t < T; ++t) {
+        for (int j = 0; j < actives[t]; ++j) h_sel[(size_t) t * TOPK + j] = (j * 5 + t * 11) % SEQ;
+    }
+
+    DevBuf<float> d_q(h_q.size()), d_qlat(h_qlat.size()), d_ref((size_t) NH * T * LORA);
+    DevBuf<int32_t> d_sel(h_sel.size());
+    DevBuf<uint16_t> d_mma_f16((size_t) NH * T * LORA);
+    d_q.upload(h_q);
+    d_qlat.upload(h_qlat);
+    d_sel.upload(h_sel);
+
+    dsa_mla_attention_preabsorbed(d_qlat.p, d_q.p, d_kv_cache.p, d_sel.p, T, NH, NOPE, TOPK, attn_scale, fp8,
+                                  d_ref.p, nullptr);
+    const bool launched = dsa_mla_attention_preabsorbed_f16(d_qlat.p, d_q.p, d_kv_cache.p, d_sel.p, T, NH, NOPE, TOPK,
+                                                            attn_scale, fp8, d_mma_f16.p, nullptr);
+    ck(cudaDeviceSynchronize(), "mla_mma512 sync");
+    check(launched, "mla_mma512 launched on sm_80+");
+    const auto ref = d_ref.download();
+    const auto mma_u16 = d_mma_f16.download();
+    std::vector<float> mma_f32(mma_u16.size());
+    for (size_t i = 0; i < mma_u16.size(); ++i) {
+        const uint16_t h = mma_u16[i];
+        const uint32_t s = (uint32_t) (h & 0x8000u) << 16;
+        const uint32_t e = (h >> 10) & 0x1fu;
+        const uint32_t m = h & 0x03ffu;
+        uint32_t f = 0;
+        if (e == 0) {
+            if (m != 0) {
+                float v = std::ldexp((float) m, -24);
+                mma_f32[i] = s ? -v : v;
+                continue;
+            }
+            f = s;
+        } else if (e == 31) {
+            f = s | 0x7f800000u | (m << 13);
+        } else {
+            f = s | ((e + 112u) << 23) | (m << 13);
+        }
+        std::memcpy(&mma_f32[i], &f, 4);
+    }
+    const double diff = rel_l2(mma_f32, ref);
+    std::printf("  mla_mma512 (%s, NH=%d, T=%d, top_k=%d): rel_l2 vs scalar = %.3e\n", fp8 ? "fp8" : "fp16", NH, T,
+                TOPK, diff);
+    check(diff < 3e-3, "mla_mma512 matches scalar FP32 within 3e-3");
+}
+
 }  // namespace
 
 int main() {
@@ -474,6 +661,10 @@ int main() {
     test_ops();
     test_mla_split_k(false);
     test_mla_split_k(true);
+    test_tc_indexer(false);
+    test_tc_indexer(true);
+    test_mla_mma512(false);
+    test_mla_mma512(true);
     if (g_fail) {
         std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
         return 1;

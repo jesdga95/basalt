@@ -5,6 +5,7 @@
 //   - Explicit YaRN attention scale (includes mscale^2).
 //   - Pure causal top-K selection (win_size == 0; IndexShare layers reuse the previous full layer's out_idx).
 #include "models/xing41/kernels/mla_dsa.hpp"
+#include "models/xing41/kernels/mla_dsa_mma512.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -259,6 +260,54 @@ __global__ void dsa_indexer_score_128_kernel(const float* __restrict__ iq, const
         }
         if (lane == 0) out[k] = total;
     }
+}
+
+// Dequantizes `n_keys` rows of `idx_k_cache[k0 .. k0+n_keys)` into BF16 `[n_keys, idx_dim]` for Tensor-Core GEMM.
+// Every MXFP4 E2M1 value (3-bit mantissa, 8-bit UE8M0 exponent) is bit-exact in BF16.
+__global__ void dsa_dequant_idx_k_bf16_kernel(const uint8_t* __restrict__ idx_k_cache, int k0, int idx_dim, bool fp8,
+                                              uint16_t* __restrict__ k_bf16) {
+    const int r = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= idx_dim) return;
+    const size_t cell = (size_t) (k0 + r);
+    float v;
+    if (!fp8) {
+        const __half* row = reinterpret_cast<const __half*>(idx_k_cache) + cell * (size_t) idx_dim;
+        v = __half2float(row[d]);
+    } else {
+        const uint8_t* row = idx_k_cache + cell * (size_t) kIdxFp4RowBytes;
+        const uint8_t byte = row[d >> 1];
+        const uint8_t nib = (d & 1) ? (byte >> 4) : (byte & 0x0Fu);
+        const uint8_t exp_u = row[64 + (d >> 5)];
+        const float sc = exp_u ? __uint_as_float((uint32_t) exp_u << 23) : 5.87747175e-39f;
+        v = kE2M1[nib] * sc;
+    }
+    k_bf16[(size_t) r * (size_t) idx_dim + d] = __bfloat16_as_ushort(__float2bfloat16(v));
+}
+
+// Reduces cuBLAS dot products `dots[(t * idx_heads + h) * tile_k + j]` across heads into `scores_buf[t * stride + k0 + j]`.
+__global__ void dsa_indexer_reduce_tile_kernel(const float* __restrict__ dots, const float* __restrict__ iweights,
+                                               const int32_t* __restrict__ pos, int idx_heads, int idx_dim, int top_k,
+                                               int k0, int tile_k, float* __restrict__ scores_buf, int scores_stride) {
+    const int t = blockIdx.y;
+    const int seq_len = pos[t] + 1;
+    if (seq_len <= top_k) return;
+
+    __shared__ float sw[64];
+    const float wscale = rsqrtf((float) (idx_dim * idx_heads));
+    if (threadIdx.x < idx_heads) sw[threadIdx.x] = iweights[(size_t) t * (size_t) idx_heads + threadIdx.x] * wscale;
+    __syncthreads();
+
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= tile_k || k0 + j >= seq_len) return;
+
+    const float* base = dots + (size_t) t * (size_t) idx_heads * (size_t) tile_k + j;
+    float total = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) {
+        const float d = base[(size_t) h * (size_t) tile_k];
+        if (d > 0.0f) total = fmaf(d, sw[h], total);
+    }
+    scores_buf[(size_t) t * (size_t) scores_stride + (size_t) (k0 + j)] = total;
 }
 
 // Single-block radix Top-K per token (exact tie-breaking: lower index wins; -1 padded when seq_len < top_k).
@@ -667,6 +716,33 @@ void dsa_indexer_topk(const float* iq, const float* iweights, const uint8_t* idx
                                                                           out_idx);
 }
 
+void dsa_dequant_idx_k_bf16(const uint8_t* idx_k_cache, int k0, int n_keys, int idx_dim, bool fp8, uint16_t* k_bf16,
+                            void* stream) {
+    if (n_keys <= 0 || idx_dim <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    dsa_dequant_idx_k_bf16_kernel<<<(unsigned) n_keys, (unsigned) idx_dim, 0, st>>>(idx_k_cache, k0, idx_dim, fp8,
+                                                                                    k_bf16);
+}
+
+void dsa_indexer_reduce_tile(const float* dots, const float* iweights, const int32_t* pos, int n_tokens, int idx_heads,
+                             int idx_dim, int top_k, int k0, int tile_k, float* scores_buf, int scores_stride,
+                             void* stream) {
+    if (n_tokens <= 0 || tile_k <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    constexpr int kThreads = 256;
+    const unsigned gx = (unsigned) ((tile_k + kThreads - 1) / kThreads);
+    dsa_indexer_reduce_tile_kernel<<<dim3(gx, (unsigned) n_tokens), kThreads, 0, st>>>(
+        dots, iweights, pos, idx_heads, idx_dim, top_k, k0, tile_k, scores_buf, scores_stride);
+}
+
+void dsa_indexer_select_cached(const float* scores_buf, int scores_stride, const int32_t* pos, int n_tokens, int top_k,
+                               int32_t* out_idx, void* stream) {
+    if (n_tokens <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    dsa_indexer_select_causal_kernel<<<(unsigned) n_tokens, 256, 0, st>>>(scores_buf, scores_stride, pos, top_k,
+                                                                          out_idx);
+}
+
 void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
                                    const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
                                    float attn_scale, bool fp8, float* o_lat, void* stream, float* split_ws,
@@ -700,6 +776,37 @@ void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, cons
         q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, chunk, attn_scale, fp8, part_o, part_ml);
     const dim3 cgrid((unsigned) n_heads, (unsigned) n_tokens);
     dsa_mla_combine_gqa512_kernel<<<cgrid, 256, 0, st>>>(part_o, part_ml, n_splits, n_heads, n_tokens, o_lat);
+}
+
+bool dsa_mla_attention_preabsorbed_f16(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
+                                       const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
+                                       float attn_scale, bool fp8, uint16_t* o_lat_f16, void* stream) {
+    if (n_tokens <= 0) return true;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+    static basalt::kernels::mma_f16::MmaSmemCache cache_fp8;
+    static basalt::kernels::mma_f16::MmaSmemCache cache_fp16;
+    constexpr size_t smem = dsa_mma512_smem();
+    const bool ready = fp8 ? basalt::kernels::mma_f16::mma_smem_ready(
+                                 cache_fp8, dsa_mla_attention_preabsorbed_mma512_kernel<true>, smem)
+                           : basalt::kernels::mma_f16::mma_smem_ready(
+                                 cache_fp16, dsa_mla_attention_preabsorbed_mma512_kernel<false>, smem);
+    if (!ready) return false;
+    cudaStream_t st = (cudaStream_t) stream;
+    constexpr int M = 16 * kDsaMmaG;
+    const dim3 grid((unsigned) ((n_heads + M - 1) / M), (unsigned) n_tokens);
+    if (fp8) {
+        dsa_mla_attention_preabsorbed_mma512_kernel<true><<<grid, 256, smem, st>>>(
+            q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, attn_scale, o_lat_f16);
+    } else {
+        dsa_mla_attention_preabsorbed_mma512_kernel<false><<<grid, 256, smem, st>>>(
+            q_lat, q_full, kv_cache, sel_idx, n_tokens, n_heads, qk_nope, top_k, attn_scale, o_lat_f16);
+    }
+    return true;
+#else
+    (void) q_lat; (void) q_full; (void) kv_cache; (void) sel_idx; (void) n_heads;
+    (void) qk_nope; (void) top_k; (void) attn_scale; (void) fp8; (void) o_lat_f16; (void) stream;
+    return false;
+#endif
 }
 
 }  // namespace basalt::models::xing41

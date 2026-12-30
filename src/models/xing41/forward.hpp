@@ -20,16 +20,19 @@ class XingModel;
 class XingSession;
 struct DevTensor;
 
-inline constexpr int kMaxPrefillChunk = 512;
-inline constexpr int kShortPrefillChunk = 128;
+inline constexpr int kMaxPrefillChunk = 8192;
+inline constexpr int kShortPrefillChunk = 256;
+inline constexpr int kAttStripe = 256;
 inline constexpr int kIdxScoreRows = 16;
+inline constexpr int kIdxKeyTile = 512;
+inline constexpr int kIdxTcRows = 32;
 inline constexpr int kMmvqCols = 8;
 
 /// Fixed device bytes held by XingForward outside a per-window scratch allocation.
 uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack);
 
 /// Per-window scratch + releasable prefill staging bytes needed for `tokens` rows at `context`.
-uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens);
+uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens, bool peer_share = false);
 
 class XingForward {
 public:
@@ -85,6 +88,9 @@ private:
         float* iq = nullptr;
         float* ik = nullptr;
         float* iw = nullptr;
+        uint16_t* idx_q_bf16 = nullptr;
+        uint16_t* idx_k_bf16 = nullptr;
+        float* idx_dots = nullptr;
         int32_t* sel_idx = nullptr;
 
         // Dense / Shared / Routed MLP
@@ -115,9 +121,10 @@ private:
     bool quantize_act(const float* x, int T, int K, int w_type, std::string& err);
     const float* f32_weight(int layer, const char* suffix, std::string& err);
 
-    bool attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err);
+    bool attention(int layer, const float* normed, int T, int64_t pos0, std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
-    bool shared_experts(int layer, const float* normed, int T, std::string& err, const void* q8_override = nullptr);
+    bool shared_experts(int layer, const float* normed, int T, float* out, std::string& err,
+                        const void* q8_override = nullptr);
     bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);
     bool run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
 
