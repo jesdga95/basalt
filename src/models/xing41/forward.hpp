@@ -32,14 +32,24 @@ uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens);
 
 class XingForward {
 public:
-    XingForward(XingSession& session, std::string& err);
+    XingForward(XingSession& session, int card, std::string& err);
     ~XingForward();
 
     XingForward(const XingForward&) = delete;
     XingForward& operator=(const XingForward&) = delete;
 
-    /// Runs `n_tokens` starting at `pos0`. If `want_logits`, computes logits for the last row into session.logits().
+    /// Card 0 (or single GPU): embeds `tokens` and runs layers [0, l_end_). Computes logits if head card & want_logits.
     bool run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+
+    /// Card 1 (split mode): prepares scratch and uploads `pos` for `n_tokens` before receiving handoff into hidden/sel_idx.
+    bool prepare_split_input(int n_tokens, int64_t pos0, std::string& err);
+
+    /// Card 1 (split mode): runs layers [l_begin_, l_end_) from already-populated `s_.x` (and `s_.sel_idx` if needed).
+    bool run_from_hidden(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+
+    /// Device buffers for cross-card split handoff.
+    float* hidden_dev() const { return s_.x; }
+    int32_t* sel_idx_dev() const { return s_.sel_idx; }
 
     /// Copies the last row's logits [n_vocab] from session.logits() to host `out`.
     bool copy_logits(float* out, std::string& err);
@@ -47,6 +57,8 @@ public:
     /// Releases wide prompt scratch back down to decode size.
     void release_wide_window();
 
+    int card() const { return card_; }
+    int device() const { return device_; }
     int window_cap() const { return cap_; }
     uint64_t held_bytes() const { return held_bytes_; }
     uint64_t scratch_bytes() const;
@@ -106,10 +118,15 @@ private:
     bool mlp(int layer, const float* normed, int T, std::string& err);
     bool shared_experts(int layer, const float* normed, int T, std::string& err);
     bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);
+    bool run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
 
     XingSession& session_;
     const XingModel& model_;
     const Geometry& geo_;
+    int card_ = 0;
+    int device_ = 0;
+    int l_begin_ = 0;
+    int l_end_ = 0;
 
     cublasHandle_t cublas_ = nullptr;
     void* cublas_ws_ = nullptr;

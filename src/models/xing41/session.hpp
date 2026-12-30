@@ -1,4 +1,4 @@
-// src/models/xing41/session.hpp - single-slot Xing4.1-Flash ModelSession.
+// src/models/xing41/session.hpp - single-slot Xing4.1-Flash ModelSession (1 GPU, peer GPUs, or 2-GPU layer split).
 #pragma once
 
 #include "basalt/kernels/sampler.hpp"
@@ -25,15 +25,15 @@ public:
     XingSession& operator=(const XingSession&) = delete;
 
     const XingModel& model() const { return model_; }
-    XingCaches& caches() { return caches_; }
-    int device() const { return device_; }
-    cudaStream_t stream() const { return stream_; }
+    XingCaches& caches(int card = 0) { return caches_[card]; }
+    int device(int card = 0) const { return card_dev_[card]; }
+    cudaStream_t stream(int card = 0) const { return stream_[card]; }
     float* logits() { return logits_; }
     const float* logits() const { return logits_; }
     int n_vocab() const { return n_vocab_; }
     uint64_t context() const { return context_; }
 
-    XingForward* forward(std::string& err);
+    XingForward* forward(int card, std::string& err);
 
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -50,11 +50,16 @@ public:
 
 private:
     int window_cap();
+    int window_cap_card(int card);
+    bool ensure_handoff_host(int tokens, std::string& err);
+    bool run_piece(const int32_t* tokens, int piece, int64_t pos0, bool want_logits, std::string& err);
 
     XingModel& model_;
-    int device_ = 0;
-    cudaStream_t stream_ = nullptr;
-    XingCaches caches_;
+    int cards_ = 1;
+    int head_card_ = 0;
+    int card_dev_[2] = {0, 0};
+    cudaStream_t stream_[2] = {nullptr, nullptr};
+    XingCaches caches_[2];
     uint64_t context_ = 0;
     int n_vocab_ = 0;
     float* logits_ = nullptr;
@@ -69,9 +74,17 @@ private:
     bool bias_on_ = false;
     uint64_t draws_ = 0;
     kernels::SamplerParams sampling_{};
-    std::unique_ptr<XingForward> forward_;
+    std::unique_ptr<XingForward> forward_[2];
     std::string fwd_err_;
-    bool lent_ = false;
+    bool lent_[2] = {false, false};
+
+    // Cross-card activation + optional IndexShare handoff (split mode only)
+    cudaEvent_t handoff_ev_ = nullptr;
+    cudaEvent_t handoff_read_ev_ = nullptr;
+    bool handoff_read_armed_ = false;
+    float* h_handoff_x_ = nullptr;
+    int32_t* h_handoff_sel_ = nullptr;
+    int handoff_cap_ = 0;
 };
 
 std::unique_ptr<model::ModelSession> make_session_impl(XingModel& model, uint64_t context, bool fp8, std::string& err);

@@ -25,7 +25,7 @@ bool ck_blas(cublasStatus_t st, const char* what, std::string& err) {
 }  // namespace
 
 bool XingForward::attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err) {
-    cudaStream_t st = session_.stream();
+    cudaStream_t st = session_.stream(card_);
     const int E = geo_.n_embd;
     const int H = geo_.n_head;
     const int q_lora = geo_.q_lora;
@@ -34,7 +34,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
     const int qk_rope = geo_.qk_rope;
     const int qk_hd = geo_.qk_head_dim();
     const int v_dim = geo_.v_dim;
-    const bool fp8 = session_.caches().fp8();
+    const bool fp8 = session_.caches(card_).fp8();
 
     // 1. All projections reading `normed`: quantize once and reuse across q_a, kv_a, and (on full layers) indexer.wk.
     const bool full_idx = geo_.is_full_indexer(layer);
@@ -69,7 +69,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
     const float* kv_a_norm = f32_weight(layer, "attn_kv_a_norm.weight", err);
     if (!kv_a_norm) return false;
     dsa_qkv_rope_and_store(s_.q, s_.kv_a, kv_a_norm, s_.pos, T, H, qk_nope, qk_rope, kv_lora, geo_.lora_rms_eps,
-                           model_.rope_step_dev(), session_.caches().kv(layer), fp8, st);
+                           model_.rope_step_dev(card_), session_.caches(card_).kv(layer), fp8, st);
 
     // 4. Lightning Indexer (full layers) OR IndexShare reuse of s_.sel_idx (shared layers).
     if (full_idx) {
@@ -88,9 +88,9 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
         const float* kn_b = f32_weight(layer, "indexer.k_norm.bias", err);
         if (!kn_w || !kn_b) return false;
 
-        uint8_t* idx_cache = session_.caches().idx_k(slot);
+        uint8_t* idx_cache = session_.caches(card_).idx_k(slot);
         dsa_indexer_prepare(s_.iq, s_.ik, kn_w, kn_b, s_.pos, T, ih, idim, qk_rope, geo_.idx_ln_eps,
-                            model_.rope_step_dev(), idx_cache, fp8, st);
+                            model_.rope_step_dev(card_), idx_cache, fp8, st);
 
         const int stride = (int) std::max<int64_t>(max_pos + 1, 1);
         const int slice = std::min(T, kIdxScoreRows);
@@ -119,7 +119,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
     if (direct_kvb) {
         mla_q_absorb_direct(kv_b->ptr, kv_b->type, s_.q, T, H, qk_nope, qk_rope, v_dim, kv_lora, s_.q_lat, st);
         const int splits = (mla_split_ws_ && T <= 4) ? (mla_max_splits_ / T) : 0;
-        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches().kv(layer), s_.sel_idx, T, H, qk_nope,
+        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches(card_).kv(layer), s_.sel_idx, T, H, qk_nope,
                                       geo_.idx_top_k, attn_scale, fp8, s_.o_lat, st, mla_split_ws_, splits);
         mla_v_unabsorb_direct(kv_b->ptr, kv_b->type, s_.o_lat, T, H, qk_nope, v_dim, kv_lora, s_.o_th, st);
     } else {
@@ -138,7 +138,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
                      "Q absorption FP16 GEMM", err))
             return false;
 
-        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches().kv(layer), s_.sel_idx, T, H, qk_nope,
+        dsa_mla_attention_preabsorbed(s_.q_lat, s_.q, session_.caches(card_).kv(layer), s_.sel_idx, T, H, qk_nope,
                                       geo_.idx_top_k, attn_scale, fp8, s_.o_lat, st);
 
         // Reuse s_.q_lat (dead after attention; 2x larger than FP16 o_lat) as FP16 staging for V unabsorption.

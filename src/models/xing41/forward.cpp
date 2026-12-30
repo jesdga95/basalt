@@ -4,6 +4,7 @@
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -148,8 +149,15 @@ uint64_t XingForward::scratch_bytes() const {
     return scratch_bytes_ + prefill_kvb_bytes_ + (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
 }
 
-XingForward::XingForward(XingSession& session, std::string& err)
-    : session_(session), model_(session.model()), geo_(session.model().geo()) {
+XingForward::XingForward(XingSession& session, int card, std::string& err)
+    : session_(session),
+      model_(session.model()),
+      geo_(session.model().geo()),
+      card_(card),
+      device_(session.model().card_device(card)),
+      l_begin_(session.model().layer_begin(card)),
+      l_end_(session.model().layer_end(card)) {
+    const core::OnDevice here(device_);
     const int E = geo_.n_embd;
     if (E <= 0 || geo_.n_vocab <= 0 || geo_.n_layers <= 0 || geo_.idx_top_k <= 0) {
         err = "xing41 forward: invalid geometry";
@@ -168,9 +176,10 @@ XingForward::XingForward(XingSession& session, std::string& err)
         return;
     }
 
-    // Validate every device tensor format before running.
+    // Validate every device tensor format on this card before running.
     constexpr std::string_view kKvbSuffix = ".attn_kv_b.weight";
     for (const auto& [name, t] : model_.dev_tensors()) {
+        if (model_.split() && t.device != device_) continue;
         if (name.size() >= kKvbSuffix.size() &&
             name.compare(name.size() - kKvbSuffix.size(), kKvbSuffix.size(), kKvbSuffix) == 0) {
             if (t.type != kF32 && t.type != kQ8_0 && t.type != kBF16) {
@@ -203,7 +212,7 @@ XingForward::XingForward(XingSession& session, std::string& err)
         err = "xing41 forward: cublasCreate failed";
         return;
     }
-    cublasSetStream(cublas_, session_.stream());
+    cublasSetStream(cublas_, session_.stream(card_));
     if (!ck(cudaMalloc(&cublas_ws_, kCublasWorkspace), "cublas workspace", err)) return;
     cublasSetWorkspace(cublas_, cublas_ws_, kCublasWorkspace);
     held_bytes_ += kCublasWorkspace;
@@ -233,7 +242,7 @@ XingForward::XingForward(XingSession& session, std::string& err)
         }
     }
 
-    if (model_.tier()) {
+    if (model_.tier(card_)) {
         const size_t xq_b = kernels::native_q8_1_bytes(E, kExpertRows);
         const size_t scr_b = kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp);
         const size_t rows_b = (size_t) kMaxSumRows * (size_t) E * sizeof(float);
@@ -248,8 +257,8 @@ XingForward::XingForward(XingSession& session, std::string& err)
             !ck(cudaHostGetDevicePointer(&d_join_, h_join_, 0), "join word map", err))
             return;
         std::memset(h_join_, 0, 64);
-        if (prompt_moe_usable(model_.pack())) {
-            auto pm = std::make_unique<PromptMoe>(model_, session_.stream());
+        if (prompt_moe_usable(model_.pack(), l_begin_, l_end_)) {
+            auto pm = std::make_unique<PromptMoe>(model_, card_, session_.stream(card_));
             if (!pm->init(kMaxPrefillChunk, err)) return;
             prompt_moe_ = std::move(pm);
         }
@@ -259,7 +268,8 @@ XingForward::XingForward(XingSession& session, std::string& err)
 }
 
 XingForward::~XingForward() {
-    if (session_.stream()) cudaStreamSynchronize(session_.stream());
+    const core::OnDevice here(device_);
+    if (session_.stream(card_)) cudaStreamSynchronize(session_.stream(card_));
     prompt_moe_.reset();
     free_scratch();
     if (idx_scores_) cudaFree(idx_scores_);
@@ -361,9 +371,10 @@ bool XingForward::grow_scratch(int T, std::string& err) {
 }
 
 void XingForward::release_wide_window() {
+    const core::OnDevice here(device_);
     if (cap_ > kExpertRows || mmq_cap_ > 0 || w_uk_f16_ || w_uv_f16_ ||
         (prompt_moe_ && prompt_moe_->holding_bytes() > 0)) {
-        cudaStreamSynchronize(session_.stream());
+        cudaStreamSynchronize(session_.stream(card_));
     }
     if (prompt_moe_) prompt_moe_->release_buffers();
     if (cap_ > kExpertRows) {
@@ -482,18 +493,18 @@ bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, 
         mmq_tiles_.push_back(tile);
     }
     if (mmq_ids_n_ != T) {
-        if (mmq_ids_n_ != 0 && !ck(cudaStreamSynchronize(session_.stream()), "mmq bounds sync", err)) return false;
-        mmq::iota(mmq_ids_, T, session_.stream());
+        if (mmq_ids_n_ != 0 && !ck(cudaStreamSynchronize(session_.stream(card_)), "mmq bounds sync", err)) return false;
+        mmq::iota(mmq_ids_, T, session_.stream(card_));
         h_bounds_[0] = 0;
         h_bounds_[1] = T;
         if (!ck(cudaMemcpyAsync(mmq_bounds_, h_bounds_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
-                                session_.stream()),
+                                session_.stream(card_)),
                 "mmq bounds upload", err))
             return false;
         mmq_ids_n_ = T;
     }
     if (!xq_ready) {
-        mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
+        mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream(card_));
         mmq_xq_type_ = w.type;
         mmq_xq_k_ = K;
         mmq_xq_t_ = T;
@@ -512,18 +523,18 @@ bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, 
     p.max_rows = T;
     p.dst = y;
     p.ld_dst = N;
-    mmq_->run(p, session_.stream());
+    mmq_->run(p, session_.stream(card_));
     return true;
 }
 
 bool XingForward::quantize_act(const float* x, int T, int K, int w_type, std::string& err) {
     if (T <= kMmvqCols) {
-        if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+        if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream(card_));
         return true;
     }
     if (mmq_ && w_type >= 0 && prefill::mmq::supported(w_type)) {
         if (!grow_mmq(T, err)) return false;
-        prefill::mmq::quantize(x, nullptr, mmq_xq_, w_type, K, K, T, session_.stream());
+        prefill::mmq::quantize(x, nullptr, mmq_xq_, w_type, K, K, T, session_.stream(card_));
         mmq_xq_type_ = w_type;
         mmq_xq_k_ = K;
         mmq_xq_t_ = T;
@@ -543,17 +554,17 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
         err = "xing41 forward: shape mismatch on '" + w->name + "'";
         return false;
     }
+    cudaStream_t st = session_.stream(card_);
     if (w->type == kF32) {
         if (K % 16 != 0) {
             err = "xing41 forward: F32 projection '" + w->name + "' K=" + std::to_string(K) + " not multiple of 16";
             return false;
         }
-        kernels::f32_rows_dot(x, static_cast<const float*>(w->ptr), y, T, N, K, session_.stream());
+        kernels::f32_rows_dot(x, static_cast<const float*>(w->ptr), y, T, N, K, st);
         return true;
     }
     if (w->type == kBF16) {
-        kernels::bf16_gemv_fp32_mmvf_multi(x, K, static_cast<const uint16_t*>(w->ptr), y, N, K, N, T,
-                                           session_.stream());
+        kernels::bf16_gemv_fp32_mmvf_multi(x, K, static_cast<const uint16_t*>(w->ptr), y, N, K, N, T, st);
         return true;
     }
     if (!dq8_) {
@@ -561,8 +572,8 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
         return false;
     }
     if (T <= kMmvqCols) {
-        if (!q8_ready) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
-        kernels::native_mmvq(w->type, w->ptr, dq8_, y, K, N, T, session_.stream());
+        if (!q8_ready) kernels::native_quantize_q8_1(x, dq8_, K, T, st);
+        kernels::native_mmvq(w->type, w->ptr, dq8_, y, K, N, T, st);
         return true;
     }
     if (mmq_ && prefill::mmq::supported(w->type) && prefill::mmq::fits(w->type, N)) {
@@ -572,8 +583,8 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
     // Fallback for small synthetic shapes where MMQ tile does not fit N: chunked MMVQ (8 cols at a time).
     for (int t0 = 0; t0 < T; t0 += kMmvqCols) {
         const int nt = std::min(kMmvqCols, T - t0);
-        kernels::native_quantize_q8_1(x + (size_t) t0 * K, dq8_, K, nt, session_.stream());
-        kernels::native_mmvq(w->type, w->ptr, dq8_, y + (size_t) t0 * N, K, N, nt, session_.stream());
+        kernels::native_quantize_q8_1(x + (size_t) t0 * K, dq8_, K, nt, st);
+        kernels::native_mmvq(w->type, w->ptr, dq8_, y + (size_t) t0 * N, K, N, nt, st);
     }
     return true;
 }
@@ -648,11 +659,44 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
         }
     }
     return ck(cudaMemcpyAsync(out, h_emb_, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyHostToDevice,
-                              session_.stream()),
+                              session_.stream(card_)),
               "embedding upload", err);
 }
 
+bool XingForward::run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+    const int E = geo_.n_embd;
+    const int64_t max_pos = pos0 + n_tokens - 1;
+    cudaStream_t st = session_.stream(card_);
+
+    for (int l = l_begin_; l < l_end_; ++l) {
+        const float* attn_norm = f32_weight(l, "attn_norm.weight", err);
+        if (!attn_norm) return false;
+        kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+
+        if (!attention(l, s_.normed, n_tokens, max_pos, err)) return false;
+        kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
+
+        const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);
+        if (!ffn_norm) return false;
+        kernels::rms_norm_rows(s_.x, ffn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+
+        if (!mlp(l, s_.normed, n_tokens, err)) return false;
+        kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+    }
+
+    if (want_logits && card_ == model_.head_card()) {
+        const float* out_norm = f32_weight(-1, "output_norm.weight", err);
+        if (!out_norm) return false;
+        const float* last_x = s_.x + (size_t) (n_tokens - 1) * (size_t) E;
+        kernels::rms_norm_rows(last_x, out_norm, s_.normed, 1, E, geo_.rms_eps, st);
+        if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err)) return false;
+    }
+
+    return ck(cudaGetLastError(), "forward launch", err);
+}
+
 bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+    const core::OnDevice here(device_);
     if (!ok_) {
         err = "xing41 forward: pass is not initialized";
         return false;
@@ -669,45 +713,45 @@ bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool wa
 
     for (int t = 0; t < n_tokens; ++t) h_pos_[t] = (int32_t) (pos0 + t);
     if (!ck(cudaMemcpyAsync(s_.pos, h_pos_, (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            session_.stream()),
+                            session_.stream(card_)),
             "pos upload", err))
         return false;
     if (!embed(tokens, n_tokens, s_.x, err)) return false;
-    if (!ck(cudaEventRecord(emb_done_, session_.stream()), "embedding event record", err)) return false;
+    if (!ck(cudaEventRecord(emb_done_, session_.stream(card_)), "embedding event record", err)) return false;
 
-    const int E = geo_.n_embd;
-    const int64_t max_pos = pos0 + n_tokens - 1;
-    cudaStream_t st = session_.stream();
+    return run_layer_range(n_tokens, pos0, want_logits, err);
+}
 
-    for (int l = 0; l < geo_.n_layers; ++l) {
-        const float* attn_norm = f32_weight(l, "attn_norm.weight", err);
-        if (!attn_norm) return false;
-        kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
-
-        if (!attention(l, s_.normed, n_tokens, max_pos, err)) return false;
-        kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
-
-        const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);
-        if (!ffn_norm) return false;
-        kernels::rms_norm_rows(s_.x, ffn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
-
-        if (!mlp(l, s_.normed, n_tokens, err)) return false;
-        kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+bool XingForward::prepare_split_input(int n_tokens, int64_t pos0, std::string& err) {
+    const core::OnDevice here(device_);
+    if (!ok_) {
+        err = "xing41 forward: split pass is not initialized";
+        return false;
     }
-
-    if (want_logits) {
-        const float* out_norm = f32_weight(-1, "output_norm.weight", err);
-        if (!out_norm) return false;
-        const float* last_x = s_.x + (size_t) (n_tokens - 1) * (size_t) E;
-        kernels::rms_norm_rows(last_x, out_norm, s_.normed, 1, E, geo_.rms_eps, st);
-        if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err)) return false;
+    if (n_tokens <= 0 || pos0 < 0 || (uint64_t) (pos0 + n_tokens) > session_.context()) {
+        err = "xing41 forward: split token range exceeds session context";
+        return false;
     }
+    if (!grow_scratch(n_tokens, err)) return false;
+    if (!ck(cudaEventSynchronize(emb_done_), "previous split pos sync", err)) return false;
+    if (!ensure_emb_host(n_tokens, err)) return false;
 
-    return ck(cudaGetLastError(), "forward launch", err);
+    for (int t = 0; t < n_tokens; ++t) h_pos_[t] = (int32_t) (pos0 + t);
+    if (!ck(cudaMemcpyAsync(s_.pos, h_pos_, (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+                            session_.stream(card_)),
+            "split pos upload", err))
+        return false;
+    return ck(cudaEventRecord(emb_done_, session_.stream(card_)), "split pos event record", err);
+}
+
+bool XingForward::run_from_hidden(int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+    const core::OnDevice here(device_);
+    return run_layer_range(n_tokens, pos0, want_logits, err);
 }
 
 bool XingForward::copy_logits(float* out, std::string& err) {
-    if (!ck(core::window_sync::host_sync(session_.stream()), "logits sync", err)) return false;
+    const core::OnDevice here(device_);
+    if (!ck(core::window_sync::host_sync(session_.stream(card_)), "logits sync", err)) return false;
     return ck(cudaMemcpy(out, session_.logits(), (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
               "logits download", err);
 }

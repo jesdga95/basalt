@@ -45,9 +45,18 @@ struct CacheLayout {
     uint64_t total_bytes(uint64_t context) const {
         return (uint64_t) n_layers * kv_layer_bytes(context) + (uint64_t) n_full_idx * idx_layer_bytes(context);
     }
+
+    uint64_t range_bytes(const Geometry& g, int l_begin, int l_end, uint64_t context) const {
+        uint64_t total = 0;
+        for (int l = l_begin; l < l_end; ++l) {
+            total += kv_layer_bytes(context);
+            if (g.is_full_indexer(l)) total += idx_layer_bytes(context);
+        }
+        return total;
+    }
 };
 
-/// Owns per-layer compressed MLA KV buffers and IndexShare full-indexer K buffers on the model's device.
+/// Owns per-layer compressed MLA KV buffers and IndexShare full-indexer K buffers on one card's device.
 class XingCaches {
 public:
     XingCaches() = default;
@@ -56,7 +65,10 @@ public:
     XingCaches(const XingCaches&) = delete;
     XingCaches& operator=(const XingCaches&) = delete;
 
-    bool alloc(const Geometry& g, uint64_t context, bool fp8, std::string& err);
+    bool alloc(const Geometry& g, uint64_t context, bool fp8, std::string& err) {
+        return alloc_range(g, 0, g.n_layers, context, fp8, err);
+    }
+    bool alloc_range(const Geometry& g, int l_begin, int l_end, uint64_t context, bool fp8, std::string& err);
     void free();
     void reset(void* stream);
 

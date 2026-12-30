@@ -41,7 +41,7 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 bool XingForward::swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err) {
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream();
+    cudaStream_t st = session_.stream(card_);
     if (T > 8 && mmq_ && w_d && prefill::mmq::supported(w_d->type) && prefill::mmq::fits(w_d->type, E) &&
         (ff_dim % 4) == 0) {
         if (!grow_mmq(T, err)) return false;
@@ -70,7 +70,7 @@ bool XingForward::shared_experts(int layer, const float* normed, int T, std::str
 
 bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     const int E = geo_.n_embd;
-    cudaStream_t st = session_.stream();
+    cudaStream_t st = session_.stream(card_);
 
     // Leading dense MLP layers (0..n_dense-1).
     if (geo_.is_dense_mlp(layer)) {
@@ -83,7 +83,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     }
 
     // MoE layers (n_dense..n_layers-1).
-    core::ExpertTier* tier = model_.tier();
+    core::ExpertTier* tier = model_.tier(card_);
     if (!tier || !model_.has_experts(layer)) {
         err = "xing41 mlp: layer " + std::to_string(layer) + " has no opened expert tier";
         return false;
@@ -131,8 +131,9 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
     for (int t0 = 0; t0 < T; t0 += kExpertRows) {
         const int nt = std::min(kExpertRows, T - t0);
         if (peer) {
-            std::memcpy(model_.host_act(), h_x_ + (size_t) t0 * (size_t) E, (size_t) nt * (size_t) E * sizeof(float));
-            if (!peer->arm(L, model_.host_act(), nt, K, core::policy::peer_groups(nt), err)) return false;
+            std::memcpy(model_.host_act(card_), h_x_ + (size_t) t0 * (size_t) E,
+                        (size_t) nt * (size_t) E * sizeof(float));
+            if (!peer->arm(L, model_.host_act(card_), nt, K, core::policy::peer_groups(nt), err)) return false;
             armed.peer = peer;
         }
         tier->pump(layer, 2 + nt);
@@ -179,14 +180,14 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
             cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
             reading = reading || lk.reading[i];
         }
-        if (cpu) tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows());
+        if (cpu) tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_));
 
         RowPtrs rp{};
         for (int r = 0; r < nt * K; ++r) {
             const int i = uidx[r];
             rp.p[r] = lk.dev[i] ? (ex_rows_ + (size_t) r * (size_t) E)
                                 : lk.dropped[i] ? tier->zero_row()
-                                                : (model_.host_rows_dev() + (size_t) r * (size_t) E);
+                                                : (model_.host_rows_dev(card_) + (size_t) r * (size_t) E);
         }
 
         auto run_gpu = [&](ExpertPlan& pl, int ngroups, int nentries, void* dev_plan) {
@@ -239,7 +240,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(),
+            tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_),
                                    /*reading=*/true);
             tier->finish_cpu();
         }

@@ -24,15 +24,16 @@ inline constexpr int kPromptTilePad = 256;
 /// Stride in bytes between two staged experts: max blob_bytes rounded up to LCM of layer block sizes and 16 B.
 uint64_t prompt_stage_stride(const Pack& p);
 
-/// Whether MMQ is built and covers every MoE layer's expert formats in `p`.
-bool prompt_moe_usable(const Pack& p);
+/// Whether MMQ is built and covers every MoE layer's expert formats in `p` (optionally restricted to [l_begin, l_end)).
+bool prompt_moe_usable(const Pack& p, int l_begin = 0, int l_end = -1);
 
 /// Device bytes needed for lazy prefill staging + per-chunk scratch for `tokens` rows (> kExpertRows).
 uint64_t prompt_moe_window_bytes(const Pack& p, int tokens);
 
 class PromptMoe final {
 public:
-    PromptMoe(const XingModel& model, cudaStream_t stream) : m_(model), stream_(stream) {}
+    PromptMoe(const XingModel& model, int card, cudaStream_t stream)
+        : m_(model), card_(card), stream_(stream) {}
     ~PromptMoe();
     PromptMoe(const PromptMoe&) = delete;
     PromptMoe& operator=(const PromptMoe&) = delete;
@@ -79,6 +80,7 @@ private:
     };
 
     const XingModel& m_;
+    int card_ = 0;
     cudaStream_t stream_ = nullptr;
     cudaStream_t copy_ = nullptr;
     cudaStream_t ids_stream_ = nullptr;

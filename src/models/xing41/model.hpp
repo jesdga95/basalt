@@ -1,8 +1,9 @@
-// src/models/xing41/model.hpp - loaded Xing4.1-Flash pack: dense tensors on GPU, routed experts in core::ExpertTier.
+// src/models/xing41/model.hpp - loaded Xing4.1-Flash pack: dense tensors on 1 or 2 (split) GPUs, routed experts in ExpertTier.
 #pragma once
 
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "models/xing41/pack.hpp"
 
 #include <cstdint>
@@ -16,17 +17,22 @@ class ExpertTier;
 struct ExpertTierSpec;
 }  // namespace basalt::core
 
+namespace basalt::kernels::cpu {
+class ExpertPool;
+}  // namespace basalt::kernels::cpu
+
 namespace basalt::models::xing41 {
 
 struct DevTensor {
     std::string name;
     void* ptr = nullptr;
+    int device = 0;
     int type = 0;
     uint64_t bytes = 0;
     std::vector<uint64_t> shape;
 };
 
-class XingModel final : public model::LoadedModel {
+class XingModel final : public model::LoadedModel, public model::SplitHooks {
 public:
     ~XingModel() override;
 
@@ -37,6 +43,7 @@ public:
 
     const model::ModelDesc& desc() const override { return desc_; }
     model::PeerHooks* peer() const override;
+    std::string gpu_report(int card) const override;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -47,45 +54,66 @@ public:
         return tensor("blk." + std::to_string(layer) + "." + suffix);
     }
 
-    int device() const { return device_; }
+    int device() const { return card_dev_[0]; }
+    int cards() const { return cut_ > 0 ? 2 : 1; }
+    bool split() const { return cut_ > 0; }
+    int split_at() const { return cut_; }
+    int head_card() const { return cut_ > 0 ? 1 : 0; }
+    int card_device(int card) const { return card_dev_[card]; }
+    int card_of(int layer) const { return (cut_ > 0 && layer >= cut_) ? 1 : 0; }
+    int layer_begin(int card) const { return card == 0 ? 0 : cut_; }
+    int layer_end(int card) const { return (cut_ > 0 && card == 0) ? cut_ : pack_.geo.n_layers; }
+
     int read_fd() const { return read_fd_; }
     const std::string& path() const { return path_; }
     bool kv_fp8() const { return kv_fp8_; }
-    uint64_t footprint_bytes() const { return footprint_; }
-    const float* rope_step_dev() const { return d_rope_step_; }
+    uint64_t footprint_bytes(int card = 0) const { return footprint_[card]; }
+    const float* rope_step_dev(int card = 0) const { return d_rope_step_[card]; }
 
-    core::ExpertTier* tier() const { return tier_.get(); }
-    float* host_rows() const { return h_rows_; }
-    float* host_rows_dev() const { return h_rows_dev_; }
-    float* host_act() const { return h_act_; }
+    core::ExpertTier* tier(int card = 0) const { return tier_[card].get(); }
+    float* host_rows(int card = 0) const { return h_rows_[card]; }
+    float* host_rows_dev(int card = 0) const { return h_rows_dev_[card]; }
+    float* host_act(int card = 0) const { return h_act_[card]; }
 
     const kernels::NativeExpertLayout& expert_layout(int layer) const { return elayouts_[(size_t) layer]; }
     bool has_experts(int layer) const {
         return layer >= 0 && layer < (int) pack_.experts.size() && pack_.experts[(size_t) layer].blob_bytes != 0;
     }
 
+protected:
+    model::SplitSpec split_spec(const model::GpuCards& c) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
+
 private:
-    bool load(const std::string& path, core::LoadPlan& reads, std::string& err);
+    bool open_and_check(const std::string& path, std::string& err);
+    bool load_dense_weights(core::LoadPlan& reads, std::string& err);
     bool check_expert_layouts(std::string& err);
-    core::ExpertTierSpec tier_spec() const;
-    bool ensure_tier(core::LoadPlan& reads, std::string& err);
+    core::ExpertTierSpec tier_spec(int card) const;
+    bool ensure_tiers(core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
     std::map<std::string, DevTensor> dev_;
     std::string path_;
-    int device_ = 0;
+    int card_dev_[2] = {0, 0};
+    int cut_ = 0;
     int read_fd_ = -1;
     model::LoadRequest req_;
     bool kv_fp8_ = true;
-    uint64_t cache_bytes_ = 0;
-    uint64_t footprint_ = 0;
-    float* d_rope_step_ = nullptr;
-    std::shared_ptr<core::ExpertTier> tier_;
-    float* h_rows_ = nullptr;
-    float* h_rows_dev_ = nullptr;
-    float* h_act_ = nullptr;
+    uint64_t cache_bytes_[2] = {0, 0};
+    uint64_t footprint_[2] = {0, 0};
+    float* d_rope_step_[2] = {nullptr, nullptr};
+    std::shared_ptr<core::ExpertTier> tier_[2];
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;
+    float* h_rows_[2] = {nullptr, nullptr};
+    float* h_rows_dev_[2] = {nullptr, nullptr};
+    float* h_act_[2] = {nullptr, nullptr};
     std::vector<kernels::NativeExpertLayout> elayouts_;
+
+    mutable model::SplitSpec split_spec_;
+    mutable std::vector<uint64_t> split_room_;
+    std::vector<uint64_t> split_need_;
 };
 
 }  // namespace basalt::models::xing41

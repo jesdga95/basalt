@@ -1,10 +1,15 @@
-// src/models/xing41/model.cpp - loads a Xing4.1-Flash pack onto the GPU, opens core::ExpertTier, and creates one session.
+// src/models/xing41/model.cpp - loads a Xing4.1-Flash pack onto 1 GPU, peer GPUs, or 2 split GPUs and creates one session.
 #include "models/xing41/model.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "models/xing41/cache.hpp"
@@ -35,28 +40,55 @@ const ExpertLayer kNoExperts{};
 }  // namespace
 
 XingModel::~XingModel() {
-    // Release tier before freeing pinned host buffers it writes into.
-    tier_.reset();
-    if (d_rope_step_) cudaFree(d_rope_step_);
-    for (auto& [name, t] : dev_) {
-        if (t.ptr) cudaFree(t.ptr);
+    // Release tiers before freeing pinned host buffers they write into.
+    for (int c = 0; c < 2; ++c) {
+        if (tier_[c]) {
+            const core::OnDevice here(card_dev_[c]);
+            tier_[c].reset();
+        }
     }
-    if (h_rows_) cudaFreeHost(h_rows_);
-    if (h_act_) cudaFreeHost(h_act_);
+    split_pool_.reset();
+    for (int c = 0; c < 2; ++c) {
+        if (d_rope_step_[c]) {
+            const core::OnDevice here(card_dev_[c]);
+            cudaFree(d_rope_step_[c]);
+            d_rope_step_[c] = nullptr;
+        }
+    }
+    for (auto& [name, t] : dev_) {
+        if (t.ptr) {
+            const core::OnDevice here(t.device);
+            cudaFree(t.ptr);
+        }
+    }
+    for (int c = 0; c < 2; ++c) {
+        if (h_rows_[c]) cudaFreeHost(h_rows_[c]);
+        if (h_act_[c]) cudaFreeHost(h_act_[c]);
+    }
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 
-model::PeerHooks* XingModel::peer() const { return tier_.get(); }
+model::PeerHooks* XingModel::peer() const { return cut_ > 0 ? nullptr : tier_[0].get(); }
+
+std::string XingModel::gpu_report(int card) const {
+    if (card < 0) return {};
+    if (cut_ > 0) return split_report((size_t) card);
+    auto* p = peer();
+    return p ? p->peer_report((size_t) card) : std::string();
+}
 
 const DevTensor* XingModel::tensor(const std::string& name) const {
     auto it = dev_.find(name);
     return it == dev_.end() ? nullptr : &it->second;
 }
 
-bool XingModel::load(const std::string& path, core::LoadPlan& reads, std::string& err) {
+bool XingModel::open_and_check(const std::string& path, std::string& err) {
     if (!open_pack(path, pack_, err)) return false;
     path_ = path;
-    if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
+    int dev0 = 0;
+    if (cudaGetDevice(&dev0) != cudaSuccess) dev0 = 0;
+    card_dev_[0] = dev0;
+    card_dev_[1] = dev0;
 
     const Geometry& g = pack_.geo;
     desc_.arch = kArch;
@@ -75,23 +107,136 @@ bool XingModel::load(const std::string& path, core::LoadPlan& reads, std::string
         desc_.expert_down_type.push_back(e.d_type);
     }
 
+    if (!check_expert_layouts(err)) return false;
+
     read_fd_ = platform::open_fd_utf8(path);
     if (read_fd_ < 0) {
         err = "cannot open " + path;
         return false;
     }
+    return true;
+}
 
-    uint64_t total = 0;
+model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
+    const Geometry& g = pack_.geo;
+    const uint64_t ctx = (uint64_t) std::max<int64_t>(req_.max_context, 1);
+    const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
+
+    model::SplitSpec s;
+    for (int l = 0; l < g.n_layers; ++l) {
+        uint64_t bytes = cl.kv_layer_bytes(ctx) + (g.is_full_indexer(l) ? cl.idx_layer_bytes(ctx) : 0);
+        for (const auto& [name, t] : pack_.tensors) {
+            if (model::pack_json::tensor_layer(name) == l) bytes += t.bytes;
+        }
+        s.layer.push_back(bytes);
+    }
+
+    uint64_t head_side = (uint64_t) g.n_vocab * sizeof(float);
+    for (const auto& [name, t] : pack_.tensors) {
+        if (name == "token_embd.weight") continue;
+        if (model::pack_json::tensor_layer(name) < 0) head_side += t.bytes;
+    }
+    const uint64_t fp = xing41_forward_footprint_bytes(g, pack_);
+    const uint64_t short_win = xing41_window_bytes(pack_, ctx, (int) std::min<uint64_t>(kShortPrefillChunk, ctx));
+    const uint64_t fixed_card = fp + short_win + kWindowMargin + kModuleRoom;
+    s.fixed = {fixed_card, fixed_card + head_side};
+
+    split_room_.clear();
+    uint64_t room_total = 0;
+    for (const model::GpuCards::Card& card : c.cards) {
+        const core::OnDevice here(card.device);
+        size_t free_b = 0, total_b = 0;
+        const uint64_t r = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+        split_room_.push_back(r);
+        room_total += r;
+    }
+    s.room = split_room_;
+    split_spec_ = s;
+
+    // Weight routed-expert layers by leftover expert VRAM for automatic cuts so both symmetric and asymmetric
+    // GPU pairs get balanced expert VRAM per layer.
+    uint64_t base_total = s.fixed[0] + s.fixed[1];
+    double wsum = 0.0;
+    for (int l = 0; l < g.n_layers; ++l) {
+        base_total += s.layer[(size_t) l];
+        if (has_experts(l)) wsum += (double) pack_.experts[(size_t) l].blob_bytes;
+    }
+    if (c.diag_cut <= 0 && c.cards.size() == 2 && c.cards[0].device != c.cards[1].device &&
+        wsum > 0.0 && room_total > base_total) {
+        const double expert_budget = (double) ((room_total - base_total) * 3 / 4);
+        for (int l = 0; l < g.n_layers; ++l) {
+            if (!has_experts(l)) continue;
+            const uint64_t full_e = pack_.experts[(size_t) l].blob_bytes * (uint64_t) g.n_expert;
+            const uint64_t want_e = (uint64_t) (expert_budget * ((double) pack_.experts[(size_t) l].blob_bytes / wsum));
+            s.layer[(size_t) l] += std::min(want_e, full_e);
+        }
+    }
+    return s;
+}
+
+bool XingModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    const Geometry& g = pack_.geo;
+    int cut_l = cut.first[1];
+    if (g.n_layers > g.n_dense + 1 && cut_l <= g.n_dense) {
+        cut_l = g.n_dense + 1;
+        basalt::log::info("basalt xing41", "layer split: moved cut to layer %d so card 0 holds an expert layer", cut_l);
+    }
+    if (cut_l <= 0 || cut_l >= g.n_layers) {
+        err = "gpu-mode split: invalid cut at layer " + std::to_string(cut_l) + " of " + std::to_string(g.n_layers);
+        return false;
+    }
+    if (cut_l != cut.first[1] && !split_spec_.layer.empty()) {
+        uint64_t need[2] = {split_spec_.fixed[0], split_spec_.fixed[1]};
+        for (int l = 0; l < g.n_layers; ++l) need[l >= cut_l] += split_spec_.layer[(size_t) l];
+        for (int c = 0; c < 2; ++c) {
+            if (c < (int) split_room_.size() && need[c] > split_room_[(size_t) c]) {
+                err = "gpu-mode split: at layer " + std::to_string(cut_l) + ", card " + std::to_string(c) +
+                      " needs " + model::gib(need[c]) + " and has only " + model::gib(split_room_[(size_t) c]);
+                return false;
+            }
+        }
+        split_need_.assign(std::begin(need), std::end(need));
+    } else {
+        split_need_ = cut.need;
+    }
+
+    cut_ = cut_l;
+    card_dev_[0] = devices[0];
+    card_dev_[1] = devices[1];
+    if (card_dev_[0] != card_dev_[1]) {
+        core::enable_peer_access_pair(card_dev_[0], card_dev_[1]);
+        core::enable_peer_access_pair(card_dev_[1], card_dev_[0]);
+    }
+    basalt::log::info("basalt xing41", "layer split: layers 0..%d on CUDA%d, %d..%d with head on CUDA%d%s",
+                      cut_ - 1, card_dev_[0], cut_, g.n_layers - 1, card_dev_[1],
+                      g.is_full_indexer(cut_) ? "" : " (IndexShare handoff)");
+    return true;
+}
+
+std::string XingModel::split_part(size_t card) const {
+    if (card >= split_need_.size()) return {};
+    return "with experts and caches (" + model::gib(split_need_[card]) + ")" + (card == 0 ? "" : ", head");
+}
+
+bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
+    const Geometry& g = pack_.geo;
+    uint64_t total[2] = {0, 0};
     const int dense_file = reads.file_fd(read_fd_);
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") continue;   // read on demand from disk
+        const int tl = model::pack_json::tensor_layer(name);
+        const int card = tl >= 0 ? card_of(tl) : head_card();
+        const int dev = card_device(card);
+        const core::OnDevice here(dev);
+
         DevTensor d;
         d.name = name;
+        d.device = dev;
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
         if (cudaMalloc(&d.ptr, (size_t) d.bytes) != cudaSuccess) {
-            err = "out of device memory loading " + name;
+            err = "out of device memory loading " + name + " on CUDA" + std::to_string(dev);
             return false;
         }
         core::LoadItem it;
@@ -99,30 +244,38 @@ bool XingModel::load(const std::string& path, core::LoadPlan& reads, std::string
         it.off = t.offset;
         it.bytes = t.bytes;
         it.dev = d.ptr;
-        it.device = device_;
+        it.device = dev;
         it.conv = core::Conv::Copy;
         reads.add(it);
-        total += d.bytes;
+        total[card] += d.bytes;
         dev_.emplace(name, std::move(d));
     }
 
-    // Upload the 32-float YaRN inverse-frequency table (shared by MLA RoPE and Indexer RoPE).
+    // Upload the 32-float YaRN inverse-frequency table onto every active card.
     const RopeTable rt = make_yarn_rope_table(g.qk_rope, g.rope_theta, g.yarn_factor, g.yarn_orig_ctx,
                                               g.yarn_beta_fast, g.yarn_beta_slow);
-    if (cudaMalloc(reinterpret_cast<void**>(&d_rope_step_), sizeof(rt.step)) != cudaSuccess ||
-        cudaMemcpy(d_rope_step_, rt.step, sizeof(rt.step), cudaMemcpyHostToDevice) != cudaSuccess) {
-        err = "failed to upload YaRN rope table";
-        return false;
+    for (int c = 0; c < cards(); ++c) {
+        const core::OnDevice here(card_device(c));
+        if (cudaMalloc(reinterpret_cast<void**>(&d_rope_step_[c]), sizeof(rt.step)) != cudaSuccess ||
+            cudaMemcpy(d_rope_step_[c], rt.step, sizeof(rt.step), cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "failed to upload YaRN rope table on CUDA" + std::to_string(card_device(c));
+            return false;
+        }
     }
-
-    if (!check_expert_layouts(err)) return false;
 
     int n_moe_layers = 0;
     for (const ExpertLayer& e : pack_.experts) {
         if (e.blob_bytes != 0) ++n_moe_layers;
     }
-    basalt::log::info("basalt xing41", "%zu dense tensors (%.2f MiB on GPU), %d MoE layers, %d/%d full indexers",
-                      dev_.size(), (double) total / 1048576.0, n_moe_layers, g.num_full_indexers(), g.n_layers);
+    if (split()) {
+        basalt::log::info("basalt xing41",
+                          "%zu dense tensors (%.2f MiB on CUDA%d, %.2f MiB on CUDA%d), %d MoE layers, %d/%d full indexers",
+                          dev_.size(), (double) total[0] / 1048576.0, card_dev_[0], (double) total[1] / 1048576.0,
+                          card_dev_[1], n_moe_layers, g.num_full_indexers(), g.n_layers);
+    } else {
+        basalt::log::info("basalt xing41", "%zu dense tensors (%.2f MiB on GPU), %d MoE layers, %d/%d full indexers",
+                          dev_.size(), (double) total[0] / 1048576.0, n_moe_layers, g.num_full_indexers(), g.n_layers);
+    }
     return true;
 }
 
@@ -156,8 +309,10 @@ bool XingModel::check_expert_layouts(std::string& err) {
     return true;
 }
 
-core::ExpertTierSpec XingModel::tier_spec() const {
+core::ExpertTierSpec XingModel::tier_spec(int card) const {
     const Geometry& g = pack_.geo;
+    const int l_lo = layer_begin(card);
+    const int l_hi = layer_end(card);
     core::ExpertTierSpec s;
     s.area = "basalt xing41";
     s.name = "xing41";
@@ -167,13 +322,20 @@ core::ExpertTierSpec XingModel::tier_spec() const {
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
     for (int l = 0; l < g.n_layers; ++l) {
-        const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
+        const bool mine = (l >= l_lo && l < l_hi);
+        const ExpertLayer& e = (mine && l < (int) pack_.experts.size()) ? pack_.experts[(size_t) l] : kNoExperts;
         s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, 0.0f});
     }
     s.path = path_;
     s.fd = read_fd_;
     s.range = pack_.experts_range;
-    s.gpus = req_.gpus;
+    if (!split()) {
+        s.gpus = req_.gpus;
+    } else {
+        s.gpus.mode = program::GpuMode::One;
+        s.gpus.cards.push_back({});
+        s.gpus.cards.back().device = card_device(card);
+    }
     s.diag_tier_ram = req_.diag_tier_ram;
     s.diag_tier_vram = req_.diag_tier_vram;
     s.diag_tier_frozen = req_.diag_tier_frozen;
@@ -184,7 +346,17 @@ core::ExpertTierSpec XingModel::tier_spec() const {
     s.peer_reserves_mib = req_.peer_reserves_mib;
     s.expert_cache = req_.expert_cache;
     s.resident_budget = req_.resident_budget;
-    s.pool_workers = req_.pool_workers;
+    if (!split()) {
+        s.pool_workers = req_.pool_workers;
+    } else {
+        const kernels::cpu::PoolAffinity aff =
+            req_.pool_affinity_given ? req_.pool_affinity : kernels::cpu::PoolAffinity::All;
+        if (!split_pool_) {
+            split_pool_ = std::make_shared<kernels::cpu::ExpertPool>(
+                kernels::cpu::start_pool_workers(req_.pool_workers, req_.pool_affinity_given, aff), aff);
+        }
+        s.shared_pool = split_pool_;
+    }
     s.pool_affinity = req_.pool_affinity;
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
@@ -192,53 +364,56 @@ core::ExpertTierSpec XingModel::tier_spec() const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
-    if (prompt_moe_usable(pack_)) {
+    if (!split() && prompt_moe_usable(pack_)) {
         s.share_stride = prompt_stage_stride(pack_);
         s.share_max_tokens = kMaxPrefillChunk;
     }
     return s;
 }
 
-bool XingModel::ensure_tier(core::LoadPlan& reads, std::string& err) {
-    bool any_moe = false;
-    for (const ExpertLayer& e : pack_.experts) {
-        if (e.blob_bytes != 0) any_moe = true;
-    }
-    if (tier_ || !any_moe) return true;
-
-    const int own_mib = (int) (footprint_ / (1ull << 20));
+bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const int own_mib = (int) (footprint_[0] / (1ull << 20));
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req_.vram_reserve_given, req_.vram_reserve_mib, 0, kScratchReserveMib + own_mib);
     program::log_vram_reserve("basalt xing41", reserve);
     req_.vram_reserve_mib = reserve.mib;
 
-    constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;
-    const size_t rows_bytes = (size_t) kExpertRows * (size_t) geo().n_used * (size_t) geo().n_embd * sizeof(float);
-    const size_t act_bytes = (size_t) kExpertRows * (size_t) geo().n_embd * sizeof(float);
-    if (cudaHostAlloc(reinterpret_cast<void**>(&h_rows_), rows_bytes, kPinned) != cudaSuccess ||
-        cudaHostAlloc(reinterpret_cast<void**>(&h_act_), act_bytes, kPinned) != cudaSuccess) {
-        err = "cannot allocate pinned expert rows";
-        return false;
-    }
-    if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_rows_dev_), h_rows_, 0) != cudaSuccess) {
-        err = "cannot map pinned expert rows for device";
-        return false;
-    }
-
-    tier_ = std::make_shared<core::ExpertTier>(tier_spec());
-    const Geometry& g = pack_.geo;
     const int64_t ctx = req_.max_context > 0 ? req_.max_context : std::max<int64_t>(g.context_length, 1024);
     const int win_full = (int) std::min<int64_t>(kMaxPrefillChunk, std::max<int64_t>(ctx, 1));
     const int win_short = (int) std::min<int64_t>(kShortPrefillChunk, std::max<int64_t>(ctx, 1));
 
-    core::ExpertTier::Reserve r;
-    r.copies = cache_bytes_ + kModuleRoom;
-    r.homes = cache_bytes_ + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
-    r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin;
-    r.modules = kModuleRoom;
-    if (!tier_->open(r, h_rows_, reads, err)) {
-        tier_.reset();
-        return false;
+    for (int c = 0; c < cards(); ++c) {
+        bool any_moe = false;
+        for (int l = layer_begin(c); l < layer_end(c); ++l) {
+            if (has_experts(l)) any_moe = true;
+        }
+        if (tier_[c] || !any_moe) continue;
+
+        const core::OnDevice here(card_device(c));
+        constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;
+        const size_t rows_bytes = (size_t) kExpertRows * (size_t) g.n_used * (size_t) g.n_embd * sizeof(float);
+        const size_t act_bytes = (size_t) kExpertRows * (size_t) g.n_embd * sizeof(float);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_rows_[c]), rows_bytes, kPinned) != cudaSuccess ||
+            cudaHostAlloc(reinterpret_cast<void**>(&h_act_[c]), act_bytes, kPinned) != cudaSuccess) {
+            err = "cannot allocate pinned expert rows";
+            return false;
+        }
+        if (cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_rows_dev_[c]), h_rows_[c], 0) != cudaSuccess) {
+            err = "cannot map pinned expert rows for device";
+            return false;
+        }
+
+        tier_[c] = std::make_shared<core::ExpertTier>(tier_spec(c));
+        core::ExpertTier::Reserve r;
+        r.copies = cache_bytes_[c] + kModuleRoom;
+        r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
+        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin;
+        r.modules = kModuleRoom;
+        if (!tier_[c]->open(r, h_rows_[c], reads, err)) {
+            tier_[c].reset();
+            return false;
+        }
     }
     return true;
 }
@@ -247,7 +422,7 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
                               std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "xing41: no model path"};
     std::string err;
-    if (!load(req.paths.front(), reads, err)) return {model::Status::Error, "xing41: " + err};
+    if (!open_and_check(req.paths.front(), err)) return {model::Status::Error, "xing41: " + err};
 
     const Geometry& g = geo();
     kv_fp8_ = (req.kv != "fp16");
@@ -259,11 +434,23 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     req_.sessions = 1;
     req_.max_context = context;
 
-    const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
-    cache_bytes_ = cl.total_bytes((uint64_t) context);
-    footprint_ = xing41_forward_footprint_bytes(g, pack_);
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
+        if (req.expert_cache > 0) {
+            return {model::Status::Error,
+                    "xing41: gpu-mode split does not support --expert-cache (both cards would cap their tiers)"};
+        }
+        if (!split_open(req.gpus, err)) return {model::Status::Error, "xing41: " + err};
+    }
 
-    if (!ensure_tier(reads, err)) return {model::Status::Error, "xing41: " + err};
+    if (!load_dense_weights(reads, err)) return {model::Status::Error, "xing41: " + err};
+
+    const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
+    for (int c = 0; c < cards(); ++c) {
+        cache_bytes_[c] = cl.range_bytes(g, layer_begin(c), layer_end(c), (uint64_t) context);
+        footprint_[c] = xing41_forward_footprint_bytes(g, pack_);
+    }
+
+    if (!ensure_tiers(reads, err)) return {model::Status::Error, "xing41: " + err};
 
     std::unique_ptr<model::ModelSession> s = make_session_impl(*this, (uint64_t) context, kv_fp8_, err);
     if (!s) return {model::Status::Error, err};
@@ -273,7 +460,11 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
 
 model::Result XingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     std::string err;
-    if (tier_ && !tier_->attach(err)) return {model::Status::Error, "xing41: " + err};
+    for (int c = 0; c < cards(); ++c) {
+        if (!tier_[c]) continue;
+        const core::OnDevice here(card_device(c));
+        if (!tier_[c]->attach(err)) return {model::Status::Error, "xing41: " + err};
+    }
     return {};
 }
 

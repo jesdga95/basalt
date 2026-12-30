@@ -7,12 +7,13 @@ namespace basalt::models::xing41 {
 
 XingCaches::~XingCaches() { free(); }
 
-bool XingCaches::alloc(const Geometry& g, uint64_t context, bool fp8, std::string& err) {
+bool XingCaches::alloc_range(const Geometry& g, int l_begin, int l_end, uint64_t context, bool fp8, std::string& err) {
     free();
     layout_ = CacheLayout::from_geo(g, fp8);
     context_ = context;
-    if (layout_.n_layers <= 0 || layout_.n_full_idx <= 0 || context == 0) {
-        err = "xing41 cache: invalid cache geometry or context";
+    if (layout_.n_layers <= 0 || layout_.n_full_idx <= 0 || context == 0 ||
+        l_begin < 0 || l_end > layout_.n_layers || l_begin >= l_end) {
+        err = "xing41 cache: invalid cache geometry, layer range, or context";
         return false;
     }
 
@@ -21,7 +22,7 @@ bool XingCaches::alloc(const Geometry& g, uint64_t context, bool fp8, std::strin
     kv_.assign((size_t) layout_.n_layers, nullptr);
     idx_k_.assign((size_t) layout_.n_full_idx, nullptr);
 
-    for (int l = 0; l < layout_.n_layers; ++l) {
+    for (int l = l_begin; l < l_end; ++l) {
         void* p = nullptr;
         const cudaError_t e = cudaMalloc(&p, (size_t) kv_bytes);
         if (e != cudaSuccess) {
@@ -32,19 +33,20 @@ bool XingCaches::alloc(const Geometry& g, uint64_t context, bool fp8, std::strin
         }
         kv_[(size_t) l] = static_cast<uint8_t*>(p);
         total_bytes_ += kv_bytes;
-    }
 
-    for (int s = 0; s < layout_.n_full_idx; ++s) {
-        void* p = nullptr;
-        const cudaError_t e = cudaMalloc(&p, (size_t) idx_bytes);
-        if (e != cudaSuccess) {
-            err = std::string("xing41 cache: failed to allocate Indexer K slot ") + std::to_string(s) + ": " +
-                  cudaGetErrorString(e);
-            free();
-            return false;
+        if (g.is_full_indexer(l)) {
+            const int s = g.indexer_slot[(size_t) l];
+            void* ip = nullptr;
+            const cudaError_t ie = cudaMalloc(&ip, (size_t) idx_bytes);
+            if (ie != cudaSuccess) {
+                err = std::string("xing41 cache: failed to allocate Indexer K slot ") + std::to_string(s) + ": " +
+                      cudaGetErrorString(ie);
+                free();
+                return false;
+            }
+            idx_k_[(size_t) s] = static_cast<uint8_t*>(ip);
+            total_bytes_ += idx_bytes;
         }
-        idx_k_[(size_t) s] = static_cast<uint8_t*>(p);
-        total_bytes_ += idx_bytes;
     }
     return true;
 }

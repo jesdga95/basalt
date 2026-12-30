@@ -73,10 +73,13 @@ uint64_t prompt_stage_stride(const Pack& p) {
     return blob ? ((blob + unit - 1) / unit) * unit : 0;
 }
 
-bool prompt_moe_usable(const Pack& p) {
+bool prompt_moe_usable(const Pack& p, int l_begin, int l_end) {
     if (!mmq::built()) return false;
+    const int hi = (l_end < 0 || l_end > (int) p.experts.size()) ? (int) p.experts.size() : l_end;
+    const int lo = std::max(0, l_begin);
     bool any = false;
-    for (const ExpertLayer& e : p.experts) {
+    for (int l = lo; l < hi; ++l) {
+        const ExpertLayer& e = p.experts[(size_t) l];
         if (!e.blob_bytes) continue;
         if (!mmq::fits(e.gu_type, 2 * (int64_t) p.geo.n_ff_exp) || !mmq::fits(e.d_type, p.geo.n_embd)) return false;
         const kernels::NativeExpertLayout L =
@@ -94,6 +97,7 @@ uint64_t prompt_moe_window_bytes(const Pack& p, int tokens) {
 }
 
 PromptMoe::~PromptMoe() {
+    const core::OnDevice here(m_.card_device(card_));
     release_buffers();
     if (copy_) cudaStreamSynchronize(copy_);
     if (ids_stream_) cudaStreamSynchronize(ids_stream_);
@@ -117,6 +121,7 @@ PromptMoe::~PromptMoe() {
 }
 
 bool PromptMoe::init(int max_chunk, std::string& err) {
+    const core::OnDevice here(m_.card_device(card_));
     const Pack& p = m_.pack();
     const Geometry& g = m_.geo();
     stride_ = (size_t) prompt_stage_stride(p);
@@ -154,9 +159,12 @@ bool PromptMoe::init(int max_chunk, std::string& err) {
         return false;
     }
 
-    // Preload MMQ kernel tiles once on GPU 0 and every Peer GPU so first prefill launch does not stall copies.
+    // Preload MMQ kernel tiles once on this card and every Peer GPU so first prefill launch does not stall copies.
     std::vector<std::pair<int, int64_t>> tiles;
-    for (const ExpertLayer& e : p.experts) {
+    const int l_lo = m_.layer_begin(card_);
+    const int l_hi = m_.layer_end(card_);
+    for (int l = l_lo; l < l_hi && l < (int) p.experts.size(); ++l) {
+        const ExpertLayer& e = p.experts[(size_t) l];
         if (!e.blob_bytes) continue;
         for (const auto& t :
              {std::make_pair(e.gu_type, 2 * (int64_t) g.n_ff_exp), std::make_pair(e.d_type, (int64_t) g.n_embd)}) {
@@ -164,7 +172,7 @@ bool PromptMoe::init(int max_chunk, std::string& err) {
         }
     }
     for (const auto& [t, rows] : tiles) mmq::load(t, rows);
-    if (core::ExpertTier* tier = m_.tier(); tier && tier->peer_share()) {
+    if (core::ExpertTier* tier = m_.tier(card_); tier && tier->peer_share()) {
         for (const auto& pe : tier->peers()) {
             const core::OnDevice od(pe->device());
             for (const auto& [t, rows] : tiles) mmq::load(t, rows);
@@ -234,6 +242,7 @@ bool PromptMoe::ensure_buffers(int tokens, std::string& err) {
 
 void PromptMoe::release_buffers() {
     if (!stage_[0].blobs && !scratch_base_) return;
+    const core::OnDevice here(m_.card_device(card_));
     if (copy_) cudaStreamSynchronize(copy_);
     if (stream_) cudaStreamSynchronize(stream_);
     for (Stage& b : stage_) {
@@ -304,7 +313,7 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
     const int K = g.n_used;
     const int F = g.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = m_.tier(card_);
     peer_tok_.resize(experts.size());
     std::vector<prefill::PeerShare::Expert> ex;
     ex.reserve(experts.size());
@@ -376,7 +385,7 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
 }
 
 bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = m_.tier(card_);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     const core::ExpertTier::Source src = tier->locate(il, e);
     cudaError_t ce;
@@ -387,7 +396,8 @@ bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
     } else if (const uint8_t* hb = tier->host_blob(il, e)) {
         ce = cudaMemcpyAsync(dst, hb, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
     } else if (src.peer) {
-        ce = cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier->peer_for(il)->device(), el.blob_bytes, copy_);
+        ce = cudaMemcpyPeerAsync(dst, m_.card_device(card_), src.peer, tier->peer_for(il)->device(), el.blob_bytes,
+                                 copy_);
     } else {
         err = "xing41 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(il) + " has no copy";
         return false;
@@ -486,7 +496,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
     group_pairs(T, ids);
 
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = m_.tier(card_);
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
 
     prefill::PeerShare* share = tier->share_for(il);
@@ -599,7 +609,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
 
 bool PromptMoe::finish(int il, int T, const float* w, float* out, bool peer, std::string& err) {
     const Geometry& g = m_.geo();
-    if (peer && !m_.tier()->share_for(il)->join(stream_, err)) return false;
+    if (peer && !m_.tier(card_)->share_for(il)->join(stream_, err)) return false;
     if (cudaMemcpyAsync(map_, map_pin_, (size_t) T * (size_t) g.n_used * sizeof(int32_t), cudaMemcpyHostToDevice,
                         stream_) != cudaSuccess) {
         err = "xing41 prompt: row map upload failed";
