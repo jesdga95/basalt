@@ -347,6 +347,10 @@ private:
     std::vector<int32_t> ahead_, ahead_hit_;        // and the slots of those its rows chose
     cudaEvent_t ahead_ev_ = nullptr;                // the experts ahead have landed
     cudaEvent_t free_ev_[2] = {nullptr, nullptr};   // the link is free: a layer's own copies have landed, until the next choices are back
+    cudaEvent_t products_ev_ = nullptr;             // the card has computed its experts' rows; from then on it waits for the pool's
+    std::vector<RowTime> products_;                 // [layer] the time from its last copy until then,
+    double products_ms_ = 0;                        // that of the last layer in the read,
+    int products_layer_ = -1, products_rows_ = 0;   // and the layer that products_ev_ times
     uint64_t r_ahead_ = 0, r_ahead_hit_ = 0;
     struct PoolPair {
         int pair, expert;      // [row * n_used + choice]

@@ -101,13 +101,14 @@ inline double routed_turn_units(size_t jobs, int rows, int job_rows) { return 0.
 
 /// `order`: the off-card experts a layer's rows chose, the most rows first; `rows[e]`: the rows of expert e. Experts are copied in from
 /// the front, at most `room`, until one more copy (`copy_ms` each) would end after the pool's work on the others (`job_ms` a full job).
-/// The link starts on them after `wait_ms`: it still brings what it was given ahead.
+/// The pool has `more_ms` beside the copies: the link may still bring what it was given ahead before them, and the card computes its own
+/// experts' rows after them before it needs the pool's.
 inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector<int>& rows, int room, int job_rows, double copy_ms,
-                                double job_ms, double wait_ms = 0) {
+                                double job_ms, double more_ms = 0) {
     RoutedSplit s;
     for (int e : order) s.pool_rows += rows[(size_t) e], s.pool_units += routed_units(rows[(size_t) e], job_rows);
     room = std::min(room, (int) order.size());
-    while (s.copies < room && wait_ms + (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
+    while (s.copies < room && more_ms + (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
         const int n = rows[(size_t) order[(size_t) s.copies++]];
         s.pool_rows -= n, s.pool_units -= routed_units(n, job_rows);
     }

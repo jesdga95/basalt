@@ -70,10 +70,12 @@ void PromptPath::routed_measure() {
     if (gbps > 0 && cudaEventCreate(&pass_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&ahead_ev_) == cudaSuccess && cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess) {
+        cudaEventCreate(&ahead_ev_) == cudaSuccess && cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess &&
+        cudaEventCreate(&products_ev_) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
+        products_.assign((size_t) g.n_moe, {});
     } else {
         cudaGetLastError();
         copy_ms_.probed(-1, 0);
@@ -291,7 +293,7 @@ void PromptPath::routed_end() {
                           card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
     }
     r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_ahead_hit_ = 0;
-    ahead_layer_ = -1;
+    ahead_layer_ = products_layer_ = -1;
     routed_ = false;
 }
 
@@ -345,6 +347,13 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         else if (double& now = copy_ms_.of(link_locked_); ms > 0) now = routed_retimed(now, ms, link_timed_);
         link_timed_ = 0;
     }
+    if (l == 0) products_ms_ = 0;
+    if (products_layer_ >= 0) {   // from the routed layer before's last copy to the end of its products
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, free_ev_[0], products_ev_) != cudaSuccess) cudaGetLastError();
+        else if (ms > 0) products_[(size_t) products_layer_].saw(products_rows_, ms), products_ms_ = l > 0 ? ms : 0;
+        products_layer_ = -1;
+    }
     if (l == 0) card_ms_ *= 0.5, card_rows_ *= 0.5;   // older reads count half as much as the next
     card_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / g.n_moe;
     card_rows_ += (double) rows / g.n_moe;
@@ -368,7 +377,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     // what the link did not bring in time, which now comes beside the pool
     const double late = came ? std::max(0., (double) ahead_.size() - free_ms / pass_copy_ms_) : 0;
     const RoutedSplit split = routed_split(order_, cnt_, routed_stage_.own_room(l, came ? (int) ahead_.size() : 0), bk::cpu::MAXT, copy_ms_.of(locked),
-                                           job_ms_, late * copy_ms_.of(locked));
+                                           job_ms_, late * copy_ms_.of(locked) + (products_[(size_t) l].known() ? products_[(size_t) l].at(rows) : products_ms_));
     const int copies = split.copies, left = split.pool_rows;
     held_.clear();
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);
@@ -442,6 +451,7 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
                     (int64_t) rows * g.n_used, out, st, tier->fmt(l).sparse_down, tier->fmt(l).down_sectors);
+    if (cudaEventRecord(products_ev_, st) == cudaSuccess) products_layer_ = l, products_rows_ = rows;
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;
     copy_ahead(l + 1);
 }
