@@ -259,19 +259,20 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         for (; state_.header && at < n_prompt; ++at)
             if (prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) state_.said += pv_.vocab->bytes((int32_t) prompt[at]);
         state_.begun = std::min(begin_header(0, state_.said), head_.size());
-        // a reply that goes on: the prompt holds its messages so far, behind the last turn's end
+        // a reply that goes on: the prompt holds its messages so far, behind the last turn's end. They count as in hold_call():
+        // the text since the last framing token names the recipient, with or without a control token before it.
         at = n_prompt;
         while (at > 0 && !is_end((int32_t) prompt[at - 1])) --at;
         std::string header;
         for (bool open = false; at < n_prompt && !state_.addressed; ++at) {
-            if (prompt[at] == header_open_) {
-                open = true;
+            const int32_t token = (int32_t) prompt[at];
+            if (token == pv_.header_end)
+                state_.addressed = open ? trim(header).starts_with(role_) && says(recipient(header, role_)) : says(bare_recipient(header));
+            if (is_framing(token)) {
+                open = token == header_open_;
                 header.clear();
-            } else if (prompt[at] == pv_.header_end) {
-                state_.addressed = open && trim(header).starts_with(role_) && says(recipient(header, role_));
-                open = false;
-            } else if (open && prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) {
-                header += pv_.vocab->bytes((int32_t) prompt[at]);
+            } else if (token >= 0 && (size_t) token < pv_.vocab->size()) {
+                header += pv_.vocab->bytes(token);
             }
         }
     }

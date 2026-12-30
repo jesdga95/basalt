@@ -224,6 +224,14 @@ void guard_calls_cases() {
     CHECK(goes_on(kSelf) == 0 && goes_on(cat({kSelf, kNext})) == 0 && goes_on(cat({kUser, {"plan"}, kEnd, {"<|start|>", "assistant"}})) == 0);
     CHECK(goes_on(cat({kSelf, kNext, {" to=", "user"}})) == 0);
     CHECK(goes_on(cat({kUser, {"plan"}})) == -1 && goes_on(cat({kUser, {"plan"}, kNext, kSelf})) == -1);
+    // a header with no control token before it counts there as it does while the reply is written
+    for (const Text& bare : {cat({kSelf, {"<|eom|>"}, kUser}), cat({kSelf, kUser})}) {
+        CHECK(goes_on(cat({bare, {"plan"}})) == -1 && refused(cat({bare, {"plan"}, kEnd})) == -1);
+        CHECK(goes_on(cat({bare, {"plan"}, kNext, kSelf})) == -1);
+    }
+    for (const Text& not_yet : {cat({kSelf, {"<|eom|>"}, kSelf}), cat({kSelf, {" to=", "user", "<|eom|>"}}), cat({kSelf, {" to=", "user"}}),
+                                cat({kSelf, {" to=", "user", "<|eom|>"}, kMsg, {"plan"}})})
+        CHECK(goes_on(not_yet) == 0 && refused(cat({not_yet, kEnd})) == (int) not_yet.size());
 
     // A call inside the thinking stays text. After its close another tag can repeat until the thinking budget ends.
     form.trigger_pattern = "<\\|message\\|>\\n?(<atem:function_calls>)";
