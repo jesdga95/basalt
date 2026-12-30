@@ -238,9 +238,24 @@ int main() {
     }
 
     // the adaptive controller rounds to the nearest miss above the even split, ramps fast for its first observations,
+    // keeps a lone pinned miss on the CPU until kBusShareSingle (agreeing across ramp-up and ramp-down float paths),
     // and keeps the floor at or below the even split
     CHECK(adaptive_bus_count(1, 0, 0.50f) == 0);
-    CHECK(adaptive_bus_count(1, 0, 0.60f) == 1);   // a single pinned miss goes over the bus once PCIe proved faster
+    CHECK(adaptive_bus_count(1, 0, 0.60f) == 0);
+    CHECK(adaptive_bus_count(1, 0, 0.75f) == 0);
+    CHECK(adaptive_bus_count(1, 0, kBusShareSingle) == 1);   // lone pinned miss moves to PCIe once bus dominates
+    {
+        float up = kBusShareInit;
+        for (uint32_t i = 0; i < 12; ++i) up = update_bus_share(up, false, i);
+        float down = kBusShareMax;
+        for (uint32_t i = 0; i < 30; ++i) down = update_bus_share(down, true, kBusShareFastObs + i);
+        CHECK(adaptive_bus_count(1, 0, up) == 1);
+        CHECK(adaptive_bus_count(1, 0, down) == 1);
+        CHECK(cold_bus_split(1, 0, up, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, down, false).copies == 1);
+        CHECK(cold_bus_split(1, 0, 0.75f, false).copies == 0);
+        CHECK(!cold_bus_split(1, 0, up, true).observe);
+    }
     CHECK(adaptive_bus_count(6, 0, 0.95f) == 6);   // fast PCIe + slow CPU: every miss on the bus
     CHECK(adaptive_bus_count(4, 0, 0.95f) == 4);
     CHECK(adaptive_bus_count(6, 0, 0.60f) == 4);   // nearest, not floor (3.6 rounds to 4)
