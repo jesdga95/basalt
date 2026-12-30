@@ -142,6 +142,13 @@ inline thread_local int64_t t_exec_min_ns = -1;
 inline thread_local int64_t t_exec_max_ns = 0;
 inline thread_local int64_t t_exec_hist[kExecNumBuckets] = {};
 
+// Whether this thread has a window open: it ran exec_begin with reset_staging (the window's first stage) and has
+// not yet closed it with window_end.  A later stage on the same thread keeps the first stage's staging - its
+// exec_begin sees reset_staging false and window_open true, so it does not reset.  A thread that never ran a first
+// stage - the batch pipeline's stage-1 thread, which runs only lb_ != 0 stages - has window_open false, so its
+// exec_begin resets and clears anything a previous failed window left staged on it.
+inline thread_local bool window_open = false;
+
 // window framing: one exec sample and one expert-volume sum per window.
 inline thread_local int64_t windows = 0;            // completed windows (lifetime: the dump cadence)
 inline thread_local int64_t interval_windows = 0;   // completed windows in the current report interval (reset on dump)
@@ -226,14 +233,17 @@ inline void feed_layer(int64_t feed_ns) {
 /// Begin event-timing the window's GPU execution on the owner's stream.  Records event A just before the window
 /// graph is launched.  Creates the owner's event pair lazily on first use, on the device current at this call
 /// (the call sites run under OnDevice).  `st` is the owner's per-instance event state.  Also starts the window's
-/// feed/exec/expert staging when `reset_staging` is set: samples left by a previous window that failed before its
-/// close are discarded here.  A layer-split window runs its stages sequentially on one host thread; only its FIRST
-/// stage (the one starting at layer 0) resets, so the stages' samples accumulate into the one window the LAST stage
-/// closes - later stages pass `reset_staging = false` to keep what the earlier stages staged.  Call sites gate it
-/// on enabled().
+/// feed/exec/expert staging when the thread has nothing open to keep: when `reset_staging` is set (the window's
+/// first stage), or when window_open is false because this thread never ran a first stage - the batch pipeline's
+/// stage-1 thread runs only later stages, so a window that failed before its close cannot leave samples behind for
+/// the next one.  A layer-split window runs its stages sequentially on one host thread; only its FIRST stage (the
+/// one starting at layer 0) resets, so the stages' samples accumulate into the one window the LAST stage closes -
+/// later stages on that thread pass `reset_staging = false` and see the open window, keeping what the earlier stages
+/// staged.  Call sites gate it on enabled().
 inline void exec_begin(ExecEvents& st, cudaStream_t s, bool reset_staging = true) {
     using namespace detail;
-    if (reset_staging) reset_window_staging();
+    if (reset_staging || !window_open) reset_window_staging();
+    if (reset_staging) window_open = true;
     // a previous window's measurement was left open - never resolved and never aborted: count it dropped, then
     // start fresh.  This is the safety net - the call sites invalidate their measurements at every early exit -
     // so a measurement the call site aborted (a failed drain or early exit) is already inactive and this never
@@ -348,6 +358,7 @@ inline void expert_plan(int64_t vram_groups, int64_t entries, int64_t pcie_group
 inline void window_end() {
     using namespace detail;
     commit_window_staging();
+    window_open = false;   // this thread's window is closed
     ++windows;
     ++interval_windows;   // this completed window belongs to the current report interval
     if (windows % kDumpEvery != 0) return;
