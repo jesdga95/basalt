@@ -902,6 +902,27 @@ int main() {
         CHECK(g.gate == -1 && g.cap_layer == -1);
     }
 
+    // Several layers miss the same window. Remember the first miss even if the backlog
+    // persists through a whole window, then resume after a skipped layer and wrap to zero.
+    {
+        PeerMoveGate g;
+        for (int l = 6; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 15; ++l) CHECK(!g.allow(l, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 6; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
+        // Layer 6 has no work this time, so layer 7 must clear the gate.
+        for (int l = 7; l < 13; ++l) CHECK(g.allow(l, 15, l - 7, 6, false));
+        CHECK(!g.allow(13, 15, 6, 6, false));
+        CHECK(!g.allow(14, 15, 6, 6, false));
+        g.next_window();
+        for (int l = 0; l < 13; ++l) CHECK(!g.allow(l, 15, 0, 6, false));
+        CHECK(g.allow(13, 15, 0, 6, false));
+        CHECK(g.allow(14, 15, 1, 6, false));
+        g.next_window();
+        CHECK(g.allow(0, 15, 0, 6, false));
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
