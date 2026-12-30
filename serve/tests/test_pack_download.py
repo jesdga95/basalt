@@ -464,6 +464,40 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "cancelled")
             self.assertIsNone(rec["error"], "a cancelled download reports no failure")
 
+    def test_a_cancel_during_a_failed_lookup_drops_a_part_kept_by_an_earlier_failure(self):
+        from unittest import mock
+        mgr, out = Manager(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            part = self._seed_part(tmp, "Failed-Model.basalt", "x/Failed-Basalt", b"p" * 5)
+            with mock.patch.object(pack_download, "pick_pack", return_value=[("Failed-Model.basalt", 10)]), \
+                    mock.patch.object(pack_download.Manager, "_fetch_part", side_effect=OSError("connection reset")):
+                mgr.start("Failed-Model", "x/Failed-Basalt", tmp)
+                wait_state(mgr, "Failed-Model", ("failed",))
+            self.assertTrue(part.exists(), "the failed download keeps its part")
+            entered, release = threading.Event(), threading.Event()
+
+            def failing_pick(repo, model_id, timeout=30.0):
+                entered.set()
+                release.wait(10)
+                raise DownloadError("the pack is not in the repository", 404)
+
+            def start():
+                try:
+                    out["started"] = mgr.start("Failed-Model", "x/Failed-Basalt", tmp)
+                except Exception as e:  # noqa: BLE001 - the assertion below reports what the lookup ended in
+                    out["error"] = e
+
+            with mock.patch.object(pack_download, "pick_pack", side_effect=failing_pick):
+                worker = threading.Thread(target=start)
+                worker.start()
+                self.assertTrue(entered.wait(5), "the retry's pack lookup started")
+                self.assertTrue(mgr.cancel("Failed-Model"), "the retry can be cancelled during the lookup")
+                release.set()
+                worker.join(5)
+            self.assertNotIn("error", out, str(out.get("error")))
+            self.assertEqual(out["started"]["state"], "cancelled")
+            self.assertFalse(part.exists(), "the retry's cancel drops the part the earlier failure left")
+
     def test_one_download_at_a_time(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:

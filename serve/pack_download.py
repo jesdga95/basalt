@@ -330,9 +330,11 @@ class Manager:
                 raise DownloadError("another pack download is running", 409)
             if callable(target_dir):
                 target_dir = target_dir()
+            prior = self.records.get(model_id) or {}       # a failed download's parts, for a cancel before the lookup answers
+            known = prior.get("parts") if prior.get("dir") == str(target_dir) else None
             self.records[model_id] = {"state": "resolving", "file": None, "done": 0, "total": None,
                                       "speed": 0, "error": None, "repo": repo, "dir": str(target_dir),
-                                      "paused": False, "cancel": False, "validator": None, "parts": []}
+                                      "paused": False, "cancel": False, "validator": None, "parts": known or []}
         try:
             parts = pick_pack(repo, model_id)
         except DownloadError as e:
@@ -402,6 +404,7 @@ class Manager:
             rec = self.records.get(model_id)
             if rec is None or not rec.get("cancel"):
                 return False
+            parts = parts or rec.get("parts") or []
             rec.update(state="cancelled", speed=0, validator=None, parts=parts)
         for part, _ in parts:
             _drop_part((folder / part).with_name(part + ".part"))
