@@ -213,6 +213,34 @@ body.locked .top { background: var(--bg); border-bottom-color: var(--line-soft);
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1920px; margin: 0 auto; padding: 0 var(--gut); }
 
+/* Light surfaces extend into the gutters so changing themes keeps the chart geometry. */
+:root[data-theme="light"] {
+  --panel-edge: min(18px, calc(var(--gut) - 8px));
+  --panel-shadow: inset 0 1px rgba(255, 255, 255, .55), 0 2px 5px rgba(25, 38, 52, .06);
+}
+:root[data-theme="light"] :is(.top, .tail, .pp) { background: var(--surface); }
+:root[data-theme="light"] .pp { border-radius: 10px; }
+:root[data-theme="light"] .pp .mi[aria-checked="true"] { color: var(--accent); font-weight: 600; }
+:root[data-theme="light"] .hero > .col,
+:root[data-theme="light"] .panel { position: relative; isolation: isolate; }
+:root[data-theme="light"] .hero > .col::before,
+:root[data-theme="light"] .panel::before {
+  content: ""; position: absolute; z-index: -1; pointer-events: none; inset: -12px calc(-1 * var(--panel-edge));
+  background: var(--surface); border: 1px solid var(--line-soft); border-radius: 12px; box-shadow: var(--panel-shadow);
+}
+:root[data-theme="light"] .panel::before { top: 0; bottom: 8px; }
+:root[data-theme="light"] .hero .k { font-weight: 650; }
+:root[data-theme="light"] .hero .k::before {
+  content: ""; display: inline-block; width: 3px; height: 1em; margin-inline-end: 8px;
+  vertical-align: -.1em; border-radius: 2px; background: var(--ember);
+}
+:root[data-theme="light"] .ch.big {
+  background: linear-gradient(rgba(70, 83, 96, .14) 1px, transparent 1px) 0 0 / calc(100% - 34px) 25% repeat-y;
+}
+:root[data-theme="light"] .tabs button[aria-selected="true"],
+:root[data-theme="light"] .top .nav a[aria-current="page"] { color: var(--accent); }
+:root[data-theme="light"] .panel { --bg: var(--surface); --line-soft: #CBD1D6; padding-bottom: 16px; }
+
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
 .hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);
