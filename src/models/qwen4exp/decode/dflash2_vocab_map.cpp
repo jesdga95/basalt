@@ -93,7 +93,9 @@ void Dflash2VocabMap::note_prompt(const int32_t* ids, int64_t n) {
     ctx_.note_prompt(ids, n);
 }
 
-bool Dflash2VocabMap::send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err) {
+bool Dflash2VocabMap::send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err,
+                           Dflash2CtxRows::Upload* updated) {
+    if (updated) *updated = {};
     if (stage_pending_) {   // the last upload's copies read the staging until the stream passes its event
         if (cudaEventSynchronize(stage_done_) != cudaSuccess) {
             err = std::string(tag) + ": the context rows' upload failed";
@@ -135,6 +137,7 @@ bool Dflash2VocabMap::send(const int32_t* anchors, int n, cudaStream_t s, const 
     stage_pending_ = true;
     const std::lock_guard<std::mutex> lock(ctx_mu_);
     ctx_.sent(u);
+    if (updated) *updated = u;
     return true;
 }
 

@@ -202,6 +202,11 @@ public:
     const float* slot_q_p_dev(int sess, int out_bank = 0) const {
         return q_p_bank_[mapped_shared_ ? (out_bank & 1) : 0] + bank_offset(sess, drafts(), c_.top_k);
     }
+    int32_t second(int j, float& odds) const {
+        odds = alt_ready_ ? h_solo_->alt[j].ratio : 0.f;
+        return alt_ready_ ? h_solo_->alt[j].id : -1;
+    }
+    bool has_alternates() const { return alt_ready_; }
     const int32_t* solo_ids_dev() const { return solo_ids_; }
     const int32_t* solo_q_ids_dev() const { return slot_q_ids_dev(kBatchSlots, 0); }
     const float* solo_q_p_dev() const { return slot_q_p_dev(kBatchSlots, 0); }
@@ -238,6 +243,28 @@ public:
     /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
     void destroy_batch_graphs();
 
+    /// Minimum free VRAM (MiB) required before capturing a draft graph. Batch graphs keep headroom for multi-slot
+    /// caches; a solo graph follows the driver's VRAM floor (paging drivers 256 MiB, non-paging 128 MiB).
+    static constexpr int64_t kBatchGraphMinMib = 450;
+    static constexpr int64_t kSoloGraphFloorPagingMib = 256;
+    static constexpr int64_t kSoloGraphFloorMib = 128;
+    struct GraphRoom {
+        bool ok = false;
+        cudaError_t status = cudaSuccess;
+        size_t free_bytes = 0;
+        int64_t min_mib = 0;
+    };
+    static constexpr int64_t graph_default_min_mib(bool solo, bool paging) {
+        return solo ? (paging ? kSoloGraphFloorPagingMib : kSoloGraphFloorMib) : kBatchGraphMinMib;
+    }
+    static constexpr bool graph_room_ok(size_t free_bytes, int64_t min_mb) {
+        return min_mb <= 0 || (free_bytes >> 20) >= (uint64_t) min_mb;
+    }
+    static constexpr GraphRoom graph_room_from(cudaError_t status, size_t free_bytes, int64_t min_mb) {
+        return {status == cudaSuccess && graph_room_ok(free_bytes, min_mb), status,
+                status == cudaSuccess ? free_bytes : 0, min_mb};
+    }
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -265,8 +292,8 @@ private:
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
     static bool draft_ok(cudaError_t rc, std::string& err);
-    static bool graph_room();
-    void emit_solo(int sess, cudaStream_t s);
+    static GraphRoom graph_room(bool solo = false);
+    cudaError_t emit_solo(int sess, cudaStream_t s);
     bool solo_graph(int sess, cudaStream_t s, cudaGraphExec_t& exec, std::string& err);
     bool draft_graph(int sess, int32_t anchor, int64_t pos, cudaStream_t s, const kernels::CandidateDraw* draw_in, bool& launched,
                      std::string& err);
@@ -282,9 +309,12 @@ private:
     std::vector<void*> allocs_;
     uint8_t* w_ = nullptr;   // the section's bytes on the device
     Mat fc_, sel_h_;
-    const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
+    uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed and context rows
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables)
-    const int32_t* col_of_ = nullptr;
+    int32_t* col_of_ = nullptr;
+    int32_t* ctx_ids_ = nullptr;
+    int listed_rows_ = 0;
+    bool send_vocab(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
@@ -325,6 +355,7 @@ private:
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pair_weight_ = nullptr;   // DFlash 2 selector weight by depth, shared by all slots
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
@@ -380,6 +411,7 @@ private:
     std::vector<SoloGraph> solo_graphs_;   // the most recently used last
     bool solo_warmed_ = false;     // a draft has run every kernel once
     bool solo_declined_ = false;   // the card had no room for a graph
+    bool alt_ready_ = false;
     bool solo_signalled_ = false;  // the draft in flight ends with its number in `done`
     struct SoloIo {
         kernels::CandidateDraw draw;
@@ -387,6 +419,7 @@ private:
         int32_t meta[4 * Dflash2Config::kMaxBlock] = {};   // the block's tokens, then three positions a row
         int32_t ids[Dflash2Config::kMaxBlock] = {};
         float conf[Dflash2Config::kMaxBlock] = {};
+        kernels::CandidateDraw::Alternate alt[Dflash2Config::kMaxBlock] = {};
         alignas(64) uint32_t done = 0;
     };
     SoloIo *h_solo_ = nullptr, *m_solo_ = nullptr;

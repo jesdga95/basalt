@@ -133,6 +133,13 @@ int main() {
         std::string e2;
         const std::string trunc = write_model(d.path / "t.basalt", {{"meta", meta}}, true);
         check(!bad.open(trunc, e2) && e2.find("truncated") != std::string::npos, "a truncated file is refused: " + e2);
+        const std::string extra = write_model(d.path / "extra.basalt", {{"meta", meta}});
+        {
+            std::ofstream os(extra, std::ios::binary | std::ios::app);
+            os.put('\x5a');
+        }
+        check(!bad.open(extra, e2) && e2.find("trailing bytes") != std::string::npos,
+              "a file with trailing bytes is refused: " + e2);
         std::ofstream(d.path / "n.basalt") << std::string(70000, 'x');
         check(!bad.open((d.path / "n.basalt").string(), e2), "a file without the magic is refused");
         const std::string v1 = write_model(d.path / "v1.basalt", {{"meta", meta}}, false, 1);
@@ -405,6 +412,13 @@ int main() {
         write_parts(first, secs, 2, 7);
         fs::resize_file(second, sz1 - 1);
         check(refusal(first, true) == "T-02.basalt: truncated", "a short part is refused");
+        write_parts(first, secs, 2, 7);
+        {
+            std::ofstream os(second, std::ios::binary | std::ios::app);
+            os.put('\x5a');
+        }
+        check(refusal(first, true).find("T-02.basalt: unexpected trailing bytes") != std::string::npos,
+              "a part with trailing bytes is refused");
         // the gguf section in a later part: the GGUF view of the first part's path reads that part's bytes
         {
             const std::vector<PartSec> far = {{"meta", meta, 0}, {"experts", exp, 0}, {"gguf", gg, 1}};

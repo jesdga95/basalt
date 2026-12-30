@@ -6,6 +6,8 @@
 namespace basalt::models::qwen4exp::serve {
 
 void Session::between_requests() {
+    const std::string stages = e_.ver.profile_report();
+    if (!stages.empty()) basalt::log::raw("basalt serve GPU stages (ms/window):%s\n", stages.c_str());
     if (!profile_save_due(!e_.heat.empty(), e_.o.expert_profile_save_min, e_.profile_saved_at, Clock::now())) return;
     e_.ba_join();   // the last adaptive round may still be updating the placement and routing counts
     e_.save_profile("periodic");
