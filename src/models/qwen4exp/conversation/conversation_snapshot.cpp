@@ -8,9 +8,15 @@
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <new>
+#include <string>
+#include <vector>
 
 namespace basalt::core {
 namespace {
@@ -152,11 +158,134 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     return false;
 }
 
+// A pageable host range copied to or from the device by cudaMemcpy2D goes through the driver's synchronous staging
+// path; on an integrated GPU (GB10) that path has been seen to block for tens of seconds on a K/V image and trip the
+// 60 s stall watchdog.  Copies with a pageable host side therefore bounce bounded chunks through a pinned buffer: the
+// device side is then an ordinary pinned transfer and the host side is written by this thread.
+constexpr size_t kStageBytes = size_t(4) << 20;
+
+struct StageBuffer {
+    uint8_t* p = nullptr;
+    size_t bytes = 0;
+};
+
+struct StagePool {
+    std::mutex mu;
+    std::vector<StageBuffer*> free;
+};
+
+StagePool& stage_pool() {
+    static StagePool* p = new StagePool;   // never destroyed: worker threads may outlive static destruction
+    return *p;
+}
+
+StageBuffer* take_stage(size_t need) {
+    need = std::max(need, kStageBytes);
+    StagePool& pool = stage_pool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    size_t pick = pool.free.size();
+    for (size_t i = 0; i < pool.free.size(); ++i) {
+        const size_t have = pool.free[i]->bytes;
+        if (have >= need && (pick == pool.free.size() || have < pool.free[pick]->bytes)) pick = i;
+    }
+    if (pick < pool.free.size()) {
+        StageBuffer* s = pool.free[pick];
+        pool.free.erase(pool.free.begin() + (std::ptrdiff_t) pick);
+        return s;
+    }
+    StageBuffer* s = new (std::nothrow) StageBuffer;
+    if (s == nullptr) return nullptr;
+    if (cudaHostAlloc((void**) &s->p, need, cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        delete s;
+        return nullptr;
+    }
+    s->bytes = need;
+    return s;
+}
+
+void put_stage(StageBuffer* s) {
+    StagePool& pool = stage_pool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    try {
+        pool.free.push_back(s);
+    } catch (const std::bad_alloc&) {
+        (void) cudaFreeHost(s->p);
+        delete s;
+    }
+}
+
+bool pageable_host(const void* p) {
+    if (p == nullptr) return false;
+    cudaPointerAttributes a{};
+    if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return a.type == cudaMemoryTypeUnregistered;
+}
+
+bool staged_paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at,
+                           StageBuffer& stage, std::string& error) {
+    if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
+    uint8_t* const buf = stage.p;
+    const size_t cap = stage.bytes;
+    if (stride == page || page == 0) {
+        for (size_t done = 0; done < n;) {
+            const size_t chunk = std::min(cap, n - done);
+            uint8_t* const d = static_cast<uint8_t*>(dev) + at + done;
+            uint8_t* const h = static_cast<uint8_t*>(image) + done;
+            if (to_dev) {
+                std::memcpy(buf, h, chunk);
+                if (!transfer(d, buf, chunk, error)) return false;
+            } else {
+                if (!transfer(buf, d, chunk, error)) return false;
+                std::memcpy(h, buf, chunk);
+            }
+            progress_beat();
+            done += chunk;
+        }
+        return true;
+    }
+    for (size_t done = 0; done < n;) {
+        const size_t pos = at + done, pg = pos / page, off = pos % page;
+        const bool partial = off != 0 || n - done < page;
+        const size_t width = partial ? std::min(page - off, n - done) : page;
+        const size_t rows = std::min(partial ? size_t{1} : (n - done) / page, cap / width);
+        if (rows == 0) { error = "conversation snapshot: page larger than the staging buffer"; return false; }
+        uint8_t* const d = static_cast<uint8_t*>(dev) + pg * stride + off;
+        uint8_t* const h = static_cast<uint8_t*>(image) + done;
+        const size_t bytes = width * rows;
+        if (to_dev) {
+            std::memcpy(buf, h, bytes);
+            const cudaError_t e = cudaMemcpy2D(d, stride, buf, width, width, rows, cudaMemcpyDefault);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+        } else {
+            const cudaError_t e = cudaMemcpy2D(buf, width, d, stride, width, rows, cudaMemcpyDefault);
+            if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
+            std::memcpy(h, buf, bytes);
+        }
+        progress_beat();
+        done += bytes;
+    }
+    return true;
+}
+
 // An array of a session's shared range (QsaState::page_mul > 1) has its pages `stride` bytes apart; the image holds them end to
 // end. Bytes [at, at + n) of the image side against the array's pages (to_dev: the image is the source).
 bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
-    if (!to_dev) map_copy_target(image, n);
+    const bool stageable = pageable_host(image);
+    if (!to_dev && !stageable) map_copy_target(image, n);
+    if (stageable) {
+        if (StageBuffer* stage = take_stage(page)) {
+            struct Release {
+                StageBuffer* s;
+                ~Release() { if (s != nullptr) put_stage(s); }
+            } release{stage};
+            return staged_paged_transfer(to_dev, dev, page, stride, image, n, at, *stage, error);
+        }
+    }
     if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error)
                                                    : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error);
     if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
