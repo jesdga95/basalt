@@ -144,6 +144,36 @@ model::Result Session::ensured(int64_t positions) {
 
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
+bool Session::page_fits(int64_t positions) const {
+    const bool tp2 = m_.tp2();
+    if (!pk_.usable() || (tp2 && !r1_.pk.usable())) return false;
+    const uint64_t floor = !tp2 ? m_.tier()->free_floor() : m_.tp_experts() ? m_.tp_experts()->free_floor() : 0;
+    bool fits = true;
+    for (int r = 0; r < (tp2 ? 2 : 1) && fits; ++r) {
+        const uint64_t need = (r == 0 ? pk_ : r1_.pk).growth(positions);
+        if (need == 0) continue;
+        core::SharedKvPool& pool = m_.kv_pool(r);
+        uint64_t held = 0;   // the reservoir's floor pages take no new device memory
+        {
+            const std::lock_guard<std::mutex> lk(pool.mu);
+            if (need > pool.pool.free()) {
+                fits = false;
+                continue;
+            }
+            held = pool.reservoir.free_bytes();
+        }
+        if (need <= held) continue;
+        const core::OnDevice on(m_.device(r));
+        size_t free_b = 0, total_b = 0;
+        if (!on.ok() || core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        fits = free_b >= need - held + floor;
+    }
+    return fits;
+}
+
 uint64_t Session::kv_room_wanted(int64_t positions) {
     if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
     if (m_.tp2()) {

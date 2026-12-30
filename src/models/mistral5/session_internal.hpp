@@ -213,8 +213,11 @@ public:
         return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
     int window_limit(int64_t pos) const override {
-        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        // A wide lookup window may need the next KV page before a normal one would, and a wide window refused when its
+        // positions are backed ends the reply. So it is allowed only where that page plainly fits; nothing is mapped here.
+        if (max_lookup_window() <= max_window()) return 0;
+        const int64_t end = std::min<int64_t>(pos + w_.R, m_.context());
+        return end <= backed_ || page_fits(end) ? 0 : max_window();
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
@@ -351,6 +354,10 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
+    /// Whether the page in front of `positions` plainly fits: room in the KV pool, and on each card the experts' free
+    /// floor left after it. Read only; ensure() may still release copies or shrink the tier for it, as it would for a
+    /// normal window there.
+    bool page_fits(int64_t positions) const;
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
