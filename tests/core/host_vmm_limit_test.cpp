@@ -87,25 +87,25 @@ int run_host_vmm_limit_test() {
         check(!no_nvml_low.has_headroom(), "without NVML, CUDA at 256 MiB triggers rollback");
 
         // Card holding pre-allocated expert slots starts near the 256 MiB reserve: must stay pinned down to >64 MiB.
-        const uint64_t slots = gib(18.0);
+        const uint64_t card_slots = gib(18.0);
         for (const uint64_t free_mib : {200ull, 256ull, 300ull}) {
-            MappedVram slotted{0, slots};
+            MappedVram slotted{0, card_slots};
             slotted.add(0, free_mib << 20, true, free_mib << 20);
             slotted.add(1, 1200ull << 20, true, 1200ull << 20);
             check(slotted.pin_limit() > 0 && slotted.has_headroom(),
                   "card with pre-allocated slots keeps headroom near the 256 MiB reserve");
         }
-        MappedVram slotted_exhausted{0, slots};
+        MappedVram slotted_exhausted{0, card_slots};
         slotted_exhausted.add(0, 64ull << 20, true, 64ull << 20);
         slotted_exhausted.add(1, 1200ull << 20, true, 1200ull << 20);
         check(!slotted_exhausted.has_headroom(), "card with slots triggers rollback when free CUDA hits 64 MiB");
 
-        MappedVram peer_low{0, slots};
+        MappedVram peer_low{0, card_slots};
         peer_low.add(0, 300ull << 20, true, 300ull << 20);
         peer_low.add(1, 256ull << 20, true, 1200ull << 20);
         check(!peer_low.has_headroom(), "non-slot peer card still requires full 256 MiB CUDA headroom");
 
-        MappedVram single_slotted{0, slots};
+        MappedVram single_slotted{0, card_slots};
         single_slotted.add(0, 256ull << 20, true, 256ull << 20);
         check(single_slotted.has_headroom(), "single card with slots keeps headroom at 256 MiB free");
     }
