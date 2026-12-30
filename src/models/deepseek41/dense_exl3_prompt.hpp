@@ -3,7 +3,7 @@
 // (kernels::dense_mul1_to_q8) and the product runs through the INT8 tensor-core prefill::q8::gemm, the same route
 // hy4flash's Session::gemm_exl3 takes for its dense projections.
 //
-// Row limits read from src/prefill/q8_gemm.cu: q8::quantize (:692) and q8::gemm -> gemm_segmented (:748) take any
+// Row limits from prefill::q8::quantize and prefill::q8::gemm (which dispatches to gemm_segmented): both take any
 // rows > 0 (rows_count is cast to int); the only capacity bound is the activation buffer, sized by q8::act_bytes for
 // the rows a call passes and large enough for every smaller call on the same buffer. The callers pass at most
 // kAttnBatchRows / kSharedRows rows and size `act` for that maximum, so one gemm per sub-chunk needs no chunk loop.

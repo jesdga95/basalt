@@ -441,7 +441,7 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.native_experts = pack_.experts.empty() || !std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3);
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_, g.adapter_rank);
     d.attn_token_bytes = attn_batch_token_bytes();
-    // dense EXL3 prompt Q8 scratch (ledger 3592): the batched attention's and the dense shared experts' scratch;
+    // dense EXL3 prompt Q8 scratch: the batched attention's and the dense shared experts' scratch;
     // 0 for packs without dense EXL3 prompt tensors
     d.dense_q8_bytes = attn_batch_dense_q8_bytes(*this);
     for (int il = 0; il < g.n_layers; ++il) {
