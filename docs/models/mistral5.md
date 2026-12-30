@@ -79,7 +79,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   pool computes the others from RAM, as it does for a decode window, split by the measured link and pool times so that
   both end together. The expert copies on the card stay where they are. The engine reads a prompt this way when the times
   it measured (the link, the pool, the card) and the experts its earlier reads chose put it below the time to copy every
-  off-card expert in. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
+  off-card expert in. A pass's copies have their own measured time, as they run back to back, and what the last pass borrowed from the
+  card's copies counts among them. A slow link makes that true for most reads, a fast one for short reads only. Until a read was routed
   the engine has only a pass's time to go by, which holds the copies too: reads that are all of one length can stay passes.
   A length the estimate refuses is tried again now and then. The choices, the rows and the pool's results need about 160 MiB of
   RAM, which the start takes once from what the experts leave above the reserve, and `--gpu-plan` counts there. No expert gives up

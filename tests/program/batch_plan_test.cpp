@@ -441,6 +441,17 @@ int run_batch_plan_test() {
     check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
     check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
     using basalt::program::serve::full_window_rows;
+    {
+        using basalt::program::serve::packed_neural_rows;
+        const float short_offer[] = {1, 1, 1, 0.4f, 1, 1, 1};
+        const float long_offer[] = {1, 1, 1, 0.5f, 0, 0, 0, 0};
+        check(packed_neural_rows(nullptr, 0, 8) == 1 && packed_neural_rows(short_offer, 2, 8) == 3,
+              "packed windows never verify an absent draft");
+        check(packed_neural_rows(short_offer, 7, 8) == 4 && packed_neural_rows(long_offer, 8, 8) == 8,
+              "a later chance cannot rescue a rejected fourth draft or retract an accepted one");
+        check(packed_neural_rows(long_offer, 4, 8) == 5 && packed_neural_rows(long_offer, 7, 6) == 6,
+              "both the proposal and the backed share bound a packed window");
+    }
     check(full_window_rows(8, 1) == 8 && full_window_rows(8, 2) == 4, "a slot or two split the rows evenly");
     check(full_window_rows(8, 3) == 3, "every slot drafts: the remainder rows go to slots (3, 3, 2 after fair shares)");
     check(full_window_rows(8, 4) == 2 && full_window_rows(12, 6) == 2, "an even split keeps its rows");

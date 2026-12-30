@@ -606,6 +606,8 @@ public:
         std::vector<uint8_t> swap_state;
     };
     std::vector<BSlot> bs{};
+    /// The idle conversations the RAM tier keeps at least: an engine without batch slots parks its solo session's.
+    size_t park_slots() const { return std::max<size_t>(bs.size(), 1); }
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model

@@ -284,9 +284,12 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         ck(cudaHostAlloc((void**) &back, L.bytes, cudaHostAllocPortable), "back");
         constexpr uint64_t kPiece = 1ull << 20;
         const auto exchange = [&](uint8_t* to, const uint8_t* from) {
-            for (uint64_t off = 0; off < L.bytes; off += kPiece) peer.slot_out(0, to, off, std::min<uint64_t>(kPiece, L.bytes - off));
-            for (uint64_t off = 0; off < L.bytes; off += kPiece) peer.slot_in(0, from, off, std::min<uint64_t>(kPiece, L.bytes - off));
-            return peer.read_until(peer.mark_in(), err);
+            for (uint64_t off = 0; off < L.bytes; off += kPiece)
+                if (peer.slot_out(0, to, off, std::min<uint64_t>(kPiece, L.bytes - off)) != cudaSuccess) return false;
+            for (uint64_t off = 0; off < L.bytes; off += kPiece)
+                if (peer.slot_in(0, from, off, std::min<uint64_t>(kPiece, L.bytes - off)) != cudaSuccess) return false;
+            int64_t mark = -1;
+            return peer.mark_in(mark) == cudaSuccess && peer.read_until(mark, err);
         };
         std::memcpy(stage, blob[1].data(), L.bytes);
         bool ok = exchange(out, stage) && !std::memcmp(out, blob[0].data(), L.bytes);

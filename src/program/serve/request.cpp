@@ -27,10 +27,10 @@ void Request::put_incoming_back() {
         if (!untiered || runtime_.conversations->slot_size() == 0) {
             const size_t limit = runtime_.conversations->has_recyclable_slot()
                 ? runtime_.park_recycle_limit(runtime_.park_prefault_segments((int64_t) incoming->live.ids.size())) : 0;
-            (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.bs.size(), limit);
+            (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.park_slots(), limit);
         }
     } else {
-        (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.bs.size());
+        (void) runtime_.conversations->put_back(std::move(*incoming), runtime_.park_slots());
     }
 }
 
