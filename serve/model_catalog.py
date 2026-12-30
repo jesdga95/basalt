@@ -79,20 +79,22 @@ def pack_files(path: Path) -> list[Path]:
         return []
 
 
-def scan_dirs(entries, base, model_dir=None) -> list[Path]:
-    """The folders the catalog scans for packs: each configured pack's folder, then the one the page chose."""
+def scan_dirs(entries, base, model_dir=None, extra=()) -> list[Path]:
+    """The folders the catalog scans for packs: each configured pack's folder, then the one the page chose, then any
+    folder in `extra` (one a failed deletion left a pack with no config entry in)."""
     dirs: list[Path] = []
     for entry in entries or []:
         if isinstance(entry, dict):
             path = _path(entry, base)
             if path is not None and path.parent not in dirs:
                 dirs.append(path.parent)
-    if model_dir is not None and Path(model_dir) not in dirs:
-        dirs.append(Path(model_dir))
+    for value in (model_dir, *extra):
+        if value is not None and Path(value) not in dirs:
+            dirs.append(Path(value))
     return dirs or [ROOT / "model"]
 
 
-def _packs(entries, base, model_dir=None) -> list[dict]:
+def _packs(entries, base, model_dir=None, extra=()) -> list[dict]:
     """Every local pack the config names — one row per entry, so two aliases of one pack are two rows, each with its
     own runtime name — then every pack root in the folder the page chose and the one the configured packs live in
     that no entry names."""
@@ -116,7 +118,7 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
             if path is not None:
                 named.add(str(path))
                 row(path, entry.get("alias"), True)
-    for directory in scan_dirs(entries, base, model_dir):
+    for directory in scan_dirs(entries, base, model_dir, extra):
         try:
             files = sorted(directory.glob("*.basalt"))
         except OSError:
@@ -127,7 +129,7 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
     return rows
 
 
-def pack_file(entries, base, model_dir, value) -> Path | None:
+def pack_file(entries, base, model_dir, value, extra=()) -> Path | None:
     """The pack file the catalog row's `path` names, when it is one the catalog scans: a pack root — a single
     NAME.basalt or the first part NAME-01.basalt of a pack in parts — directly in one of the folders it looks in. None
     for any other path — a pack of the same name in another folder, a file the page was not given, or a later part of
@@ -137,7 +139,7 @@ def pack_file(entries, base, model_dir, value) -> Path | None:
             or not path.is_file()):
         return None
     want = os.path.abspath(str(path))
-    for directory in scan_dirs(entries, base, model_dir):
+    for directory in scan_dirs(entries, base, model_dir, extra):
         if os.path.abspath(str(directory / path.name)) == want:
             return directory / path.name
     return None
@@ -301,11 +303,11 @@ def documented_packs(model_id, docs: Path | None = None) -> list:
     return []
 
 
-def catalog(entries=None, base=None, docs: Path = DOCS, model_dir=None) -> dict:
+def catalog(entries=None, base=None, docs: Path = DOCS, model_dir=None, extra=()) -> dict:
     """The models page data: every documented model with its local packs, then the packs no model claims."""
     with open(docs, "r", encoding="utf-8") as f:
         models = json.load(f)["models"]
-    packs = _packs(entries, base, model_dir)
+    packs = _packs(entries, base, model_dir, extra)
     used: set[str] = set()
     rows = []
     for model in models:

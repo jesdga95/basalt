@@ -99,6 +99,7 @@ class Router(RouterQueue, RouterStatus):
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
         self._unloading = None                          # active service being unloaded; holds its new turns and swaps
         self._deleting: set = set()                     # services whose pack file is being deleted: no turn may start
+        self._deleted: set = set()                      # services whose pack file is gone: shut until the next start
         self._sleep_control = False                     # reject arrivals during an external ownership transition
         self.paused = False                             # POST /pause: new requests are refused until POST /wake
         self._pause_generation = 0
@@ -314,6 +315,9 @@ class Router(RouterQueue, RouterStatus):
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
             elif svc in self._deleting:
                 turn.state, turn.error = FAILED, ModelUnavailable(f"{svc.model} is being deleted")
+            elif svc in self._deleted:
+                turn.state, turn.error = FAILED, ModelUnavailable(
+                    f"{svc.model} was deleted: its pack file is gone; restart the server to drop it")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
@@ -336,15 +340,19 @@ class Router(RouterQueue, RouterStatus):
                 raise GpuBusy("GPU control is held; POST /wake before loading a model")
             if base_of(svc) in self._deleting:
                 raise ModelUnavailable(f"{base_of(svc).model} is being deleted")
+            if base_of(svc) in self._deleted:
+                raise ModelUnavailable(f"{base_of(svc).model} was deleted: its pack file is gone; restart the "
+                                       "server to drop it")
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
 
     def hold_for_delete(self, svc):
         """Claim `svc` for deleting its pack file: (None, None) when claimed, else (state, runtime name) of the refusal —
-        "loading" or "loaded" for a model that is up (unload it first), "busy" for one swapping, unloading or with a
-        request running or queued. While claimed, join() refuses turns for it and unload() says busy, so nothing can
-        start loading the pack until release_delete()."""
+        "loading" or "loaded" for a model that is up (unload it first), "deleted" for one whose pack is already gone
+        (finish_delete()), "busy" for one swapping, unloading or with a request running or queued. While claimed,
+        join() refuses turns for it and unload() says busy, so nothing can start loading the pack until the caller
+        releases it with release_delete() (the deletion failed) or finish_delete() (it succeeded)."""
         svc = base_of(svc)
         with self.cv:
             replicas = self.replicas_for(svc)
@@ -352,6 +360,8 @@ class Router(RouterQueue, RouterStatus):
                 return "loading", svc.model
             if any(r.loaded() for r in replicas):
                 return "loaded", svc.model
+            if svc in self._deleted:
+                return "deleted", svc.model
             if (self.swap is not None and (self.swap["svc"] is svc or svc in self.swap["victims"])
                     or self._unloading is svc or svc in self._deleting or self.busy[svc]
                     or any(t.svc is svc for t in self.queue)):
@@ -361,10 +371,20 @@ class Router(RouterQueue, RouterStatus):
         return None, None
 
     def release_delete(self, svc) -> None:
-        """Free `svc` after hold_for_delete(): its turns may come again."""
+        """Free `svc` after hold_for_delete() when the deletion did not complete: its turns may come again."""
         svc = base_of(svc)
         with self.cv:
             self._deleting.discard(svc)
+            self.cv.notify_all()
+
+    def finish_delete(self, svc) -> None:
+        """Keep `svc` shut for this process after its pack file was deleted: the config entry is dropped, but the
+        service stays registered until the next start, so requests and loads for it fail with "was deleted" rather
+        than trying to load a file that is gone."""
+        svc = base_of(svc)
+        with self.cv:
+            self._deleting.discard(svc)
+            self._deleted.add(svc)
             self.cv.notify_all()
 
     def wait(self, turn: Turn, timeout: float | None) -> bool:
@@ -554,7 +574,7 @@ class Router(RouterQueue, RouterStatus):
         with self.cv:
             if self.swap is not None and (self.swap["svc"] is svc or svc in self.swap["victims"] and svc in self.active):
                 return "busy"
-            if self._unloading or svc in self._deleting or any(t.svc is svc for t in self.queue):
+            if self._unloading or svc in self._deleting or svc in self._deleted or any(t.svc is svc for t in self.queue):
                 return "busy"
             if svc in self.active:
                 if self.busy[svc] > 0:
@@ -578,7 +598,7 @@ class Router(RouterQueue, RouterStatus):
                 if svc in self.cache:
                     with self.cv:
                         if ((self.swap is not None and self.swap["svc"] is svc) or svc in self._deleting
-                                or any(t.svc is svc for t in self.queue)):
+                                or svc in self._deleted or any(t.svc is svc for t in self.queue)):
                             return "busy"
                     if idle_for is not None and time.time() - (svc.last_request_at or svc.started_at) < idle_for:
                         return "busy"
@@ -586,7 +606,7 @@ class Router(RouterQueue, RouterStatus):
                     return "unloaded"
         with self.cv:
             if ((self.swap is not None and self.swap["svc"] is svc) or svc in self._deleting
-                    or any(t.svc is svc for t in self.queue)):
+                    or svc in self._deleted or any(t.svc is svc for t in self.queue)):
                 return "busy"
         return "not loaded"
 

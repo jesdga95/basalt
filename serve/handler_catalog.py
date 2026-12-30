@@ -37,13 +37,30 @@ def catalog_routes(router, shared):
             else:
                 self._catalog()
 
+        def _leftover_dirs(self) -> list:
+            """Folders holding a pack a failed deletion left with no config entry: scanned beside the configured
+            folders, so the pack stays listed and a retry can address it."""
+            return [Path(d) for d in getattr(shared, "pack_leftovers", None) or ()]
+
+        def _leftover(self, folder: Path, keep: bool) -> None:
+            dirs = getattr(shared, "pack_leftovers", None)
+            if dirs is None:
+                dirs = set()
+                shared.pack_leftovers = dirs
+            if keep:
+                dirs.add(str(folder))
+            else:
+                from serve.model_catalog import pack_count
+                if not pack_count(folder):
+                    dirs.discard(str(folder))
+
         def _catalog_body(self) -> dict:
             """The models page's catalog: every model the docs list, the packs found for it, and — for a pack the
             config names — whether the server has it loaded. The config's alias is the model's runtime name."""
             from serve.model_catalog import catalog
             out = catalog(self._named_entries(getattr(shared, "config_entries", None) or []),
                           getattr(shared, "config_dir", "") or None,
-                          model_dir=getattr(shared, "model_dir", None))
+                          model_dir=getattr(shared, "model_dir", None), extra=self._leftover_dirs())
             rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
 
             def attach_serve(pack: dict) -> None:
@@ -102,7 +119,8 @@ def catalog_routes(router, shared):
             entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
             model_dir = getattr(shared, "model_dir", None)
-            row = next((m for m in model_catalog.catalog(entries, base, model_dir=model_dir)["models"]
+            row = next((m for m in model_catalog.catalog(entries, base, model_dir=model_dir,
+                                                          extra=self._leftover_dirs())["models"]
                         if m.get("id") == model_id), None)
             if row is None:
                 return self._json(404, {"error": {"message": f"unknown model {model_id}"}})
@@ -182,7 +200,8 @@ def catalog_routes(router, shared):
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
             entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
-            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack,
+                                           extra=self._leftover_dirs())
             if path is None:
                 return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
             if model_catalog.names_pack(self._named_entries(entries), base, path):
@@ -261,6 +280,7 @@ def catalog_routes(router, shared):
                           if file and (os.path.abspath(str(file)) == want or Path(str(file)).name == path.name)
                           and name not in names]
             why = {"loaded": "is loaded: unload it first", "loading": "is loading: try again in a moment",
+                   "deleted": "was deleted already: restart the server to drop it",
                    "busy": "has a request running or queued: try again in a moment"}
             held: list = []
             for name in names:
@@ -281,14 +301,16 @@ def catalog_routes(router, shared):
             server holds is refused — hold_for_delete() claims every router model the pack is registered under, so
             none can be loaded or queued for while the file goes — and the editor proves the entries can go up front;
             the entries then leave while the pack's file is still there, so a config that drops one of two aliases
-            still names existing files, and the files are unlinked last. A failed unlink leaves a pack with no entry,
-            which a retry deletes."""
+            still names existing files, and the files are unlinked last. A failed unlink leaves a pack with no entry
+            whose folder is scanned as a leftover, so a retry deletes it; a completed deletion keeps the model shut in
+            this process (finish_delete) until the next start."""
             from serve import model_catalog
             from serve.config import read_config
             pack = self._pack_param(req)
             entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
-            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack)
+            path = model_catalog.pack_file(entries, base, getattr(shared, "model_dir", None), pack,
+                                           extra=self._leftover_dirs())
             if path is None and model_catalog.naming_entries(entries, base, pack):
                 path = pack                     # an earlier attempt's files are already gone: the entries' removal stays
             if path is None:
@@ -297,6 +319,7 @@ def catalog_routes(router, shared):
             if refused:
                 status, message = refused
                 return self._json(status, {"error": {"message": message}})
+            done = False
             try:
                 refused = self._unname_pack(path, entries, base, commit=False)
                 if refused:
@@ -313,9 +336,11 @@ def catalog_routes(router, shared):
                     for part in reversed(model_catalog.pack_files(path)):
                         part.unlink(missing_ok=True)
                 except OSError as e:
+                    self._leftover(path.parent, True)       # its folder stays scanned, so a retry can address it
                     tail = " (its config entries are already removed)" if had_entries else ""
                     return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: "
                                                                  f"{e.strerror or e}{tail}"}})
+                self._leftover(path.parent, False)
                 editor = getattr(shared, "config_editor", None)
                 if editor is not None and editor.path:
                     try:
@@ -323,10 +348,14 @@ def catalog_routes(router, shared):
                     except (OSError, ValueError):
                         pass
                 print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
+                done = True
                 self._json(200, self._catalog_body())
             finally:
                 for svc in held:
-                    router.release_delete(svc)
+                    if done:
+                        router.finish_delete(svc)       # its config entry is gone: shut until the next start
+                    else:
+                        router.release_delete(svc)
 
         def _catalog_post(self, path: str, req: dict) -> bool:
             """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so

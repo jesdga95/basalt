@@ -570,8 +570,16 @@ class Api(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertEqual(seen["state"], "failed", "a turn is refused while the pack is held")
             self.assertIn("is being deleted", seen["error"])
-            self.assertNotIn(front, router._deleting, "the model is free again after the deletion")
+            self.assertNotIn(front, router._deleting, "the claim is gone after the deletion")
+            self.assertIn(front, router._deleted, "the deleted model stays shut for this process")
+            status, body = self._post("/models/load", {"model": "hold-delete"})
+            self.assertEqual(status, 503, body)
+            self.assertIn("was deleted", body["error"]["message"])
+            later = router.join(front)
+            self.assertEqual(later.state, "failed", "a request after the deletion is refused too")
+            self.assertIn("was deleted", str(later.error))
         finally:
+            router._deleted.discard(front)
             front.model = old_model
             self._restore_config(shared, old)
             if old_dir is None:
@@ -609,6 +617,54 @@ class Api(unittest.TestCase):
         finally:
             front.loading = False
             front.model = old_model
+            self._restore_config(shared, old)
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
+    def test_a_failed_unlink_keeps_the_pack_addressable_after_its_entry_is_gone(self):
+        first_dir, second_dir = Path(self.tmp.name) / "left-keep", Path(self.tmp.name) / "left-pack"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        keep = first_dir / "Left-Keep.basalt"
+        root, tail = second_dir / "Left-Parts-01.basalt", second_dir / "Left-Parts-02.basalt"
+        keep.write_bytes(b"k" * 10)
+        root.write_bytes(b"1" * 10)
+        tail.write_bytes(b"2" * 10)
+        config, shared, old = self._with_config([{"alias": "left-keep", "model": str(keep)},
+                                                 {"alias": "left-parts", "model": str(root)}])
+        old_dir = getattr(shared, "model_dir", None)
+        shared.model_dir = None             # the pack's folder relies on its own config entry
+        real_unlink = Path.unlink
+
+        def fail_on_tail(part, *args, **kwargs):
+            if part == tail:
+                raise PermissionError(13, "Permission denied")
+            return real_unlink(part, *args, **kwargs)
+
+        try:
+            with mock.patch.object(Path, "unlink", fail_on_tail):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(root)})
+            self.assertEqual(status, 500, body)
+            self.assertTrue(root.exists() and tail.exists())
+            entries = json.loads(config.read_text(encoding="utf-8"))["models"]
+            self.assertEqual([e["alias"] for e in entries], ["left-keep"], "the entry is gone already")
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            self.assertIn(root.name, [p["file"] for p in listed["local"]],
+                          "the leftover's folder is still scanned after its config entry went")
+            status, body = self._post("/api/model-catalog/delete", {"path": str(root)})
+            self.assertEqual(status, 200, body)
+            self.assertFalse(root.exists())
+            self.assertFalse(tail.exists())
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                listed = json.loads(r.read())
+            self.assertNotIn(root.name, [p["file"] for p in listed["local"]])
+            self.assertNotIn(str(second_dir), getattr(shared, "pack_leftovers", set()),
+                             "the leftover folder is dropped once its pack is gone")
+        finally:
+            shared.__dict__.pop("pack_leftovers", None)
             self._restore_config(shared, old)
             if old_dir is None:
                 shared.__dict__.pop("model_dir", None)
