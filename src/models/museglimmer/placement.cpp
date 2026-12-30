@@ -271,7 +271,10 @@ int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, Kv
                               shared_bytes(p.geo, want, kv, n, drafter, p.has_stq, p.mx8, rows, false, 0),
                               spare + vision_room(p, req.vision, drafter), kSessionOwn + conv_bytes(p.geo, want, kv, drafter, rows), free_b);
     };
-    return !fits(kChunk) && fits(kSmallChunk) ? kSmallChunk : kChunk;
+    // Just below the two larger chunks' thresholds, avoid the extra staging cost of host KV.
+    for (int chunk : {kChunk, kSmallChunk, kMinChunk})
+        if (fits(chunk)) return chunk;
+    return kChunk;
 }
 
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows,
