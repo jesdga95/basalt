@@ -106,6 +106,14 @@ class Catalog(unittest.TestCase):
 
 
 
+    def test_two_aliases_of_one_pack_are_two_rows(self):
+        out = catalog([{"alias": "Q4", "model": "packs/Qwen4-35B-A3B-NVFP4.basalt"},
+                       {"alias": "Q4-alt", "model": "packs/Qwen4-35B-A3B-NVFP4.basalt"}], self.dir, docs=self.docs)
+        row = next(m for m in out["models"] if m["id"] == "Qwen4-35B-A3B")
+        self.assertEqual([p["alias"] for p in row["packs"]], ["Q4", "Q4-alt"])
+        self.assertEqual([p["file"] for p in out["local"]], ["Other-7B-NVFP4.basalt"],
+                         "the scan adds no unregistered row for a pack the config names")
+
     def test_a_pack_in_parts_is_listed_once_with_the_bytes_of_every_part(self):
         for n, size in ((1, 10), (2, 20)):
             (self.packs / f"Gemma-4-12B-it-{n:02d}.basalt").write_bytes(b"p" * size)
@@ -167,6 +175,13 @@ class Folder(unittest.TestCase):
         self.assertIsNone(self.shared.model_dir)
         self.assertIsNone(load_dir(self.shared))
         self.assertFalse(Path(self.shared.settings_file).exists())
+
+    def test_pack_count_counts_a_pack_in_parts_once(self):
+        for n in (1, 2):
+            (self.packs / f"Split-Model-{n:02d}.basalt").write_bytes(b"s" * 10)
+        self.assertEqual(pack_count(self.packs), 2, "the single pack and the pack in parts are two packs")
+        (self.packs / "Split-Model-02.basalt").unlink()
+        self.assertEqual(pack_count(self.packs), 2, "the first part alone is still one pack")
 
     def test_a_bad_settings_file_reads_as_empty(self):
         Path(self.shared.settings_file).write_text("not json", encoding="utf-8")
@@ -452,6 +467,28 @@ class Api(unittest.TestCase):
                 shared.__dict__.pop("model_dir", None)
             else:
                 shared.model_dir = old_dir
+
+    def test_each_alias_of_a_pack_keeps_its_own_row_and_loaded_state(self):
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        pack = Path(self.tmp.name) / "Twin-Rows.basalt"
+        pack.write_bytes(b"x" * 10)
+        old_model = front.model
+        front.model = "second"
+        old = (getattr(shared, "config_entries", None), getattr(shared, "config_dir", None))
+        shared.config_entries = [{"alias": "first", "model": str(pack)}, {"alias": "second", "model": str(pack)}]
+        shared.config_dir = self.tmp.name
+        try:
+            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                body = json.loads(r.read())
+        finally:
+            front.model = old_model
+            shared.config_entries, shared.config_dir = old
+        rows = [p for p in body["local"] if p["file"] == pack.name]
+        self.assertEqual([p["alias"] for p in rows], ["first", "second"])
+        self.assertEqual([p["serve"] for p in rows],
+                         [None, {"loaded": True, "loading": False, "asleep": False}],
+                         "the second alias is listed and carries its loaded state")
 
     def test_the_delete_route_refuses_a_pack_loaded_under_another_alias(self):
         router = self.httpd.router

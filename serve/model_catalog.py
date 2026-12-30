@@ -93,13 +93,15 @@ def scan_dirs(entries, base, model_dir=None) -> list[Path]:
 
 
 def _packs(entries, base, model_dir=None) -> list[dict]:
-    """Every local pack the config names, then every .basalt file in the folder the page chose and the one the
-    configured packs live in."""
+    """Every local pack the config names — one row per entry, so two aliases of one pack are two rows, each with its
+    own runtime name — then every pack root in the folder the page chose and the one the configured packs live in
+    that no entry names."""
     rows: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
+    named: set[str] = set()
 
     def row(path: Path, alias, registered: bool) -> None:
-        key = str(path)
+        key = (str(path), str(alias or ""))
         if key in seen:
             return
         seen.add(key)
@@ -112,6 +114,7 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         if isinstance(entry, dict):
             path = _path(entry, base)
             if path is not None:
+                named.add(str(path))
                 row(path, entry.get("alias"), True)
     for directory in scan_dirs(entries, base, model_dir):
         try:
@@ -119,7 +122,7 @@ def _packs(entries, base, model_dir=None) -> list[dict]:
         except OSError:
             files = []
         for path in files:
-            if not PART_TAIL.search(path.name):
+            if not PART_TAIL.search(path.name) and str(path) not in named:
                 row(path, None, False)
     return rows
 
@@ -185,9 +188,11 @@ def pack_dir(entries=None, base=None, model_dir=None) -> Path:
 
 
 def pack_count(directory) -> int:
-    """How many .basalt packs a folder holds (a .part download is not one)."""
+    """How many packs a folder holds: one per pack root, so a pack in parts (NAME-01.basalt, NAME-02.basalt, ...) is
+    one pack and a .part download is none."""
     try:
-        return sum(1 for path in Path(directory).glob("*.basalt") if path.is_file())
+        return sum(1 for path in Path(directory).glob("*.basalt")
+                   if path.is_file() and not PART_TAIL.search(path.name))
     except OSError:
         return 0
 
