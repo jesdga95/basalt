@@ -268,25 +268,21 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     const Json* tensors = meta.get("tensors");
-    if (!tensors || !tensors->is_array()) {
+    if (!tensors || !tensors->is_object()) {
         err = path + ": missing meta.tensors";
         return false;
     }
-    for (const Json& jt : tensors->items) {
-        const Json* jn = jt.get("name");
-        if (!jn || !jn->is_string()) {
-            err = path + ": tensor entry missing name";
-            return false;
-        }
+    for (const auto& [name, jt] : tensors->members) {
+        if (!jt.is_object()) continue;
         TensorRef tr;
-        tr.name = jn->s;
-        if (!req_int(jt, "type", tr.type, path, err) ||
-            !req_unsigneds(jt, "shape", tr.shape, path, err) ||
-            !req_u64(jt, "offset", tr.offset, path, err) ||
-            !req_u64(jt, "bytes", tr.bytes, path, err)) {
+        tr.name = name;
+        if (!req_int(jt, "type_id", tr.type, path + " tensor " + name, err) ||
+            !req_unsigneds(jt, "shape", tr.shape, path + " tensor " + name, err) ||
+            !req_u64(jt, "offset", tr.offset, path + " tensor " + name, err) ||
+            !req_u64(jt, "bytes", tr.bytes, path + " tensor " + name, err)) {
             return false;
         }
-        if (tr.offset > gguf->bytes || tr.bytes > gguf->bytes - tr.offset) {
+        if (tr.type < 0 || tr.bytes == 0 || tr.offset > gguf->bytes || tr.bytes > gguf->bytes - tr.offset) {
             err = path + ": tensor '" + tr.name + "' exceeds gguf section";
             return false;
         }

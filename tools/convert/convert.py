@@ -764,6 +764,12 @@ def main():
             import checkpoint_ernie55 as E
             E.build(a, Job, fingerprint, die)
             return
+        if checkpoint_model_type(Path(a.checkpoint)) == "xing4_1_flash":
+            if a.drafter or a.head:
+                ap.error("--drafter and --head go with a qwen35 checkpoint")
+            import checkpoint_xing41 as X
+            X.build(a, Job, fingerprint, die)
+            return
         if qwen4:
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")

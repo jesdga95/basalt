@@ -179,12 +179,36 @@ void test_meta_validation(const char* backing_file) {
     }
 }
 
+void test_open_real_pack(const char* pack_path) {
+    Pack p;
+    std::string err;
+    check(open_pack(pack_path, p, err), ("open_pack failed: " + err).c_str());
+    if (!err.empty()) return;
+    check(p.geo.n_layers == 6 && p.geo.n_dense == 1, "opened tiny pack has 6 layers, 1 dense");
+    check(p.geo.n_embd == 256 && p.geo.n_vocab == 1024, "opened tiny pack embd=256, vocab=1024");
+    check(p.geo.kv_lora == 512 && p.geo.qk_nope == 128 && p.geo.qk_rope == 64 && p.geo.v_dim == 128,
+          "opened tiny pack has real MLA dims");
+    check(p.geo.num_full_indexers() == 3, "opened tiny pack has 3 full indexers");
+    check(p.geo.indexer_slot[0] == 0 && p.geo.indexer_slot[1] == 1 && p.geo.indexer_slot[2] == -1 &&
+              p.geo.indexer_slot[4] == -1 && p.geo.indexer_slot[5] == 2,
+          "IndexShare slot mapping 0,1,-1,-1,-1,2");
+    check(p.find("token_embd.weight") != nullptr && p.find("output.weight") != nullptr &&
+              p.find("output_norm.weight") != nullptr,
+          "global tensors present");
+    check(p.find(0, "indexer.wq_b.weight") != nullptr && p.find(2, "indexer.wq_b.weight") == nullptr &&
+              p.find(5, "indexer.wq_b.weight") != nullptr,
+          "indexer tensors present only on full layers");
+    check(p.find(6, "attn_norm.weight") == nullptr, "MTP layer 6 excluded from pack");
+    check(!p.experts[0].present && p.experts[1].present && p.experts[5].present, "experts present on layers 1..5");
+}
+
 }  // namespace
 
-int main(int, char** argv) {
+int main(int argc, char** argv) {
     test_index_share_geometry();
     test_experts_layout_nvfp4();
     test_meta_validation(argv[0]);
+    if (argc > 1) test_open_real_pack(argv[1]);
     if (g_fail) {
         std::printf("xing41_pack_test: %d failure(s)\n", g_fail);
         return 1;
