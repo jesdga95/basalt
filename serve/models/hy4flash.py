@@ -17,16 +17,15 @@ from serve.models import Dialect
 
 OFFICIAL_SUFFIX = ":opensource"
 SUFFIX = re.compile(r"""\{%-?\s*set\s+HYTK\s*=\s*(['"])(.*?)\1""")
+_JINJA_COMMENT = re.compile(r"\{#.*?#\}", re.S)
 MARK0 = 0xF2100                         # the marks of the dialect's own tokens while a message is rendered
 _JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
 
 
-def suffix_of(source: str) -> str:
-    """The token suffix a template names (its HYTK variable)."""
-    m = SUFFIX.search(source)
-    if m is None:
-        raise ValueError("this chat template has no HYTK token suffix: not a Hy4-flash template")
-    return m.group(2)
+def suffix_of(source: str | None, default: str = OFFICIAL_SUFFIX) -> str:
+    """Use the template's HYTK suffix when it declares one outside a comment."""
+    m = SUFFIX.search(_JINJA_COMMENT.sub("", source)) if source else None
+    return m.group(2) if m else default
 
 
 class Tags:
@@ -326,7 +325,7 @@ class Hy4Flash(Dialect):
         return out
 
     def template(self, source):
-        self.tags = Tags(suffix_of(source))
+        self.tags = Tags(suffix_of(source, self.tags.suffix))
         self._tokens()
         template = frontend.ChatTemplate(source)
         try:
