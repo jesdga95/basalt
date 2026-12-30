@@ -12,9 +12,15 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     if (at_exit)
         while (conversations->size() > 0) {
             basalt::core::SavedConversation s = conversations->take(conversations->size() - 1);
-            if (disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
+            if (!s.stage_images.empty() || disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.adapter)) continue;
             disk.flush();   // each alone in the writer's queue, so none is lost to the ones ahead of it
-            if (disk.put(std::move(s), disk_queue_cap())) ++written;
+            const uint64_t cap = disk_queue_cap();
+            if (s.bytes() > cap && park_mode_route() != ParkModeRoute::Image) {
+                // The session has released its cells. Read the park's buffers directly without queueing the image.
+                std::string se;
+                if (disk.write(basalt::core::conversation_image_source(s), se)) ++written;
+                else basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
+            } else if (disk.put(std::move(s), cap)) ++written;
         }
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20), disk_floor);
@@ -196,7 +202,7 @@ bool SessionRuntime::park_idle_slot(int b) {
                     });
             }
             bytes = image.bytes();
-            conversations->put_slot(std::move(image), std::max<size_t>(bs.size(), 1));
+            conversations->put_slot(std::move(image), park_slots());
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
             // the park's evictions and sheds freed host memory the allocator holds; hand it to the OS once
@@ -230,12 +236,15 @@ bool SessionRuntime::park_idle_slot(int b) {
         else if (!session().streams_cells())
             why_disk = "this model copies its cells rather than writing them a piece at a time";
     }
+    bool disk_later = false;
     if (keep && !to_ram && !on_disk && disk_can_stream) {
         std::string se;
         bool refused_before = false;
+        basalt::core::Admission stream_why;
         written = write_streamed(ids, imgs, cks, adapter, guard_park_floor(), "disk write", se,
-                                 noted != since, nullptr, &refused_before);
+                                 noted != since, nullptr, &refused_before, &stream_why);
         on_disk = written;
+        if (!written && park_refusal_retryable(true, stream_why.check)) disk_later = true;
         if (!written && why_disk.empty()) why_disk = se.empty() ? "the disk tier would not take it" : se;
         if (basalt::program::serve::idle_slot_asks_ram_after_stream(stream_park, written, refused_before)) {
             // refused before it began: the RAM tier is asked for the image it would have held had the park not been
@@ -247,7 +256,7 @@ bool SessionRuntime::park_idle_slot(int b) {
     }
     if (!to_ram && !on_disk && keep) {
         const ParkRefusal kind =
-            park_refusal_retryable(true, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
+            disk_later || park_refusal_retryable(true, ram_why.check) ? ParkRefusal::HostRam : ParkRefusal::Permanent;
         if (note_park_refusal(b, since, kind)) {
             const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
             if (why_disk.empty())

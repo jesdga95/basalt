@@ -1,5 +1,6 @@
 // src/models/inkling2/prompt.cpp - the prompt path of an Inkling 2 session: setup, the card lanes, the chunk loop and the cross-card steps.
 #include "models/inkling2/prompt_internal.hpp"
+#include "basalt/core/cuda_error.hpp"
 
 namespace basalt::models::inkling2 {
 
@@ -557,10 +558,13 @@ model::Result Prompt::run(const int32_t* tokens, const float* emb, int n, int64_
         if (k > 0 && r.progress) r.progress(reported);   // the chunk before this one has run
         reported = t0 + rows;
     }
-    if (cudaStreamSynchronize(strm()) != cudaSuccess) return {model::Status::Error, "inkling2: the prompt failed"};
+    if (const cudaError_t e = cudaStreamSynchronize(strm()); e != cudaSuccess)
+        return {model::Status::Error, core::cuda_error_message("inkling2", "the prompt failed", e)};
     // a stopped read may leave the next chunk's copies queued (staging_read)
-    if (lane_[0].copy && cudaStreamSynchronize(lane_[0].copy) != cudaSuccess)
-        return {model::Status::Error, "inkling2: the prompt staging failed"};
+    if (lane_[0].copy) {
+        if (const cudaError_t e = cudaStreamSynchronize(lane_[0].copy); e != cudaSuccess)
+            return {model::Status::Error, core::cuda_error_message("inkling2", "the prompt staging failed", e)};
+    }
     if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
     guard.armed = false;
     if (r.progress && reported > 0) r.progress(reported);

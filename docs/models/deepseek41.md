@@ -172,12 +172,15 @@ modes it runs.
   if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
   with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
-  small-row rule. Read-ahead and decode use their own schedules.
+  small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
+  decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache: a prompt goes
-  through them once, and their copies in the cache would only cost CPU time and free RAM. Below the read-ahead threshold a
-  layer's reads all start as soon as its routing is known.
+- The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS
+  file cache when supported. Below the long-chunk read-ahead threshold, supported IQ layers with at least 2,048 rows
+  can start a small batch of reads during attention. They try the previous chunk's first launches in expert ID
+  order, then the startup ranking. If the reader cannot start or the batch fails, routing still proceeds. The
+  engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its

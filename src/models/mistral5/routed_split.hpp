@@ -150,6 +150,14 @@ inline double routed_layer_ms(const RoutedSplit& s, double copy_ms, double job_m
     return std::max(s.copies * copy_ms, first) + (pool - first);
 }
 
+/// What a layer's copies of a pass are expected to take. `off`: its experts off the card now; `staged`: what a layer of the last pass
+/// copied in, more where the pass borrowed the card's copies of experts for its buffers (0: no pass yet). `pass_ms`: the link's time an
+/// expert in a pass, whose hundreds of copies a layer run back to back; `routed_ms`: in a routed read, whose copies are fewer and run beside
+/// the pool's reads of RAM. The shorter counts: a pass that was held up would otherwise keep every later one out.
+inline double pass_layer_ms(int off, int staged, double pass_ms, double routed_ms) {
+    return std::max(off, staged) * (pass_ms > 0 ? std::min(pass_ms, routed_ms) : routed_ms);
+}
+
 /// Whether a routed read is expected to take less than a pass that copies every off-card expert in. All in milliseconds, summed over
 /// the layers: `split`, the link and the pool side by side; `card`, the card's work until the choices are back, or its upper bound
 /// from a pass (negative: neither yet, then taken as long as the split); `copies`, a pass's copies, which the card's work of a pass
