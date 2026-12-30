@@ -10,7 +10,7 @@
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstring>
 #include <map>
 #include <mutex>

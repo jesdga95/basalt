@@ -10,7 +10,7 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <future>
 #include <map>
 #include <numeric>

@@ -13,7 +13,7 @@
 #include "generate/run.hpp"
 #include "basalt/core/expert_telemetry.hpp"
 #include "basalt/protocol.hpp"
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <condition_variable>
 #include <mutex>
 #include <thread>

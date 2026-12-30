@@ -1,7 +1,7 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
+#include "basalt/platform/clock.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <string>
