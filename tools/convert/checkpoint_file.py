@@ -39,7 +39,7 @@ class Checkpoint:
         self.config = json.loads(cfg.read_text(encoding="utf-8"))
         self.text = self.config.get("text_config", self.config)
         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
-        shard = r"model\.safetensors" if single else r"model-\d+-of-\d+\.safetensors"
+        shard = r"model\.safetensors" if single else r"model(?:-q-model)?-\d+-of-\d+\.safetensors"
         self.shards = [p for p in self.files if re.fullmatch(shard, p.name)]
         if not self.shards:
             raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
@@ -96,3 +96,9 @@ HCSIDE = re.compile(r"^model\.language_model\.(?:layers\.\d+\.(?:attn|mlp)_hyper
 
 def f32(v) -> float:
     return float(np.float32(v))
+
+
+def _round_bf16(x: np.ndarray) -> np.ndarray:
+    """float32 -> BF16 bits, round to nearest even."""
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2")
