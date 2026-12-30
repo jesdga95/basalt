@@ -114,26 +114,87 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N_WAIT) : "memory");
 }
 
-// Compile-time PAIR1 bit-window extractor for hot rates (n = 40, 48, 56, 64). `cw_mask` is runtime (0xFFFF for
-// W16, 0x3FFFF for W18) so one instantiation serves both windows: every W18 rate (n >= 44) spans more than 32
-// bits across its four codewords and takes kind 2 either way, and an 18-bit field at the kind-2 offsets
-// (at most 8 bits in) still fits the 32-bit funnel windows.
-template<int N>
+// Compile-time PAIR1 bit-window extractor for hot rates. `cw_mask` is runtime (0xFFFF for W16, 0x3FFFF for W18) so
+// one instantiation serves both windows: every W18 rate (n >= 44) takes kind 2, and both windows satisfy hi1 - hi0 in
+// {0, 1}. N = 64 reads 1 word + 1 warp shuffle (v1 == w[0]); N = 48 (COMPACT) reads 2 words {hi1, hi1 - 1} (window 0
+// funnels {w[1], w[1]} when hi1 == hi0 + 1, leaving 28 valid bits vs <= 24 needed); other COMPACT kind-2 rates read
+// 3 words {hi0, hi0 - 1, hi1}, while COMPACT = false keeps the 4-word load. Callers must invoke load()/load_ldg() from
+// a warp-convergent region with warp-uniform tile pointer.
+template<int N, bool COMPACT = true>
 struct StaticPairWin {
     static constexpr int W = N >> 1;
     static constexpr int kind = (pair_step_end(N, 7) - pair_step_end(N, 1) + 16 <= 32) ? 1 : 2;
-    static constexpr int NW = kind == 1 ? 2 : 4;
+    static constexpr bool kPair64 = (N == 64);
+    static constexpr bool kPair48 = COMPACT && (N == 48);
+    static constexpr bool kPair3 = COMPACT && kind == 2 && !kPair64 && !kPair48;
+    static constexpr int NW = (kind == 1 || kPair64 || kPair48) ? 2 : (kPair3 ? 3 : 4);
     int idx[NW];
     int sh[2];
+    bool same;
     __device__ __forceinline__ explicit StaticPairWin(int lane) {
-        const int e0 = pair_step_end(N, 8 * lane - 1);
+        if constexpr (kPair64) {
+            idx[0] = lane;
+            idx[1] = (lane + 31) & 31;
+            sh[0] = 16;
+            sh[1] = 0;
+            same = true;
+        } else if constexpr (kPair48) {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int ea = e0 + pair_step_end(N, 3), eb = e0 + pair_step_end(N, 7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi1;
+            idx[1] = hi1 == 0 ? W - 1 : hi1 - 1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
+        } else if constexpr (kind == 1) {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int e = e0 + pair_step_end(N, 7);
+            const int hi = (e - 1) >> 5;
+            idx[0] = hi;
+            idx[1] = hi == 0 ? W - 1 : hi - 1;
+            sh[0] = ((hi + 1) << 5) - e;
+            sh[1] = 0;
+            same = true;
+        } else if constexpr (kPair3) {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
+            const int ea = e0 + pair_step_end(N, 3), eb = e0 + pair_step_end(N, 7);
+            const int hi0 = (ea - 1) >> 5, hi1 = (eb - 1) >> 5;
+            idx[0] = hi0;
+            idx[1] = hi0 == 0 ? W - 1 : hi0 - 1;
+            idx[2] = hi1;
+            sh[0] = ((hi0 + 1) << 5) - ea;
+            sh[1] = ((hi1 + 1) << 5) - eb;
+            same = hi1 == hi0;
+        } else {
+            const int e0 = pair_step_end(N, 8 * lane - 1);
 #pragma unroll
-        for (int g = 0; g < (kind == 1 ? 1 : 2); ++g) {
-            const int e = e0 + (kind == 1 ? pair_step_end(N, 7) : pair_step_end(N, 4 * g + 3));
-            const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
-            sh[g] = ((hi + 1) << 5) - e;
-            idx[2 * g] = hi;
-            idx[2 * g + 1] = m1;
+            for (int g = 0; g < 2; ++g) {
+                const int e = e0 + pair_step_end(N, 4 * g + 3);
+                const int hi = (e - 1) >> 5, m1 = hi == 0 ? W - 1 : hi - 1;
+                sh[g] = ((hi + 1) << 5) - e;
+                idx[2 * g] = hi;
+                idx[2 * g + 1] = m1;
+            }
+            same = false;
+        }
+    }
+    __device__ __forceinline__ void load(const uint32_t* tile, uint32_t (&w)[NW]) const {
+        if constexpr (kPair64) {
+            w[0] = tile[idx[0]];
+            w[1] = __shfl_sync(0xffffffffu, w[0], idx[1]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < NW; ++j) w[j] = tile[idx[j]];
+        }
+    }
+    __device__ __forceinline__ void load_ldg(const uint32_t* tile, uint32_t (&w)[NW]) const {
+        if constexpr (kPair64) {
+            w[0] = __ldg(tile + idx[0]);
+            w[1] = __shfl_sync(0xffffffffu, w[0], idx[1]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < NW; ++j) w[j] = __ldg(tile + idx[j]);
         }
     }
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t cw_mask, uint32_t (&a)[4]) const {
@@ -147,8 +208,20 @@ struct StaticPairWin {
             st5 = (v >> (pair_step_end(N, 7) - pair_step_end(N, 5))) & cw_mask;
             st7 = v & cw_mask;
         } else {
-            const uint32_t v0 = __funnelshift_r(w[0], w[1], sh[0]);
-            const uint32_t v1 = __funnelshift_r(w[2], w[3], sh[1]);
+            uint32_t v0, v1;
+            if constexpr (kPair48) {
+                v0 = __funnelshift_r(same ? w[0] : w[1], w[1], sh[0]);
+                v1 = __funnelshift_r(w[0], w[1], sh[1]);
+            } else if constexpr (kPair64) {
+                v0 = __funnelshift_r(w[0], w[1], sh[0]);
+                v1 = w[0];
+            } else if constexpr (kPair3) {
+                v0 = __funnelshift_r(w[0], w[1], sh[0]);
+                v1 = __funnelshift_r(w[2], same ? w[1] : w[0], sh[1]);
+            } else {
+                v0 = __funnelshift_r(w[0], w[1], sh[0]);
+                v1 = __funnelshift_r(w[2], w[3], sh[1]);
+            }
             st1 = (v0 >> (pair_step_end(N, 3) - pair_step_end(N, 1))) & cw_mask;
             st3 = v0 & cw_mask;
             st5 = (v1 >> (pair_step_end(N, 7) - pair_step_end(N, 5))) & cw_mask;
@@ -194,6 +267,14 @@ struct DynPairWin {
             d[0] = (uint32_t) (e3 - e1);
             d[1] = (uint32_t) (e7 - e5);
         }
+    }
+    __device__ __forceinline__ void load(const uint32_t* tile, uint32_t (&w)[NW]) const {
+#pragma unroll
+        for (int j = 0; j < NW; ++j) w[j] = tile[idx[j]];
+    }
+    __device__ __forceinline__ void load_ldg(const uint32_t* tile, uint32_t (&w)[NW]) const {
+#pragma unroll
+        for (int j = 0; j < NW; ++j) w[j] = __ldg(tile + idx[j]);
     }
     __device__ __forceinline__ void frag(const uint32_t (&w)[NW], uint32_t mult, uint32_t mask0, uint32_t mask1,
                                          uint32_t cw_mask, uint32_t (&a)[4]) const {
