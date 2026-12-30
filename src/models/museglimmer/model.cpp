@@ -152,8 +152,13 @@ void* MuseGlimmerModel::host_mapped_buf(uint64_t bytes, void*& dev_ptr) {
     const core::OnDevice on(load_dev_);
     host_bufs_.reserve(host_bufs_.size() + 1);
     void* hp = nullptr;
-    if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess) return nullptr;
+    // A failed mapping falls back to device weights. A successful cudaMalloc does not clear the pin error.
+    if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
     if (cudaHostGetDevicePointer(&dev_ptr, hp, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
         cudaFreeHost(hp);
         return nullptr;
     }
