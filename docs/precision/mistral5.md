@@ -76,10 +76,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
 
 ## Paired engine check
 
-On Mistral 5 Nano Heretic MXFP4 MTP with FP8 KV, 4,292 frozen expert slots, the same routing profile
-and four-position teacher forcing, all 7,783 FP32 log-probability vectors over 12 cases matched before
-and after the single-session changes. Mean KL was zero, top-1 agreement 100% and the perplexity ratio 1.
-This check excludes unseeded sampling, adaptive placement, quantization error and comparison to BF16.
+The frozen Heretic check (4,292 slots, FP8 KV, four-position teacher forcing) matched all 7,783 FP32 log-probability vectors in 12 cases.
+A [paired replay](https://github.com/jesdga95/basalt/pull/3678) used stock Nano MXFP4, FP8 KV and automatic placement on all 417 conversations.
+From `9a33e81a0a` to `720e30634f`, mean KLD changed by -0.00000726 ± 0.00002685 and top-1 by -0.01324 ± 0.01798 percentage points.
+The PPL ratio changed by -0.00002496 ± 0.00011249. Errors are paired SEs from 2,000 conversation resamples. Neither check tests unseeded sampling.
 
 ## Quality against the reference
 
