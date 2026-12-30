@@ -7,6 +7,8 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/context_room.hpp"
+#include "basalt/models/vram_reserve.hpp"
+#include "basalt/program/flag_rules.hpp"
 
 namespace basalt::models::museglimmer {
 
