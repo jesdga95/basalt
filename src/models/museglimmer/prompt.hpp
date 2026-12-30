@@ -37,9 +37,9 @@ public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
     /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch
-    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones).
+    /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the model spans cards).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                          size_t min_stage_bytes = 0);
+                          size_t min_stage_bytes = 0, bool split = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -103,6 +103,8 @@ public:
     void free_kv_prefetch();
 
 private:
+    void check_stage(cudaError_t status, cudaStream_t st, const char* operation, bool reuse = false);
+    const int32_t* stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Layer l's MLP of the rows in x_ into mlp_ with an adapter's steps on it, a slice of rows at a time.
     void adapted_mlp(int l, int rows, int adapter, cudaStream_t st);
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
@@ -111,7 +113,7 @@ private:
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
-                size_t min_stage_bytes = 0);
+                size_t min_stage_bytes = 0, bool split = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);

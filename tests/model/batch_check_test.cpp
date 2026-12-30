@@ -224,6 +224,21 @@ int main() {
         check(out.failed(), "late commit after batch calls: the check fails through the control count");
         check(contains(out.summary(), "differ in the control pass: FAILED"), "late commit after batch calls: the summary names the control count");
     }
+    {
+        check(pick_failure_message("mistral5", nullptr, "out of device memory for the sampling history") ==
+                  "mistral5: the pick failed: out of device memory for the sampling history",
+              "pick_failure_message preserves draw() error");
+        check(pick_failure_message("mistral5", "host sync", "", "an illegal memory access was encountered") ==
+                  "mistral5: the pick failed (host sync): an illegal memory access was encountered",
+              "pick_failure_message formats host_sync CUDA error with context");
+        check(pick_failure_message("mistral5", "compact redraw", "pick copy: invalid argument", "ignored") ==
+                  "mistral5: the pick failed (compact redraw): pick copy: invalid argument",
+              "pick_failure_message prefers draw() error over fallback detail");
+        check(pick_failure_message("gemma4", nullptr, "", nullptr) == "gemma4: the pick failed",
+              "pick_failure_message stays clean without detail");
+        check(pick_failure_message("mistral5", "tp2", "", "TP timeout") == "mistral5: the pick failed (tp2): TP timeout",
+              "pick_failure_message formats TP timeout context");
+    }
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }

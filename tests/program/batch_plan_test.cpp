@@ -47,6 +47,10 @@ void prompt_windows() {
     commands = {"TRACE", "BSTOP 0"};
     check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"TRACE"},
           "a stop queued behind a TRACE reaches the round and the TRACE stays in the queue");
+    slots[0].stop = false;
+    commands = {"BYIELD 1", "BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands == std::deque<std::string>{"BYIELD 1"},
+          "a stop queued behind a yield reaches the round and the yield stays for the read it names");
     commands = {"TRACE", "GEN 1 4 hello"};
     check(!prompt_window_queue(commands, slots) && commands == std::deque<std::string>{"TRACE", "GEN 1 4 hello"},
           "the walk ends at the first line that is neither a leading stop nor a TRACE");
@@ -437,6 +441,17 @@ int run_batch_plan_test() {
     check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
     check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
     using basalt::program::serve::full_window_rows;
+    {
+        using basalt::program::serve::packed_neural_rows;
+        const float short_offer[] = {1, 1, 1, 0.4f, 1, 1, 1};
+        const float long_offer[] = {1, 1, 1, 0.5f, 0, 0, 0, 0};
+        check(packed_neural_rows(nullptr, 0, 8) == 1 && packed_neural_rows(short_offer, 2, 8) == 3,
+              "packed windows never verify an absent draft");
+        check(packed_neural_rows(short_offer, 7, 8) == 4 && packed_neural_rows(long_offer, 8, 8) == 8,
+              "a later chance cannot rescue a rejected fourth draft or retract an accepted one");
+        check(packed_neural_rows(long_offer, 4, 8) == 5 && packed_neural_rows(long_offer, 7, 6) == 6,
+              "both the proposal and the backed share bound a packed window");
+    }
     check(full_window_rows(8, 1) == 8 && full_window_rows(8, 2) == 4, "a slot or two split the rows evenly");
     check(full_window_rows(8, 3) == 3, "every slot drafts: the remainder rows go to slots (3, 3, 2 after fair shares)");
     check(full_window_rows(8, 4) == 2 && full_window_rows(12, 6) == 2, "an even split keeps its rows");

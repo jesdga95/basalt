@@ -405,18 +405,21 @@ ConversationCache::LockFigures ConversationCache::lock_image(const SavedConversa
         each_kv_range(e, [&](const void* p, size_t n) {
             if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
             const size_t ask = std::min(n, cap - locked_);
-            const size_t bytes = range_lock_->lock(p, ask);
+            size_t bytes = range_lock_->lock(p, ask);
+            if (bytes != 0) {
+                try {
+                    locked_ranges_[p] = bytes;
+                } catch (const std::bad_alloc&) {
+                    range_lock_->unlock(p, bytes);
+                    bytes = 0;
+                }
+            }
             skipped_ += n - bytes;
             img.skipped += n - bytes;
             img.locked += bytes;
-            if (bytes == 0) {
-                // The OS refused to lock any bytes; stop asking for the rest of this park so a refusal
-                // does not repeat the failing syscall for every chunk.
-                refused = true;
-                return;
-            }
-            try { locked_ranges_[p] = bytes; } catch (const std::bad_alloc&) { range_lock_->unlock(p, bytes); throw; }
             locked_ += bytes;
+            // A refusal leaves this range and the remaining ranges of this park pageable.
+            refused = bytes == 0;
         });
         return img;
     }

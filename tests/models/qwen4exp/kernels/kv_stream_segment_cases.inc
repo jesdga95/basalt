@@ -17,7 +17,7 @@ bool run_segments(bool bench, int fmt) {
     const int mode = fmt == k::kKvQ4 ? 6 : 1;   // the segment attention's K/V mode code
     k::QsaShapes s = k::qsa_real_shapes();
     const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
-    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
+    const int64_t cap = k::qsa_selection_capacity(s), MAXR = k::kQsaSegMaxRows;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     const size_t codes = (size_t) (H * s.page_size * D), scales = (size_t) (H * s.page_size * (D / k::KV_Q8_GROUP) * 2);
     const size_t q4_len = (size_t) (H * s.page_size) * k::kv_q4_bytes_per_head((int) s.head_dim);

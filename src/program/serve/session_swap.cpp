@@ -71,7 +71,7 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basa
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);
-        if (r.status != basalt::model::Status::Refused) break;
+        if (r.status != basalt::model::Status::Refused || r.host_pressure) break;
     }
     return r;
 }
@@ -184,6 +184,7 @@ bool SessionRuntime::next_batch_window() {
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
     int ready = 0, newest = -1, newest_swapped = -1;
+    bool landed = false;   // a pipelined job landed in this pass: its slots are not backed for a next window
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -193,22 +194,24 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            bs[(size_t) b].gap_armed = false;   // a KV wait is not a judged gap, also when this pass ends without a round
             newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
         basalt::model::Result r = pool_back(b, want, true);
         // swap preemption: the newest running slot (younger than this one) gives its pages back, until this one fits
-        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && it != order.rend() && *it != b; ++it) {
+        for (auto it = order.rbegin(); r.status == basalt::model::Status::Refused && !r.host_pressure && it != order.rend() && *it != b; ++it) {
             const BSlot& y = bs[(size_t) *it];
             if (!y.active || y.swapped) continue;
             // a job in flight on the split pipeline lands before a running slot gives its pages up: the job may hold that slot
             bool job_in_flight = false;
             for (int s = 0; s < (int) bs.size() && !job_in_flight; ++s) job_in_flight = pipeline_slot_inflight(s);
             if (!drain_split_pipeline()) return false;
+            landed = landed || job_in_flight;
             if (job_in_flight) {   // the landed job may have freed the room: ask again before a running slot is swapped out
                 r = pool_back(b, want, true);
-                if (r.status != basalt::model::Status::Refused) continue;
+                if (r.status != basalt::model::Status::Refused || r.host_pressure) continue;
             }
             if (!y.active || !swap_out(*it)) continue;   // the drain may have ended this slot
             r = pool_back(b, want, true);
@@ -228,6 +231,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         pool_ready_[(size_t) b] = 0;
+        bs[(size_t) b].gap_armed = false;
         newest = b;
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
@@ -277,7 +281,7 @@ bool SessionRuntime::next_batch_window() {
         sched_note();
         return true;
     }
-    const bool ok = batch_round();
+    const bool ok = landed || batch_round();   // the next pass backs the landed slots before their next window
     sched_note();
     return ok;
 }
