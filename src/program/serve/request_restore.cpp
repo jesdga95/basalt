@@ -526,6 +526,7 @@ Flow Request::restore() {
             room_admitted_ = false;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
+            runtime_.adapter_cached = want_adapter;   // ... and so was its adapter: the source was read with this one
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
             // a read that gave way, the same request again (into its own slot): on with it - its segments and
             // checkpoints as if it had not stopped
