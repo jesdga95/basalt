@@ -317,7 +317,7 @@ class Router(RouterQueue, RouterStatus):
                 turn.state, turn.error = FAILED, ModelUnavailable(f"{svc.model} is being deleted")
             elif svc in self._deleted:
                 turn.state, turn.error = FAILED, ModelUnavailable(
-                    f"{svc.model} was deleted: its pack file is gone; restart the server to drop it")
+                    f"{svc.model} was deleted from the config: restart the server to drop it")
             elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
@@ -341,18 +341,19 @@ class Router(RouterQueue, RouterStatus):
             if base_of(svc) in self._deleting:
                 raise ModelUnavailable(f"{base_of(svc).model} is being deleted")
             if base_of(svc) in self._deleted:
-                raise ModelUnavailable(f"{base_of(svc).model} was deleted: its pack file is gone; restart the "
-                                       "server to drop it")
+                raise ModelUnavailable(f"{base_of(svc).model} was deleted from the config: restart the server to "
+                                       "drop it")
             self.queue.append(Turn(svc, holds=False))
             self._start_worker()
             self.cv.notify_all()
 
     def hold_for_delete(self, svc):
         """Claim `svc` for deleting its pack file: (None, None) when claimed, else (state, runtime name) of the refusal —
-        "loading" or "loaded" for a model that is up (unload it first), "deleted" for one whose pack is already gone
-        (finish_delete()), "busy" for one swapping, unloading or with a request running or queued. While claimed,
-        join() refuses turns for it and unload() says busy, so nothing can start loading the pack until the caller
-        releases it with release_delete() (the deletion failed) or finish_delete() (it succeeded)."""
+        "loading" or "loaded" for a model that is up (unload it first), "busy" for one swapping, unloading or with a
+        request running or queued. A tombstoned service (finish_delete()) can be claimed again: it is shut already, so
+        a pack downloaded and added back under its alias before the restart can be deleted again. While claimed, join()
+        refuses turns for it and unload() says busy, so nothing can start loading the pack until the caller releases it
+        with release_delete() (the deletion failed) or finish_delete() (it succeeded)."""
         svc = base_of(svc)
         with self.cv:
             replicas = self.replicas_for(svc)
@@ -360,8 +361,6 @@ class Router(RouterQueue, RouterStatus):
                 return "loading", svc.model
             if any(r.loaded() for r in replicas):
                 return "loaded", svc.model
-            if svc in self._deleted:
-                return "deleted", svc.model
             if (self.swap is not None and (self.swap["svc"] is svc or svc in self.swap["victims"])
                     or self._unloading is svc or svc in self._deleting or self.busy[svc]
                     or any(t.svc is svc for t in self.queue)):
@@ -386,6 +385,12 @@ class Router(RouterQueue, RouterStatus):
             self._deleting.discard(svc)
             self._deleted.add(svc)
             self.cv.notify_all()
+
+    def deleted_names(self) -> set:
+        """The runtime names of the services whose pack was deleted in this process: the config no longer names them,
+        but they stay registered until the next start and refuse every turn and load ("was deleted")."""
+        with self.cv:
+            return {svc.model for svc in self._deleted}
 
     def wait(self, turn: Turn, timeout: float | None) -> bool:
         """Whether `turn` is granted after up to `timeout` seconds; raises the load's error when it failed."""

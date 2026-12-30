@@ -92,7 +92,7 @@
 .mdir-view, .mdir-edit { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
 .mdir-lab { font: 500 var(--fs-ui)/1.4 var(--font-sans); color: var(--fg-2); white-space: nowrap; }
 .mdir-path { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-3); background: var(--surface); border: 1px solid var(--line-soft); border-radius: 5px; padding: 3px 7px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mdir-edit input { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-1); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 4px 7px; min-width: 260px; flex: 1 1 380px; }
+.mdir-edit input { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 4px 7px; min-width: 260px; flex: 1 1 380px; }
 .mdir-err { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--err); }
 .mdir-ok { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--ok); }
 @media (max-width: 760px) { #view-models { padding-top: 20px; } .mcat-grid { grid-template-columns: minmax(0, 1fr); } .mspec { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

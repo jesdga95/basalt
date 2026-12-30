@@ -537,10 +537,15 @@ class Manager:
 _MANAGER_LOCK = threading.Lock()      # guards first use for Shared objects without a lock of their own
 
 
+def lock_for(shared):
+    """The lock a folder change and a download's start hold together: whichever takes it first finishes its decision
+    (the folder saved, or the download reserved in the folder it read) before the other reads the state."""
+    return getattr(shared, "pack_downloads_lock", _MANAGER_LOCK)
+
+
 def manager_for(shared) -> Manager:
     """The server's one manager, created once even when the page's first requests arrive together."""
-    lock = getattr(shared, "pack_downloads_lock", _MANAGER_LOCK)
-    with lock:
+    with lock_for(shared):
         manager = getattr(shared, "pack_downloads", None)
         if manager is None:
             manager = Manager()

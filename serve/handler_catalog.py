@@ -62,10 +62,12 @@ def catalog_routes(router, shared):
                           getattr(shared, "config_dir", "") or None,
                           model_dir=getattr(shared, "model_dir", None), extra=self._leftover_dirs())
             rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+            deleted = router.deleted_names()
 
             def attach_serve(pack: dict) -> None:
                 row = rows.get(pack.get("alias")) if pack.get("registered") else None
-                if row is None:
+                if row is None or pack.get("alias") in deleted:
+                    # a deleted model stays registered but shut until the next start: not one the server can load
                     pack["serve"] = None
                     return
                 state = (row.get("status") or {}).get("value")
@@ -91,16 +93,19 @@ def catalog_routes(router, shared):
         def _catalog_dir(self, req) -> None:
             """POST /api/model-catalog/dir {"dir": path|null}: show or change the folder packs are found in."""
             from serve import model_catalog
-            from serve.pack_download import manager_for
-            busy = manager_for(shared).busy()
-            if busy:
-                return self._json(409, {"error": {"message": "the model folder cannot change while a pack download is "
-                                                             f"running or paused ({', '.join(busy)}): finish or cancel it first"}})
+            from serve.pack_download import lock_for, manager_for
+            manager = manager_for(shared)
             value = req.get("dir")
-            if value is None or (isinstance(value, str) and not value.strip()):
-                model_catalog.clear_dir(shared)
-            else:
-                model_catalog.save_dir(shared, model_catalog.checked_dir(value))
+            with lock_for(shared):         # a download's start holds the same lock: one sees the other's decision
+                busy = manager.busy()
+                if busy:
+                    return self._json(409, {"error": {"message": "the model folder cannot change while a pack "
+                                                                 "download is running or paused "
+                                                                 f"({', '.join(busy)}): finish or cancel it first"}})
+                if value is None or (isinstance(value, str) and not value.strip()):
+                    model_catalog.clear_dir(shared)
+                else:
+                    model_catalog.save_dir(shared, model_catalog.checked_dir(value))
             out = self._catalog_body()
             self._json(200, {**out, "found": model_catalog.pack_count(out["dir"])})
 
@@ -114,7 +119,7 @@ def catalog_routes(router, shared):
         def _catalog_download(self, req) -> None:
             """POST /api/model-catalog/download {"model": id}: find the model's pack on Hugging Face and stream it here."""
             from serve import model_catalog
-            from serve.pack_download import DownloadError, manager_for, repo_path
+            from serve.pack_download import DownloadError, lock_for, manager_for, repo_path
             model_id = self._model_param(req)
             entries = self._named_entries(getattr(shared, "config_entries", None) or [])
             base = getattr(shared, "config_dir", "") or None
@@ -131,8 +136,11 @@ def catalog_routes(router, shared):
             repo = repo_path(row["pack"])
             if repo is None:
                 return self._json(400, {"error": {"message": f"no Hugging Face repository in {row['pack']}"}})
+            manager = manager_for(shared)
             try:
-                started = manager_for(shared).start(model_id, repo, model_catalog.pack_dir(entries, base, model_dir))
+                with lock_for(shared):     # the folder is read and the download reserved together: no change between
+                    started = manager.start(model_id, repo, model_catalog.pack_dir(
+                        entries, base, getattr(shared, "model_dir", None)))
             except DownloadError as e:
                 return self._json(e.status, {"error": {"message": str(e)}})
             self._json(202, started)
@@ -280,7 +288,6 @@ def catalog_routes(router, shared):
                           if file and (os.path.abspath(str(file)) == want or Path(str(file)).name == path.name)
                           and name not in names]
             why = {"loaded": "is loaded: unload it first", "loading": "is loading: try again in a moment",
-                   "deleted": "was deleted already: restart the server to drop it",
                    "busy": "has a request running or queued: try again in a moment"}
             held: list = []
             for name in names:
@@ -302,8 +309,9 @@ def catalog_routes(router, shared):
             none can be loaded or queued for while the file goes — and the editor proves the entries can go up front;
             the entries then leave while the pack's file is still there, so a config that drops one of two aliases
             still names existing files, and the files are unlinked last. A failed unlink leaves a pack with no entry
-            whose folder is scanned as a leftover, so a retry deletes it; a completed deletion keeps the model shut in
-            this process (finish_delete) until the next start."""
+            whose folder is scanned as a leftover, so a retry deletes it; a completed deletion — and any failure after
+            an entry or a part was removed — keeps the model shut in this process (finish_delete) until the next
+            start, and only a deletion that changed nothing releases the claim for the model to be used again."""
             from serve import model_catalog
             from serve.config import read_config
             pack = self._pack_param(req)
@@ -320,22 +328,29 @@ def catalog_routes(router, shared):
                 status, message = refused
                 return self._json(status, {"error": {"message": message}})
             done = False
+            changed = False                   # something was removed: the model must stay shut, not freed
             try:
                 refused = self._unname_pack(path, entries, base, commit=False)
                 if refused:
                     status, message = refused
                     return self._json(status, {"error": {"message": message}})
-                had_entries = bool(model_catalog.naming_entries(self._named_entries(entries), base, path))
+                before = len(model_catalog.naming_entries(self._named_entries(entries), base, path))
+                had_entries = before > 0
                 refused = self._unname_pack(path, entries, base)
+                if len(model_catalog.naming_entries(self._named_entries(entries), base, path)) < before:
+                    changed = True
                 if refused:
                     status, message = refused
                     return self._json(status, {"error": {"message": message}})
+                removed = 0
                 try:
                     # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the
                     # root in place: the catalog still lists it and a retry finishes the job
                     for part in reversed(model_catalog.pack_files(path)):
                         part.unlink(missing_ok=True)
+                        removed += 1
                 except OSError as e:
+                    changed = changed or removed > 0
                     self._leftover(path.parent, True)       # its folder stays scanned, so a retry can address it
                     tail = " (its config entries are already removed)" if had_entries else ""
                     return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: "
@@ -352,7 +367,7 @@ def catalog_routes(router, shared):
                 self._json(200, self._catalog_body())
             finally:
                 for svc in held:
-                    if done:
+                    if done or changed:
                         router.finish_delete(svc)       # its config entry is gone: shut until the next start
                     else:
                         router.release_delete(svc)
