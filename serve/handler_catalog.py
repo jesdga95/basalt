@@ -331,6 +331,7 @@ def catalog_routes(router, shared):
             done = False
             changed = False                   # something was removed: the model must stay shut, not freed
             editor = getattr(shared, "config_editor", None)
+            answer = None                     # sent after the claims settle, so a reply never runs ahead of the router
             # one transaction: the entries leave and the files unlink while the config editor's lock is held, so a
             # save that lands in between cannot name the pack again while its file is still there to pass the checks
             with (editor.lock if editor is not None else contextlib.nullcontext()):
@@ -342,35 +343,39 @@ def catalog_routes(router, shared):
                         changed = True
                     if refused:
                         status, message = refused
-                        return self._json(status, {"error": {"message": message}})
-                    removed = 0
-                    try:
-                        # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the
-                        # root in place: the catalog still lists it and a retry finishes the job
-                        for part in reversed(model_catalog.pack_files(path)):
-                            part.unlink(missing_ok=True)
-                            removed += 1
-                    except OSError as e:
-                        changed = changed or removed > 0
-                        self._leftover(path.parent, True)       # its folder stays scanned, so a retry can address it
-                        tail = " (its config entries are already removed)" if had_entries else ""
-                        return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: "
-                                                                     f"{e.strerror or e}{tail}"}})
-                    self._leftover(path.parent, False)
-                    if editor is not None and editor.path:
+                        answer = (status, {"error": {"message": message}})
+                    else:
+                        removed = 0
                         try:
-                            shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
-                        except (OSError, ValueError):
-                            pass
-                    print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
-                    done = True
-                    self._json(200, self._catalog_body())
+                            # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the
+                            # root in place: the catalog still lists it and a retry finishes the job
+                            for part in reversed(model_catalog.pack_files(path)):
+                                part.unlink(missing_ok=True)
+                                removed += 1
+                        except OSError as e:
+                            changed = changed or removed > 0
+                            self._leftover(path.parent, True)       # its folder stays scanned, so a retry can address it
+                            tail = " (its config entries are already removed)" if had_entries else ""
+                            answer = (500, {"error": {"message": f"{pack.name} could not be deleted: "
+                                                                         f"{e.strerror or e}{tail}"}})
+                        else:
+                            self._leftover(path.parent, False)
+                            if editor is not None and editor.path:
+                                try:
+                                    shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+                                except (OSError, ValueError):
+                                    pass
+                            print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
+                            done = True
+                            answer = (200, self._catalog_body())
                 finally:
                     for svc in held:
                         if done or changed:
                             router.finish_delete(svc)       # its config entry is gone: shut until the next start
                         else:
                             router.release_delete(svc)
+            if answer is not None:
+                self._json(*answer)
 
         def _catalog_post(self, path: str, req: dict) -> bool:
             """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so
