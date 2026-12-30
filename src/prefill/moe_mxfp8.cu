@@ -101,6 +101,22 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                        "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
 }
 #else
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+// Four E2M1 codes (one a byte, low nibble) as four E4M3 bytes of half their values, exactly:
+// {0, 0.25, 0.5, 0.75, 1, 1.5, 2, 3} -> {0x00, 0x28, 0x30, 0x34, 0x38, 0x3C, 0x40, 0x44}.
+__device__ __forceinline__ uint32_t e2m1x4_e4m3_half(uint32_t x) {
+    const uint32_t m = x & 0x07070707u;
+    const uint32_t sel = (m & 0x7u) | ((m >> 4) & 0x70u) | ((m >> 8) & 0x700u) | ((m >> 12) & 0x7000u);
+    return __byte_perm(0x34302800u, 0x44403C38u, sel) | ((x & 0x08080808u) << 4);
+}
+
+/// d += a b on mma.m16n8k32 with E4M3 operands and FP16 sums (2x FP16 MMA throughput on sm_89).
+__device__ __forceinline__ void mma_e4m3_f16_acc(uint32_t (&d)[2], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+#else
 // Four E2M1 codes (one a byte, low nibble) as two FP16 pairs of half their values, exactly.
 __device__ __forceinline__ void e2m1x4_half2(uint32_t x, uint32_t& lo, uint32_t& hi) {
     const uint32_t m = x & 0x07070707u;
@@ -119,6 +135,7 @@ __device__ __forceinline__ void mma_f16_acc(uint32_t (&d)[2], const uint32_t (&a
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #endif
 }
+#endif
 
 /// Scale byte KS of `w` (UE8M0, 2^(u - 127)) as a float: its bits moved into the exponent, without a branch. 0 is
 /// 2^-127, the NaN byte 0xFF is 0.
@@ -471,12 +488,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
         mt_live[mt] = true;
         if constexpr (W4) mt_live[mt] = first + warp_m * Tile + mt * 16 < cnt;
     }
-    unsigned b_base_mod16[4];
+    unsigned b_mod16 = 0u;
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
         const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = (CM || Sectors) ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        const unsigned m16 = (CM || Sectors) ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        b_mod16 |= m16 << (4 * r);
     }
 
     static_assert(NS == 2);
@@ -525,7 +543,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                    const int pad = (CM || Sectors) ? 0 : (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
+                    const int pad = (CM || Sectors) ? 0 : (int) ((((b_mod16 >> (4 * r)) & 15u) + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
                     [[maybe_unused]] const uint8_t* p = bs + sr * (CM ? kB4CmRowStride : (W4 ? kB4RowStride : kBRowStride)) + pad;
                     if constexpr (Sectors) {
                         const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
@@ -603,135 +621,166 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 compute.template operator()<MT>();
             }
 #else
-            unsigned sfa_lo[MT], sfa_hi[MT];
+            auto compute = [&]<int LiveMT>() {
+                unsigned sfa_lo[LiveMT], sfa_hi[LiveMT];
 #pragma unroll
-            for (int mt = 0; mt < MT; ++mt) {
-                sfa_lo[mt] = asc[warp_m * Tile + mt * 16 + group];
-                sfa_hi[mt] = asc[warp_m * Tile + mt * 16 + group + 8];
-            }
-
-            unsigned sfb0[4], sfb1[4];
-            const uint8_t* bp[4];
-            const unsigned kt_pad = (unsigned) (kt * (W4 ? kB4Row : kBlockBytes));
-#pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                const int pad = (CM || Sectors) ? 0 : (int) ((b_base_mod16[r] + kt_pad) & 15u);
-                unsigned v;
-                if constexpr (Sectors) {
-                    const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
-                    bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
-                    v = (unsigned) scales[0] | ((unsigned) scales[32] << 8) | ((unsigned) scales[64] << 16) |
-                        ((unsigned) scales[96] << 24);
-                } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
-                    const uint8_t* p = bs + sr * kB4CmRowStride;
-                    bp[r] = p + 4;
-                    v = *reinterpret_cast<const uint32_t*>(p);
-                } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51 (padded to 16B stride kB4RowStride)
-                    const uint8_t* p = bs + sr * kB4RowStride + pad;
-                    bp[r] = p;
-                    v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
-                        (unsigned) p[3 * kB4Block] << 24;
-                } else {
-                    const uint8_t* p = bs + sr * kBRowStride + pad;
-                    bp[r] = p + 4;
-                    v = *reinterpret_cast<const uint32_t*>(p);
+                for (int mt = 0; mt < LiveMT; ++mt) {
+                    sfa_lo[mt] = asc[warp_m * Tile + mt * 16 + group];
+                    sfa_hi[mt] = asc[warp_m * Tile + mt * 16 + group + 8];
                 }
-                const unsigned sfb_raw = v;
-                sfb0[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig) * 4);
-                sfb1[r] = __shfl_sync(0xffffffffu, sfb_raw, (2 * tig + 1) * 4);
-            }
 
-            auto step = [&]<int KS>() {
-                unsigned af[MT][4];
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt)
-                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
-                          smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
-                // MXFP4 weights: each 32 inputs sum in FP16 with the weights halved, so that no sum overflows (at most
-                // 32 x 448 x 3 = 43,008). The activation scale takes the factor of 2: block_scale's is at most 2^120.
-                constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
-                float fa0[MT], fa1[MT];
-                [[maybe_unused]] uint32_t ah[MT][2][4];
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-                    fa0[mt] = kUnhalve * ue8m0_at<KS>(sfa_lo[mt]);
-                    fa1[mt] = kUnhalve * ue8m0_at<KS>(sfa_hi[mt]);
-                    if constexpr (W4) {
-#pragma unroll
-                        for (int k = 0; k < 2; ++k) {
-                            const uint32_t lo = af[mt][2 * k], hi = af[mt][2 * k + 1];
-                            ah[mt][k][0] = kernels::mxmma::e4m3x2_half2(lo);
-                            ah[mt][k][1] = kernels::mxmma::e4m3x2_half2(hi);
-                            ah[mt][k][2] = kernels::mxmma::e4m3x2_half2(lo >> 16);
-                            ah[mt][k][3] = kernels::mxmma::e4m3x2_half2(hi >> 16);
-                        }
-                    }
-                }
+                unsigned sfb_raw[4];
+                uint32_t bp_off[4];
+                [[maybe_unused]] const unsigned kt_pad = (unsigned) (kt * (W4 ? kB4Row : kBlockBytes));
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    unsigned b0, b1;
+                    const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                    unsigned v;
                     if constexpr (Sectors) {
-                        const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
-                        const int perm = r & 1 ? 0x7632 : 0x5410;
-                        const uint32_t x = __byte_perm(w[0], w[32], perm);
-                        const uint32_t y = __byte_perm(w[64], w[96], perm);
-                        const unsigned shift = r < 2 ? 0 : 4;
-                        b0 = (x >> shift) & 0x0F0F0F0Fu;
-                        b1 = (y >> shift) & 0x0F0F0F0Fu;
-                    } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, word-aligned in the tile
-                        const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 16 + 4 * tig);
-                        b0 = x & 0x0F0F0F0Fu;
-                        b1 = (x >> 4) & 0x0F0F0F0Fu;
-                    } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (byte-safe load for any pad)
-                        const uint8_t* q = bp[r] + KS * kB4Block + 1 + 4 * tig;
-                        const uint32_t x = (uint32_t) q[0] | ((uint32_t) q[1] << 8) | ((uint32_t) q[2] << 16) | ((uint32_t) q[3] << 24);
-                        b0 = x & 0x0F0F0F0Fu;
-                        b1 = (x >> 4) & 0x0F0F0F0Fu;
+                        const uint8_t* scales = bs + 8192 + warp_n * 128 + (sr & 31);
+                        bp_off[r] = (uint32_t) (warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group);
+                        v = (unsigned) scales[0] | ((unsigned) scales[32] << 8) | ((unsigned) scales[64] << 16) |
+                            ((unsigned) scales[96] << 24);
+                    } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
+                        const uint32_t off = (uint32_t) (sr * kB4CmRowStride);
+                        bp_off[r] = off + 4u;
+                        v = *reinterpret_cast<const uint32_t*>(bs + off);
+                    } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51 (padded to 16B stride kB4RowStride)
+                        const int pad = (int) ((((b_mod16 >> (4 * r)) & 15u) + kt_pad) & 15u);
+                        const uint32_t off = (uint32_t) (sr * kB4RowStride + pad);
+                        bp_off[r] = off;
+                        const uint8_t* p = bs + off;
+                        v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
+                            (unsigned) p[3 * kB4Block] << 24;
                     } else {
-                        const uint8_t* q = bp[r] + KS * 32;
-                        b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
-                        b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
+                        const int pad = (int) ((((b_mod16 >> (4 * r)) & 15u) + kt_pad) & 15u);
+                        const uint32_t off = (uint32_t) (sr * kBRowStride + pad);
+                        bp_off[r] = off + 4u;
+                        v = *reinterpret_cast<const uint32_t*>(bs + off);
                     }
-                    const float fb0 = ue8m0_at<KS>(sfb0[r]);
-                    const float fb1 = ue8m0_at<KS>(sfb1[r]);
-                    [[maybe_unused]] uint32_t bh[2][2];
-                    if constexpr (W4) {
-                        e2m1x4_half2(b0, bh[0][0], bh[0][1]);
-                        e2m1x4_half2(b1, bh[1][0], bh[1][1]);
+                    sfb_raw[r] = v;
+                }
+
+                auto step = [&]<int KS>() {
+                    unsigned af[LiveMT][4];
+#pragma unroll
+                    for (int mt = 0; mt < LiveMT; ++mt)
+                        ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                              smem_addr(as + swa(warp_m * Tile + mt * 16 + a_row, KS * 32 + a_col)));
+                    constexpr float kUnhalve = W4 ? 2.0f : 1.0f;
+                    float fa0[LiveMT], fa1[LiveMT];
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
+                    [[maybe_unused]] uint32_t ah[LiveMT][2][4];
+#endif
+#pragma unroll
+                    for (int mt = 0; mt < LiveMT; ++mt) {
+                        fa0[mt] = kUnhalve * ue8m0_at<KS>(sfa_lo[mt]);
+                        fa1[mt] = kUnhalve * ue8m0_at<KS>(sfa_hi[mt]);
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 890
+                        if constexpr (W4) {
+#pragma unroll
+                            for (int k = 0; k < 2; ++k) {
+                                const uint32_t lo = af[mt][2 * k], hi = af[mt][2 * k + 1];
+                                ah[mt][k][0] = kernels::mxmma::e4m3x2_half2(lo);
+                                ah[mt][k][1] = kernels::mxmma::e4m3x2_half2(hi);
+                                ah[mt][k][2] = kernels::mxmma::e4m3x2_half2(lo >> 16);
+                                ah[mt][k][3] = kernels::mxmma::e4m3x2_half2(hi >> 16);
+                            }
+                        }
+#endif
                     }
 #pragma unroll
-                    for (int mt = 0; mt < MT; ++mt) {
-                        float d[4] = {};
-                        if constexpr (W4) {
-                            uint32_t h[2] = {};
-                            mma_f16_acc(h, ah[mt][0], bh[0][0], bh[0][1]);
-                            mma_f16_acc(h, ah[mt][1], bh[1][0], bh[1][1]);
-                            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
-                            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
-                            d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
+                    for (int r = 0; r < 4; ++r) {
+                        const uint8_t* bp = bs + bp_off[r];
+                        unsigned b0, b1;
+                        if constexpr (Sectors) {
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp + 512 * KS);
+                            const int perm = r & 1 ? 0x7632 : 0x5410;
+                            const uint32_t x = __byte_perm(w[0], w[32], perm);
+                            const uint32_t y = __byte_perm(w[64], w[96], perm);
+                            const unsigned shift = r < 2 ? 0 : 4;
+                            b0 = (x >> shift) & 0x0F0F0F0Fu;
+                            b1 = (y >> shift) & 0x0F0F0F0Fu;
+                        } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, word-aligned in the tile
+                            const uint32_t x = *reinterpret_cast<const uint32_t*>(bp + KS * 16 + 4 * tig);
+                            b0 = x & 0x0F0F0F0Fu;
+                            b1 = (x >> 4) & 0x0F0F0F0Fu;
+                        } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                            constexpr int kOff = (KS * kB4Block + 1) & 3;
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp + KS * kB4Block + 1 - kOff + 4 * tig);
+                            const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
+                            b0 = x & 0x0F0F0F0Fu;
+                            b1 = (x >> 4) & 0x0F0F0F0Fu;
                         } else {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-                            // Ada's FP8 MMA truncates low product bits even with FP32 output.
-                            // Widen exactly, then apply the same per-block scales.
-#if __CUDA_ARCH__ < 900
-                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
-#else
-                            kernels::mma_e4m3(d, af[mt], b0, b1);
-#endif
-#endif
+                            const uint8_t* q = bp + KS * 32;
+                            b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);
+                            b1 = *reinterpret_cast<const uint32_t*>(q + 16 + 4 * tig);
                         }
-                        acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
-                        acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
-                        acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
-                        acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
+                        const float fb_mine = ue8m0_at<KS>(sfb_raw[r]);
+                        const float fb0 = __shfl_sync(0xffffffffu, fb_mine, (2 * tig) * 4);
+                        const float fb1 = __shfl_sync(0xffffffffu, fb_mine, (2 * tig + 1) * 4);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                        if constexpr (W4) {
+                            b0 = e2m1x4_e4m3_half(b0);
+                            b1 = e2m1x4_e4m3_half(b1);
+                        }
+#else
+                        [[maybe_unused]] uint32_t bh[2][2];
+                        if constexpr (W4) {
+                            e2m1x4_half2(b0, bh[0][0], bh[0][1]);
+                            e2m1x4_half2(b1, bh[1][0], bh[1][1]);
+                        }
+#endif
+#pragma unroll
+                        for (int mt = 0; mt < LiveMT; ++mt) {
+                            float d[4] = {};
+                            if constexpr (W4) {
+                                uint32_t h[2] = {};
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+                                mma_e4m3_f16_acc(h, af[mt], b0, b1);
+#else
+                                mma_f16_acc(h, ah[mt][0], bh[0][0], bh[0][1]);
+                                mma_f16_acc(h, ah[mt][1], bh[1][0], bh[1][1]);
+#endif
+                                const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&h[0]));
+                                const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&h[1]));
+                                d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
+                            } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                                // Ada's FP8 MMA truncates low product bits even with FP32 output.
+                                // Widen exactly, then apply the same per-block scales.
+#if __CUDA_ARCH__ < 900
+                                kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
+#else
+                                kernels::mma_e4m3(d, af[mt], b0, b1);
+#endif
+#endif
+                            }
+                            acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);
+                            acc[mt][r][1] = fmaf(d[1], fa0[mt] * fb1, acc[mt][r][1]);
+                            acc[mt][r][2] = fmaf(d[2], fa1[mt] * fb0, acc[mt][r][2]);
+                            acc[mt][r][3] = fmaf(d[3], fa1[mt] * fb1, acc[mt][r][3]);
+                        }
                     }
-                }
+                };
+                step.template operator()<0>();
+                step.template operator()<1>();
+                step.template operator()<2>();
+                step.template operator()<3>();
             };
-            step.template operator()<0>();
-            step.template operator()<1>();
-            step.template operator()<2>();
-            step.template operator()<3>();
+            if constexpr (W4) {
+                if constexpr (MT == 1) compute.template operator()<1>();
+                else if constexpr (MT == 2) {
+                    if (mt_live[1]) compute.template operator()<2>();
+                    else compute.template operator()<1>();
+                } else {
+                    if (mt_live[2]) compute.template operator()<MT>();
+                    else if (mt_live[1]) compute.template operator()<2>();
+                    else compute.template operator()<1>();
+                }
+            } else {
+                compute.template operator()<MT>();
+            }
 #endif
         }
         if constexpr (CM) {
