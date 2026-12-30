@@ -179,8 +179,13 @@ inline void commit_batch(int dev_r, int n_expert, AsyncState& a, std::vector<uin
         }
         if (p.victim >= 0) {
             auto& ls = lslots_r[(size_t) p.layer];
-            if (auto it = std::find(ls.begin(), ls.end(), p.old_slot); it != ls.end()) *it = p.new_slot;
-            else fail_fn("async promotion missing victim slot on GPU " + std::to_string(dev_r));
+            const auto it = std::find(ls.begin(), ls.end(), p.old_slot);
+            if (it == ls.end() || slot_exp_r[(size_t) p.old_slot] != p.victim ||
+                slot_layer_r[(size_t) p.old_slot] != p.layer) {
+                fail_fn("async promotion missing or changed victim on GPU " + std::to_string(dev_r));
+                return;
+            }
+            *it = p.new_slot;
             slot_layer_r[(size_t) p.old_slot] = -1;
             slot_exp_r[(size_t) p.old_slot] = -1;
             slot_layer_r[(size_t) p.new_slot] = p.layer;

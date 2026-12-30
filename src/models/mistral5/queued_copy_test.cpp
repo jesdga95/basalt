@@ -1,6 +1,7 @@
 // src/models/mistral5/queued_copy_test.cpp - a copy the runtime refuses throws before its bytes are used (queued_copy.hpp). Without a card
 // a given error is checked alone, and on Windows Arm64 the runtime then has no text for it.
 #include "models/mistral5/queued_copy.hpp"
+#include "models/mistral5/tp_experts_async.hpp"
 
 #include <cstdio>
 #include <string>
@@ -14,6 +15,31 @@ void check(bool ok, const char* what) {
     if (ok) return;
     std::fprintf(stderr, "FAIL: %s\n", what);
     ++failures;
+}
+
+// A finished DMA may replace only the victim that was selected when the copy started.
+void check_promotion(bool listed, int resident) {
+    tp_ex_async::AsyncState a;
+    a.init(1, 2);
+    std::vector<uint8_t> busy(3);
+    std::vector<std::vector<int32_t>> slots(1);
+    if (listed) slots[0].push_back(1);
+    std::vector<int32_t> layer{-1, 0}, expert{-1, resident};
+    tp_ex_async::queue_promo(a, 0, 2, 3, false, 1, 1, 4, nullptr, busy);
+    a.inflight.swap(a.queued);
+    a.busy = true;
+    bool evicted = false, assigned = false, failed = false;
+    tp_ex_async::commit_batch(0, 3, a, busy, slots, layer, expert, [](int32_t) { return true; },
+        [&](int, int) { evicted = true; }, [&](int, int, int32_t) { assigned = true; },
+        [&](const std::string&) { failed = true; });
+    if (listed && resident == 1) {
+        check(!failed && evicted && assigned && slots[0][0] == 0 && a.retiring_slots == std::vector<int32_t>{1},
+              "a matching promotion replaces its victim and retires the old slot");
+    } else {
+        check(failed && !evicted && !assigned && a.retiring_slots.empty() && expert[1] == resident &&
+              layer[0] == -1 && layer[1] == 0 && (!listed || slots[0][0] == 1),
+              "a missing or changed victim cannot publish a copy or retire a live slot");
+    }
 }
 
 /// The message `queue` throws, empty when it does not. `used`: what follows it, a read of the copy's bytes, was reached.
@@ -30,6 +56,9 @@ template <class Queue> std::string refusal(Queue queue, bool& used) {
 }  // namespace
 
 int main() {
+    check_promotion(true, 1);
+    check_promotion(false, 1);
+    check_promotion(true, 0);
     bool used = true;
     const std::string head = "mistral5 prompt: cannot copy a layer's choices: ";
     const auto refused = [&](const std::string& why) { return !used && why.rfind(head, 0) == 0 && why.size() > head.size(); };
