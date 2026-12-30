@@ -33,7 +33,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_stage(const PairV8Args& a, uns
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if ((int) by < a.total_groups && b0 < b1) {
+    if (kRowsStaged && (int) by < a.total_groups && b0 < b1) {
         int bk_i = 0;
         while (bk_i + 1 < a.n_buckets && (int) by >= a.buckets[bk_i].end) ++bk_i;
         const PairV8Bucket& bk0 = a.buckets[bk_i];
@@ -98,7 +98,7 @@ __device__ __forceinline__ void exl3_pair_rows_v8_dev_stage(const PairV8DevArgs&
     bool preloaded = false;
     const int ng0 = *a.n_groups;
     const int b0p = warp * nb / NWARP, b1p = (warp + 1) * nb / NWARP;
-    if ((int) by < ng0 && b0p < b1p) {
+    if (kRowsStaged && (int) by < ng0 && b0p < b1p) {
         const int e0 = a.grp_start[by];
         if (e0 < a.grp_start[by + 1]) {
             const int ex0 = a.ent_expert_ids[a.ent_dst[e0]];

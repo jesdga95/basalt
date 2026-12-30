@@ -50,7 +50,9 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
     pdl_launch_dependents();
     bool preloaded = false;
-    if constexpr (N > 0) {
+    if constexpr (N > 0 && !kRowsStaged) {
+        (void) lane; (void) b0; (void) b1;
+    } else if constexpr (N > 0) {
         if ((int) by < ng && b0 < b1) {
             const int g0 = a.grp_idx ? a.grp_idx[by] : (int) by;
             if (a.grp_start[g0] < a.grp_start[g0 + 1]) {
