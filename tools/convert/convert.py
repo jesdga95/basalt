@@ -58,7 +58,8 @@ From an NVFP4 checkpoint (--sections-from with --checkpoint)
                      pairs (decoded bit for bit), MXFP8 projections, F32 norm weights, and an NVFP4 n-gram table (E2M1
                      code x UE4M3 block scale x weight_scale_2 as Q8_0)
   --dense-q8-0       Q8_0 projections instead of Q6_K (the 8-bit dense variant)
-  The drafter and vision sections come from BASE byte for byte; BASE's vocabulary must be the checkpoint's.
+  The drafter and vision sections come from BASE byte for byte (an MTP layer that needs BASE's hc_fp8 is
+  left out); BASE's vocabulary must be the checkpoint's.
 
 From DeepSeek's DeepSeek-V4.1 release (tools/convert/checkpoint_deepseek41.py)
   --checkpoint DIR   config.json, model.safetensors.index.json, the shards, tokenizer.json, tokenizer_config.json and

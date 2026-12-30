@@ -9,6 +9,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "dense_i8.hpp"
+#include "dense_stq.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -34,7 +35,7 @@ public:
         std::vector<uint64_t> layer;
         uint64_t shared = 0, first = 0;
         bool read(const basalt::core::PackFiles& pack, const std::vector<std::string>& shards, int64_t layers,
-                  const DenseI8& i8, const std::set<std::string>* skip);
+                  const DenseI8& i8, const DenseStq* stq, const std::set<std::string>* skip);
     };
     /// What the bytes are counted over, once the geometry is known.
     struct Open {
@@ -43,6 +44,7 @@ public:
         const std::set<std::string>* skip = nullptr;    ///< tensors no card loads
         const basalt::core::ModelGeometry* g = nullptr;
         const DenseI8* dense_i8 = nullptr;              ///< the int8 projections by layer
+        const DenseStq* dense_stq = nullptr;            ///< the dense STQ-Trellis projections by layer
         int64_t k = 0, max_context = 0, kv_floor = 0;
         std::function<uint64_t(size_t card)> room;      ///< per card: its free memory past its reserves
         std::vector<int64_t>* split_at = nullptr;       ///< out: each later stage's first layer
@@ -59,7 +61,7 @@ protected:
     model::SplitSpec split_spec(const model::GpuCards& c) const override {
         model::SplitKv kv;
         DenseBytes dense;
-        if (!dense.read(*in_.pack, *in_.native_shards, in_.g->n_layers, *in_.dense_i8, in_.skip)) return {};
+        if (!dense.read(*in_.pack, *in_.native_shards, in_.g->n_layers, *in_.dense_i8, in_.dense_stq, in_.skip)) return {};
         return bytes(c, kv, dense);
     }
     bool split_place(const basalt::model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
