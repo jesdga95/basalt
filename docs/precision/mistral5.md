@@ -243,7 +243,9 @@ On `410..413`, `gdp_scan_tc` took `62 MiB / 128` chunks owned (`4/7` dispatched,
 split). On `414`, `415`, and `416` (`prefill_n` `24,539`, `28,505`, and `31,051`), `plan_gdp_tc()` returned
 `GdpTcMode::None` because `protect == false` blocked loan-tail use (leaving `145 MiB` of the loan tail unused by TC)
 and spare owned VRAM above `free_floor() + kMargin` was below the `62.3 MiB` (`128`-chunk) strip requirement, so
-`414..416` fell back cleanly to the FP32 scan and stayed byte-identical. Merge `3506daee6` of `main` `769c099dd`
+`414..416` fell back cleanly to the FP32 scan and stayed byte-identical. Since then the strip also comes from the unused
+end of an unprotected loan, so such reads, and long reads on a card that is filled with experts, take the tensor-core
+scan as well. Merge `3506daee6` of `main` `769c099dd`
 leaves the kernels, planner, headers, and tests identical (moving `PromptPath::gdp_input()` into `prompt_gdp_tc.cpp`
 and masking `loan_pool` inside `alloc_gdp_tc_buf()`), merge `0dabb3534` of `7700800c5` only trims one blank line
 and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` moves `PromptPath::gdp_input()` into
