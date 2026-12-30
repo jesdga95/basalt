@@ -188,6 +188,7 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
         # Waiters and their locks belong to the server, including across failed launch attempts.
         self.slot_cv = threading.Condition()
         self.sleep_lock = threading.RLock()
+        self._gpu_retry: tuple[float, str] | None = None
         self._slot_drafts_lock = threading.Lock()
         self.gen = 0
         self.starting = self.loading = False
@@ -560,6 +561,12 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
             self._restart(tries)
 
     def _restart(self, tries):
+        if self._gpu_retry is not None:
+            deadline, reason = self._gpu_retry
+            left = deadline - time.monotonic()
+            if left > 0:
+                raise EngineStartError(f"{reason}. Retry in {math.ceil(left)} s", self.log_path)
+            self._gpu_retry = None
         # A solo start omits batch_slots and a full grant omits the reason for a reduction.
         info = {k: v for k, v in self.info.copy().items() if not k.startswith("batch_slots")}
         with self.slot_cv:
@@ -582,6 +589,13 @@ class ProcessEngine(EngineProgress, EngineControl, EngineSlots, EngineBatch, Eng
                         pass
                     if self.proc.poll() is None:
                         raise EngineStuck("the engine is still releasing GPU/RAM; retry starting after it exits") from None
+                    # A fresh process already enumerated the devices. Avoid a new restart loop on every request
+                    # while the driver or container still denies access. Never block another engine's GPU set.
+                    if i == tries - 1 and "CUDA sees 0 of the " in str(e):
+                        reason = (f"{e}. Check GPU access in the engine environment. If the host sees the GPU but "
+                                  "the container lost access, recreate the container")
+                        self._gpu_retry = time.monotonic() + self.RESTART_RETRY_S, reason
+                        raise EngineStartError(reason, e.log) from None
                     if i == tries - 1 or self.proc.returncode == SETTINGS_REFUSED_EXIT:   # refused its settings: so would a retry
                         raise
                     print(f"[server] warning: the engine did not start (try {i + 1} of {tries}): {e}; retrying in "

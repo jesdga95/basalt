@@ -315,6 +315,14 @@ RAM copy of the experts stay (a dense model has no cache to give back first: the
 free RAM with 8 GiB to spare. `--idle-unload` ends the process instead. With several models loaded at once, each sleeps or
 unloads after its own idle time.
 
+If a wake reports `CUresult 100`, the driver could not see a device during restore. Basalt ends
+that engine and starts a fresh process. If the new starts still see zero GPUs, requests to that engine
+fail promptly for 15 seconds. The next request after that interval can trigger another start.
+Compare GPU access inside the container with the host. If only the container has lost access,
+[NVIDIA's troubleshooting guide](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/troubleshooting.html)
+describes why recreating it may be necessary. To avoid checkpoint restore while still releasing
+VRAM, set `--idle-sleep 0` and use `--idle-unload`. The next request pays the cold load time.
+
 For a desktop that must release VRAM even when RAM is full, set both timers.
 For example, `--idle-sleep 300 --idle-unload 600` tries to sleep at five minutes
 and unloads at ten minutes of uninterrupted inactivity, even if sleep succeeded.

@@ -22,6 +22,15 @@ from serve.service_sleep import available_ram_mib
 from serve.util.text import ByteTokenizer
 
 
+class Restore(unittest.TestCase):
+    def test_missing_device_on_restore(self):
+        from serve.engine import suspend
+        with mock.patch.object(suspend, "_driver") as driver:
+            driver.return_value.cuCheckpointProcessRestore.return_value = 100
+            self.assertIn("no CUDA device", suspend.resume(42))
+            driver.return_value.cuCheckpointProcessUnlock.assert_not_called()
+
+
 class FreeRam(unittest.TestCase):
     def read(self, files):
         def fake_open(path, *_args, **_kw):

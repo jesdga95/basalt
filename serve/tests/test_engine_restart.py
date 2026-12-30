@@ -385,6 +385,33 @@ class RestartWindow(unittest.TestCase):
                     gate.touch()
                     eng.unload()
 
+    def test_no_gpu_after_restarts_backs_off_then_reenumerates(self):
+        from serve.engine.errors import EngineStartError
+
+        eng = ProcessEngine("basalt", [], lazy=True)
+        proc = mock.Mock(returncode=2)
+        proc.poll.return_value = 2
+        reason = "gpu 0: CUDA sees 0 of the 1 GPUs chosen (cudaGetDeviceCount: cudaErrorNoDevice)"
+
+        def missing():
+            eng.proc = proc
+            raise EngineStartError(reason, "engine.log")
+
+        with mock.patch.object(eng, "close"), mock.patch.object(eng, "_start", side_effect=missing) as start, \
+                mock.patch("serve.engine.process.time.sleep"), mock.patch("serve.engine.process.time.monotonic", return_value=1) as clock:
+            with self.assertRaisesRegex(EngineStartError, "cudaErrorNoDevice.*recreate the container"):
+                eng.restart(tries=2)
+            self.assertEqual(start.call_count, 2)
+            with self.assertRaisesRegex(EngineStartError, "Retry in"):
+                eng.restart()
+            self.assertEqual(start.call_count, 2)
+            self.assertFalse(eng.starting or eng.loading)
+            clock.return_value += eng.RESTART_RETRY_S
+            start.side_effect = None
+            eng.restart()
+            self.assertEqual(start.call_count, 3)
+            self.assertIsNone(eng._gpu_retry)
+
     def test_restart_retries_a_start_that_fails(self):
         """restart() retries a start that exits before READY (VRAM of a dead engine may not be free yet)."""
         from unittest import mock
