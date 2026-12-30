@@ -128,6 +128,7 @@ class ModelEntry:
     vision_exe: str | None = None
     index: int = 0                              # its place in the file's "models"
     adapters: list[adapters.AdapterEntry] = field(default_factory=list)    # the entries that name it as their base
+    adapter_routes: list = field(default_factory=list)
     adapter_files: list[str] = field(default_factory=list)                 # its own "adapter"
     draft_vocab: tuple[str, str] | None = None                             # its effective setting name and file
 
@@ -328,7 +329,9 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for key, value in shared.items():
         try:
             name = config_name(key)
-            if name in ENTRY_OPTIONS or name in ("adapter", "base"):
+            if name == "auto-route":
+                raise ValueError(f'engine.{key}: set it on an adapter entry with a "base"')
+            if name in ENTRY_OPTIONS or name in ("adapter", "base", "adapter-routes"):
                 raise ValueError(f"engine.{key}: set it in a model entry")
             if name in MODEL_OPTIONS:
                 shared_model[name] = option_words("engine", key, value, known[name], here)
@@ -355,6 +358,10 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         for key, value in entry.items():
             try:
                 name = config_name(key)
+                if name == "auto-route":
+                    raise ValueError(f'{where}.{key}: set it on an adapter entry with a "base"')
+                if name == "adapter-routes":
+                    continue  # resolved after the named adapters below
                 if name == "adapter":
                     entry_engine[name], adapter_files = adapters.read(f"{where}.{key}", value, here)
                 elif name in ENTRY_OPTIONS or name in MODEL_OPTIONS:
@@ -381,6 +388,13 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
         base = next(m for m in models if m.index == a.base)
         base.adapters.append(a)
         base.own_words += a.words
+    for model in models:
+        for key, value in entries[model.index].items():
+            if config_name(key) == "adapter-routes":
+                try:
+                    model.adapter_routes = adapters.routes(f"models[{model.index}].{key}", value, model.adapters)
+                except ValueError as e:
+                    refuse(e)
     return ConfigFile(server_argv, models)
 
 
@@ -388,6 +402,7 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
     """Entry `i`, which names a `base`, as a list of one; empty when something in it is wrong, each error given to `refuse`.
     `shared`: the option words of the top-level "engine", of which it takes those an adapter entry may set."""
     where, entry = f"models[{i}]", entries[i]
+    auto_route = False
     good, base, words, files, alias = True, 0, [], [], entry.get("alias")
     argv = {k: w for k, w in shared.items() if k in adapters.OPTIONS}
 
@@ -410,6 +425,10 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
             name = config_name(key)
             if name == "adapter":
                 words, files = adapters.read(f"{where}.{key}", value, here, alias if isinstance(alias, str) else "?")
+            elif name == "auto-route":
+                if not isinstance(value, bool):
+                    raise ValueError(f"{where}.{key}: expected true or false")
+                auto_route = value
             elif name == "model":
                 raise ValueError(f'{where}.{key}: an entry with a "base" runs on that entry\'s model: leave "model" out')
             elif name in adapters.OPTIONS:
@@ -419,7 +438,7 @@ def adapter_entry(i: int, entries: list[dict], shared: dict[str, list[str]], kno
                                  "(an adapter entry has its own sampling and thinking settings)")
         except ValueError as e:
             wrong(str(e))
-    return [adapters.AdapterEntry(i, alias, base, [w for ws in argv.values() for w in ws], words, files)] if good else []
+    return [adapters.AdapterEntry(i, alias, base, [w for ws in argv.values() for w in ws], words, files, auto_route)] if good else []
 
 
 def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, text: str | None = None) -> list[tuple]:
@@ -448,6 +467,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, te
                 kept += group
         settings = parse_settings(ap, cli, cfg.server_argv, entry.argv, kept + entry.own_words)
         settings[0].skipped = skipped
+        settings[0].adapter_routes = entry.adapter_routes
         settings[0].adapter_files = entry.adapter_files
         settings[0].adapters = [(e, parse_settings(ap, cli, cfg.server_argv, e.argv)[0]) for e in entry.adapters]
         out.append(settings)
@@ -463,6 +483,7 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     file_argv, file_words = [*server_argv, *model_argv], list(words)
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
+    a.adapter_routes = []
     a.adapters, a.adapter_files = [], []        # a config file's (model_settings)
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}
     a.sampling_cli = {k for k in a.sampling_launch if getattr(a_cli, k) is not None}
