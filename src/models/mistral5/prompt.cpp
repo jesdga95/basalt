@@ -297,6 +297,11 @@ void PromptPath::free_all() {
         kv_stage_loan_ = false;
         kv_stage_ = nullptr;
     }
+    if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; mmq_ids_cap_ = 0; }
+    if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; mmq_xq_cap_ = 0; }
+    if (mmq_xq_h_) { cudaFree(mmq_xq_h_); mmq_xq_h_ = nullptr; mmq_xq_h_cap_ = 0; }
+    if (mmq_h_) { cudaFree(mmq_h_); mmq_h_ = nullptr; mmq_h_cap_ = 0; }
+    if (mmq_b_h_) { cudaFreeHost(mmq_b_h_); mmq_b_h_ = nullptr; mmq_b_h_cap_ = 0; }
     kv_stage_cap_ = 0;
     kv_pass_end_ = 0;
     kv_chunk_end_ = 0;
