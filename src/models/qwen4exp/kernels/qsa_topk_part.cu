@@ -594,8 +594,8 @@ select_stream_kernel(const float* __restrict__ scores, const int32_t* __restrict
         __syncthreads();
         for (int start = 0; start < n; start += T) {
             const int rem_now = s.rem;
-            const int gt_now = s.gt_n;
-            if (gt_now >= gt_target && rem_now <= 0) break;
+            // Every warp must read the previous tile's count before any warp appends this tile's winners.
+            if (__syncthreads_and(rem_now <= 0 && s.gt_n >= gt_target)) break;
             const int b = start + t;
             const bool valid = b < n;
             const uint32_t o = valid ? order_bits(__ldg(sc + b)) : 0u;
