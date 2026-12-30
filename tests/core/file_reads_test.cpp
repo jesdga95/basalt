@@ -53,7 +53,8 @@ int main() {
         std::vector<FileReads::Blob> blobs;
         for (size_t i = 0; i < sizeof(offs) / sizeof(offs[0]); ++i) dst.emplace_back(lens[i], 0);
         for (size_t i = 0; i < dst.size(); ++i) blobs.push_back({offs[i], lens[i], dst[i].data()});
-        reads.start(blobs);
+        // Alternate the grouped prompt reads with ordinary visits on the same reader.
+        reads.start(blobs, /*bulk=*/round == 1);
         CHECK(reads.busy());
         CHECK(reads.wait(err));
         CHECK(!reads.busy());

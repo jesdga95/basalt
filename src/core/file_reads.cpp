@@ -58,10 +58,11 @@ bool FileReads::open(const std::string& path, int fd, std::string& err, platform
     return true;
 }
 
-void FileReads::start(const std::vector<Blob>& blobs) {
+void FileReads::start(const std::vector<Blob>& blobs, bool bulk) {
     {
         std::lock_guard<std::mutex> g(mu_);
         batch_ = blobs;
+        bulk_ = bulk;
         for (const Blob& blob : batch_)
             if (blob.state) blob.state->store(State::Pending, std::memory_order_relaxed);
         ready_ = true;
@@ -162,13 +163,16 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     };
     std::vector<Progress> progress(blobs.size());
     const bool aligned = direct_.needs_alignment();
+    // A full group already keeps the readers busy. Only in-place reads can exceed the
+    // staging buffer size, and latency-sensitive visits keep their smaller pieces.
+    const uint64_t piece = bulk_ && !aligned && blobs.size() >= kReaders ? 1u << 20 : kPiece;
     pieces_.clear();
     for (size_t i = 0; i < blobs.size(); ++i) {
         const Blob& b = blobs[i];
         if (b.bytes == 0) { complete(b, true); continue; }
         const uint64_t end = b.off + b.bytes;
-        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += kPiece) {
-            const uint64_t lo = std::max(at, b.off), hi = std::min(at + kPiece, end);
+        for (uint64_t at = b.off / kAlign * kAlign; at < end; at += piece) {
+            const uint64_t lo = std::max(at, b.off), hi = std::min(at + piece, end);
             const uint64_t from = aligned ? at : lo;
             const uint64_t stop = aligned ? (hi + kAlign - 1) / kAlign * kAlign : hi;
             uint8_t* dst = b.dst + (lo - b.off);

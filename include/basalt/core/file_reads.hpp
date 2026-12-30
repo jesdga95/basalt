@@ -48,7 +48,8 @@ public:
 
     /// Starts reading `blobs` (the previous batch was waited for). The destinations and states stay alive until `wait`.
     /// A caller may consume a destination earlier once its state is Ready (acquire).
-    void start(const std::vector<Blob>& blobs);
+    /// Bulk callers consume a group together and can amortize submission over larger reads.
+    void start(const std::vector<Blob>& blobs, bool bulk = false);
     bool busy() const { return started_; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
@@ -82,6 +83,7 @@ private:
     std::mutex mu_;
     std::condition_variable cv_;
     std::vector<Blob> batch_;
+    bool bulk_ = false;
     bool ready_ = false, done_ = false, ok_ = true, quit_ = false;
     bool started_ = false;        ///< caller side: a batch is out
 };
