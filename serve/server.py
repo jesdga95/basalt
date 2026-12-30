@@ -431,7 +431,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     dialect = dialect_for(cfg.get("arch"), template, cfg.get("chat_protocol"))
     has_grammar = False
     more_samplers, gbnf_grammar = a.more_samplers == "on", a.gbnf_grammar == "on"
-    effort_end = False
+    margs = [] if a.mock_engine else engine_args(cfg)
+    ewords, effort_end, ewarn = effort_end_words(getattr(a, "effort_position", "start"), dialect, known, margs, files, a.mock_engine)
+    if ewarn:
+        print(tagged("warning", f"{cfg.get('model_name', 'basalt')}: {ewarn}"), flush=True)
     if not a.mock_engine:
         vision = None
         env = child_env(cfg)
@@ -477,10 +480,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if cdir and cmib != "0" and a.debug:
             print(tagged("disk", f"conversations={cdir} disk-mib={cmib}"), flush=True)
         # --debug turns the engine's decode-gap warnings and flight recorder on, unless the model's args carry one
-        margs = engine_args(cfg)
-        ewords, effort_end, ewarn = effort_end_words(getattr(a, "effort_position", "start"), dialect, known, margs, files)
-        if ewarn:
-            print(tagged("warning", f"{cfg.get('model_name', 'basalt')}: {ewarn}"), flush=True)
         gwarn_words = debug_gap_words(a.debug, known, margs) + debug_trace_words(a.debug, known, margs)
         # always built unloaded: the load itself is the lazy path's, started by the caller instead of by a request
         engine = ProcessEngine(cfg["engine_bin"], margs + gwords + gwarn_words + ewords, log=cfg.get("log"), env=env, lazy=True)
@@ -501,10 +500,6 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         if isinstance(vision, EngineVision):
             vision.attach(engine)
     else:
-        _, effort_end, ewarn = effort_end_words(getattr(a, "effort_position", "start"), dialect, known, [], files,
-                                                mock_engine=True)
-        if ewarn:
-            print(tagged("warning", f"{cfg.get('model_name', 'basalt')}: {ewarn}"), flush=True)
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."], batch=a.max_running or 0), None, dict(a.sampling_launch)
         has_grammar = True
@@ -546,6 +541,16 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     if not a.mock_engine and cfg.get("log"):
         _track_log_engine(_log_key(cfg["log"]), engine)
     return svc
+
+
+def warn_without_conversation_cache(replicas: list[Service]) -> None:
+    """Warn once for a model whose engines run more than one conversation at a time with the RAM cache off."""
+    args_list = [sp[1] for r in replicas if (sp := getattr(r.engine, "spawn", None)) is not None]
+    slots = sum(flag_int(args, "--max-running") or 1 for args in args_list)
+    if slots > 1 and all((flag_int(args, "--conversation-cache-mib") or 0) == 0 for args in args_list):
+        print(tagged("warning", "conversation cache is off and more than one conversation runs at a time: "
+                     "displaced conversations may have to be read again; --conversation-cache-mib parks them"),
+              flush=True)
 
 
 def check_models(services: list[Service], pools: dict[Service, list[Service]] | None = None) -> None:
@@ -841,6 +846,7 @@ def main() -> int:
             try:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                warn_without_conversation_cache(replicas)
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})
