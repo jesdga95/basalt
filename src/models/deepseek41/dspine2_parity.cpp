@@ -16,6 +16,7 @@
 #include "basalt/platform/clock.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -284,7 +285,7 @@ void window_tests() {
         const int64_t start = std::max<int64_t>(0, pos - kDspine2Win);
         w.own_mask(start, (int) (pos - start), mask);
         int n = 0;
-        for (uint32_t m : mask) n += __builtin_popcount(m);
+        for (uint32_t m : mask) n += std::popcount(m);
         return n;
     };
     WindowState w;
