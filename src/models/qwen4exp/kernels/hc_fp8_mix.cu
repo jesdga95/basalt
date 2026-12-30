@@ -20,6 +20,7 @@
 // coefficients are carried raw (gate 2 sigmoid(inj / 4) applied where read), the norm gain is the FP32 (1 + w), the
 // normalized rows the epilogues read are a BF16 copy the combine writes, and the mixed rows are FP32.
 #include "basalt/log.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/fp8_tma/fp8_gemm.cuh"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -282,7 +283,8 @@ bool prepare_read(const HcFusedArgs& a, Read& r, Mode& mode) {
         r.down = d->second;
         r.up = u->second;
     }
-    if (a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
+    if ((a.tap_bf16 != nullptr && a.tap_ld < a.n_embd) ||
+        a.T < 1 || a.T > kMaxColumns || a.n_embd != G::kWidth || (a.apply && a.inj_prev == nullptr) ||
         (a.c_parts != nullptr && (a.c_k < 1 || a.c_k > kMaxParts)) ||
         (a.w_inject != nullptr && a.inject_out == nullptr)) {
         basalt::log::error("basalt", "hc read: invalid read (%d tokens at width %d)", a.T, a.n_embd);
@@ -320,6 +322,7 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
         launch_stream(r, mode, s, stream);
     else
         launch_encoded(r, mode, s, stream, true);
+    if (a.tap_bf16 != nullptr) copy_2d_f32_to_bf16(a.tap_bf16, a.tap_ld, a.mixed, a.n_embd, a.T, stream);
     if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
