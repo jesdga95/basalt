@@ -304,7 +304,7 @@ void prompt(int64_t pos0, int rows) {
 enum class Stage { Expanded, Pipelined, Inline, HostRaw, HostStrided, DevicePacked };
 
 // Both staged paths write the same planes. Inspect the actual launch to distinguish them.
-void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline) {
+void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline, bool staged) {
     cudaStream_t st;
     cudaGraph_t graph;
     ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
@@ -330,6 +330,7 @@ void check_prefetch_wave(const mg::AttnPrompt& a, int rows, bool pipeline) {
     }
     ck(cudaGraphDestroy(graph));
     ck(cudaStreamDestroy(st));
+    if (BASALT_CUDA_CC < 90) check(count == (staged ? 2u : 1u), "Ada stage and attention launch count");
     check(count > 0 && pipes == (pipeline ? 1 : 0), "prefetched prompt selects the expected launch");
 }
 
@@ -389,6 +390,10 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     ck(cudaMalloc(&sk, stage_bytes));
     ck(cudaMalloc(&sv, stage_bytes));
     if (stage_cells) ck(cudaMalloc(&state, state_bytes));
+    // Ada expands both planes to FP16 in a single pass, without pipeline state.
+    constexpr bool ada = BASALT_CUDA_CC < 90;
+    const bool expand = ada && (window == 0 || cap % 32 == 0) &&
+                        stage_bytes >= (size_t) cells * KV * HD * sizeof(__half);
     // One byte short forces inline conversion, even for the packed host path.
     const auto untouched = [&](const void* plane) {
         const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
@@ -406,7 +411,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
         ck(cudaMemset(sv, 0x7f, stage_bytes));
         a.out = dout_s, a.stage_bytes = stage_bytes, a.stage_state = state, a.stage_state_bytes = state_bytes - 1;
         mg::attn_prompt(a, (int) rows, nullptr);
-        state_fallback_ok = untouched(sk) && untouched(sv);
+        state_fallback_ok = untouched(sk) == !expand && untouched(sv) == !expand;
         state_fallback = down(dout_s, q.size());
     }
     // At exact capacity, check the chosen path as well as its output.
@@ -423,8 +428,11 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     state_fallback_ok = state_fallback_ok &&
                         (state_fallback.empty() || std::memcmp(state_fallback.data(), oi.data(), q.size() * sizeof(float)) == 0);
     bool planes_ok = k_used != 0x7f7f7f7fu && v_used != 0x7f7f7f7fu;
-    if (stage == Stage::Inline || stage == Stage::DevicePacked) planes_ok = untouched(sk) && untouched(sv);
-    if (raw) {
+    if (ada) {
+        if (!expand) planes_ok = untouched(sk) && untouched(sv);
+    } else if (stage == Stage::Inline || stage == Stage::DevicePacked) {
+        planes_ok = untouched(sk) && untouched(sv);
+    } else if (raw) {
         const auto copied = [&](const void* plane, const std::vector<uint8_t>& cache) {
             const auto bytes = down(static_cast<const uint8_t*>(plane), stage_bytes);
             return std::equal(bytes.begin(), bytes.end(), cache.begin());
@@ -435,7 +443,7 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     std::snprintf(what, sizeof what, "prompt bits, staging and fallback (%s, %s)", label, kind);
     const bool finite = std::all_of(os.begin(), os.end(), [](float x) { return std::isfinite(x); });
     check(eq && fallback_ok && state_fallback_ok && planes_ok && finite, what);
-    if (prefetched) check_prefetch_wave(a, (int) rows, stage == Stage::Pipelined);
+    if (prefetched) check_prefetch_wave(a, (int) rows, !ada && stage == Stage::Pipelined, expand);
     if ((stage_cells || prefetched) && cells <= 4096) {
         const auto decoded = [&](const std::vector<uint8_t>& cache) {
             std::vector<float> values((size_t) cells * KV * HD);

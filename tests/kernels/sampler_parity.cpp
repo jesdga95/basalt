@@ -178,10 +178,12 @@ int top_prob_parity() {
         }
         cudaFree(dl), cudaFree(of), cudaFree(ou), cudaFree(pf), cudaFree(pu), cudaFree(dm);
     }
-    if (!any_fused) {
-        // the fused-vs-unfused comparison is the point of this section: a run where no geometry launched it
-        // proves nothing about the decomposition, whatever the unfused checks say
-        std::printf("  top_prob: WARNING no geometry ran the fused launch on this device\n");
+    int device = 0, clusters = 0;
+    check(cudaGetDevice(&device), "device");
+    check(cudaDeviceGetAttribute(&clusters, cudaDevAttrClusterLaunch, device), "cluster support");
+    // Ada must take the CPU-checked fallback. Cluster devices must exercise the fused comparison.
+    if (any_fused != (clusters != 0)) {
+        std::printf("  top_prob: cluster support %d, fused launch %d\n", clusters, (int) any_fused);
         ++bad;
     }
     cudaStreamDestroy(s);

@@ -315,12 +315,12 @@ int main(int argc, char** argv) {
         {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "int8", "nvfp4", "f32"}, {"int8", "nvfp4"}},
-        {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"inkling2", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
         {"ernie55", {"fp8", "fp16"}, {}},
         {"gemma4", {"fp16", "fp8", "nvfp4"}, {}},
         {"glm5next", {}, {}},
         {"mistral5", {"fp8", "int8"}, {}},
-        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4"}, {}},
+        {"museglimmer", {"fp16", "fp8", "int8", "nvfp4", "zha"}, {"zha"}},
     };
     const auto names_of = [](const model::KvFormats& f, bool experimental_only) {
         std::vector<std::string> out;
