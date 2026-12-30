@@ -21,25 +21,26 @@
 namespace basalt::kernels {
 
 constexpr int kDmCap = 256;          ///< entries per window (one entry per thread of a 256-thread block)
+constexpr int kDmLinearCap = 512;    ///< single-card linear tiles can route twice the ordinary entries
 constexpr int kDmMixMaxT = 24;       ///< rows of a solo window the peer's GDN mixer split holds (the recurrence block keeps a register row a token)
 constexpr int kDmMaxX = 2;           ///< peer cards past the first, each with its own ring, doorbell and done word
 
 /// One ring (layer) as the route kernel publishes it to mapped memory.
 struct DmRing {
     int32_t n_tok = 0, layer = 0, n_vram = 0, n_peer = 0, n_cpu = 0, pad[3] = {};
-    int32_t ids[kDmCap] = {};
-    int32_t kind[kDmCap] = {};       ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
+    int32_t ids[kDmLinearCap] = {};
+    int32_t kind[kDmLinearCap] = {}; ///< 0: CUDA0's VRAM tier, 2: the peer card, 3 + q: further peer q, -1: the CPU
                                      ///< pool; a further peer's own ring holds its entries as 2 and every other GPU's as 0
 };
 
 /// CUDA0's grouped plan (native_expert_grouped's lists) and every entry's tier, on the device.
 struct DmPlan {
     int32_t counts[4];               ///< [0] VRAM groups, [1] VRAM entries, [2] every peer's entries, [3] CPU entries
-    int32_t start[kDmCap + 1];
-    int32_t dst[kDmCap];
-    int32_t tok[kDmCap];
-    int32_t kind[kDmCap];            ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
-    unsigned long long ptr[kDmCap];
+    int32_t start[kDmLinearCap + 1];
+    int32_t dst[kDmLinearCap];
+    int32_t tok[kDmLinearCap];
+    int32_t kind[kDmLinearCap];      ///< 0 CUDA0's VRAM tier, 2 + the peers, -1 the CPU pool
+    unsigned long long ptr[kDmLinearCap];
 };
 
 struct DmRouteArgs {
@@ -54,7 +55,7 @@ struct DmRouteArgs {
     DmPlan* plan = nullptr;          ///< device
     void* xq = nullptr;              ///< device: n_tok q8_1 rows (block_q8_1, n_embd / 32 per row)
     DmRing* ring_m = nullptr;        ///< mapped: this ring's header
-    float* x_m = nullptr;            ///< mapped: this ring's FFN input (written when the CPU has entries)
+    float* x_m = nullptr;            ///< mapped: this ring's FFN input (the 64-row split path sends just the rows with CPU work)
     void* xq_m = nullptr;            ///< mapped: this ring's q8_1 rows (written when the peer has entries, or `rows`)
     bool rows = false;               ///< publish the rows in every ring (the peer's warm-up predicts from them)
     /// the peers' rows are f16 (the tensor-core experts' activations, DmPeerArgs::xh_m) instead of q8_1: the ring's rows go

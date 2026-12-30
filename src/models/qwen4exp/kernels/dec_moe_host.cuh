@@ -8,13 +8,17 @@ namespace basalt::kernels {
 int dec_moe_route_blocks(int n_tok, int n_embd) { return 1 + (n_tok * n_embd + kDmThreads - 1) / kDmThreads; }
 
 void dec_moe_route(const DmRouteArgs& a, void* stream) {
-    if (a.n_tok * a.k > kDmCap || a.n_embd % kDmThreads != 0) {
+    const bool large = a.n_tok * a.k > kDmCap;
+    const bool local = a.n_embd == 2048 && a.k == 8 && a.n_expert == 256 && !a.sh_gw && !a.n_x && !a.res1;
+    if (a.n_tok * a.k > kDmLinearCap || a.n_embd % kDmThreads != 0 ||
+        (large && (!local || a.n_tok != 64))) {
         basalt::log::error("basalt", "dec_moe_route: %d entries / n_embd %d", a.n_tok * a.k, a.n_embd);
         std::exit(1);
     }
     const int blocks = (a.mode == 1 && a.xq == nullptr && a.sh_gw == nullptr) ? 1 : dec_moe_route_blocks(a.n_tok, a.n_embd);
     const dim3 grid((unsigned) blocks);
-    dm_route_kernel<<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
+    if (large) dm_route_kernel<kDmLinearCap><<<grid, kDmLinearCap, 0, (cudaStream_t) stream>>>(a);
+    else dm_route_kernel<kDmThreads><<<grid, kDmThreads, 0, (cudaStream_t) stream>>>(a);
     check("dec_moe_route");
 }
 

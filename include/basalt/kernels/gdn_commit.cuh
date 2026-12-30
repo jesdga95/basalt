@@ -49,7 +49,7 @@ struct CommitPre {
 
 template <int MAXT>
 __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p,
-                                                CommitSmem<MAXT>& smem, int buf) {
+                                                CommitSmem<MAXT>& smem, int buf, bool load = true) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const float* hbuf = a.h + (size_t) l * a.h_stride;
@@ -71,6 +71,7 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
         smem.sg[buf][tid] = gate[(size_t) tid * a.h_v + head];
         smem.sb[buf][tid] = beta[(size_t) tid * a.h_v + head];
     }
+    if (!load) return;
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
     if (l >= 1) {
@@ -85,7 +86,7 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
 // The step-commit math (gdn_step_commit_block) reading token inputs from smem[buf] (caller synchronizes after load).
 template <int MAXT>
 __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre& p,
-                                               CommitSmem<MAXT>& smem, int buf) {
+                                               CommitSmem<MAXT>& smem, int buf, bool store = true) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
     const int col_local = threadIdx.x, rg = threadIdx.y;
@@ -105,6 +106,7 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
 #pragma unroll
         for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], smem.sk[buf][t][rg * RPG + r] * delta);
     }
+    if (!store) return;
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
     if (l >= 1) {

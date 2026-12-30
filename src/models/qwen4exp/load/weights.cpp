@@ -1,4 +1,6 @@
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -49,6 +51,13 @@ int weights(Context& context) {
     // CUDA0's dense STQ-Trellis projections (meta.dense_stq): the same layers' and outside-a-layer rule
     const DenseStq& dense_stq = *context.dense_stq;
     const bool tp_on = context.tp != nullptr && context.tp->active;
+    // Reserve the verifier and drafter taps together. A single full copy does not widen neural drafts.
+    if (basalt::core::exp_flag("linear64", 0) && o.serve && o.batch == 1 && o.spec == basalt::kernels::kDecMaxT &&
+        !o.dflash2.empty() && o.dmtp.empty() && o.suffix_draft > 0 && !multi_gpu && !tp_on &&
+        o.peer_device < 0 && o.peer_devices.empty() && !o.kv_resident && o.kv_disk.empty() &&
+        g.n_embd == 2048 && g.n_layers == 40 && g.n_expert == 256 && K == 8 &&
+        !basalt::core::exp_flag("df2_chain", 0) && !basalt::core::exp_flag("df2_tree", 0))
+        o.linear_rows = 2 * basalt::kernels::kDecMaxT;
     const int64_t i8_hi = multi_gpu ? (*context.split_at)[0] : g.n_layers;
     uint64_t dense_bytes = 0, mtp_bytes = 0;
     basalt::core::NativeHead::Form head_form;

@@ -75,6 +75,33 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     check_gdn(cudaGetLastError(), "dec_gdn_rec");
 }
 
+void dec_gdn_linear64(const DecRecArgs& source, float* midpoint, void* stream) {
+    if (!midpoint || source.n_embd != 2048 || source.tree_parent || source.nk || source.qkv_out ||
+        source.state_out || source.h_k <= 0 || source.h_v % source.h_k || mapped_heads(source) < 1) {
+        basalt::log::error("basalt", "dec_gdn_linear64: invalid arguments");
+        std::exit(1);
+    }
+    constexpr int rows = 32;
+    DecRecArgs first = source;
+    first.state_out = midpoint;
+    first.early_trigger = false;
+    dec_gdn_rec(first, rows, stream);
+    DecRecArgs last = source;
+    last.state = midpoint;
+    last.qkv += (size_t) rows * source.C;
+    last.x += (size_t) rows * source.n_embd;
+    last.h += (size_t) rows * source.C;
+    last.z += (size_t) rows * source.h_v * S;
+    last.gate += (size_t) rows * source.h_v;
+    last.beta += (size_t) rows * source.h_v;
+    if (last.y) last.y += (size_t) rows * source.h_v * S;
+    if (last.y16) last.y16 += (size_t) rows * source.h_v * S;
+    last.yq = static_cast<unsigned char*>(source.yq) + (size_t) rows * source.h_v * (S / 32) * sizeof(Q81);
+    // State is read before the dependency wait. Order both calls on the stream.
+    PdlScope dependency(false);
+    dec_gdn_rec(last, rows, stream);
+}
+
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     gdn_files::load_modules();
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);

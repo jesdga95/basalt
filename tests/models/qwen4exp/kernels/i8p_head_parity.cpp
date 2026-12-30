@@ -37,7 +37,7 @@ namespace {
 namespace i8 = basalt::prefill::i8;
 using namespace basalt::kernels;
 
-constexpr int K = 2048, TM = 8, TW = 40, TB = 144;   // the warp-a-row kernels' widest window, the widest checked
+constexpr int K = 2048, TM = 8, TW = 64, TB = 144;   // the warp-a-row kernels' widest window, the widest checked
 
 struct Head {
     int n_out = 0;
