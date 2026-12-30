@@ -233,6 +233,13 @@ out of pinned memory during startup, Basalt tries to move the full tables to the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+On one card with all experts resident and an INT8 cache, a short DFlash 2 window can use a spare row to
+verify a second choice. The selector ranks alternatives by joint probability along the proposed prefix,
+with a discount for each extra step. The target evaluates both continuations at the same logical position
+and samples with the usual counter.
+If the alternate wins, its state replaces the corresponding primary row before commit. This applies only while
+attention reads the full prefix. Sparse attention, penalty histories and rejection sampling keep the linear window.
+
 A DMTP drafter joins the same way, as the `dmtp` section (`convert.py --dmtp DIR --into PACK --undo-dir UNDO`), and is then
 the default on one card and beside a peer: the MTP drafts the first token and the DMTP block the rest behind it. `--drafter dflash2` or
 `--drafter mtp` picks another; `--drafter dmtp` is refused with a layer split or `gpu-mode tensor`.

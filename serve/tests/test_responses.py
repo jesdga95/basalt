@@ -598,6 +598,21 @@ class OverHttp(Server):
         code, events = self.post({"model": "basalt", "input": "hi", "max_output_tokens": 5, "stream": True})
         self.assertEqual(events[-1]["type"], "response.incomplete")
 
+    def test_no_timings_without_engine_times(self):
+        for limit, want in ((100, "completed"), (5, "incomplete")):
+            with self.subTest(max_output_tokens=limit):
+                body = {"model": "basalt", "input": "hi", "max_output_tokens": limit}
+                code, reply = self.post(body)
+                self.assertEqual(code, 200)
+                self.assertEqual(reply["status"], want)
+                self.assertNotIn("timings", reply)
+                code, events = self.post({**body, "stream": True})
+                self.assertEqual(code, 200)
+                self.assertEqual(events[-1]["type"], f"response.{want}")
+                for event in events:
+                    self.assertNotIn("timings", event)
+                    self.assertNotIn("timings", event.get("response", {}))
+
     def test_effort_none_does_not_think(self):
         self.engine.scripts = [self.tok.encode("Hello.<|im_end|>", parse_special=True)]
         self.engine.script = self.engine.scripts[0]

@@ -88,20 +88,26 @@ int main() {
     check(small.pool > 0 && small.pinned == 0, "a part too small to pool is not locked");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 100 * MiB, 1, 1).pool == 0, "a limit under two checkpoints: no pool");
     check(checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 0, 1).pinned == 0, "checkpoints off");
-    // the serve start's top-up: the load's blocks counted in its own (larger) checkpoints, the rest at that size
-    const CheckpointBlocks solo = checkpoint_blocks(63 * MiB, {60 * MiB}, 4096 * MiB, 1, 0);
+    // the serve start's top-up: counts whole checkpoints fitting in the load's reserved blocks
     const uint64_t sb = 63 * MiB + 4108;
+    const CheckpointBlocks solo_whole = checkpoint_blocks(sb, {sb}, 4096 * MiB, 1, 0);
     const size_t serve_pool = basalt::program::conv_cache::pool_checkpoints(4096 * MiB, sb, 1, 4);
-    const uint64_t have = solo.pinned / sb;
-    check(checkpoint_topup(solo.pinned, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - have) * sb && have < solo.keep,
-          "the top-up is in the serve's checkpoint size, the load's smaller blocks counted in it");
-    check(checkpoint_topup(1ull << 40, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
-    check(checkpoint_topup(0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
-    // a layer split: the load holds every stage's part, the serve's checkpoint is the first card's running state alone
+    check(checkpoint_topup({sb}, solo_whole.keep, sb, 4096 * MiB, 1, 4) == (serve_pool + 1 - solo_whole.keep) * sb,
+          "whole-state blocks reserved by load are credited 1-for-1 in top-up");
+    check(checkpoint_topup({31 * MiB, 31 * MiB}, 7, sb, 4096 * MiB, 1, 4) == (serve_pool + 1) * sb,
+          "half-sized per-rank blocks hold zero whole states and are never overcounted");
+    check(checkpoint_topup({sb}, serve_pool + 1, sb, 4096 * MiB, 1, 4) == 0, "a load that holds them all: no top-up");
+    check(checkpoint_topup({}, 0, sb, 100 * MiB, 1, 4) == 0, "a limit under two checkpoints: no pool, no top-up");
+    // Unaligned split rounding matches CheckpointPool::states_in_piece
+    const uint64_t u = 2 * MiB + 1;
+    const uint64_t u_step = (u + 4095) / 4096 * 4096;
+    check(checkpoint_states_held({2 * u}, 1, u) == 1 && checkpoint_states_held({u_step + u}, 1, u) == 2,
+          "pin_plan held-state count matches CheckpointPool page-rounded splitting");
+    // a layer split under a binding limit: smaller first-card blocks cannot satisfy larger whole-state top-up
     const CheckpointBlocks split_solo = checkpoint_blocks(60 * MiB, {30 * MiB, 30 * MiB}, 100 * MiB, 1, 0);
     const uint64_t first = 30 * MiB + 4108;
-    check(checkpoint_topup(split_solo.pinned, first, 100 * MiB, 1, 4) > 0 &&
-              checkpoint_topup(split_solo.pinned, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
+    check(checkpoint_topup({30 * MiB, 30 * MiB}, split_solo.keep, first, 100 * MiB, 1, 4) > 0 &&
+              checkpoint_topup({30 * MiB, 30 * MiB}, split_solo.keep, 60 * MiB + 4108, 100 * MiB, 1, 4) == 0,
           "a split under a binding limit: the first card's checkpoints fit a pool the stages' sum would not");
 
     // the experts: 3000 MiB of them, a profile of 1 MiB blobs that covers them all, 2000 MiB of cache room

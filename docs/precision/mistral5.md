@@ -246,6 +246,45 @@ and tightens one comment line in `prompt.cpp`, and merging `main` `2f74f9bdb` mo
 `prompt_products.cpp` (removing the duplicate copy from `prompt_gdp_tc.cpp`); the routed-read path from `769c099dd`
 stays disabled under both `--gpu-mode peer` and `--diag-tier-frozen`.
 
+### Narrower TP wire payloads: FP8 stream and BF16 latent trials, rejected
+
+The instrumented publish-to-observe interval (sender publish stamp to receiver observation, so it
+includes receiver-side polling delay rather than link transit alone) scales with window width
+(stream-step medians 2.05 µs at 1 row, 13.8 µs at 32 rows; timing and padding runs at the same
+450 W limit as below). Adding dummy peer writes to the stream-step and latent exchanges at fixed geometry
+(the receiver consumed no larger message) dropped struct throughput far more than conv or prose
+(same binary, pad off vs on, at ×8 pad bytes: struct −39%, conv −1%, prose −6%). Two narrower wire formats were built and measured
+on a diagnostic branch (not submitted; base `ed38f613f`; control sha256 `ec97ec2510f3...`, FP8 candidate
+`0e8db827c2db...`, BF16-latent candidate `dd7d87cb8539...` — the quality arms below were collected with
+those three binaries respectively); both arms below are tensor mode on dual
+RTX 5090 at 450 W (`--kv int8`, pinned placement `512` experts/layer frozen, `--max-context 34000`),
+scored teacher-forced at `ppl_t=16` over all 417 conversations (491,059 assistant rows) against
+`ref_mistral5_nano_assistant.safetensors` (SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`),
+2,000 paired conversation bootstrap resamples. The current wire scores KLD `0.005462 ± 0.000147`, top-1
+`97.436 ± 0.058%`, PPL ratio `1.004600 ± 0.000187` in this setup.
+
+- **FP8 stream wire** (rows >= 8 only: E4M3 words with a per-32-values E8M0 scale carried in
+  epoch-tagged side words): ABBA fixture throughput struct `2434.2 -> 2556.7` tok/s (+5.0%; struct token
+  counts differed, 7452 vs 7442 — the aggregate mixes decode speed with different generation and does
+  not by itself establish faster windows), prose effectively flat (−0.04%).
+  Paired quality fails decisively: KLD `0.008537 ± 0.000220` (paired `A - B = -0.003074 ± 0.000085`),
+  top-1 `96.751 ± 0.073%` (paired `A - B = +0.006853 ± 0.000287`), PPL ratio `1.008672 ± 0.000282`.
+  E4M3 rounding (3 mantissa bits; block scaling and wire handling changed with it) is a plausible
+  contributor, and rows>=8 dispatch also breaks the rule that a row's output
+  must not depend on the window width it arrived in. Any retry must also fix: 24-bit epoch tags wrap
+  (a stale scale can latch, and an untouched slot matches tag `0xffffff` at infinite scale), scale
+  words must not overlap the BF16 footprint at small strides, and nonfinite partials must not be
+  silently zeroed. Rejected.
+- **BF16 latent wire** (the 768-wide latent exchange, FP32 to BF16 at every width, same signal
+  protocol): ABBA fixture throughput struct `2432.3 -> 2471.6` tok/s (+1.6%; struct tokens 7451 vs 7442),
+  conv −2.3%, prose +0.1% — below the trial
+  criterion (>=3% on at least two fixtures, no prefill regression).
+  Paired quality: KLD `0.005517 ± 0.000150` rises by `0.000055 ± 0.000022` over the current wire
+  (~2.5 paired standard errors, outside the paired bar; both KLD and top-1 must pass), top-1
+  `97.452 ± 0.056%` (paired `A - B = -0.000159 ± 0.000181`, within its bar), PPL ratio
+  `1.004689 ± 0.000196`. Rejected on both gates; an independent speed gain alone would not make it
+  adoptable without also passing the paired KLD bar.
+
 ## Reproduce
 
 ```sh

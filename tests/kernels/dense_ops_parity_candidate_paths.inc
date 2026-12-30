@@ -75,6 +75,11 @@ static void check_candidate_paths() {
                         dr.pos0 = 99;
                         dr.q_ids = dq_ids;
                         dr.q_p = dq_p;
+                        using Alternate = basalt::kernels::CandidateDraw::Alternate;
+                        Alternate* alt = nullptr;
+                        cudaMalloc(&alt, P * sizeof(Alternate));
+                        dr.alternate = alt;
+                        std::vector<Alternate> choice[2];
                         std::vector<int32_t> ri[2], rq[2];
                         std::vector<float> rc[2], rp[2];
                         for (int f = 0; f < 2; ++f) {
@@ -84,10 +89,17 @@ static void check_candidate_paths() {
                             cudaMemset(dq_p, 0xff, (size_t) P * K * 4);
                             basalt::kernels::candidate_path(dlp2, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P,
                                                             dids, dconf, dr, S, nullptr, nullptr, f ? dpairs : nullptr);
+                            choice[f] = down(alt, P);
                             ri[f] = down(dids, P);
                             rc[f] = down(dconf, P);
                             rq[f] = down(dq_ids, (size_t) P * top);
                             rp[f] = down(dq_p, (size_t) P * top);
+                        }
+                        cudaFree(alt);
+                        for (int p = 0; p < P; ++p) {
+                            const auto a = choice[0][p], b = choice[1][p];
+                            if (a.id != b.id || a.ratio != b.ratio || !(a.ratio >= 0.f && a.ratio <= 1.f) ||
+                                ((a.id < 0) != (holes && p == 3))) ++bad;
                         }
                         const bool d = ri[0] != ri[1] || std::memcmp(rc[0].data(), rc[1].data(), P * 4) != 0 ||
                                        rq[0] != rq[1] || std::memcmp(rp[0].data(), rp[1].data(), rp[0].size() * 4) != 0;
@@ -222,6 +234,42 @@ static void check_candidate_paths() {
                 if (d) std::printf("candidate_path_slots shortlist: FAIL\n");
                 bad += d;
                 ++cases;
+            }
+            {   // The slots walk and the solo paired walk must record the same proposal distribution.
+                using basalt::kernels::CandidateDraw;
+                std::vector<float> scale(P, .6f);
+                for (int j = 1; j < P; j += 2) scale[j] = 1.f;
+                float* dc = up(scale);
+                const size_t bank = (size_t) P * K;
+                int32_t* qi = nullptr;
+                float* qp = nullptr;
+                cudaMalloc(&qi, 2 * bank * sizeof(int32_t));
+                cudaMalloc(&qp, 2 * bank * sizeof(float));
+                std::vector<CandidateDraw> draws{{0.f, 3, 15, qi, qp}, {.8f, 4, 27, qi + bank, qp + bank}};
+                auto* dd = up(draws);
+                basalt::kernels::candidate_path_slots(dlp, basalt::kernels::kLogprobStride, K, dh, dlpred, dlsucc, R, dan,
+                                                      P, dsi, dsc, 2, 0, 0, 1, P, S, sel, dd, dc);
+                for (int a = 0; a < 2; ++a) {
+                    auto draw = draws[a];
+                    draw.q_ids = dq_ids;
+                    draw.q_p = dq_p;
+                    basalt::kernels::candidate_path(dlp, basalt::kernels::kLogprobStride, K, dh, dp, ds, R, dan + a,
+                                                    P, dids, dconf, draw, S, nullptr, dc, dpairs);
+                    const auto c0 = down(dconf, P), c1 = down(dsc + a * P, P);
+                    const auto p0 = down(dq_p, bank), p1 = down(qp + a * bank, bank);
+                    const bool d = down(dids, P) != down(dsi + a * P, P) ||
+                                   down(dq_ids, bank) != down(qi + a * bank, bank) ||
+                                   std::memcmp(c0.data(), c1.data(), P * sizeof(float)) != 0 ||
+                                   std::memcmp(p0.data(), p1.data(), bank * sizeof(float)) != 0 ||
+                                   cudaGetLastError() != cudaSuccess;
+                    if (d) std::printf("candidate_path_slots scaled draws slot %d: FAIL\n", a);
+                    bad += d;
+                    ++cases;
+                }
+                cudaFree(dd);
+                cudaFree(qp);
+                cudaFree(qi);
+                cudaFree(dc);
             }
             std::printf("candidate_path shortlist cases differing from the whole tables: %d of %d (%d of %d candidates "
                         "unlisted)\n", bad, cases, unlisted, P * K);

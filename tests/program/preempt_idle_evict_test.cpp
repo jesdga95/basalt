@@ -5,9 +5,12 @@
 #include "session_runtime.hpp"
 
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,6 +57,9 @@ struct PreemptSession final : basalt::model::ModelSession {
     int slot = 0;
     struct Head { uint64_t hash = 0; int64_t position = 0; } state{};
     std::vector<int32_t> cells;
+    bool needs_backing = false;
+    bool variable = false;
+    int mounts = 0;
 
     PreemptSession(Shared* s, int b) : sh(s), slot(b) {}
 
@@ -91,11 +97,14 @@ struct PreemptSession final : basalt::model::ModelSession {
     }
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
-    size_t running_bytes() const override { return sizeof(Head); }
+    size_t running_bytes() const override { return sizeof(Head) + (variable ? 2 : 0); }
+    size_t fixed_running_bytes() const override { return needs_backing ? running_bytes() : 0; }
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& out) override {
         if (save && pos != state.position) return {basalt::model::Status::Error, "bad checkpoint pos"};
+        if (!save && needs_backing && sh->slot_kv_bytes[slot] < (uint64_t) pos * sh->bytes_per_token)
+            return {basalt::model::Status::Error, "slot not backed through position"};
         out = {};
-        out.head.resize(sizeof(Head));
+        out.head.resize(sizeof(Head) + (variable && pos > 30000 ? 1 : 0));
         if (save) std::memcpy(out.head.data(), &state, sizeof state);
         return {};
     }
@@ -127,6 +136,8 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        ++mounts;
+        if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
         cells.resize((size_t) positions);
         if (positions > 0 && !kv[0].k.read(cells.data(), 0, cells.size() * sizeof(int32_t)))
@@ -253,6 +264,51 @@ struct Harness {
         sh->slot_kv_bytes[(size_t) b] = kv_bytes;
     }
 };
+
+// The next turn forks at 30k. Admission backs the 40k prompt, while mounting the old branch needs 60k.
+void test_parked_branch_longer_than_prompt() {
+    enum Case { fixed, short_live, short_checkpoint, variable, padded_checkpoint };
+    for (auto mode : {fixed, short_live, short_checkpoint, variable, padded_checkpoint}) {
+        Harness h(4);
+        h.sh->copies = true;
+        auto& src = *h.sessions[2];
+        auto& dst = *h.sessions[3];
+        src.variable = dst.variable = mode == variable || mode == padded_checkpoint;
+        dst.needs_backing = !dst.variable;
+        std::vector<int32_t> prompt(60000, 23);
+        basalt::core::SavedConversation image;
+        auto capture = [&](ConvCheckpoint& c, int start) {
+            CHECK(src.feed(prompt.data() + start, 30000, start).ok());
+            c.ids = src.cells;
+            basalt::core::RunningState state;
+            CHECK(src.running_state(src.state.position, true, state).ok());
+            c.state_a.resize(state.head.size());
+            std::memcpy(c.state_a.data(), state.head.data(), state.head.size());
+        };
+        capture(image.checkpoints.emplace_back(), 0);
+        capture(image.live, 30000);
+        CHECK(src.save_cells(image.kv, 60000).ok());
+        if (mode == short_live) image.live.state_a.resize(sizeof(src.state) - 1);
+        if (mode == short_checkpoint) image.checkpoints.front().state_a.resize(sizeof(src.state) - 1);
+        if (mode == padded_checkpoint) image.checkpoints.front().state_a.resize(dst.running_bytes());
+        h.rt->conversations->put_slot(std::move(image), 4);
+
+        prompt.resize(40000);
+        prompt[30000] = 25;
+        auto handle = h.rt->hold_prompt({prompt, false});
+        h.rt->in_lines.push_back("BGEN 3 2 #" + std::to_string(handle));
+        CHECK(h.rt->dispatch() == Flow::next);
+        const bool valid = mode == fixed || mode == variable;
+        CHECK(dst.mounts == (valid ? 1 : 0));
+        uint64_t hash = 0;
+        // BGEN leaves the final prompt token for decode.
+        for (size_t i = 0; i + 1 < prompt.size(); ++i) hash = PreemptSession::step(hash, prompt[i]);
+        CHECK(dst.state.position == (int64_t) prompt.size() - 1);
+        CHECK(dst.state.hash == hash);
+        const auto& events = h.sh->events;
+        CHECK(std::find(events.begin(), events.end(), valid ? "prefill:3:9999" : "prefill:3:39999") != events.end());
+    }
+}
 
 void test_short_warm_turn_preserves_grace() {
     Harness h(4);
@@ -595,9 +651,179 @@ void test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned() 
     }
 }
 
+void test_sustained_pressure_drops_permanently_refused_slot() {
+    const uint64_t M = 1ull << 20;
+    const double drop_grace = basalt::program::serve::Runtime::kDropRefusedAfterBusy;
+
+    // Pure boundary checks on idle_park_drop_due_at.
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::None, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::HostRam, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(81.0, 80.0, ParkRefusal::Permanent, 100.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, -1.0, 200.0, drop_grace));
+    CHECK(!basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, 100.0,
+                                                         100.0 + drop_grace - 0.1, drop_grace));
+    CHECK(basalt::program::serve::idle_park_drop_due_at(80.0, 80.0, ParkRefusal::Permanent, 100.0,
+                                                        100.0 + drop_grace, drop_grace));
+
+    // Case 1: Permanently refused slot survives within drop grace, survives past grace when cache is not short,
+    // yields after lossless ripe slots when cache stays short, and drops once sustained pressure persists.
+    {
+        Harness h(4, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 80.0, 2000 * M);   // ripe (20 s >= 15 s), oversized for 16 B RAM tier
+
+        // First refusal at busy_s = 100.0: stays in VRAM, refusal recorded with busy timestamp.
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::Permanent);
+        CHECK(h.rt->bs[1].park_refused_busy == 100.0);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Just before drop grace expires: still protected ("first refusal is not abandonment").
+        h.rt->busy_s = 100.0 + drop_grace - 0.1;
+        CHECK(h.rt->pool_admit(2, 6144, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Past drop grace, but expert cache is NOT short (kv_room_wanted == 0): must NOT drop.
+        h.rt->busy_s = 100.0 + drop_grace + 5.0;
+        h.sh->ripe_kv_want = 0;
+        CHECK(h.rt->pool_admit(2, 7168, 0).ok());
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 0);
+
+        // Expert cache IS short past drop grace: slot 1 is dropped and kv_room_take() regrows the cache.
+        h.sh->ripe_kv_want = 100 * M;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->bs[1].cached);
+        CHECK(h.rt->bs[1].park_refusal == ParkRefusal::None);
+        CHECK(h.rt->bs[1].park_refused_busy < 0.0);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // Case 2: A lossless ripe slot is parked BEFORE a drop-due permanently refused slot; if parking the lossless
+    // slot satisfies kv_room_wanted, the permanently refused slot stays in VRAM.
+    {
+        Harness h(4, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 2000 * M;    // satisfied once slot 3 (500 M) leaves, leaving only slot 1 (2000 M)
+        h.make_idle(1, 20.0, 2000 * M);   // older, marked Permanent at busy_s = 35.0
+        h.rt->busy_s = 35.0;
+        CHECK(h.rt->note_park_refusal(1, 20.0, ParkRefusal::Permanent));
+        h.make_idle(3, 80.0, 500 * M);    // newer, parkable to RAM
+        h.rt->busy_s = 100.0;             // 100 - 35 = 65 >= 60 s -> slot 1 is drop_due
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        // Parking slot 3 drops total idle KV to 2000 M <= ripe_kv_keep, so kv_room_wanted == 0 and slot 1 stays.
+        CHECK(!h.rt->bs[3].cached && h.rt->conversations->size() == 1);
+        CHECK(h.rt->bs[1].cached);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // Case 3: Transient HostRam refusal is NEVER dropped under sustained pressure (only retried losslessly).
+    {
+        Harness h(3, /*ram_budget=*/64ull << 20, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.make_idle(1, 20.0, 2000 * M);
+        h.opts.conversation_cache_min_free_mib = INT32_MAX;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+        h.rt->busy_s = 100.0 + drop_grace + 100.0;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+        CHECK(h.sh->kv_room_take_calls == 0);
+    }
+
+    // Case 4: Solo session (-1) permanent refusal drops after sustained pressure and triggers kv_room_take().
+    {
+        Harness h(3, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 0;
+        h.rt->live.assign(64, 9);
+        h.rt->live_ok = true;
+        h.rt->solo_idle_busy = 80.0;
+        h.rt->solo_idle_wall = Clock::now();
+        h.sessions[0]->cells = h.rt->live;
+        h.sessions[0]->state = {99ULL, 64};
+        h.sh->slot_kv_bytes[0] = 2000 * M;
+
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::Permanent);
+        h.rt->busy_s = 100.0 + drop_grace;
+        CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+        CHECK(!h.rt->live_ok && h.rt->solo_park_refusal == ParkRefusal::None);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+
+    // Case 5: Oversized for the RAM tier with disk tier enabled and host RAM transiently short below guard_floor:
+    // refusal must be classified as HostRam (never dropped past drop_grace) and queue to disk once guard clears.
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+            ("basalt-preempt-5081-" + std::to_string((long long) basalt::platform::process_id()));
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        {
+            Harness h(3, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+            h.opts.conversation_cache_disk_min_tokens = 1;
+            h.opts.conversation_cache_disk_queue_mib = 64;
+            std::string disk_err;
+            CHECK(h.rt->disk.open(dir.string(), 0x5081ULL, 64ull << 20, disk_err));
+            // ConversationStore refuses writes when the temp volume has less than its 4 GiB floor free (e.g. small tmpfs).
+            if (h.rt->disk.put_room(1ull << 20, 64ull << 20) == basalt::core::ConversationStore::PutRoom::Ok) {
+                h.sh->ripe_kv_want = 100 * M;
+                h.sh->ripe_kv_keep = 0;
+                h.make_idle(1, 20.0, 2000 * M, 8192);
+                const std::vector<int32_t> saved_ids = h.rt->bs[1].ids;
+                h.rt->guard_floor = uint64_t(1) << 60;
+
+                CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+                CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+                CHECK(h.sh->kv_room_take_calls == 0);
+
+                // Past drop grace while guard_floor stays high: transient refusal must NOT drop slot 1.
+                h.rt->busy_s = 100.0 + drop_grace + 5.0;
+                CHECK(h.rt->pool_admit(2, 6144, 0).ok());
+                CHECK(h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::HostRam);
+                CHECK(h.sh->kv_room_take_calls == 0);
+
+                // Once host RAM guard clears and retry cooldown expires, slot 1 parks losslessly to disk.
+                h.rt->guard_floor = 0;
+                h.rt->bs[1].park_refused_wall -= std::chrono::seconds(16);
+                CHECK(h.rt->pool_admit(2, 8192, 0).ok());
+                CHECK(!h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::None);
+                CHECK(h.sh->kv_room_take_calls == 1);
+                h.rt->disk.flush();
+                CHECK(h.rt->disk.holds(saved_ids, {}, 0));
+            }
+        }
+        fs::remove_all(dir, ec);
+    }
+
+    // Case 6: Two permanently refused slots due together: reclaiming the older slot stops once kv_room_wanted() == 0,
+    // leaving the newer permanently refused slot cached in VRAM.
+    {
+        Harness h(4, /*ram_budget=*/16, /*min_tokens=*/1, /*ram_slots=*/4);
+        h.sh->ripe_kv_want = 100 * M;
+        h.sh->ripe_kv_keep = 1500 * M;   // dropping older slot 1 (1500 M) leaves newer slot 3 (1500 M) <= keep
+        h.make_idle(1, 20.0, 1500 * M);  // older
+        h.make_idle(3, 40.0, 1500 * M);  // newer
+        h.rt->busy_s = 100.0;
+        CHECK(h.rt->note_park_refusal(1, 20.0, ParkRefusal::Permanent));
+        CHECK(h.rt->note_park_refusal(3, 40.0, ParkRefusal::Permanent));
+        h.rt->busy_s = 100.0 + drop_grace + 5.0;
+        CHECK(h.rt->pool_admit(2, 4096, 0).ok());
+        CHECK(!h.rt->bs[1].cached && h.rt->bs[1].park_refusal == ParkRefusal::None);
+        CHECK(h.rt->bs[3].cached && h.rt->bs[3].park_refusal == ParkRefusal::Permanent);
+        CHECK(h.sh->kv_room_take_calls == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
+    test_parked_branch_longer_than_prompt();
     test_short_warm_turn_preserves_grace();
     test_decode_window_preserves_grace();
     test_cold_prefill_preempts_largest_before_kv_back();
@@ -611,6 +837,7 @@ int main() {
     test_deferred_bgen_admit_room_preempts_before_prefill();
     test_host_ram_refusal_retry_policy_boundaries();
     test_host_ram_refusal_retries_after_cooldown_while_tier_cap_stays_pinned();
+    test_sustained_pressure_drops_permanently_refused_slot();
     if (g_fail) return 1;
     std::printf("preempt_idle_evict_test: ok\n");
     return 0;

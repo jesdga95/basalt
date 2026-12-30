@@ -29,12 +29,10 @@ namespace basalt::models::museglimmer {
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
 constexpr int64_t kDefaultContext = 8192;
-/// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 4096;
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
-constexpr int prompt_grid(int64_t interval) {
-    return interval % kChunk ? kCheckpointGrid : kChunk;
+constexpr int prompt_grid(int64_t interval, int chunk) {
+    return interval % chunk ? kCheckpointGrid : chunk;
 }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
@@ -86,13 +84,20 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
 }
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
-// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+// the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
+// second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
     if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
-    return (taps - 1) * kChunk <= pack.geo.n_embd;
+    return (taps - 1) * kCheckpointGrid <= pack.geo.n_embd;
+}
+
+/// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
+/// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
+inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
+    return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
@@ -215,6 +220,12 @@ inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 /// `dev`: the floor shape with every cell in VRAM; `workspace`, `reserve`, `conv`: SingleCardPlacement's for that layout.
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b);
+
+/// The prompt chunk of a `--kv-resident auto` start on one card: kSmallChunk where only its smaller buffers and rings keep
+/// every global layer in VRAM, else kChunk, which reads faster and spills about as much once both spill. `spare`: the reserve without an image
+/// encoder's room; `free_b`: the card's free bytes beside its weights.
+int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
+               uint64_t free_b);
 
 /// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
 /// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
@@ -394,7 +405,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool text_split = false, bool split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 /// The prompt path's two prefetch planes (prompt.cpp's kv_k_ and kv_v_): the keys and the values of one spilled global layer

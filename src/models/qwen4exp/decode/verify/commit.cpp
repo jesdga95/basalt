@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/core/diag.hpp"
@@ -251,6 +252,51 @@ bool Verifier::commit_early(std::string& err) {
     return true;
 }
 
+bool Verifier::can_fork(int T, int64_t pos) const {
+    if (!fork_offsets(T) || !fork_ready_[T] || !exec_[T] || stale_[T] || T > solo_max_t() ||
+        !ss_ || ss_->adapter >= 0 || prof_on_ || phase_.active() || T > mid_max_t_ || ple_dev_ ||
+        !ss_->ple.ready() || !ple_stage() || !hist_snap_ || g_->ssm_v_heads != 32 ||
+        g_->n_qsa_layers() > basalt::kernels::kQsaCommitMaxLayers ||
+        next_ || tp_sync_ || lb_ != 0 || le_ < g_->n_layers || !head_sampling_ || staged_ ||
+        !head_ || !head_->i8p() || !head_mixed_ || !head_logits_ || head_from_ != 0) return false;
+    const auto s = shapes_of(*g_);
+    if (pos < 0 || pos + T > s.idx_top_k || s.n_head != s.n_head_kv * 8) return false;
+    for (int i = 0; i < g_->n_qsa_layers(); ++i) {
+        const auto& k = ss_->qsa_states[i];
+        if (k.kv_mode || k.kv_rot || !k.kv_int8 || !k.k_q || !k.v_q || !k.k_scale || !k.v_scale || k.kv_disk ||
+            k.kv_hybrid || k.kv_k8v5 || pos + T > k.max_cells || !k.page_table) return false;
+    }
+    return true;
+}
+
+// Move all state consumed by a subsequent prefix commit. The head can be
+// rescored for logprobs or grammar masks, so move its inputs as well.
+void Verifier::keep_fork(int src, int dst) {
+    using namespace basalt::kernels;
+    const auto& g = *g_;
+    const auto s = shapes_of(g);
+    ForkRows p{};
+    static_assert(kQsaCommitMaxLayers == sizeof(p.pool) / sizeof(p.pool[0]));
+    p.h = h_L_; p.qkv = qkv_L_; p.gate = gate_L_; p.beta = beta_L_;
+    p.index = idx_raw_L_; p.history = hist_snap_; p.taps = df_taps_;
+    p.channels = (int) g.ssm_conv_channels; p.heads = (int) g.ssm_v_heads; p.index_dim = (int) g.idx_key_dim;
+    p.history_dim = NG_HIST * ple_hc_dim(); p.tap_dim = (int) df_ld_;
+    p.layers = (int) g.n_gdn_layers(); p.qsa = (int) g.n_qsa_layers(); p.mt = max_t_;
+    p.first = (int) last_pos0_; p.from = src; p.to = dst;
+    p.page = (int) s.page_size; p.kv_heads = (int) s.n_head_kv; p.width = (int) s.head_dim;
+    for (int i = 0; i < p.qsa; ++i) {
+        auto& r = ss_->qsa_states[i];
+        p.pool[i] = {r.k_q, r.v_q, r.k_scale, r.v_scale, r.page_table};
+    }
+    p.mixed = head_mixed_;
+    p.logits = head_logits_;
+    p.dim = (int) g.n_embd;
+    p.vocab = (int) n_vocab_;
+    compact_fork(p, cs_);
+    last_tokens_[dst] = last_tokens_[src];
+    if (top_valid_) std::copy_n(h_top_ + src * kTopIds, kTopIds, h_top_ + dst * kTopIds);
+}
+
 bool Verifier::commit(int n_keep, std::string& err, int parts) {
     if (!commit_flush(err)) return false;
     const int orig_parts = parts;
@@ -361,6 +407,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
 
 bool Verifier::wait_commit(std::string& err) {
     if (!commit_flush(err)) return false;
+    if (prof_on_) decode_gaps().hlast = {};
     if (commit_pending_ || lz_pending_) {
         const OnDevice on_device(device_);
         apply_lazy();

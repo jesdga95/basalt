@@ -21,16 +21,41 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
-                        err, i8::Epilogue::StoreBF16))
-            return false;
         using basalt::models::qwen4exp::Proj;
+        // the dense STQ-Trellis form (meta.dense_stq): all three projections in that form, or none of the three
+        const bool ffn_stq = wg->has_stq() || wu->has_stq() || wd->has_stq();
+        if (ffn_stq && (!wg->has_stq() || !wu->has_stq() || !wd->has_stq())) {
+            err = "prefill: the dense feed-forward's STQ-Trellis projections must all three be in that form";
+            return false;
+        }
+        if (ffn_stq && !adapted(l, Proj::Gate) && !adapted(l, Proj::Up) && !adapted(l, Proj::Down) && m.tp_sync == nullptr) {
+            // the fused prompt MLP: gate+up+SwiGLU+down in one stq_prompt_mlp per chunk of stq_chunk rows - the BF16
+            // image's rows in, the FP32 product widened to the BF16 rows the hyper-connection write reads
+            if (m.stq_chunk <= 0) {
+                err = "prefill: the dense feed-forward's STQ-Trellis projections ran before init carved their scratch";
+                return false;
+            }
+            basalt::kernels::StqDenseMat mg, mu, md;
+            if (!stq_mat_of(*wg, mg) || !stq_mat_of(*wu, mu) || !stq_mat_of(*wd, md)) {
+                err = "prefill: the dense feed-forward's STQ form is incomplete";
+                return false;
+            }
+            for (int64_t t0 = 0; t0 < T; t0 += m.stq_chunk) {
+                const int M = (int) std::min<int64_t>(m.stq_chunk, T - t0);
+                basalt::kernels::stq_prompt_mlp(mg, mu, md, m.mixed_bf + t0 * N, true, m.stq_out, N, M, m.stq_scr, m.cs);
+                to_bf16(m.stq_out, m.bo + t0 * N, (int64_t) M * N, m.cs);
+            }
+            return true;
+        }
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::StoreBF16, &m, m.mixed_bf))
+            return false;
         adapt(l, {{Proj::Gate, m.sgate, g.n_ff}, {Proj::Up, m.sup, g.n_ff}}, m.mixed_h);
-        if (!g.native_dense) swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
-        if (g.native_dense || adapted(l, Proj::Down))   // the FP16 rows of the product: native GGUF blocks', an adapter's
+        if (!g.native_dense && !ffn_stq) swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+        if (g.native_dense || adapted(l, Proj::Down) || ffn_stq)   // the FP16 rows of the product: native GGUF blocks', an adapter's, the STQ down's
             swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);
-        if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.sgate : nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err,
-                        i8::Epilogue::StoreBF16))
+        if (!dense_proj(m.gemm, g.native_dense, v, (g.native_dense || ffn_stq) ? m.sgate : nullptr, T,
+                        {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16, &m, nullptr))
             return false;
         adapt(l, {{Proj::Down, m.bo, N}}, m.sgate);
         return true;
@@ -55,7 +80,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
-    if (ahead_n > 0 && l + 1 < c_le && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
+    if (ahead_n > 0 && l + 1 < c_le && !skip_last_layer_tail(l + 1) && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;

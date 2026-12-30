@@ -57,6 +57,7 @@ int layer_plan(Context& context) {
         in.skip = &skip;
         in.g = &g;
         in.dense_i8 = context.dense_i8;
+        in.dense_stq = context.dense_stq;
         in.k = K;
         in.max_context = o.max_context;
         in.kv_floor = elastic_kv_floor(context);

@@ -222,6 +222,12 @@ class StreamSession(unittest.TestCase):
         self.assertEqual(self.post(b"not json\n")[0], 400)
         self.assertEqual(self.post(b"")[0], 400)
 
+    def test_a_deeply_nested_request_line_is_a_400(self):
+        body = ('{"a":' * 10_000 + "1" + "}" * 10_000).encode()
+        status, _, rest = self.post(body + b"\n")
+        self.assertEqual(status, 400)
+        self.assertIn("nests", json.loads(rest)["error"]["message"])
+
     def test_an_empty_session_is_a_400(self):
         self.assertEqual(self.post(ndjson(REQUEST))[0], 400)
 

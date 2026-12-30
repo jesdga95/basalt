@@ -95,6 +95,7 @@ PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affini
 
 class ExpertPool {
 public:
+    static int part_row_gran_split(int part, int parts, int rows, int gran, int tail);
     /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are never
     /// pinned to single cores: on hybrid CPUs with `PCores`, each worker's processor mask is restricted to the
     /// performance cores while the OS places workers inside them (`Auto` and `All` stay unpinned); on multi-L3
