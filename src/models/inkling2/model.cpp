@@ -491,9 +491,16 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
         // --kv-pool full|N: the floor held from start (card c's pages, kv_floor_shape), which the pool is at least; it is
         // sized for the slots asked
-        const auto floor_shape = [&](int c) {
+        const auto held_shape = [&](int c) {
             return kv_floor_shape(g, want, fp8_, int8_, nvfp4_, gran, cut_, c, std::max(req.sessions, 1),
                                   cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string());
+        };
+        // The drafter backs its own pages, but charges the same pool as the target.
+        // Budget both for every promised slot. Only target pages belong in the reservoir.
+        const auto floor_shape = [&](int c) {
+            auto shape = held_shape(c);
+            shape.plan.conv = [&, c](int64_t positions) { return pool_at(c, positions); };
+            return shape;
         };
         int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
         const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
@@ -524,7 +531,12 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (floor_tok != 0) {
                 core::OnDevice here(card_device(c));
                 std::string e;
-                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, floor_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
+                if (floor_on(c) > free_b - kept) {
+                    auto shape = floor_shape(c);
+                    shape.plan.slots = n_sess;
+                    return {model::Status::Error, core::kv_floor_refusal(floor_tok, {{shape.label, shape.plan, free_b - kept}})};
+                }
+                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, held_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
             }
             return {};
         };

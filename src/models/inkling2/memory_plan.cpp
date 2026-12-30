@@ -204,7 +204,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, fp8 || int8 || nvfp4) : 0);
     };
     const auto pool_at = [&](int64_t positions) { return one_at(positions, gran) + ring; };
-    const core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
+    core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
+    // Include the drafter's elastic pages in each slot's budget, as at startup.
+    floor_shape.plan.conv = pool_at;
     int n_sess = n_sess_asked;
     int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit tries smaller ones)
     const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv)); };
