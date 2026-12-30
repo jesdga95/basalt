@@ -83,13 +83,13 @@ int main() {
     expect_int(gdp_tc_next_strip_rows(2111, 0, 2048), 1984, "2111 splits 1984 + 127");
     expect_int(gdp_tc_next_strip_rows(2112, 0, 2048), 2048, "2112 splits 2048 + 64");
 
-    // Owned vs protected loan backing (tight unprotected loans take 0 bytes).
+    // Owned vs loan backing: the unused end of any loan, protected or not, when the strip fits.
     expect(gdp_tc_can_own(kScr128, kScr128), "exact spare can own");
     expect(!gdp_tc_can_own(kScr128 - 1, kScr128), "short spare cannot own");
     expect(!gdp_tc_can_own(kScr128, 0), "zero own bytes rejected");
-    expect_u64(gdp_tc_loan_take(true, kScr128, kScr128), kScr128, "protected loan exact fit");
-    expect_u64(gdp_tc_loan_take(true, kScr128 - 1, kScr128), 0, "protected loan short");
-    expect_u64(gdp_tc_loan_take(false, kScr128 * 4, kScr128), 0, "unprotected tight loan untouched");
+    expect_u64(gdp_tc_loan_take(kScr128, kScr128), kScr128, "loan exact fit");
+    expect_u64(gdp_tc_loan_take(kScr128 - 1, kScr128), 0, "loan short");
+    expect_u64(gdp_tc_loan_take(kScr128 * 4, 0), 0, "nothing asked");
 
     // Range overlap checks, including near-UINTPTR_MAX overflow.
     expect(!gdp_tc_ranges_overlap(0x1000, 0x100, 0x1100, 0x100), "touching ranges do not overlap");
@@ -171,12 +171,12 @@ int main() {
         const uint64_t tc_aligned = scan_fork_align256(kScr128);
         const uint64_t loan = 2048 * kMiB;
 
-        const auto run_chain = [&](bool protect, bool ext_loan, uint64_t loan_pool, uint64_t spare_fork,
-                                   uint64_t spare_tc, ScanForkMode want_fk, GdpTcMode want_tc, const char* label) {
+        const auto run_chain = [&](bool ext_loan, uint64_t loan_pool, uint64_t spare_fork, uint64_t spare_tc,
+                                   ScanForkMode want_fk, GdpTcMode want_tc, const char* label) {
             const ScanForkPlan fp = plan_scan_fork(true, ext_loan, kXq, kEx, loan_pool, spare_fork);
             const uint64_t after_fork = fp.untouched & ~uint64_t(255u);
             const uint64_t tc_b = gdp_tc_choose_chunks(16384, N, H, ext_loan) ? kScr128 : 0;
-            const GdpTcPlan tp = plan_gdp_tc(protect, tc_b, tc_own, after_fork, spare_tc);
+            const GdpTcPlan tp = plan_gdp_tc(tc_b, tc_own, after_fork, spare_tc);
             expect(fp.mode == want_fk, label);
             expect(tp.mode == want_tc, label);
             expect(after_fork <= fp.untouched && fp.untouched <= loan_pool, "after_fork monotonic");
@@ -205,28 +205,28 @@ int main() {
         };
 
         // Owned + Owned: neither touches the loan.
-        run_chain(true, false, loan, slab_own, tc_own, ScanForkMode::Owned, GdpTcMode::Owned, "Owned+Owned");
+        run_chain(false, loan, slab_own, tc_own, ScanForkMode::Owned, GdpTcMode::Owned, "Owned+Owned");
         // Owned + Loan: scan_fork uses spare; TC carves from tail of full loan.
-        run_chain(true, false, loan, slab_own, tc_own - 1, ScanForkMode::Owned, GdpTcMode::Loan, "Owned+Loan");
+        run_chain(false, loan, slab_own, tc_own - 1, ScanForkMode::Owned, GdpTcMode::Loan, "Owned+Loan");
         // OwnedPlusLoan + Loan: ex_rows takes tail, TC takes below after_fork.
-        run_chain(true, false, loan, slab_own - 1, tc_own - 1, ScanForkMode::OwnedPlusLoan, GdpTcMode::Loan,
+        run_chain(false, loan, slab_own - 1, tc_own - 1, ScanForkMode::OwnedPlusLoan, GdpTcMode::Loan,
                   "OwnedPlusLoan+Loan");
         // Loan + Loan: both carve disjoint regions from loan.
-        run_chain(true, false, loan, xq_own - 1, tc_own - 1, ScanForkMode::Loan, GdpTcMode::Loan, "Loan+Loan");
+        run_chain(false, loan, xq_own - 1, tc_own - 1, ScanForkMode::Loan, GdpTcMode::Loan, "Loan+Loan");
         // Loan + None (fallback boundary: after_fork is 1 byte short of aligned TC scratch).
-        run_chain(true, false, xq_off + ex_n + tc_aligned - 1, 0, 0, ScanForkMode::Loan, GdpTcMode::None,
+        run_chain(false, xq_off + ex_n + tc_aligned - 1, 0, 0, ScanForkMode::Loan, GdpTcMode::None,
                   "Loan+None fallback boundary");
         // Loan + Loan (exact fit with unaligned loan_pool tail of +137 bytes).
-        run_chain(true, false, xq_off + ex_n + tc_aligned + 137, 0, 0, ScanForkMode::Loan, GdpTcMode::Loan,
+        run_chain(false, xq_off + ex_n + tc_aligned + 137, 0, 0, ScanForkMode::Loan, GdpTcMode::Loan,
                   "Loan+Loan exact fit unaligned tail");
         // None + Loan: scan_fork cannot fit xq_h+ex_rows, TC still fits in after_fork.
-        run_chain(true, false, tc_aligned + 19, 0, 0, ScanForkMode::None, GdpTcMode::Loan, "None+Loan");
-        // Unprotected tight loan: scan_fork takes loan, TC refuses loan tail (None).
-        run_chain(false, false, loan, 0, 0, ScanForkMode::Loan, GdpTcMode::None, "Unprotected Loan+None");
+        run_chain(false, tc_aligned + 19, 0, 0, ScanForkMode::None, GdpTcMode::Loan, "None+Loan");
+        // No free VRAM at all, as in a long read that filled it with streams: both from what the loan has left.
+        run_chain(false, loan, 0, 0, ScanForkMode::Loan, GdpTcMode::Loan, "Full card Loan+Loan");
         // External loan: both stay None and untouched == loan.
-        run_chain(true, true, loan, loan, loan, ScanForkMode::None, GdpTcMode::None, "External None+None");
+        run_chain(true, loan, loan, loan, ScanForkMode::None, GdpTcMode::None, "External None+None");
         // Unaligned loan_pool with Loan -> Owned keeps after_fork <= fp.untouched and 256B aligned.
-        run_chain(true, false, xq_off + ex_n + 137, 0, tc_own, ScanForkMode::Loan, GdpTcMode::Owned,
+        run_chain(false, xq_off + ex_n + 137, 0, tc_own, ScanForkMode::Loan, GdpTcMode::Owned,
                   "Loan+Owned unaligned");
     }
 

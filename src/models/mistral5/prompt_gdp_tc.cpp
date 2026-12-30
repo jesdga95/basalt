@@ -41,7 +41,7 @@ bool PromptPath::alloc_gdp_tc_buf(bool protect, uint64_t loan_pool, uint64_t mar
         spare = free_now > floor_m ? (uint64_t) free_now - floor_m : 0;
     }
     for (int attempt = 0; attempt < 2; ++attempt) {
-        const GdpTcPlan tp = plan_gdp_tc(protect, b, own, loan_pool, spare);
+        const GdpTcPlan tp = plan_gdp_tc(b, own, loan_pool, spare);
         if (tp.mode == GdpTcMode::None) return true;
         if (tp.mode == GdpTcMode::Owned) {
             bool p_ok = true;
