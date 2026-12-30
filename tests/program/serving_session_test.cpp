@@ -6,6 +6,30 @@ void serving_session_edges();
 void serving_session_lifetime();
 void serving_session_greedy_lookup();
 
+static void packed_neural_offer() {
+    Fixture fixture(false, 16 << 20, 2);
+    auto& rt = *fixture.runtime;
+    rt.bpolicy.emplace(4);
+    auto& session = *fixture.sessions[0];
+    session.max_win = session.max_lookup = session.max_greedy_lookup = session.lookup_rows = 4;
+    auto& sl = rt.bs[0];
+    sl.active = true;
+    sl.max_new = 16;
+    sl.x = 10;
+    sl.n_dr = sl.n_dr_neural = 3;
+    for (int i = 0; i < 3; ++i) {
+        sl.dr[i] = 11 + i;
+        sl.dprob[i] = 0.99f;
+    }
+    for (int rows : {1, 2, 4}) {
+        SlotWin w;
+        w.packed_rows = rows;
+        rt.slot_window_begin(0, w, 4);
+        check(w.T == rows && !w.from_sfx && w.win.back() == 9 + rows,
+              "the packed neural offer survives variable-width lookup planning");
+    }
+}
+
 static void shared_lookup_tail() {
     Fixture fixture(false, 16 << 20, 2);
     auto& rt = *fixture.runtime;
@@ -189,6 +213,7 @@ int main(int argc, char** argv) {
         check(fixture.admit(1, handle, false, 4, "alt") == 0, "adapter boundaries never share cells");
         fixture.finish();
     }
+    packed_neural_offer();
     shared_lookup_tail();
     serving_session_edges();
     serving_session_lifetime();
