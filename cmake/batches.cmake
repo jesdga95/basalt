@@ -77,6 +77,6 @@ basalt_batches(model_museglimmer
   "/(drafter|batch_draft|prompt)")
 
 # models whose decode loop was not timed as a batch: the files that load them
-foreach(target model_hy4flash model_deepseek41 model_inkling2 model_ernie55 model_gemma4 model_glm5next)
+foreach(target model_hy4flash model_deepseek41 model_inkling2 model_ernie55 model_gemma4 model_glm5next model_xing41)
   basalt_batches(${target} "/(model|memory_plan|pack|places|spill)")
 endforeach()
