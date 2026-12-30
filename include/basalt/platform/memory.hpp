@@ -431,6 +431,24 @@ void watch_resident_ram(bool resident, uint64_t copy_bytes);
 /// The line the watchdog prints when RAM runs out: `avail` bytes free, `resident` for the resident-copy mode with a
 /// copy of `copy_bytes`, `reserve` the free RAM to keep. A budget flag is named only when it could shrink the copy.
 std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve);
+/// Snapshot of the load watchdog's RAM check decision, including the limiting cgroup's counters when a cgroup binds.
+struct RamLoadCheck {
+    uint64_t available = 0;
+    uint64_t host_available = 0;
+    uint64_t floor = 0;
+    std::string source;
+    std::string group;
+    bool leaf = false;
+    uint64_t cgroup_limit = 0;
+    uint64_t cgroup_current = 0;
+    uint64_t cgroup_file = 0;
+};
+/// Reads the current host/cgroup memory figures into `out` for a load watchdog floor of `floor_bytes`.
+bool ram_load_check_sample(uint64_t floor_bytes, RamLoadCheck& out, const std::string& meminfo = "",
+                           const std::string& self_cgroup = "", const std::string& cgroup_root = "",
+                           const std::string& arcstats = "");
+/// Formats the watchdog's `RAM load check: ...` info line, adding cgroup limit/current/file when a cgroup binds.
+std::string ram_load_check_message(const RamLoadCheck& check, uint64_t reserve_bytes);
 void stop_memory_watchdog();
 
 /// Whether an available-RAM reading of `avail` is below `floor` (a reading of 0, unknown, is not).

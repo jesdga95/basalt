@@ -92,6 +92,15 @@ inline bool idle_park_refused_at(double idle_busy, double noted_busy, ParkRefusa
     return std::chrono::duration<double>(now - refused_wall).count() < retry_after_s;
 }
 
+/// Whether a permanently unparkable idle conversation has endured enough sustained busy work since its first
+/// refusal in this idle spell to be dropped when the expert cache still wants VRAM back.
+inline bool idle_park_drop_due_at(double idle_busy, double noted_busy, ParkRefusal refusal,
+                                  double refused_busy, double now_busy, double drop_after_s) {
+    if (refusal != ParkRefusal::Permanent || noted_busy != idle_busy) return false;
+    if (refused_busy < 0.0 || drop_after_s <= 0.0) return false;
+    return now_busy - refused_busy >= drop_after_s;
+}
+
 struct SlotWin;
 
 // Below this much free VRAM a later allocation (a first-used window's buffers, the desktop, another program) can make
@@ -525,6 +534,7 @@ public:
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         ParkRefusal park_refusal = ParkRefusal::None;
         Clock::time_point park_refused_wall{};
+        double park_refused_busy = -1.0; ///< busy clock when ParkRefusal::Permanent was first noted in this idle spell
         Clock::time_point idle_wall{}; ///< the wall clock when it last became idle (idle_expired)
         uint64_t adapter = 0;          ///< the adapter `ids` were read with (0 for decode-only: prompt & checkpoints stay neutral)
         uint64_t decode_adapter = 0;   ///< active decode adapter when decode_only is true (0 otherwise)
@@ -660,6 +670,9 @@ public:
     // conversation goes.
     static constexpr double kParkAfterBusy = 15.0;
     static constexpr double kParkRetrySeconds = 15.0;
+    // Busy seconds a permanently unparkable idle conversation stays protected in VRAM after its first refusal
+    // before pool_yield may drop it while the expert cache remains short.
+    static constexpr double kDropRefusedAfterBusy = 60.0;
     static constexpr int kExpireCheckMs = 30000;   // how often a quiet engine looks for expired conversations
     /// the solo session's conversation while a request works in another slot (that request's, moved out of `live`)
     struct SoloBook {
@@ -680,6 +693,7 @@ public:
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     ParkRefusal solo_park_refusal = ParkRefusal::None;
     Clock::time_point solo_park_refused_wall{};
+    double solo_park_refused_busy = -1.0; ///< as BSlot::park_refused_busy
     Clock::time_point solo_idle_wall{};  ///< as BSlot::idle_wall
     /// Wall seconds idle conversation `b` (a batch slot, -1: the solo session's) has had no turn (idle_expiry.hpp).
     double idle_wall_s(int b) const { return idle_wall_seconds(b >= 0 ? bs[(size_t) b].idle_wall : solo_idle_wall, Clock::now()); }

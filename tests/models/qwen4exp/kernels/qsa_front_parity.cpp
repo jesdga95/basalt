@@ -9,6 +9,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -90,15 +91,16 @@ void run_shape(int shape, int iters) {
     for (auto& g : hiq) g = 1.f + 0.2f * nd(rng);
     float *iknorm = dalloc<float>(ID), *iqnorm = dalloc<float>(ID);
     up(iknorm, hik); up(iqnorm, hiq);
-    State st[3]{};   // old, new, new one row at a time
+    State st[4]{};   // old, new, new one row at a time, skip whole-prefix queries
     for (State& x : st) {
         x.tail = dalloc<float>(TS); x.dead = dalloc<float>(ID); x.pooled = dalloc<float>(pooled_n);
         x.snap = dalloc<float>(TS); x.bpos = dalloc<int32_t>(1);
     }
     float* mixed = dalloc<float>((size_t) MT * N);
-    float *raw[3], *qidx[3];
-    for (int i = 0; i < 3; ++i) { raw[i] = dalloc<float>((size_t) MT * ID); qidx[i] = dalloc<float>((size_t) MT * IQ * ID); }
+    float *raw[4], *qidx[4];
+    for (int i = 0; i < 4; ++i) { raw[i] = dalloc<float>((size_t) MT * ID); qidx[i] = dalloc<float>((size_t) MT * IQ * ID); }
     int32_t* steps = dalloc<int32_t>((size_t) MT * k::kStepCount);
+    int32_t* replay_pos = dalloc<int32_t>(MT);
     int32_t* pos_k = dalloc<int32_t>((size_t) MT * NKV);
     int32_t* pos_i = dalloc<int32_t>((size_t) MT * IQ);
     // blocking streams: they wait for the uploads (pageable cudaMemcpy on the legacy stream) before they read them
@@ -129,8 +131,12 @@ void run_shape(int shape, int iters) {
         k::QsaDecKvPost a; k::QsaDecQPost b;
         float *r = raw[w] + (size_t) row * ID, *q = qidx[w] + (size_t) row * IQ * ID;
         args(st[w], r, q, row, a, b);
+        b.skip_identity = w == 3;
+        b.replay_index = b.skip_identity && n > 1;
+        const int32_t* count = b.skip_identity ? a.steps + (n - 1) * k::kStepCount + k::kStepNKv : nullptr;
         auto pair = [&](cudaStream_t st_) {
-            k::bf16_gemv_fp32_mmvf_pair(mixed + (size_t) row * N, N, wik, r, ID, ID, wiq, q, IQ * ID, IQ * ID, N, n, st_);
+            k::bf16_gemv_fp32_mmvf_pair(mixed + (size_t) row * N, N, wik, r, ID, ID, wiq, q, IQ * ID, IQ * ID, N, n,
+                                       st_, count, (int) k::qsa_selection_capacity(s));
         };
         k::PdlScope ps(true);
         if (mode == 1) {
@@ -157,19 +163,36 @@ void run_shape(int shape, int iters) {
         for (int n : ns) {
             if (p + n >= max_cells) break;
             std::vector<int32_t> hs((size_t) MT * k::kStepCount), hk((size_t) MT * NKV), hi((size_t) MT * IQ);
+            std::vector<int32_t> hp(n);
             const int32_t off = rep % 2 ? 37 : 0;   // an image prompt's rotary offset on every other pass
             for (int t = 0; t < n; ++t) {
+                hp[t] = (int32_t) (p + t);
                 k::qsa_step_fill(hs.data() + t * k::kStepCount, p + t, s);
                 for (int h = 0; h < NKV; ++h) hk[t * NKV + h] = (int32_t) (p + t) + off;
                 for (int h = 0; h < IQ; ++h) hi[t * IQ + h] = (int32_t) (p + t) + off;
             }
-            up(steps, hs); up(pos_k, hk); up(pos_i, hi);
+            up(steps, hs); up(pos_k, hk); up(pos_i, hi); up(replay_pos, hp);
             std::vector<float> hx((size_t) n * N);
             for (auto& x : hx) x = nd(rng) * (rep % 7 == 0 ? 30.f : 1.f);
             ck(cudaMemcpy(mixed, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "mixed");
             ck(cudaDeviceSynchronize(), "uploads");   // a pageable upload may return before its copy lands
             old_front(n);
             new_front(1, 0, n, windows % 2);
+            new_front(3, 0, n, windows % 2);
+            // A full-prefix window only takes the snapshot. Replay the keys at commit, including the rotary offset.
+            const int32_t* end = hs.data() + (n - 1) * k::kStepCount;
+            if (n > 1 && end[k::kStepNKv] <= end[k::kStepWidth]) {
+                k::QsaCommitLayers a{};
+                State& x = st[3];
+                a.layer[0] = {raw[3], x.snap, iknorm, x.tail, x.dead, x.pooled, x.bpos, max_cells, ID};
+                a.pos = replay_pos;
+                a.rope_pos = pos_k;
+                a.rope_stride = NKV;
+                a.epsilon = 1e-6f;
+                a.n_layers = 1;
+                a.n_tok = n;
+                k::native_qsa_indexer_commit_layers(a, s, sc, cs);
+            }
             for (int t = 0; t < n; ++t) new_front(2, t, 1, 1);
             ck(cudaStreamSynchronize(cs), "sync");
             ck(cudaGetLastError(), "launch");
@@ -179,6 +202,11 @@ void run_shape(int shape, int iters) {
                 report(w == 1 ? "raw keys (new)" : "raw keys (one row)", ndiff(r0.data(), r.data(), r0.size()));
                 report(w == 1 ? "normed queries (new)" : "normed queries (one row)", ndiff(q0.data(), q.data(), q0.size()));
             }
+            // The last row governs the entire window, including one spanning the first omitted block.
+            report("raw keys (skip)", ndiff_d(raw[0], raw[3], r0.size()));
+            report("tail snapshot (skip)", ndiff_d(st[0].snap, st[3].snap, TS));
+            if (end[k::kStepWidth] < end[k::kStepNKv])
+                report("normed queries (skip)", ndiff_d(qidx[0], qidx[3], q0.size()));
             report("tail snapshot (new)", ndiff_d(st[0].snap, st[1].snap, TS));
             for (int t = 0; t < n; ++t)
                 for (int d = 0; d < ID; ++d)
@@ -213,8 +241,8 @@ void run_shape(int shape, int iters) {
         }
     }
     // the whole indexer state: old against new, and against the one-row windows (all but the last snapshot)
-    for (int w = 1; w < 3; ++w) {
-        const char* tag = w == 1 ? "new" : "one row";
+    for (int w = 1; w < 4; ++w) {
+        const char* tag = w == 1 ? "new" : w == 2 ? "one row" : "skip";
         size_t d = ndiff_d(st[0].pooled, st[w].pooled, pooled_n) + ndiff_d(st[0].tail, st[w].tail, TS) +
                    ndiff_d(st[0].dead, st[w].dead, ID) + ndiff_d(st[0].bpos, st[w].bpos, 1);
         if (d) std::printf("  state (%s): %zu values differ\n", tag, d);
@@ -255,16 +283,17 @@ void run_shape(int shape, int iters) {
             for (int t = 0; t < n; ++t) k::qsa_step_fill(hs.data() + t * k::kStepCount, 1 + t, s);
             up(steps, hs);
             ck(cudaDeviceSynchronize(), "uploads");
-            float ms[4] = {};
+            float ms[5] = {};
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0); cudaEventCreate(&e1);
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < 5; ++m) {
                 for (int pass = 0; pass < 2; ++pass) {
                     cudaEventRecord(e0, cs);
                     for (int it = 0; it < iters; ++it) {
                         k::QsaDecKvPost a; k::QsaDecQPost b;
                         args(st[1], raw[1], qidx[1], 0, a, b);
-                        if (m == 0) old_front(n);
+                        if (m == 4) new_front(3, 0, n, 1);
+                        else if (m == 0) old_front(n);
                         else if (m == 1) new_front(1, 0, n, 1);
                         else if (m == 2) k::qsa_dec_kv_post(a, n, s, sc, cs);
                         else { b.q_idx = nullptr; k::qsa_dec_idx_post(a, b, n, s, sc, cs); }
@@ -274,8 +303,8 @@ void run_shape(int shape, int iters) {
                     cudaEventElapsedTime(&ms[m], e0, e1);
                 }
             }
-            std::printf("n %d: front old %6.2f us | new %6.2f us | indexer append old %5.2f us | new %5.2f us\n", n,
-                        1e3 * ms[0] / iters, 1e3 * ms[1] / iters, 1e3 * ms[2] / iters, 1e3 * ms[3] / iters);
+            std::printf("n %d: front old %6.2f us | new %6.2f us | skip %6.2f us | indexer append old %5.2f us | new %5.2f us\n", n,
+                        1e3 * ms[0] / iters, 1e3 * ms[1] / iters, 1e3 * ms[4] / iters, 1e3 * ms[2] / iters, 1e3 * ms[3] / iters);
             cudaEventDestroy(e0);
             cudaEventDestroy(e1);
         }

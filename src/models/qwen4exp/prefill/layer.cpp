@@ -27,42 +27,50 @@ static bool hc_read_ok(const core::WeightRef* wn, const core::WeightRef* wi, con
 }
 
 static int64_t hc_slice_tokens(int64_t D, int64_t LR, bool bf) {
-    static std::atomic<int> l2_bytes[64];
+    constexpr int64_t kMinSlice = 256, kMaxSlice = 3072;
+    static std::atomic<int> l2_bytes[64];   // 0 = not asked yet, -1 = a discrete GPU or no answer
     int dev = 0;
     cudaGetDevice(&dev);
-    int l2 = 0;
+    int l2 = -1;
     if (dev >= 0 && dev < 64) {
         l2 = l2_bytes[dev].load(std::memory_order_relaxed);
         if (!l2) {
-            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            int integrated = 0;
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev);
+            if (integrated) cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            if (l2 <= 0) l2 = -1;
             l2_bytes[dev].store(l2, std::memory_order_relaxed);
         }
     }
+    // A discrete GPU takes the largest slice: small ones cost it more time than the DRAM traffic they save.
+    if (l2 <= 0) return kMaxSlice;
     // Keep R, xq/xn16, lo, lq/lo16, and the hc_down/hc_up weights resident in L2 across
     // hc_read -> hc_down -> gr_up_mix so intermediates do not round-trip through DRAM.
     const int64_t bytes_per_tok = D * (bf ? 4 : 3) + LR * (bf ? 6 : 5);
     const int64_t weight_bytes = 2 * D * LR * (bf ? 2 : 1);
-    int64_t target = l2 > 0 ? ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok : 640;
+    int64_t target = ((int64_t) l2 * 17 / 20 - weight_bytes) / bytes_per_tok;
     target = (target / 128) * 128;   // align to gr_up_mix's 128-token tile
-    if (target < 256) target = 256;
-    if (target > 3072) target = 3072;
+    if (target < kMinSlice) target = kMinSlice;
+    if (target > kMaxSlice) target = kMaxSlice;
     return target;
 }
 
-// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj)
+// a QSA layer's attention half reads only the FP16 rows when its five projections all run int8 (qsa.cpp's dense_proj);
+// one holding the dense STQ-Trellis form reads the BF16 image's rows, so the half writes them
 static bool qsa_reads_fp16_only(const core::LayerView& v) {
     std::string e;
     for (const char* n : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "indexer.q_proj.weight", "indexer.k_proj.weight"}) {
         const core::WeightRef* w = need(v, n, e);
-        if (w == nullptr || w->i8 == nullptr || w->ne0 != N) return false;
+        if (w == nullptr || w->has_stq() || w->i8 == nullptr || w->ne0 != N) return false;
     }
     return true;
 }
 
 // The norm or attention epilogue already wrote the int8 plane. Finish every output
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
+// A dense STQ-Trellis out projection reads the FP16 rows, never the plane: never deferred.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
-    if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
+    if (!m.tp_sync || !wo->i8 || wo->has_stq() || wo->ne1 != N || wo->ne0 != ZV ||
         !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;

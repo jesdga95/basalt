@@ -20,7 +20,7 @@ ExpertTier::OpenProbe::OpenProbe(OpenProbe&& o) noexcept
       compact_ram_total(o.compact_ram_total), free_b(o.free_b), ram_reserve(o.ram_reserve),
       eff_ram_reserve(o.eff_ram_reserve), vram_floor(o.vram_floor),
       unified_gpu_reserve(o.unified_gpu_reserve), planned_vram_bytes(o.planned_vram_bytes),
-      swap_ram_room(o.swap_ram_room), unified(o.unified),
+      avail_ram_room(o.avail_ram_room), swap_ram_room(o.swap_ram_room), unified(o.unified),
       any_per_expert(o.any_per_expert), copies(o.copies), main_homes(o.main_homes),
       uniform_peer_slots(o.uniform_peer_slots), peer_slots(o.peer_slots), early_vram_guard(o.early_vram_guard),
       ranked_bytes(std::move(o.ranked_bytes)) {
@@ -355,6 +355,14 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
+    const uint64_t avail_ram_room = core::ram_tier_room(ram_avail_host(usable), plan_extra + tier_extra, true);
+    int total_file = 0;
+    for (size_t c = 0; c < ns; ++c) total_file += homes[c].file;
+    if (core::policy::resident_budget_limited_by_ram(shared_budget, avail_ram_room, total_file, any_diag_ram))
+        basalt::log::warn("basalt generate",
+                          "--resident-budget-gib %.2f: limiting the RAM expert tier to %.1f GiB "
+                          "to leave the RAM floor free",
+                          (double) shared_budget / 1073741824.0, (double) avail_ram_room / 1073741824.0);
     const bool commit_short = hm.commit_short();   // "free" is then the free commit charge, which bounds the reading
     basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
                       (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
