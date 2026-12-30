@@ -280,8 +280,7 @@ int resident_plan(Context& context) {
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits;
         // on an integrated GPU the lent slots have no copies (lent_slots_backed), and one that already holds every expert
         // in VRAM needs no swap spares either
-        const bool backed = lent_slots_backed(integrated, o.gpus.mode == bp::GpuMode::One, o.resident_budget_given);
-        const uint64_t lent_copies = backed ? lent_bytes : 0;
+        const uint64_t lent_copies = o.lent_backed ? lent_bytes : 0;
         in.extra_full = skip_uma_resident ? 0 : lent_copies + spares_full;
         in.extra_peer_excl = skip_uma_resident ? 0 : lent_copies + spares_excl;
         const uint64_t ram_res = basalt::platform::ram_reserve();
