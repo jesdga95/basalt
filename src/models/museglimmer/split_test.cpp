@@ -9,6 +9,9 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/models/museglimmer/prompt_i8.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/i8_gemm.hpp"
 #include "models/museglimmer/prompt.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
@@ -489,6 +492,19 @@ int main() {
     cut.first = {0, 17, 34};
     check(!split_ahead(pack, cut, true), "no overlap on three cards");
 
+    // Compare both fixtures with the same FP4 activation layout. The INT8 path also holds a decoded matrix.
+    const auto fp4_reference = [](const Geometry& geo) {
+        constexpr uint64_t E = 6656, F = 19968, Q = 4096, QGKV = 8704;
+        constexpr uint64_t shared = kChunk * (2 * sizeof(int32_t) + (3 * E + 2 * Q + QGKV) * sizeof(float));
+        const uint64_t fp4 = shared + basalt::prefill::fp4_dense::act_bytes(kChunk, E) +
+                             basalt::prefill::fp4_dense::act_bytes(kChunk, F) + 2 * kChunk * sizeof(float);
+        const uint64_t i8 = shared + E * F + F * sizeof(float) + basalt::prefill::i8::plane_bytes(kChunk, E) +
+                            basalt::prefill::i8::plane_bytes(kChunk, F);
+        check(PromptPath::bytes(geo, false, false) == (prompt_i8() ? i8 : fp4),
+              "NVFP4 prompt counts the selected product's weights and activation planes");
+        return fp4;
+    };
+
     // STQ dense split & scratch sizing checks (CPU only).
     {
         Pack ps;
@@ -529,7 +545,7 @@ int main() {
         const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes match packed STQ slab + KV");
-        const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
+        const uint64_t pp_nv = fp4_reference(ps.geo), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < (uint64_t) kChunk * 20 * 1024,
               "PromptPath::bytes aliases STQ activation scratch (< 20 KiB a row beside NVFP4)");
         check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
@@ -691,7 +707,7 @@ int main() {
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
-        const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
+        const uint64_t pp_nv = fp4_reference(p8.geo), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
         check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
         Geometry g_wide_ff = p8.geo;
         g_wide_ff.n_ff *= 2;

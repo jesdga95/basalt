@@ -20,11 +20,19 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 using namespace basalt;
 
@@ -121,10 +129,11 @@ int main() {
     std::vector<uint8_t> data((size_t) kLayers * kExperts * (size_t) blob);
     Lcg rng{98765};
     for (uint8_t& b : data) b = (uint8_t) rng.next();
-    {
+    const auto write_file = [&] {
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.write((const char*) data.data(), (std::streamsize) data.size());
-    }
+    };
+    write_file();
     std::string err;
     const int fd = platform::open_fd_utf8(path);
     CHECK(fd >= 0);
@@ -158,22 +167,47 @@ int main() {
         return sp;
     };
 
-    // A synthetic tier whose last file expert lies beyond EOF: a failed read must never become a resident blob.
+    // Reject an invalid range at open. Then make the last expert unreadable after a valid open.
     {
         auto spec = make_spec(0, false, "test-failed-demand-read");
         spec.n_layers = 1;
         spec.layers.resize(1);
-        const uint64_t offset = data.size() - (kExperts - 1) * blob;
-        spec.layers.front().offset = offset;
+        const uint64_t offset = data.size() - kExperts * blob;
+        spec.layers.front().offset = offset + blob;
         spec.diag_tier_ram = 4;
         spec.diag_tier_vram = 2;
         spec.diag_tier_frozen = true;
+        {
+            core::ExpertTier invalid(spec);
+            core::LoadPlan empty;
+            CHECK(!invalid.open({}, h_rows, empty, err));
+            CHECK(err.find("layer experts exceed pack bounds") != std::string::npos);
+            err.clear();
+        }
+        spec.layers.front().offset = offset;
+#ifdef _WIN32
+        // A mapped file cannot be truncated. An exclusive range lock on a separate handle fails the same read.
+        HANDLE guard = INVALID_HANDLE_VALUE;
+        const auto block_last = [&] {
+            guard = CreateFileW(platform::to_wide_path(path).c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            OVERLAPPED at{};
+            at.Offset = (DWORD) (data.size() - blob);
+            CHECK(guard != INVALID_HANDLE_VALUE &&
+                  LockFileEx(guard, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, (DWORD) blob, 0, &at));
+        };
+        const auto unblock = [&] { CHECK(CloseHandle(guard)); };
+#else
+        const auto block_last = [&] { std::filesystem::resize_file(path, data.size() - blob); };
+        const auto unblock = [&] { std::filesystem::resize_file(path, data.size()); };
+#endif
         core::ExpertTier tier(spec);
         core::LoadPlan plan;
         core::Loader loader;
         const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
         CHECK(open);
         if (!open) return 1;
+        block_last();
         const auto resident = [&] {
             int count = 0;
             for (int e = 0; e < kExperts; ++e) count += tier.pinned_blob(0, e) != nullptr;
@@ -194,11 +228,13 @@ int main() {
 
         // A visit reports the failed read itself, and the next one reads into the place it left vacant.
         spec.visit_reads = true;
+        unblock();
         core::ExpertTier visits(spec);
         core::LoadPlan plan2;
         const bool ready = visits.open({}, h_rows, plan2, err) && loader.run(plan2, err) && visits.attach(err);
         CHECK(ready);
         if (!ready) return 1;
+        block_last();
         CHECK(visits.visit_reads() == !core::current_device_unified_memory());
         if (visits.visit_reads()) {
             const auto places = [&] {
@@ -215,7 +251,11 @@ int main() {
             CHECK(visits.next_landed(reading, landed, 1, err) == 0);
             CHECK(std::memcmp(visits.host_blob(0, good), data.data() + offset + good * blob, blob) == 0);
         }
+        unblock();
     }
+#ifndef _WIN32
+    write_file();
+#endif
 
     // The tiny tiers below reserve all but their target base from device_memory(). On a shared
     // pool the default RAM floor would be charged on top, leaving no room even for one slot.
