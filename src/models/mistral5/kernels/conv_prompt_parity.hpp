@@ -213,8 +213,8 @@ inline bool test_conv_prompt() {
         int tc_dev = 0, tc_major = 0;
         cudaGetDevice(&tc_dev);
         cudaDeviceGetAttribute(&tc_major, cudaDevAttrComputeCapabilityMajor, tc_dev);
-        if (tc_major < 9) {
-            std::printf("gdp_scan_tc_prompt: skipped (requires sm_90+)\n");
+        if (tc_major < 8) {
+            std::printf("gdp_scan_tc_prompt: skipped (requires sm_80+)\n");
         } else {
         GdpShape s;
         s.heads = 24, s.n = 3, s.conv = 4;
