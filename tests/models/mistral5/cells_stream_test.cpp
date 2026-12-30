@@ -5,9 +5,12 @@
 // formats give the disk tier different identities. Needs a Mistral 5 Nano pack (argument or BASALT_MISTRAL5_PACK)
 // and two GPUs for the peer runs; exits 77 without them. BASALT_MISTRAL5_HOST_VMM_TEST additionally runs the supported
 // single-card host-VMM layout when host NUMA VMM is available.
+#include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -16,8 +19,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace bm = basalt::model;
@@ -265,6 +270,73 @@ void run(const std::string& pack, const char* kv, std::string& identity, bool ho
     std::vector<bc::ConversationKv> cut_after;
     need(s.save_cells(cut_after, cut), "save_cells of the prefix");
     check(image_bytes(cut_after) == m1, "the prefix's bytes landed" + at_kv);
+
+    // End to end through the real disk tier: cells_source -> ConversationStore::write -> load with a
+    // file-backed ConversationKvRead -> restore_cells_read. This is the path a restore takes when
+    // capture_admit refuses the whole image (incoming_kv set); the fakes above only proved the
+    // session side of it. No serve runtime, no RAM admission: the read is taken from the files
+    // directly, twice, because a streamed restore is not retained in any tier.
+    // The prefix restore above left cells_valid_ at cut, so put the full range back first.
+    {
+        Chunked full;
+        full.data = a_bytes;
+        check(s.restore_cells_read(shape_of(img, n), full, n).ok(), "full range restored before the store write" + at_kv);
+        std::vector<bc::ConversationKv> restored;
+        check(s.save_cells(restored, n).ok(), "save_cells of the restored full range" + at_kv);
+        check(image_bytes(restored) == a_bytes, "full range is back before the store write" + at_kv);
+    }
+    {
+        std::vector<int32_t> ids(prompt.begin(), prompt.begin() + (size_t) n);
+        std::vector<bc::ConversationImageKey> imgs;
+        bc::SavedConversation head;
+        head.adapter = 0;
+        bc::RunningState rs;
+        check(s.running_state(n, true, rs).ok(), "running state for the store write" + at_kv);
+        head.live.state_a.resize(rs.bytes());
+        std::memcpy(head.live.state_a.data(), rs.head.data(), rs.head.size());
+        std::string rse;
+        check(bc::running_copy_out(rs, head.live.state_a.data(), rse), "running state lands on the host" + at_kv);
+        bc::ConversationSource src = bc::conversation_image_source(head);
+        src.ids = &ids;
+        src.imgs = &imgs;
+        check(s.cells_source(src.kv, n).ok(), "cells_source for the store write" + at_kv);
+        const std::string dir = (std::filesystem::temp_directory_path() /
+                                 ("basalt-cells-store-" + std::to_string((long long) basalt::platform::process_id())))
+                                    .string();
+        bc::ConversationStore store;
+        std::string serr;
+        check(store.open(dir, 0x5207ULL, 256ull << 20, serr), "open the test store" + at_kv);
+        check(store.write(src, serr), "write the streamed park to disk" + at_kv);
+        check(store.stats().streamed == 1, "the park went through the streamed write path" + at_kv);
+        // best() caps a match at prompt length - 1: it is called with a prompt that extends the
+        // park, so query with one extra token past the parked prefix, as a resume does.
+        std::vector<int32_t> query = ids;
+        query.push_back(12345);
+        const auto match = store.best(query.data(), query.size(), {}, 0);
+        check(match.tokens == n,
+              "the store matches the parked prefix (got " + std::to_string(match.tokens) + ")" + at_kv);
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            bc::SavedConversation image;
+            std::unique_ptr<bc::ConversationKvRead> reader;
+            check(store.load(match, image, serr, &reader) && reader,
+                  "load leaves the K/V in its files" + at_kv + (reader ? "" : ": " + serr));
+            check(image.live.ids.size() == (size_t) n, "loaded image carries the parked ids" + at_kv);
+            bool shapes_only = image.kv.size() == img.size();
+            for (size_t layer = 0; shapes_only && layer < image.kv.size(); ++layer)
+                shapes_only = image.kv[layer].k.size() == 0 && image.kv[layer].v.size() == 0 &&
+                              image.kv[layer].k_scale.size() == 0 && image.kv[layer].v_scale.size() == 0 &&
+                              image.kv[layer].pooled.size() == 0 && image.kv[layer].cells == n;
+            check(shapes_only, "loaded image is shapes only, payload still in the files" + at_kv);
+            check(s.restore_cells_read(image.kv, *reader, n).ok(), "restore from the file-backed read" + at_kv);
+            std::vector<bc::ConversationKv> back;
+            check(s.save_cells(back, n).ok(), "save_cells after file-backed restore" + at_kv);
+            check(image_bytes(back) == a_bytes,
+                  "file-backed streamed restore reproduces the parked bytes" + at_kv);
+            reader.reset();
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
 }
 }  // namespace
 
