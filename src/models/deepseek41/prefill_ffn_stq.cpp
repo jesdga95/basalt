@@ -76,7 +76,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
     const int buf = il & 1;
     share_span_armed_[buf] = false;
     bool share_span_started = false;
-    if (prefillp::kStqCpuShare && share_start_ev_[buf] && share_end_ev_[buf]) {
+    if (share_start_ev_[buf] && share_end_ev_[buf]) {
         share_span_started = cudaEventRecord(share_start_ev_[buf], st) == cudaSuccess;
         if (!share_span_started) (void) cudaGetLastError();
     }
@@ -181,7 +181,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
         }
         nx_layer_ = -1;
     }
-    // STQ CPU expert share (kStqCpuShare): pinned-RAM active experts with few pair rows are computed by the CPU pool
+    // STQ CPU expert share: pinned-RAM active experts with few pair rows are computed by the CPU pool
     // beside Phase 2 instead of copied, dequantized and multiplied on the card. One card, no peer/split plan.
     CpuRows cpu;
     bool cpu_on = false, cpu_err = false;

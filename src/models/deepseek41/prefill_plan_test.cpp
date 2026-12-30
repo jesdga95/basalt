@@ -705,17 +705,14 @@ int main() {
     CHECK(!adaptive_cpu_allowed(1, false, false, true, 2));
     CHECK(!adaptive_cpu_allowed(1, false, false, false, 1));
 
-    // STQ/EXL3 routed-path CPU share: the knob defaults ON (owner ruling, ledgers 3730/3797/3798); the gate is its
-    // own predicate (adaptive_cpu_allowed's !has_stq rule stays for the MMQ path).
-    CHECK(kStqCpuShare);
+    // STQ/EXL3 routed-path CPU share: the gate is its own predicate (adaptive_cpu_allowed's !has_stq rule stays for
+    // the MMQ path): one card, no second card, not reproducible, a real pool.
+    CHECK(stq_cpu_share_allowed(1, false, false, 0));
     CHECK(stq_cpu_share_allowed(1, false, false, 2));
-    CHECK(!stq_cpu_share_allowed(1, false, false, 2, false));
-    CHECK(stq_cpu_share_allowed(1, false, false, 0, true));
-    CHECK(stq_cpu_share_allowed(1, false, false, 2, true));
-    CHECK(!stq_cpu_share_allowed(1, true, false, 2, true));
-    CHECK(!stq_cpu_share_allowed(2, false, false, 2, true));
-    CHECK(!stq_cpu_share_allowed(1, false, true, 2, true));
-    CHECK(!stq_cpu_share_allowed(1, false, false, 1, true));
+    CHECK(!stq_cpu_share_allowed(1, true, false, 2));
+    CHECK(!stq_cpu_share_allowed(2, false, false, 2));
+    CHECK(!stq_cpu_share_allowed(1, false, true, 2));
+    CHECK(!stq_cpu_share_allowed(1, false, false, 1));
 
     // plan_stq_cpu_share: only pinned-RAM experts are candidates (ascending rows, id tiebreak); work prices the distinct
     // tokens each candidate needs beyond the earlier ones; main_rows/main_bytes carry the rest of the active set.
