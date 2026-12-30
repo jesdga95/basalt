@@ -151,6 +151,52 @@ __device__ __forceinline__ void tc_quant_q4(float4 v, float inv, uint32_t& packe
     }
 }
 
+// On Ada the FP8 product already widens K to half. Store four scaled half
+// queries in the two existing words, avoiding a second FP8 rounding and MMA.
+template <KvFmt F>
+__device__ __forceinline__ void tc_pack_query(float4 v, uint32_t& hi, uint32_t& lo, float& scale_hi,
+                                               float& scale_lo, float scale_log2, int lane) {
+    const float amax = tc_red_max<32>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    if constexpr (BASALT_CUDA_CC == 89 && F == KvFmt::Fp8) {
+        const float inv = 1.f / fmaxf(amax, kTcMinAmax);
+        hi = __half_as_ushort(__float2half_rn(v.x * inv)) | (uint32_t(__half_as_ushort(__float2half_rn(v.y * inv))) << 16);
+        lo = __half_as_ushort(__float2half_rn(v.z * inv)) | (uint32_t(__half_as_ushort(__float2half_rn(v.w * inv))) << 16);
+        if (lane == 0) {
+            scale_hi = amax * scale_log2;
+            scale_lo = 0.f;
+        }
+    } else {
+        constexpr float kQMax = F == KvFmt::Int8 ? 127.f : 448.f;
+        float4 dq, unused;
+        const float qs0 = amax / kQMax;
+        tc_quant_q4<F>(v, kQMax / fmaxf(amax, kTcMinAmax), hi, dq, qs0);
+        const float4 rem = make_float4(v.x - dq.x, v.y - dq.y, v.z - dq.z, v.w - dq.w);
+        const float a1 = fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w)));
+        const float amax1 = tc_red_max<32>(a1);
+        const float qs1 = amax1 / kQMax;
+        tc_quant_q4<F>(rem, kQMax / fmaxf(amax1, kTcMinAmax), lo, unused, qs1);
+        if (lane == 0) {
+            scale_hi = qs0 * scale_log2;
+            scale_lo = qs1 * scale_log2;
+        }
+    }
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void tc_query_product(float (&hi)[4], float (&lo)[4], const uint32_t (&a)[4],
+                                                 const uint32_t (&b)[4], uint32_t k0, uint32_t k1) {
+    if constexpr (BASALT_CUDA_CC == 89) {
+        using namespace basalt::kernels::mxmma;
+        const uint32_t q0[4] = {a[0], a[1], b[0], b[1]}, q1[4] = {a[2], a[3], b[2], b[3]};
+        mma_f16_k16(hi, q0, e4m3x2_half2(k0), e4m3x2_half2(k0 >> 16), hi);
+        mma_f16_k16(hi, q1, e4m3x2_half2(k1), e4m3x2_half2(k1 >> 16), hi);
+    } else {
+        tc_mma_e4m3(hi, a, k0, k1);
+        tc_mma_e4m3(lo, b, k0, k1);
+    }
+}
+#endif
+
 template <KvFmt F>
 __device__ __forceinline__ void tc_quant_p1(float w, float inv, uint8_t& c_hi, uint8_t& c_lo) {
     const float wf = w * inv;
@@ -223,10 +269,9 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
     // Prefetch tile 0 K + scales immediately so L2 latency overlaps Q quantization.
     tc_issue_part<0, ALIGNED16>(sm.k, sm.sc, cache, rb, sel_r, 0, min(kTcKeys, nk), tid, use_sel);
 
-    // Quantize Q as 2-term residual split (Q_hi + Q_lo) per (head, 128-half) directly into resident sm.q_hi/q_lo.
+    // Pack Q into two words per (head, 128-half) directly into resident sm.q_hi/q_lo.
     // Keeping Q in SMEM frees 16-32 registers per thread so 3-4 CTAs/SM fit with zero spills.
     const float scale_log2 = scale * kTcLog2e;
-    constexpr float kQMax = (F == KvFmt::Int8) ? 127.0f : 448.0f;
 #pragma unroll
     for (int hi = 0; hi < MAX_H / 8; ++hi) {
         const int h = warp + hi * 8;
@@ -235,22 +280,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
             uint32_t p_hi = 0u, p_lo = 0u;
             if (h < heads) {
                 const float4 v = *reinterpret_cast<const float4*>(qr + (size_t) h * kTcD + gp * 128 + lane * 4);
-                const float a0 = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                const float amax0 = tc_red_max<32>(a0);
-                const float qs0 = amax0 / kQMax;
-                const float inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
-                float4 dq0, dq1;
-                tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
-                const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
-                const float a1 = fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w)));
-                const float amax1 = tc_red_max<32>(a1);
-                const float qs1 = amax1 / kQMax;
-                const float inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
-                tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
-                if (lane == 0) {
-                    sm.qs_hi[gp][h] = qs0 * scale_log2;
-                    sm.qs_lo[gp][h] = qs1 * scale_log2;
-                }
+                tc_pack_query<F>(v, p_hi, p_lo, sm.qs_hi[gp][h], sm.qs_lo[gp][h], scale_log2, lane);
             } else if (lane == 0) {
                 sm.qs_hi[gp][h] = 0.f;
                 sm.qs_lo[gp][h] = 0.f;
@@ -342,8 +372,7 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                         *reinterpret_cast<const uint32_t*>(&sm.q_lo[grp][g][q1]),
                         (MAX_H > 8) ? *reinterpret_cast<const uint32_t*>(&sm.q_lo[grp][g + 8][q1]) : 0u,
                     };
-                    tc_mma_e4m3(acc_hi, ah, b0, b1);
-                    tc_mma_e4m3(acc_lo, al, b0, b1);
+                    tc_query_product(acc_hi, acc_lo, ah, al, b0, b1);
                 }
                 sm.s[grp][g][kk] = (acc_hi[0] * qs_hi0 + acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = (acc_hi[1] * qs_hi0 + acc_lo[1] * qs_lo0) * ks_1;
@@ -516,24 +545,11 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         const int warp = tid >> 5, lane = tid & 31;
         const float* qr = q + (size_t) blockIdx.x * ld_q;
         const float scale_log2 = scale * kTcLog2e;
-        constexpr float kQMax = (F == KvFmt::Int8) ? 127.0f : 448.0f;
 #pragma unroll
         for (int gp = 0; gp < 2; ++gp) {
             const float4 v = *reinterpret_cast<const float4*>(qr + (size_t) warp * kTcD + gp * 128 + lane * 4);
-            const float amax0 = tc_red_max<32>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            const float qs0 = amax0 / kQMax, inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
             uint32_t p_hi, p_lo;
-            float4 dq0, dq1;
-            tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
-            const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
-            const float amax1 =
-                tc_red_max<32>(fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w))));
-            const float qs1 = amax1 / kQMax, inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
-            tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
-            if (lane == 0) {
-                sm.qs_hi[gp][warp] = qs0 * scale_log2;
-                sm.qs_lo[gp][warp] = qs1 * scale_log2;
-            }
+            tc_pack_query<F>(v, p_hi, p_lo, sm.qs_hi[gp][warp], sm.qs_lo[gp][warp], scale_log2, lane);
             const int qoff = tc_swz_q(warp, lane * 4);
             *reinterpret_cast<uint32_t*>(&sm.q_hi[gp][warp][qoff]) = p_hi;
             *reinterpret_cast<uint32_t*>(&sm.q_lo[gp][warp][qoff]) = p_lo;
@@ -588,8 +604,7 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                                             *reinterpret_cast<const uint32_t*>(&sm.q_hi[grp][g][q1]), 0u};
                     const uint32_t al[4] = {*reinterpret_cast<const uint32_t*>(&sm.q_lo[grp][g][q0]), 0u,
                                             *reinterpret_cast<const uint32_t*>(&sm.q_lo[grp][g][q1]), 0u};
-                    tc_mma_e4m3(acc_hi, ah, b0, b1);
-                    tc_mma_e4m3(acc_lo, al, b0, b1);
+                    tc_query_product(acc_hi, acc_lo, ah, al, b0, b1);
                 }
                 sm.s[grp][g][kk] = (acc_hi[0] * qs_hi0 + acc_lo[0] * qs_lo0) * ks_0;
                 sm.s[grp][g][kk + 1] = (acc_hi[1] * qs_hi0 + acc_lo[1] * qs_lo0) * ks_1;
