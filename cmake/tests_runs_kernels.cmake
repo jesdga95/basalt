@@ -596,6 +596,12 @@ add_executable(gr_parity tests/models/qwen4exp/kernels/gr_parity.cpp)
 target_include_directories(gr_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(gr_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME gr_parity COMMAND gr_parity --selftest)
+add_executable(dflash2_selector_parity tests/models/qwen4exp/kernels/dflash2_selector_parity.cpp
+               src/models/qwen4exp/decode/dflash2_vocab.cpp)
+target_include_directories(dflash2_selector_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(dflash2_selector_parity PRIVATE model_qwen4exp_kernels model_file artifact ${_gpu_runtime_target})
+basalt_gpu_test(NAME dflash2_selector_parity COMMAND dflash2_selector_parity)
+
 add_executable(dflash2_tap_parity tests/models/qwen4exp/kernels/dflash2_tap_parity.cpp)
 target_include_directories(dflash2_tap_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dflash2_tap_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})

@@ -223,8 +223,9 @@ const SALTY_MAX_ROUNDS = 6;
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
 // what the request offers: nothing with Salty off
 const chatTools = on => on ? SALTY_TOOLS : undefined;
-// the conversation as sent. Off: user and assistant text only, so no tool call or result is ever orphaned. On: the one system
+// the conversation as sent. Off: user and assistant turns only, so no tool call or result is ever orphaned. On: the one system
 // message, then every turn in OpenAI format; a call without all its results (a stopped round) is sent as plain text.
+// Replayed assistant turns carry their captured reasoning_content so models that keep thinking across turns receive it.
 function chatMessages(msgs, on) {
   const out = on ? [{ role: "system", content: SALTY_PROMPT }] : [];
   let allowedToolIds = null;
@@ -236,13 +237,14 @@ function chatMessages(msgs, on) {
     } else if (m.role === "assistant") {
       const calls = Array.isArray(m.tool_calls) ? m.tool_calls : [];
       const got = new Set(); for (let j = i + 1; j < msgs.length && msgs[j].role === "tool"; j++) got.add(msgs[j].tool_call_id);
+      const rc = typeof m.reasoning === "string" && m.reasoning ? { reasoning_content: m.reasoning } : {};
       if (on && calls.length && calls.every(c => got.has(c.id))) {
-        out.push({ role: "assistant", content: m.content || "", tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
+        out.push({ role: "assistant", content: m.content || "", ...rc, tool_calls: calls.map(c => ({ id: c.id, type: "function", function: { name: c.function.name, arguments: c.function.arguments } })) });
         allowedToolIds = new Set(calls.map(c => c.id));
       } else {
         allowedToolIds = null;
         if (calls.length && !m.content) continue;
-        out.push({ role: "assistant", content: m.content || "" });
+        out.push({ role: "assistant", content: m.content || "", ...rc });
       }
     } else if (m.role === "tool") {
       if (on && allowedToolIds && allowedToolIds.has(m.tool_call_id)) {
@@ -680,7 +682,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function usage() {
     const el = root && root.querySelector(".cu"); if (!el) return;
     const max = chatSnapshotInput(BTBar.snapshot(), null, "").ctx;
-    let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
+    let used = S.msgs.reduce((a, m) => a + chatTokens(m.content) + chatTokens(m.reasoning) + (m.tool_calls || []).reduce((n, c) => n + chatTokens(c.function.arguments), 0), 0) + chatTokens(S.draft || "");
     if (on()) used += saltyTokens;
     el.textContent = max ? `~${kfmt(used)} / ${kfmt(max)}` : used ? `~${kfmt(used)}` : "";
   }

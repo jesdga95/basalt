@@ -469,25 +469,35 @@ int main() {
     Pack pack;
     pack.geo.n_embd = 6656;
     cut.n_layers = 52;
-    check(!split_ahead(pack, cut, true), "four later taps exceed the projection buffer");
+    check(split_ahead(pack, cut, true), "four later taps fit");
+    // Four taps on the second card: one in the activation buffer, three in the projection matrix.
+    pack.geo.n_embd = 3 * kCheckpointGrid;
+    check(split_ahead(pack, cut, true), "the last tap row exactly fills the projection matrix");
+    --pack.geo.n_embd;
+    check(!split_ahead(pack, cut, true) && prompt_grid(pack, cut, 0) == 2048,
+          "one row short disables drafted overlap but keeps the plain split grid");
+    pack.geo.n_embd = 6656;
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
+    check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 8192) == 2048, "chunks that overlap on two cards are half as long");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
+    check(prompt_grid(pack, cut, 0) == 4096 && prompt_grid(pack, cut, 2048) == 2048, "chunks that do not overlap keep their length");
     pack.has_stq = false;
     pack.mx8 = true;
     check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
+    check(prompt_grid(pack, cut, 0) == 4096, "MXFP8 keeps the full grid");
     pack.mx8 = false;
-    check(!split_ahead(pack, one, false), "no overlap on one card");
+    check(!split_ahead(pack, one, false) && prompt_grid(pack, one, 0) == 4096, "no overlap on one card");
     cut.devices[1] = 0;
-    check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
+    check(!split_ahead(pack, cut, false) && prompt_grid(pack, cut, 0) == 4096, "no overlap on a repeated device");
     cut.devices = {0, 1, 2};
     cut.first = {0, 17, 34};
-    check(!split_ahead(pack, cut, true), "no overlap on three cards");
+    check(!split_ahead(pack, cut, true) && prompt_grid(pack, cut, 0) == 4096, "no overlap on three cards");
 
     // STQ dense split & scratch sizing checks (CPU only).
     {

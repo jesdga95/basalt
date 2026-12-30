@@ -33,6 +33,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -143,9 +144,14 @@ public:
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
+    /// For a full-prefix solo window, the last row may be a sibling of row d.
+    /// Only captured graphs with every participating kernel available qualify.
+    bool can_fork(int T, int64_t pos) const;
+    void keep_fork(int src, int dst);
+
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
-    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err, int sibling = 0);
     /// Row `t` of the last window's head logits (n_vocab floats) to the host, every one exact. Valid after run().
     bool copy_logits(int t, float* host) const;
     /// Rows t0..t0+n of the last window's head: picks[t]'s log probability and the row's `top` likeliest tokens,
@@ -390,6 +396,16 @@ public:
 
 private:
     struct WindowRecorder;
+    int fork_row_ = 0;
+    static constexpr int kForkMaxT = 8;
+    bool fork_ready_[kForkMaxT + 1] = {};
+    // Short solo windows store T token IDs followed by T logical row numbers.
+    static constexpr uint64_t token_words(uint64_t rows) {
+        return rows < 2 * kForkMaxT ? 2 * kForkMaxT : rows;
+    }
+    const int32_t* fork_offsets(int T) const {
+        return !batch_rec_ && T >= 3 && T <= kForkMaxT && T <= max_t_ && ar_on() && df_taps_ ? tok_ + T : nullptr;
+    }
     PeerExperts* peer_ = nullptr;
     std::vector<PeerExperts*> xpeers_;
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
@@ -669,6 +685,7 @@ private:
     struct SoloGraphs {
         cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
         bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        bool fork_ready[kForkMaxT + 1] = {};
         std::vector<uint8_t> in_place[2];   // in_place_
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
@@ -683,7 +700,7 @@ private:
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 
     // mapped staging (host pointer, device alias)
-    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // token_words(T)
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     // [n_keep, n_keep-1, pos_0 .. pos_{T-1}, the GDN layers' in-place words (GdnCommitLayers::in_place), epoch]
@@ -765,6 +782,11 @@ private:
     // device
     void* arena_ = nullptr;
     uint64_t arena_held_ = 0;
+    // the dense STQ-Trellis decode scratch (meta.dense_stq): one carve shared by every STQ projection of the
+    // window's layers on this card, so no two of their gemms ever run beside each other (the fused and forked
+    // native paths are off while any projection is STQ)
+    void* stq_sc_buf_ = nullptr;
+    basalt::kernels::StqDecodeScratch stq_sc_ = {};
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
