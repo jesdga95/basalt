@@ -238,7 +238,7 @@ bool PromptPath::routed_pays(int rows) {
     double card = card_rows_ > 0 ? card_ms_ / card_rows_ : pass_ms_ > 0 ? pass_ms_ : -1;
     if (pass_ms_ > 0 && rows > card_rows_) card = std::min(card, pass_ms_);
     if (card > 0) card *= (double) rows * g.n_moe;
-    judged_ = mistral5::routed_pays(split, card, copies);
+    judged_ = mistral5::routed_pays(split, card, copies) || routed_first(rows, card_rows_ > 0);
     // Only routed reads measure the pool and the card's part. One that another load held up would keep every later read out, so what
     // they measured fades a little with each read they refuse, and one is tried again.
     if (!judged_ && card_rows_ > 0) job_ms_ *= 0.99, card_ms_ *= 0.99;
