@@ -15,6 +15,15 @@ python3 tools/convert/convert.py --dspark DRAFTER.gguf --into PACK.basalt --undo
 
 `--roll-back --into PACK.basalt --undo-dir DIR` reverts it.
 
+- `dspine2/gguf`: the [DSpine2 drafter](../models/deepseek41.md#dspine2), attached and rolled back the same way by its own tool:
+
+```sh
+python3 tools/convert/dspine2_attach.py --drafter DIR --into PACK.basalt --undo-dir DIR
+```
+
+  A `dspine2` GGUF: dense projections MXFP8, experts MXFP4 as released (or Q2_0, IQ2_XXS, IQ2_XS), norms, routers and
+  hyper-connection weights F32, and `shortlist.weight`, the pack's output matrix once more as IQ4_NL. `meta.dspine2` records it.
+
 ## Separate Engram GGUF input
 
 For a backbone split into N GGUF shards and an architecture-owned Engram companion declaring itself shard N+1 of N+1,
