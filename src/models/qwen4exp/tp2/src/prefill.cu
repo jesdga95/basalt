@@ -979,12 +979,12 @@ void Engine::pf_seq_reset(unsigned start) {
 #if !FNX_HOSTRING && !FNX_HIP
             if (pf_peer_) {
                 for (unsigned* f : p.hg_flags) ckc(cudaMemset(f, 0, 8 * sizeof(unsigned)), "hg flags");
-                ckc(cudaMemset(p.rg_flags, 0, 16 * sizeof(unsigned)), "rg flags");
+                if (p.rg_flags) ckc(cudaMemset(p.rg_flags, 0, 16 * sizeof(unsigned)), "rg flags");
             } else
 #endif
             {
                 for (unsigned* f : p.hg_flags) std::memset(f, 0, 8 * sizeof(unsigned));
-                std::memset(p.rg_flags, 0, 16 * sizeof(unsigned));
+                if (p.rg_flags) std::memset(p.rg_flags, 0, 16 * sizeof(unsigned));
             }
             p.hg_seq = p.rg_seq = 0;
         }
@@ -1068,6 +1068,8 @@ void Engine::prefill_alloc() {
             p->ple_key = a.take<float>((size_t) pf_c_ * D);
             p->ple_val = a.take<float>((size_t) pf_c_ * N);
             p->ple_tmp = a.take<float>((size_t) 2 * MAXT * D);
+            // ple_emb is only read at PLE_LAYER (or in MTP prefill_draft before attn_set buffers are written)
+            p->ple_emb = a.take<float>((size_t) pf_c_ * N);
         };
         size_t phase = 0;
         {
@@ -1076,6 +1078,8 @@ void Engine::prefill_alloc() {
             attn_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
             rec_set(dry), phase = std::max(phase, dry.off), dry.off = 0;
             ple_set(dry), phase = std::max(phase, dry.off);
+            // xf is only live at prefill_pass start (before any layer runs) and in MTP prefill_draft (before attn_set writes)
+            phase = std::max(phase, (size_t) pf_c_ * D * sizeof(float));
         }
         char* region = big.fits(phase) ? big.take<char>(phase) : palloc<char>(phase);
         for (auto set : {0, 1, 2, 3}) {
@@ -1085,19 +1089,22 @@ void Engine::prefill_alloc() {
             else if (set == 2) rec_set(a);
             else ple_set(a);
         }
-        auto from_big = [&](size_t floats) { return big.fits(floats * sizeof(float)) ? big.take<float>(floats) : palloc<float>(floats); };
-        p->up32 = from_big(std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16));
-        p->xf = from_big((size_t) pf_c_ * D);
-        p->bo_a = from_big((size_t) pf_c_ * N);
-        p->widx = from_big((size_t) qsa_rows() * N);
-        p->wh = palloc<__half>(PF_WH);
+        auto take_big = [&](auto tag, size_t n) {
+            using T = decltype(tag);
+            return big.fits(n * sizeof(T)) ? big.take<T>(n) : palloc<T>(n);
+        };
+        p->up32 = take_big(float{}, std::max<size_t>((size_t) pf_c_ * D, (size_t) pf_c_ * NQH * 2 * HD / 2 + 16));
+        p->xf = reinterpret_cast<float*>(region);
+        p->bo_a = take_big(float{}, (size_t) pf_c_ * N);
+        p->widx = take_big(float{}, (size_t) qsa_rows() * N);
+        p->bo_f = take_big(float{}, (size_t) pf_c_ * N);
+        p->wh = take_big(__half{}, PF_WH);
         p->xh = palloc<__half>((size_t) pf_c_ * D);
         p->R = palloc<float>((size_t) pf_c_ * D);
         p->rs = palloc<float>((size_t) pf_c_ * HC);
-        p->lo32 = palloc<float>((size_t) pf_c_ * LR);
-        p->lo16 = palloc<__half>((size_t) pf_c_ * LR);
+        p->lo32 = take_big(float{}, (size_t) pf_c_ * LR);
+        p->lo16 = take_big(__half{}, (size_t) pf_c_ * LR);
         p->mixed = palloc<float>((size_t) pf_c_ * N);
-        p->bo_f = palloc<float>((size_t) pf_c_ * N);
         p->inj_a = palloc<float>((size_t) pf_c_ * HC);
         p->inj_f = palloc<float>((size_t) pf_c_ * HC);
         p->moe_q8 = env_flag("FNX_PF_MOE_Q8");
@@ -1107,15 +1114,14 @@ void Engine::prefill_alloc() {
             const void* q = p->xq;
             own([q] { q8_untwin(q); });
         }
-        p->logits = palloc<float>((size_t) pf_c_ * (NEXP + 1));
-        p->topw = palloc<float>((size_t) pf_c_ * TOPK);
-        p->topi = palloc<int>((size_t) pf_c_ * TOPK);
+        p->logits = take_big(float{}, (size_t) pf_c_ * (NEXP + 1));
+        p->topw = take_big(float{}, (size_t) pf_c_ * TOPK);
+        p->topi = take_big(int{}, (size_t) pf_c_ * TOPK);
         p->cnt = palloc<int>(NEXP);
         p->jbase = palloc<int>(NEXP);
         p->njobs = palloc<int>(2);
         p->jobs_gu = palloc<BigJob>(pf_jobs_);
         p->jobs_dn = palloc<BigJob>(pf_jobs_);
-        p->ple_emb = palloc<float>((size_t) pf_c_ * N);
         p->ctl = palloc<int>((size_t) (1 + (pf_c_ / MAXT)) * 2);
         p->ring_sm = env_int("FNX_PF_RING_SM", 0) != 0;   // strata-split: the chunk sums go through host memory on the copy engines; FNX_PF_RING_SM=1 is the GPU-thread ring (slower, kept as the fallback path)
         p->ring = b.ring;
@@ -1173,7 +1179,8 @@ void Engine::prefill_alloc() {
         }
 #endif
         p->attn_dec = env_flag("FNX_PF_ATTN_DEC");
-        p->apart[1] = palloc<float>(NCARD * attn_prompt_block_floats(pf_c_));   // set 0 is in the attention phase's region
+        // local attention partials never overlap across consecutive chunks (finish_att drains chunk j before chunk j+1 runs)
+        p->apart[1] = p->apart[0];
         for (int s = 0; s < 2; ++s) {
 #if !FNX_HOSTRING && !FNX_HIP
             if (pf_peer_) {
@@ -1270,7 +1277,9 @@ void Engine::prefill_alloc() {
                     for (int k = 0; k < p->pass; ++k) p->mixhk[k] = palloc<__half>((size_t) pf_c_ * N);
                 const size_t share = (size_t) (pf_c_ + NCARD - 1) / NCARD;
                 p->mixedk[0] = p->mixed;
-                for (int k = 1; k < p->pass; ++k) p->mixedk[k] = palloc<float>((size_t) pf_c_ * N);
+                // with hf16, split HC swaps mixhk[k] and swap_join expands the active chunk's rows into p->mixed on demand
+                for (int k = 1; k < p->pass; ++k)
+                    p->mixedk[k] = p->hf16 ? p->mixed : palloc<float>((size_t) pf_c_ * N);
                 for (int k = 0; k < 2; ++k) {
 #if !FNX_HOSTRING && !FNX_HIP
                     if (pf_peer_) {
@@ -1283,15 +1292,17 @@ void Engine::prefill_alloc() {
                         p->hg_flags[k] = hpalloc<unsigned>(8);
                     }
                 }
+                if (mtp_kv_slot_ >= 0) {   // rg_* is only used by draft_r_phase at the last layer for MTP
 #if !FNX_HOSTRING && !FNX_HIP
-                if (pf_peer_) {
-                    for (int k = 0; k < 2; ++k) p->rg_in[k] = ppalloc<float>(share * D);
-                    p->rg_flags = ppalloc<unsigned>(16);
-                } else
+                    if (pf_peer_) {
+                        for (int k = 0; k < 2; ++k) p->rg_in[k] = ppalloc<float>(share * D);
+                        p->rg_flags = ppalloc<unsigned>(16);
+                    } else
 #endif
-                {
-                    for (int k = 0; k < 2; ++k) p->rg_in[k] = hpalloc<float>(share * D);
-                    p->rg_flags = hpalloc<unsigned>(16);
+                    {
+                        for (int k = 0; k < 2; ++k) p->rg_in[k] = hpalloc<float>(share * D);
+                        p->rg_flags = hpalloc<unsigned>(16);
+                    }
                 }
                 for (int k = 0; k < PF_PASS; ++k)
                     for (cudaEvent_t* e : {&p->ev_hc[k], &p->ev_ag[k], &p->ev_rg[k]}) {
@@ -1371,8 +1382,10 @@ void Engine::prefill_alloc() {
 #endif
         if (p.hcs) {
             for (int k = 0; k < 2; ++k) p.nhg_in[k] = n.hg_in[k], p.nhg_flags[k] = n.hg_flags[k];
-            for (int k = 0; k < 2; ++k) p.nrg_in[k] = n.rg_in[k];
-            p.nrg_flags = n.rg_flags;
+            if (p.rg_flags) {
+                for (int k = 0; k < 2; ++k) p.nrg_in[k] = n.rg_in[k];
+                p.nrg_flags = n.rg_flags;
+            }
         }
         if (p.qsa_flag) {
             p.qsa_peer_cells = n.cells;
