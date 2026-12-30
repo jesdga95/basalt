@@ -160,13 +160,16 @@ int main() {
         for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
             check(stages(kv, SplitStage::None, SplitStage::None), "split staging is limited to INT8 cells");
         weights.has_stq = true;
-        check(stages(KvType::I8, SplitStage::None, SplitStage::None), "STQ keeps its prompt workspace");
+        check(stages(KvType::I8, SplitStage::Slabs, SplitStage::Slabs), "STQ stages long INT8 reads on two devices");
         weights.has_stq = false;
         weights.mx8 = true;
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "MXFP8 has no packed NVFP4 down input");
         weights.mx8 = false;
         pair.devices = {0, 0};
         check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "a repeated device cannot lend the down input");
+        weights.has_stq = true;
+        check(stages(KvType::I8, SplitStage::None, SplitStage::Whole), "STQ stages whole reads on a repeated device");
+        weights.has_stq = false;
         pair.first.push_back(44);
         pair.devices = {0, 1, 2};
         check(stages(KvType::I8, SplitStage::None, SplitStage::None), "other split widths keep their existing attention");
