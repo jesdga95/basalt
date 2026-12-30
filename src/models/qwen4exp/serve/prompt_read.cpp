@@ -749,6 +749,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         basalt::core::progress_beat();
         return true;
     };
+    head.on_chunk_needs_rows = rt_.mtp_on;
     // beside the windows the drafters' prompt lane and the progress run on the serving thread, after the chunk's stream
     if (rt_.mail_.on()) {
         head.on_chunk = [this, &on_chunk](const float* R_rows, int64_t T, int64_t p0, std::string& ce) {
@@ -783,6 +784,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         }
     }
     head.on_chunk = nullptr;
+    head.on_chunk_needs_rows = true;
     return ok;
 }
 
