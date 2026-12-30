@@ -248,41 +248,32 @@ def catalog_routes(router, shared):
                   f"{done['backup']} (used at the next start)", flush=True)
             self._json(200, self._catalog_body())
 
-        def _unname_pack(self, path, entries, base, commit: bool = True):
-            """Take the --config file's entries that name the pack out through the config editor: None when none names
-            it any more, else (status, message) of the refusal. With `commit` False the removal is only proved — the
-            editor's own checks run, nothing is saved — so the caller makes the entries leave only once the editor has
-            agreed they can."""
+        def _unname_pack(self, path, entries, base):
+            """Take every --config entry that names the pack out through the config editor in one save: None when
+            none names it any more, else (status, message) of the refusal. The editor checks the whole removal
+            before it writes, so a refused or failed save leaves the config file as it was."""
             from serve import model_catalog
             from serve.config_edit import Conflict
             editor = getattr(shared, "config_editor", None)
-            while True:
-                named = self._named_entries(entries)
-                hits = model_catalog.naming_entries(named, base, path)
-                if not hits:
-                    return None
-                if editor is None:
-                    return 409, "this server's settings are not known"
-                if router.registering:
-                    return 503, "the server is still starting: try again in a moment"
-                target = f"models[{hits[0]}]"
-                try:
-                    proposal = editor.propose(target, None, True, remove=True)
-                except ValueError as e:
-                    return 400, str(e)
-                if "revision" not in proposal:
-                    return 409, "the config file can't be written here: it is read-only"
-                if not commit:
-                    if len(hits) == len(named):        # the editor would refuse the last of them after the files went
-                        return 400, ("this is the only model, and the server does not start without one: "
-                                     "add another first")
-                    return None
-                try:
-                    editor.save(target, None, proposal["revision"], remove=True)
-                except Conflict as e:
-                    return 409, str(e)
-                except OSError as e:
-                    return 500, f"the config file can't be written: {e.strerror or e}"
+            hits = model_catalog.naming_entries(self._named_entries(entries), base, path)
+            if not hits:
+                return None
+            if editor is None:
+                return 409, "this server's settings are not known"
+            if router.registering:
+                return 503, "the server is still starting: try again in a moment"
+            try:
+                proposal = editor.propose_removal(hits, True)
+            except ValueError as e:
+                return 400, str(e)
+            if "revision" not in proposal:
+                return 409, "the config file can't be written here: it is read-only"
+            try:
+                editor.save_removal(hits, proposal["revision"])
+            except Conflict as e:
+                return 409, str(e)
+            except OSError as e:
+                return 500, f"the config file can't be written: {e.strerror or e}"
 
         def _hold_pack(self, path, entries, base):
             """Claim the router models the pack's file is registered under — the config's aliases and the names the
@@ -344,10 +335,6 @@ def catalog_routes(router, shared):
             # save that lands in between cannot name the pack again while its file is still there to pass the checks
             with (editor.lock if editor is not None else contextlib.nullcontext()):
                 try:
-                    refused = self._unname_pack(path, entries, base, commit=False)
-                    if refused:
-                        status, message = refused
-                        return self._json(status, {"error": {"message": message}})
                     before = len(model_catalog.naming_entries(self._named_entries(entries), base, path))
                     had_entries = before > 0
                     refused = self._unname_pack(path, entries, base)

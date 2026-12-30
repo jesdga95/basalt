@@ -547,6 +547,67 @@ class ConfigEditor:
             proposal["pack"] = {"gib": round(size / 2**30, 1), "cards": self.cards()}
         return new, proposal
 
+    def _edit_removal(self, targets: list[int], files: bool = True) -> tuple[str, dict]:
+        """(the file's new text, the proposal) of removing the model entries at targets in one save. Every entry is
+        checked before the text changes, so a refused removal leaves the file as it was."""
+        text, revision = self._read()
+        raw = read_config(self.path, text)
+        models = raw["models"]
+        if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
+            raise ValueError("the config file's models is not a list of entries")
+        ats = sorted(set(targets))
+        if not ats or ats[0] < 0 or ats[-1] >= len(models):
+            raise ValueError("there is nothing to remove")
+        if len(ats) == len(models):
+            raise ValueError("this is the only model, and the server does not start without one: add another first")
+        changes, names = [], []
+        for at in ats:
+            have = {config_name(k): v for k, v in models[at].items()}
+            names.append(entry_name(models[at]))
+            changes += [{"key": k, "from": have.get(k), "to": None} for k in have]
+        new = text
+        for at in reversed(ats):
+            new = remove_block(new, at)
+        try:
+            self._check_start(new, files)
+        except ValueError as e:
+            try:
+                self._check_start(text, files)
+            except ValueError as before:
+                if str(before) == str(e):
+                    raise ValueError(f"the config file already has an error, which has to be fixed first: {before}") from None
+            raise ValueError(f"the server would not start with this change: {e}") from None
+        proposal = {"target": ", ".join(f"models[{at}]" for at in ats), "block": "entry", "op": "remove",
+                    "file": os.path.basename(self.path), "name": ", ".join(names), "revision": revision,
+                    "changes": changes, "notes": []}
+        return new, proposal
+
+    def propose_removal(self, targets: list[int], local: bool) -> dict:
+        """What removing the model entries at targets together would do, with nothing written: one proposal for
+        one save, so a validation failure leaves the file unchanged."""
+        if not self.path:
+            raise ValueError("the server was started without a config file, with one model on its command line")
+        proposal = self._edit_removal(targets, files=local)[1]
+        why = "" if local and self.writable() else "read-only" if local else "remote"
+        if why:
+            del proposal["revision"]
+            proposal.update(paste=why, add="")
+        return proposal
+
+    def save_removal(self, targets: list[int], revision: str) -> dict:
+        """Remove the model entries at targets in one write. Conflict when the file is not the one revision names."""
+        with self.lock:
+            if not self.path:
+                raise ValueError("the server was started without a config file")
+            if revision != self._read()[1]:
+                raise Conflict("the config file changed since this was proposed")
+            new, proposal = self._edit_removal(targets)
+            if revision != proposal["revision"]:
+                raise Conflict("the config file changed since this was proposed")
+            self.write(new, revision)
+            return {"status": "saved", "file": proposal["file"], "changes": proposal["changes"],
+                    "backup": os.path.basename(self.backup)}
+
     def _check_model(self, at: int, text: str, changes: dict) -> None:
         """A flag its model does not have stops an entry's start: ask the engine, which reads the file's header only."""
         if not self.engine_bin:
