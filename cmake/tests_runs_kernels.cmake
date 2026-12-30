@@ -630,6 +630,12 @@ endif()
 add_executable(dequant_f16_parity tests/kernels/dequant_f16_parity.cpp)
 target_include_directories(dequant_f16_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dequant_f16_parity PRIVATE dequant_forms artifact ${_gpu_runtime_target})
+# MXFP8 (ggml type 43) Engram rows expanded on the card vs the artifact's CPU dequantizer, bitwise (GPU, synthetic,
+# no model). QA runs it stage 2; stage 1 builds it CPU-only.
+add_executable(engram_mxfp8_parity tests/kernels/engram_mxfp8_parity.cpp)
+target_include_directories(engram_mxfp8_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(engram_mxfp8_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME engram_mxfp8_parity COMMAND engram_mxfp8_parity)
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(qsa_topk_parity tests/models/qwen4exp/kernels/qsa_topk_parity.cpp)
 target_include_directories(qsa_topk_parity PRIVATE ${_gpu_include_directories})
