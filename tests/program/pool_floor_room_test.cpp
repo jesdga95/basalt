@@ -145,6 +145,13 @@ int main() {
               trim_keep_cells(2, 1, 0, 4096, 64, 4096) == 0 &&
               trim_keep_cells(2, 0, 200, 4096, 280, 4096) == 280,
           "trim_keep_cells retains startup floor on lone slot 0 and releases multi-slot idle slots to 0");
+    // graph_room_side preserves split chain B whenever shrinking the cache stays at or above the floor,
+    // falls back to pipe_give_back only when shrinking would breach the floor, and never lets chain B release itself.
+    check(!graph_room_needs_pipe_give_back(4678, 1024, true), "cache shrink above floor keeps split chain B");
+    check(!graph_room_needs_pipe_give_back(1024, 1024, true), "cache shrink at exact floor keeps split chain B");
+    check(graph_room_needs_pipe_give_back(1023, 1024, true), "cache shrink below floor triggers last-resort chain B give-back");
+    check(!graph_room_needs_pipe_give_back(0, 1024, false), "chain B itself never calls pipe_give_back");
+
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

@@ -606,7 +606,7 @@ private:
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache
     bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                    const basalt::core::SessionState* self = nullptr);
+                    const basalt::core::SessionState* self = nullptr, bool allow_pipe_give_back = true);
     /// Slots running together keep every expert resident (several slots on the zero-doorbell windows, every expert in
     /// VRAM): then the slots other than `self` that hold cells, else 0
     int resident_peers(const basalt::core::SessionState& self);
@@ -659,7 +659,8 @@ private:
     /// `cut`: where the cache is cut when this reading of the free memory lacks `bytes`, as the caller planned it from its
     /// own reading (the KV floor's cut, pool_floor_cut); -1: at the bytes this reading lacks.
     bool graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0, int64_t cut = -1);
+                         const basalt::core::SessionState* self = nullptr, int64_t keep_free = 0, int64_t cut = -1,
+                         bool allow_pipe_give_back = true);
     basalt::program::KvCeiling kv_ceiling_side(const KvSide& sd, int64_t cap = -1);
     bool kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink = true, int64_t min_cells = -1);
     bool kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow = true, bool to_zero = false);
