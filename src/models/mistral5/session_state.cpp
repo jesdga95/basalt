@@ -12,6 +12,7 @@
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -524,6 +525,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         k.head_dim = stride;
         k.k.resize_for_overwrite((size_t) positions * (size_t) stride, pool);
         if (!k.k.visit(0, k.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                core::map_copy_target(p, n);
                 return core::device_copy(p, ptr + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             }))
             return {model::Status::Error, std::string("mistral5: reading the ") + what + " failed"};

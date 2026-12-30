@@ -628,10 +628,8 @@ void topk_512_step(const float* cell_scores, const QsaShapes& s, int64_t cap, co
                    int32_t* ids, void* stream) {
     validate(s, "topk_512");
     if (step == nullptr) fail("topk_512: step is null");
-    // `cap` is checked against the GEOMETRY'S largest possible width rather than this token's, because this
-    // token's is a device value.  The two are the same guarantee: `width = min(n_kv, top_k + r - 1)` and
-    // `n_kv <= kTopkMaxCells`, so this is the most the kernel can ever write.
-    const int64_t width_max = qsa_selection_width(kTopkMaxCells, s);
+    // Allocate for the geometry's maximum width since each token supplies its live width on device.
+    const int64_t width_max = qsa_selection_capacity(s);
     if (cap < width_max) {
         basalt::log::error("basalt", "qsa: topk_512: cap %lld < the largest possible selection width %lld",
                      (long long) cap, (long long) width_max);
@@ -787,7 +785,7 @@ void qsa_attend(const float* q, const uint16_t* k_scratch, const uint16_t* v_scr
         // The empty selection goes through the kernel's own zero path; `max_ids` must still be positive, so the
         // wrapper gives it the geometry's capacity rather than 0.
         qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(0, s),
-                        qsa_selection_width(kTopkMaxCells, s), s, attn, weights, stream);
+                        qsa_selection_capacity(s), s, attn, weights, stream);
         return;
     }
     qsa_attend_step(q, k_scratch, v_scratch, step_upload_width(n_ids, s), n_ids, s, attn, weights, stream);

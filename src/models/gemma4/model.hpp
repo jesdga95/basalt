@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -137,6 +138,9 @@ public:
     /// What a running session takes from the pool at least (set by each session made).
     void set_least(uint64_t bytes) { least_ = bytes; }
     uint64_t pool_spare() const { return pool_spare_; }
+    std::mutex& kv_back_mu() const { return kv_back_mu_; }
+    /// The device memory the pool may take now (false with `err` on a CUDA query failure).
+    bool pool_room(uint64_t& room, std::string& err) const;
     uint64_t elastic_room_bytes() const { return elastic_room_bytes_; }
     int64_t elastic_room_tokens() const { return elastic_room_tokens_; }
     /// The full layers' bytes of one position.
@@ -151,6 +155,8 @@ private:
     bool parked_ = false;
     bool vis_lent_ = false;
     uint64_t card_spare_ = 0;   ///< the free VRAM the plan keeps beside the caches
+    uint64_t vision_room_ = 0;  ///< extra picture region beyond the prompt path's buffers, subtracted from runtime free
+    mutable std::mutex kv_back_mu_;
     ExpertRoom expert_room() const;
     bool open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err);
     std::unique_ptr<core::ExpertTier> tier_;
@@ -160,7 +166,6 @@ private:
     uint64_t least_ = 0, pool_spare_ = 0, floor_bytes_ = 0, floor_extra_ = 0, elastic_room_bytes_ = 0;   // floor_extra_: the held floor beyond one conversation
     int64_t elastic_room_tokens_ = 0;
     core::KvFloorShape floor_shape_;   // the floor the start holds (kv_floor_shape)
-    uint64_t pool_room() const;   ///< the device memory the pool may take now
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;   ///< mapped [tier_max_rows_ * n_used][n_embd]: the host's expert rows
     int stage_experts_ = 0;

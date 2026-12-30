@@ -94,6 +94,16 @@ struct Result {
     bool ok() const { return status == Status::Ok; }
 };
 
+/// Formats a decode pick failure without dropping draw()'s error or CUDA's copy/sync error detail.
+inline std::string pick_failure_message(const char* model, const char* context,
+                                        const std::string& draw_err, const char* detail = nullptr) {
+    std::string out = std::string(model) + ": the pick failed";
+    if (context && *context) out += std::string(" (") + context + ")";
+    if (!draw_err.empty()) out += ": " + draw_err;
+    else if (detail && *detail) out += std::string(": ") + detail;
+    return out;
+}
+
 struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
@@ -209,8 +219,8 @@ struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
-    /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
-    /// may leave rows further back short of its last layers.
+    /// Positions between these tokens and the read's stop, -1 unknown. A model may leave rows further back short of its last
+    /// layers, which limits where the state can be saved and where the read can go on (ModelSession::can_resume).
     int64_t rows_after = -1;
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
@@ -235,6 +245,9 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
+    /// Whether a read that goes on from `pos`, the end of what the session holds, to `stop` has every row it needs: a read
+    /// given up before its own stop may have left some short (PrefillRequest::rows_after).
+    virtual bool can_resume(int64_t pos, int64_t stop) const { (void) pos; (void) stop; return true; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
@@ -388,6 +401,9 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// Rows a greedy, unconstrained lookup may span beyond max_lookup_window(); sampled, constrained
+    /// and script-filtered requests keep max_lookup_window().
+    virtual int max_greedy_lookup_window() const { return max_lookup_window(); }
     /// Let only a series that fills the proposed window take priority over the ordinary lookup policy.
     virtual bool full_series_only() const { return false; }
     /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
@@ -488,12 +504,15 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots);
-    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
+    /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its maximum size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
-    /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
+    /// bytes, possibly shorter at earlier positions) with the stream the session works on: the shared engine copies them
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual size_t running_bytes() const { return 0; }
+    /// Exact bytes at every position, measurable before the destination has KV backing. Zero requests a per-position
+    /// running_state probe. Actual restores still require the destination regions to be backed.
+    virtual size_t fixed_running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s);
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host
     /// part saved with them: the session's own record of them follows.

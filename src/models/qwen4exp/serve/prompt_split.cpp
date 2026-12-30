@@ -151,7 +151,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                       return st->state_in.copy_2d(d, dp, sr, sp, w, r, e);
                                                   });
         }
-        for (PromptStage* st : run) ok = ok && st->state_in.wait(e);
+        for (PromptStage* st : run) st->state_in.wait_and_update(ok, e);
         if (!ok) {
             if (e.empty()) e = "prompt split: a stage's state from the main session";
             give_back_all();
@@ -234,7 +234,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
                                                         [&](void* d, size_t dp, const void* sr, size_t sp, size_t w, size_t r) {
                                                             return st->state_back.copy_2d(d, dp, sr, sp, w, r, ce);
                                                         });
-        for (PromptStage* st : run) ok = ok && st->state_back.wait(ce);
+        for (PromptStage* st : run) st->state_back.wait_and_update(ok, ce);
         if (!ok) {
             if (ce.empty()) ce = "prompt split: a stage's state back to the main session";
             return false;

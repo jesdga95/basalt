@@ -49,7 +49,6 @@ void need(const model::Result& e, const char* what) {
     }
 }
 
-constexpr int kChunk = models::museglimmer::kChunk;
 constexpr int kDrafts = 15;
 
 struct Decoded {
@@ -123,6 +122,7 @@ int main(int argc, char** argv) {
     const std::string kv = argc > 3 ? argv[3] : "nvfp4";
     const int cut = argc > 4 ? std::atoi(argv[4]) : 36;
     int64_t cells = 0;
+    int chunk = 0;
     {
         models::museglimmer::Pack pk;
         std::string perr;
@@ -131,6 +131,10 @@ int main(int argc, char** argv) {
             return 1;
         }
         cells = models::museglimmer::draft_ring_cells(pk.geo.draft);
+        models::museglimmer::CardCut two;
+        two.n_layers = pk.geo.n_layers;
+        if (devices >= 2) two.devices = {0, 1}, two.first = {0, cut};
+        chunk = models::museglimmer::prompt_grid(pk, two, 0);
     }
     {
         program::CommonOptions o;
@@ -146,7 +150,7 @@ int main(int argc, char** argv) {
             return 77;
         }
     }
-    const int64_t first_stop = 3 * kChunk + cells;   // the stopped read's own stop: chunks 0, 1 and 2 pass the drafter by
+    const int64_t first_stop = 3 * chunk + cells;   // the stopped read's own stop: chunks 0, 1 and 2 pass the drafter by
     const int tokens = 256;
 
     std::vector<int32_t> p;
@@ -168,7 +172,7 @@ int main(int argc, char** argv) {
             t = 1000 + (int32_t) ((x >> 8) % 30000);
         }
     }
-    std::printf("drafter ring: %lld cells; chunks of %d; first read's stop %lld; kv %s; prompt %s\n", (long long) cells, kChunk,
+    std::printf("drafter ring: %lld cells; chunks of %d; first read's stop %lld; kv %s; prompt %s\n", (long long) cells, chunk,
                 (long long) first_stop, kv.c_str(), text ? argv[2] : "pseudo-random");
 
     for (int c = 0; c < 3; ++c) {
@@ -209,7 +213,7 @@ int main(int argc, char** argv) {
         int reached = 0;
         need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
         const auto& m = static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
-        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), false) ? 2 : 1) * kChunk;
+        const bool ended = reached == (models::museglimmer::split_ahead(m.pack(), m.cut(), false) ? 2 : 1) * chunk;
         check(ended, "the first read stopped after the chunks it had started (" + std::to_string(reached) + ")");
         if (!ended) continue;
         const int64_t B = reached + cells;   // the ring boundary of the last chunk read for the read's stop
@@ -222,7 +226,7 @@ int main(int argc, char** argv) {
         need(read(whole, p, 0, stop), "whole read");
         const Decoded dr = spec_greedy(resumed, p[(size_t) stop], stop, tokens);
         const Decoded dw = spec_greedy(whole, p[(size_t) stop], stop, tokens);
-        for (int64_t at = 0; at < stop; at += kChunk) need(read(whole, p, at, std::min<int64_t>(at + kChunk, stop)), "chunk read");
+        for (int64_t at = 0; at < stop; at += chunk) need(read(whole, p, at, std::min<int64_t>(at + chunk, stop)), "chunk read");
         const Decoded dc = spec_greedy(whole, p[(size_t) stop], stop, tokens);   // no chunk passed the drafter by
         const std::string where = "stop " + std::to_string(stop) + " (" + edge + "): ";
         std::printf("    drafts accepted: resumed %ld of %ld, whole %ld of %ld, chunk by chunk %ld of %ld | first ids %d %d %d %d\n",

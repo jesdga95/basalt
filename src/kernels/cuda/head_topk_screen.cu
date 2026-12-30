@@ -293,7 +293,7 @@ __device__ __forceinline__ float dot_i8p_f32(const i8p::Block (&b)[2], const flo
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        const float* xp = sx + (lane + 32 * i) * 32;
+        const float* xp = sx + (lane + 32 * i) * 33;
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const uint32_t w = q[i][k];
@@ -316,7 +316,8 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
                                                                      const int32_t* row_ids, int n_tiles,
                                                                      const float2* __restrict__ cand_all,
                                                                      float* __restrict__ out_all, int stride) {
-    __shared__ __align__(16) float sx[kHidden];
+    // Pad each lane's 32 values by one so the exact dot reads distinct banks.
+    __shared__ __align__(16) float sx[kHidden + kHidden / 32];
     __shared__ ExactShared f;
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, col = (int) blockIdx.x;
     const float2* cand = cand_all + (size_t) col * n_tiles * kTopPer;
@@ -328,11 +329,12 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
         const uint2 raw = *reinterpret_cast<const uint2*>(x + (int64_t) map.row(col) * kHidden + tid * 4);
         const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
         const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-        sx[tid * 4 + 0] = a.x; sx[tid * 4 + 1] = a.y; sx[tid * 4 + 2] = b.x; sx[tid * 4 + 3] = b.y;
+        const int offset = tid * 4 + tid / 8;
+        sx[offset] = a.x; sx[offset + 1] = a.y; sx[offset + 2] = b.x; sx[offset + 3] = b.y;
     }
     const int nc = n_tiles * kTopPer;
     float m = ninf;
-    for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldcg(&cand[i].x));
+    for (int i = tid; i < nc; i += 512) m = fmaxf(m, __ldca(&cand[i].x));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
     if (lane == 0) f.wmax[warp] = m;
@@ -344,7 +346,7 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
     int total = 0;
     if (m > ninf) {
         for (int i = tid; i < nc; i += 512) {
-            const float2 c = __ldcg(&cand[i]);
+            const float2 c = __ldca(&cand[i]);
             if (c.x > ninf && c.x >= lo) {
                 const int p = atomicAdd(&f.cnt, 1);
                 if (p < kTopCand) f.list[p] = __float_as_int(c.y);
@@ -362,7 +364,7 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
             const unsigned long long want = f.want;
             const int need = f.need;
             for (int i = tid; i < nc; i += 512) {
-                const float2 c = __ldcg(&cand[i]);
+                const float2 c = __ldca(&cand[i]);
                 if (!(c.x > ninf && c.x >= lo)) continue;
                 const unsigned long long key = px::cand_key(c);
                 if ((key & mask) == want) atomicAdd(&f.hist[(int) ((key >> shift) & 255u)], 1);
@@ -383,17 +385,19 @@ __global__ void __launch_bounds__(512) head_topk_screen_exact_kernel(const __nv_
                     int a = excl, j = 0;
                     while (a + b[j] < need) a += b[j++];
                     f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
-                    f.need = need - a;
+                    f.need = a + b[j] == need ? 0 : need - a;
                 }
             }
             mask |= 255ull << shift;
             __syncthreads();
+            // If this whole bucket fits, all lower bits of the inclusive cutoff can stay zero.
+            if (f.need == 0) break;
         }
         const unsigned long long kth = f.want;
         if (tid == 0) f.cnt = 0;
         __syncthreads();
         for (int i = tid; i < nc; i += 512) {
-            const float2 c = __ldcg(&cand[i]);
+            const float2 c = __ldca(&cand[i]);
             if (c.x > ninf && c.x >= lo && px::cand_key(c) >= kth) {
                 const int p = atomicAdd(&f.cnt, 1);
                 if (p < kTopCand) f.list[p] = __float_as_int(c.y);
