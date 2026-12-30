@@ -15,7 +15,7 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
         return device_copy(to_host ? h : d, to_host ? d : h, k, to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice) == cudaSuccess;
     };
     if (to_host) map_copy_target(host, n);
-    if (cs == 0) return one(host, dev + at, n);
+    if (cs == 0 || (size_t) cs == row) return one(host, dev + at, n);
     const auto addr = [&](size_t x) { return dev + (x / row) * (size_t) cs + x % row; };
     if (at % row != 0) {   // the rest of a cell
         const size_t k = std::min(n, row - at % row);
@@ -23,8 +23,13 @@ bool cells_copy(uint8_t* host, uint8_t* dev, size_t at, size_t n, size_t row, in
         host += k, at += k, n -= k;
     }
     if (const size_t rows = n / row; rows > 0) {
-        const cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
-                                      : cudaMemcpy2D(addr(at), (size_t) cs, host, row, row, rows, cudaMemcpyHostToDevice);
+        // An upload of rows that are no multiple of 128 bytes wide runs at a fraction of the link's speed: the rest of each row
+        // goes in a second copy.
+        const size_t rest = to_host || row < 128 ? 0 : row % 128, wide = row - rest;
+        cudaError_t e = to_host ? cudaMemcpy2D(host, row, addr(at), (size_t) cs, row, rows, cudaMemcpyDeviceToHost)
+                                : cudaMemcpy2D(addr(at), (size_t) cs, host, row, wide, rows, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess && rest != 0)
+            e = cudaMemcpy2D(addr(at) + wide, (size_t) cs, host + wide, row, rest, rows, cudaMemcpyHostToDevice);
         if (e != cudaSuccess) return false;
         host += rows * row, at += rows * row, n -= rows * row;
     }
