@@ -36,8 +36,14 @@ static bool check(int rows, int slots, int entries) {
 int main() {
     for (int slots : {0, 1, 31, kGroup})
         for (int rows : {1, 16, 320, 321, 512, 2048, 16384})
-            for (int entries : {kEntries, 256})
+            for (int entries : {kFileEntries, kEntries, 256})
                 if (!check(rows, slots, entries)) return 1;
+    // A hot file expert should occupy one slot per full batch, including a final partial batch.
+    const auto file = [](int) { return File; };
+    const std::vector<int32_t> hot(kFileEntries + 1, 0);
+    const auto plan = group_routes(hot, 1, 1, kGroup, file, kFileEntries);
+    if (plan.groups.size() != 2 || plan.groups[0].n != 1 || plan.groups[0].start[1] != kFileEntries ||
+        plan.groups[1].n != 1 || plan.groups[1].first != kFileEntries || plan.groups[1].start[1] != 1) return 1;
     try {
         group_routes({0, 512}, 512, 1, 0, [](int) { return Card; });
         return 1;

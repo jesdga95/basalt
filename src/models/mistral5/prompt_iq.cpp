@@ -30,8 +30,10 @@ void PromptPath::native_experts(int l, const float* lat, const int32_t* ids, int
     std::vector<int32_t> choices((size_t) rows * g.n_used);
     check(cudaMemcpyAsync(choices.data(), ids, choices.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
     check(cudaStreamSynchronize(st));
-    // the scratch is the tensor-core products' hidden rows, which this layer does not use
-    int most = iq::kEntries;
+    // A split expert is read again in each group. With file read-ahead, pack more
+    // routes into the same staging slots, bounded by the unused hidden-row scratch.
+    core::FileReads* reader = chosen_pin_ ? m_.tier()->prompt_reader() : nullptr;
+    int most = reader ? iq::kFileEntries : iq::kEntries;
     while (bk::native_expert_scratch_bytes(L, most) > ExpertBufs::hidden_bytes(g, rows_)) most /= 2;
     const ExpertLayer& layer = m_.pack().experts[(size_t) l];
     const core::ExpertTier* tier = m_.tier();
@@ -44,7 +46,6 @@ void PromptPath::native_experts(int l, const float* lat, const int32_t* ids, int
     if (selective_) chosen_n_ += plan.used;
 
     const uint64_t slot = m_.stage_slot();
-    core::FileReads* reader = chosen_pin_ ? m_.tier()->prompt_reader() : nullptr;
     struct Drain {   // nothing thrown below leaves a read going into a buffer the next prompt frees
         core::FileReads* reader;
         ~Drain() {

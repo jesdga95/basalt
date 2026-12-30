@@ -9,7 +9,7 @@
 
 namespace basalt::models::mistral5::iq {
 
-constexpr int kGroup = 32, kEntries = 1024;
+constexpr int kGroup = 32, kEntries = 1024, kFileEntries = 4096;
 
 enum Home { Card, Ram, File };
 
