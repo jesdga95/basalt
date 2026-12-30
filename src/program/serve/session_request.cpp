@@ -5,6 +5,8 @@
 #include "session_runtime.hpp"
 #include "park_mount.hpp"
 
+#include <future>
+
 namespace basalt::program::serve {
 
 void SessionRequest::decode_state_begin() {
@@ -17,7 +19,7 @@ void SessionRequest::decode_state_begin() {
     // the first window takes a draft for each row after its first (fill_drafts), also for the prompt rows of a tail it reads
     drafts_.assign((size_t) std::max<int64_t>(max_window(), n - fold_p0), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_lookup_window(), 0);
+    sbuf_.assign((size_t) std::max(max_lookup_window(), max_greedy_lookup_window()), 0);
     wide_copy_ = basalt::spec::WideCopy();
     if (rt_.sfx && (!in_slot || solo_req) && !sfx_sync_.consume_synced(ids32.size()))
         rt_.sfx->sync(ids32.data(), ids32.size());
@@ -56,9 +58,13 @@ int64_t SessionRequest::most_rows() const {
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
-    const int neural = (int) std::min<int64_t>(max_window(), room), widest = max_lookup_window();
-    const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     const bool constrained = ppl != nullptr || (gguard && gguard->on());
+    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
+    const int neural = (int) std::min<int64_t>(max_window(), room);
+    // a greedy, unconstrained lookup may span the wider greedy ceiling; sampled and constrained
+    // requests keep the ordinary lookup ceiling and its adaptive caps
+    const int widest = greedy && !constrained && !script_guard.on ? max_greedy_lookup_window() : max_lookup_window();
+    const int64_t available = std::min<int64_t>(room, max_new - produced_n);
     // sampled or constrained: as wide as this request's own copies have earned (a replay keeps its verifier's width)
     int copy_cap = 0, series_cap = 0;
     if ((!req_sp.greedy || constrained) && ppl == nullptr && widest > neural && available > neural) {
@@ -71,7 +77,6 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
-    const bool greedy = req_sp.greedy || req_temperature <= 0.0f;
     const bool sampled_req = !greedy;
     if (series_rows > neural) {
         const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
@@ -245,6 +250,52 @@ Flow SessionRequest::decode() {
     return flow;
 }
 
+// Beside decoding slots the read runs on a worker while this thread runs their windows, as beside a disk-tier write
+// (write_beside). The worker touches host memory and the store only; everything else stays on this thread.
+Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, uint64_t bytes, bool in_files,
+                               basalt::core::SavedConversation& out, std::string& error, bool& ok) {
+    const int active = rt_.active_slot();
+    if (!rt_.batch_running() || ((size_t) active < runtime_.bs.size() && runtime_.bs[(size_t) active].active))
+        return Request::load_disk(m, bytes, in_files, out, error, ok);
+    runtime_.disk.touch(m);   // the load holds the entry once it has begun; until then the windows evict it last
+    // What the windows park in RAM leaves room for the image being read.  A chain they would trim keeps the checkpoint
+    // this request may resume from until the read is in.
+    struct Held {
+        Runtime& rt;
+        const bool checks_read;
+        ~Held() { rt.restore_reserved = 0; rt.checks_read = checks_read; }
+    } held{runtime_, runtime_.checks_read};
+    runtime_.restore_reserved = bytes;
+    runtime_.checks_read = true;
+    bool failed = false;
+    {
+        // the future's end waits for the worker, so it never outlives what it reads and writes
+        const uint64_t start = runtime_.disk.landed();   // before the worker: bytes it lands at once are counted too
+        std::future<bool> read = std::async(std::launch::async, [&] {
+            return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
+        });
+        uint64_t seen = start;
+        do {
+            // a STOP ends no running slot: its windows go on, as beside a prompt chunk
+            if (!failed && (rt_.read_window_ready() || rt_.beside_window_ready())) {
+                failed = !rt_.next_batch_window();
+                basalt::core::progress_beat();
+            } else {
+                read.wait_for(std::chrono::milliseconds(1));
+            }
+            // only what moved counts as progress: a read that hangs is the stall watchdog's
+            if (const uint64_t now = runtime_.disk.landed(); now != seen) {
+                seen = now;
+                runtime_.restore_reserved = bytes - std::min(bytes, seen - start);   // the rest is gone from free RAM already
+                basalt::core::progress_beat();
+            }
+        } while (read.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+        ok = read.get();
+    }
+    if (failed || !rt_.drain_split_pipeline()) return Flow::error;
+    return Flow::proceed;
+}
+
 Flow SessionRequest::make_room() {
     const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
     runtime_.park_keep = slot_source;
@@ -317,9 +368,13 @@ Flow SessionRequest::restore_image() {
     // a conversation stored by a build whose running state had another layout is read again, not mounted.
     // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
     // the restore below reports the pool's own refusal.
-    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
-    for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    // The parked branch can extend past the admitted prompt. Only restore_cells backs the slot that far.
+    const size_t fixed = rt_.session().fixed_running_bytes();
+    const auto fits = [&](const ConvCheckpoint& c) {
+        return fixed ? c.state_a.size() == fixed : rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
+    };
+    bool sized = fits(incoming->live);
+    for (const ConvCheckpoint& c : incoming->checkpoints) sized = sized && fits(c);
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -334,7 +389,7 @@ Flow SessionRequest::restore_image() {
         } else if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
             // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
             // back to the cache for a later turn instead of being lost.
-            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+            repark_refused(*rt_.conversations, incoming, rt_.park_slots());
         } else {
             drop_incoming();
         }

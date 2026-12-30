@@ -369,6 +369,9 @@ private:
     cudaEvent_t pass_ev_[2] = {nullptr, nullptr};   // around a pass's layers,
     bool pass_timed_ = false;                       // whether the first is recorded,
     int pass_rows_ = 0, timed_rows_ = 0;            // its rows so far, and all of them once the second is
+    double pass_copy_ms_ = 0;                       // the link's time an expert in a pass (copy_ms_ is a routed read's), from page-locked memory,
+    cudaEvent_t pass_link_ev_[2] = {nullptr, nullptr};   // around the copies of one of its layers,
+    int pass_link_timed_ = 0, pass_staged_ = 0;     // so many of them, and those of the last pass that was timed
     RoutedChoices choices_;
     int judged_rows_ = -1;                          // routed_pays()'s last answer
     bool judged_ = false;

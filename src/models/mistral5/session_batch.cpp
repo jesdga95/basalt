@@ -219,8 +219,9 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     bk::SamplerParams shared = own[0];
     shared.row_seeds = bs.draw_ids;
     shared.row_counters = bs.draw_ids + kBatchCap;
-    if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
-        err = "the pick failed";
+    if (const cudaError_t ce = cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream);
+        ce != cudaSuccess) {
+        err = std::string("the pick failed (draw ids copy): ") + cudaGetErrorString(ce);
         return false;
     }
     float* const logits = bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab;
@@ -228,9 +229,13 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
     const bool compact = total > kCompactBatchMinRows && !(shared.greedy || shared.temperature <= 0.0f) &&
                          bk::try_sample_compact(logits, total, g_.n_vocab, shared, bs.picks, bs.w.xa, cs_bytes, v.stream);
     if (compact) {
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess ||
-            core::window_sync::host_sync(v.stream) != cudaSuccess) {
-            err = "the pick failed";
+        if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream);
+            ce != cudaSuccess) {
+            err = std::string("the pick failed (compact pick copy): ") + cudaGetErrorString(ce);
+            return false;
+        }
+        if (const cudaError_t se = core::window_sync::host_sync(v.stream); se != cudaSuccess) {
+            err = std::string("the pick failed (compact host sync): ") + cudaGetErrorString(se);
             return false;
         }
         int bad = 0;
@@ -244,29 +249,32 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
                     row_sp.counter += (uint64_t) local_row[t];
                     bk::sample_tokens(logits + (size_t) t * g_.n_vocab, 1, g_.n_vocab, nullptr, 0, row_sp, bs.picks + t,
                                       v.stream);
-                    if (cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t), cudaMemcpyDeviceToHost,
-                                        v.stream) != cudaSuccess) {
-                        err = "the pick failed";
+                    if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h + t, bs.picks + t, sizeof(int32_t),
+                                                               cudaMemcpyDeviceToHost, v.stream);
+                        ce != cudaSuccess) {
+                        err = std::string("the pick failed (compact redraw pick copy): ") + cudaGetErrorString(ce);
                         return false;
                     }
                 }
             } else {
                 bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-                if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) !=
-                    cudaSuccess) {
-                    err = "the pick failed";
+                if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4,
+                                                           cudaMemcpyDeviceToHost, v.stream);
+                    ce != cudaSuccess) {
+                    err = std::string("the pick failed (compact redraw pick copy): ") + cudaGetErrorString(ce);
                     return false;
                 }
             }
-            if (core::window_sync::host_sync(v.stream) != cudaSuccess) {
-                err = "the pick failed";
+            if (const cudaError_t se = core::window_sync::host_sync(v.stream); se != cudaSuccess) {
+                err = std::string("the pick failed (compact redraw host sync): ") + cudaGetErrorString(se);
                 return false;
             }
         }
     } else {
         bk::sample_tokens(logits, total, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
-        if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
-            err = "the pick failed";
+        if (const cudaError_t ce = cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) total * 4, cudaMemcpyDeviceToHost, v.stream);
+            ce != cudaSuccess) {
+            err = std::string("the pick failed (pick copy): ") + cudaGetErrorString(ce);
             return false;
         }
     }

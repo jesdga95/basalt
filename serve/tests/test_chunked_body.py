@@ -135,6 +135,16 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"10" + CRLF + b"{}")
         self.assertEqual(status, 400, body)
 
+    def test_a_deeply_nested_body_is_a_400(self):
+        """A body nested past the decoders' and the walkers' reach is refused, not a connection with no answer."""
+        for depth in (10_000, 1_500):
+            with self.subTest(depth=depth):
+                body = ('{"a":' * depth + "1" + "}" * depth).encode()
+                status, got = self.chat(b"Content-Length: %d" % len(body) + CRLF, body)
+                self.assertEqual(status, 400, got)
+                self.assertEqual(got["error"]["type"], "invalid_request_error", got)
+                self.assertIn("nests", got["error"]["message"])
+
     def test_an_oversized_chunked_body_is_a_413_and_is_never_allocated(self):
         old = self.svc.max_payload
         self.svc.max_payload = 1000
