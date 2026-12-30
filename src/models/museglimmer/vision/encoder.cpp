@@ -3,6 +3,7 @@
 
 #include "basalt/core/cuda_error.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -102,7 +103,7 @@ struct ImageEncoder::Impl {
         uint8_t* big2;           // the attention's rows fp32 [n][W]; the raster embedding; the adapter's products
         float* cbuf;             // [kChunk][max(3W, F)]
         uint8_t* act;            // MXFP8 planes [kChunk][max(W, F)]
-        uint16_t* hb;            // [kChunk][W] bf16
+        uint16_t* hb;            // [kChunk][W] bf16; a BF16 tower: [kChunk][max(W, F)]
         uint8_t* rgb;            // two frames, over fc1w: read before the first layer
         int32_t* order;          // [n] the window order's raster patches
         int32_t* at;             // [n] each raster patch's place in it
@@ -129,11 +130,11 @@ struct ImageEncoder::Impl {
         const uint64_t rgb = (uint64_t) 2 * n * 14 * 14 * 3, layers_at = o;
         r.tail = r.layer[0] = take(ls.bytes);
         r.layer[1] = take(ls.bytes);
-        r.fc1w = (uint16_t*) take(std::max((uint64_t) F * W * 2, rgb));
+        r.fc1w = (uint16_t*) take(g.bf16 ? rgb : std::max((uint64_t) F * W * 2, rgb));   // a BF16 tower: the frames only
         r.rgb = (uint8_t*) r.fc1w;
         r.cbuf = (float*) take((uint64_t) kChunk * wide * 4);
-        r.act = take(mx::act_bytes(kChunk, std::max(W, F)));
-        r.hb = (uint16_t*) take((uint64_t) kChunk * W * 2);
+        r.act = g.bf16 ? nullptr : take(mx::act_bytes(kChunk, std::max(W, F)));
+        r.hb = (uint16_t*) take((uint64_t) kChunk * (g.bf16 ? std::max(W, F) : W) * 2);
         o = std::max(o, layers_at + align(g_tail));
         r.x = (float*) take((uint64_t) n * W * 4);
         r.big1_bytes = std::max({(uint64_t) 3 * n * W * 2, (uint64_t) n * kPatchRow * 4, (uint64_t) m * E * 4,
@@ -379,13 +380,13 @@ static std::vector<Want> lay_out(ImageEncoder::Impl& m) {
     ls.ln1b = slice((uint64_t) W * 4);
     ls.ln2w = slice((uint64_t) W * 4);
     ls.ln2b = slice((uint64_t) W * 4);
-    ls.qkv = slice(mx8_bytes(3 * W, W));
+    ls.qkv = slice(g.bf16 ? (uint64_t) 3 * W * W * 2 : mx8_bytes(3 * W, W));   // a GGUF tower widened to BF16, or the release layout
     ls.qkv_b = slice((uint64_t) 3 * W * 4);
-    ls.out = slice(mx8_bytes(W, W));
+    ls.out = slice(g.bf16 ? (uint64_t) W * W * 2 : mx8_bytes(W, W));
     ls.out_b = slice((uint64_t) W * 4);
-    ls.up = slice(planes_bytes(F, W));
+    ls.up = slice(g.bf16 ? (uint64_t) F * W * 2 : planes_bytes(F, W));
     ls.up_b = slice((uint64_t) F * 4);
-    ls.down = slice(mx8_bytes(W, F));
+    ls.down = slice(g.bf16 ? (uint64_t) W * F * 2 : mx8_bytes(W, F));
     ls.down_b = slice((uint64_t) W * 4);
     ls.bytes = o;
     return globals;
@@ -432,19 +433,20 @@ static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
     for (int l = 0; l < g.layers; ++l) {
         uint8_t* b = m->host + m->g_bytes + m->g_tail + (uint64_t) l * ls.bytes;
         const std::string p = "v.blk." + std::to_string(l) + ".";
-        float s2 = 0.f;
+        float s2 = g.bf16 ? 1.f : 0.f;   // a BF16 fc1 has no scale of its own
+        const int wt = g.bf16 ? kTypeBF16 : kTypeMxfp8;
         if (!read(p + "ln1.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln1w, true) ||
             !read(p + "ln1.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln1b, true) ||
             !read(p + "ln2.weight", kTypeBF16, (uint64_t) W * 2, b + ls.ln2w, true) ||
             !read(p + "ln2.bias", kTypeBF16, (uint64_t) W * 2, b + ls.ln2b, true) ||
-            !read(p + "attn_qkv.weight", kTypeMxfp8, mx8_bytes(3 * W, W), b + ls.qkv, false) ||
+            !read(p + "attn_qkv.weight", wt, g.bf16 ? (uint64_t) 3 * W * W * 2 : mx8_bytes(3 * W, W), b + ls.qkv, false) ||
             !read(p + "attn_qkv.bias", kTypeBF16, (uint64_t) 3 * W * 2, b + ls.qkv_b, true) ||
-            !read(p + "attn_out.weight", kTypeMxfp8, mx8_bytes(W, W), b + ls.out, false) ||
+            !read(p + "attn_out.weight", wt, g.bf16 ? (uint64_t) W * W * 2 : mx8_bytes(W, W), b + ls.out, false) ||
             !read(p + "attn_out.bias", kTypeBF16, (uint64_t) W * 2, b + ls.out_b, true) ||
-            !read(p + "ffn_up.weight", kTypeNvfp4, planes_bytes(F, W), b + ls.up, false) ||
-            !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false) ||
+            !read(p + "ffn_up.weight", g.bf16 ? kTypeBF16 : kTypeNvfp4, g.bf16 ? (uint64_t) F * W * 2 : planes_bytes(F, W), b + ls.up, false) ||
+            (!g.bf16 && !read(p + "ffn_up.scale", kTypeF32, 4, (uint8_t*) &s2, false)) ||
             !read(p + "ffn_up.bias", kTypeBF16, (uint64_t) F * 2, b + ls.up_b, true) ||
-            !read(p + "ffn_down.weight", kTypeMxfp8, mx8_bytes(W, F), b + ls.down, false) ||
+            !read(p + "ffn_down.weight", wt, g.bf16 ? (uint64_t) W * F * 2 : mx8_bytes(W, F), b + ls.down, false) ||
             !read(p + "ffn_down.bias", kTypeBF16, (uint64_t) W * 2, b + ls.down_b, true))
             return false;
         if (!std::isfinite(s2) || s2 <= 0.f) {
@@ -849,6 +851,13 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
                          (const float*) (G0 + m.g_pre_b), r.x + (size_t) p.at * W, p.n, W, p.gh, p.gw, g.eps, s);
     }
 
+    // a BF16 tower: r.cbuf[rows][outn] = r.hb[rows][in] . w[outn][in]^T, a picture at a time as the fc1 product
+    auto bf16_rows = [&](const Chunk& c, const uint8_t* w, int in, int outn) {
+        for (const Piece& p : c.pieces)
+            if (!linear(r.hb + (size_t) (p.r0 - c.r0) * in, w, r.cbuf + (size_t) (p.r0 - c.r0) * outn, p.rows, in, outn,
+                        CUDA_R_16BF, CUDA_R_16BF, 1.f))
+                ok = false;
+    };
     uint16_t* q = (uint16_t*) r.big1;
     uint16_t* k = q + (size_t) n * W;
     uint16_t* v = k + (size_t) n * W;
@@ -861,8 +870,13 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         // attention: q, k, v a chunk of rows at a time, then the window's or frame's attention, then proj
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
-            launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
-            mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
+            if (g.bf16) {
+                launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.hb, s);
+                bf16_rows(c, L + m.ls.qkv, W, 3 * W);
+            } else {
+                launch_ln_mx8(r.x + (size_t) r0 * W, F32(m.ls.ln1w), F32(m.ls.ln1b), rc, W, g.eps, r.act, s);
+                mx8(L + m.ls.qkv, 3 * W, W, rc, r.cbuf);
+            }
             for (const Piece& p : c.pieces)
                 launch_qkv(r.cbuf + (size_t) (p.r0 - r0) * 3 * W, F32(m.ls.qkv_b), r.order, r.inv, pics[(size_t) p.pic].gw, p.r0,
                            p.rows, n, H, q, k, v, s);
@@ -871,21 +885,32 @@ bool ImageEncoder::run_batch(std::span<const Frame> frames, int pool, std::vecto
         else launch_attention(q, k, v, r.blocks, n_win, n, H, att, s);
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
-            launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
-            mx8(L + m.ls.out, W, W, rc, r.cbuf);
+            if (g.bf16) {
+                basalt::kernels::to_bf16(att + (size_t) r0 * W, r.hb, (int64_t) rc * W, s);
+                bf16_rows(c, L + m.ls.out, W, W);
+            } else {
+                launch_mx8(att + (size_t) r0 * W, nullptr, false, rc, W, W, r.act, s);
+                mx8(L + m.ls.out, W, W, rc, r.cbuf);
+            }
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.out_b), rc, W, s);
         }
         // the MLP: fc1's codes widened to BF16 once (exact), BF16 rows; GELU into MXFP8 rows for fc2
-        launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
+        const void* fc1 = g.bf16 ? (const void*) (L + m.ls.up) : r.fc1w;
+        if (!g.bf16) launch_nvfp4_bf16(L + m.ls.up, F, W, r.fc1w, s);
         for (const Chunk& c : chunks) {
             const int r0 = c.r0, rc = c.rows;
             launch_ln_bf16(r.x + (size_t) r0 * W, F32(m.ls.ln2w), F32(m.ls.ln2b), rc, W, g.eps, r.hb, s);
             for (const Piece& p : c.pieces)
-                linear(r.hb + (size_t) (p.r0 - r0) * W, r.fc1w, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
+                linear(r.hb + (size_t) (p.r0 - r0) * W, fc1, r.cbuf + (size_t) (p.r0 - r0) * F, p.rows, W, F, CUDA_R_16BF,
                        CUDA_R_16BF, m.up_scale[(size_t) l]);
             if (!ok) break;
-            launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
-            mx8(L + m.ls.down, W, F, rc, r.cbuf);
+            if (g.bf16) {
+                launch_gelu_bf16(r.cbuf, r.hb, (int64_t) rc * F, s, F32(m.ls.up_b), F);
+                bf16_rows(c, L + m.ls.down, F, W);
+            } else {
+                launch_mx8(r.cbuf, F32(m.ls.up_b), true, rc, F, F, r.act, s);
+                mx8(L + m.ls.down, W, F, rc, r.cbuf);
+            }
             launch_bias_residual(r.x + (size_t) r0 * W, r.cbuf, F32(m.ls.down_b), rc, W, s);
         }
         cudaEventRecord(m.freed[bi], s);

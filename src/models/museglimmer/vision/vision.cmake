@@ -5,7 +5,7 @@ target_include_directories(museglimmer_vision_prep PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(museglimmer_vision_prep PUBLIC core vision_core warnings)
 add_library(museglimmer_vision STATIC src/models/museglimmer/vision/encoder.cpp src/models/museglimmer/vision/kernels.cu)
 target_include_directories(museglimmer_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
-target_link_libraries(museglimmer_vision PUBLIC museglimmer_vision_prep vision_core prefill_mxfp8 cublas_library platform
+target_link_libraries(museglimmer_vision PUBLIC museglimmer_vision_prep vision_core kernels prefill_mxfp8 cublas_library platform
   ${_gpu_runtime_target})
 target_link_libraries(model_museglimmer PUBLIC museglimmer_vision)
 
