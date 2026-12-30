@@ -64,6 +64,10 @@ With more slots than rows each may take the cap and the windows are packed first
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
 elastic KV beside a prompt read); it keeps its place.
 
+With four active slots, single-card Muse Glimmer with NVFP4 weights and KV and a full DFlash block packs up to eight
+rows per slot. With three active slots on the same start, each can use up to ten rows. This keeps both rounds within
+32 rows. A reading slot keeps the ordinary planner.
+
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
 read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
 one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
@@ -129,10 +133,10 @@ conversation, which the next round parks. Cached KV also gives way to experts: b
 would send some back, idle conversations park the same way and `kv_room_take` puts the experts back on the card; a request's
 start also gives the pool the cells past its prompt and first window. For the experts a conversation leaves only after
 `kParkAfterBusy` seconds of work beside it, or earlier ahead of a cold prompt when keeping it would degrade that prompt
-(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one
-no tier keeps stays, and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing
-parks between backs: an idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only
-when a new block needs them.
+(`prompt_preempt_wanted`: narrower chunk, cache floor breach, >50% live-cache collapse, or decode-window fallback); one no
+tier keeps stays after its first refusal (dropped after `kDropRefusedAfterBusy` s of busy pressure while experts stay short),
+and a copy's live source (`park_keep`, including solo slot 0) stays until the copy finishes. Nothing parks between backs: an
+idle conversation stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
 With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to

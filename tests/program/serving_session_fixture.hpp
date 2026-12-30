@@ -32,10 +32,16 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int64_t between_min_rows_ = 0, burst_rows_ = 0;
+    int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
+    bool copy_drafts_on = false;
+    int64_t limit_from = -1;
+    int max_seen_window = 0;
     int64_t step_tokens_ = basalt::model::kStepTokens;
     std::atomic<int> beside_calls{0};
     int64_t max_restore_positions = -1;
     std::function<void()> on_restore, on_read, on_save;
+    std::function<int32_t(int64_t)> next_token;
     std::vector<int32_t> cells;
     static constexpr int64_t kWindow = 128;   // window width including the current row
     bool leaves_rows = false;   // a read's rows are whole only from one window before its stop
@@ -59,7 +65,14 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    int64_t prefill_between_min_rows() const override { return between_min_rows_; }
+    int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
+    int max_window() const override { return max_win; }
+    int max_lookup_window() const override { return max_lookup; }
+    int max_greedy_lookup_window() const override { return max_greedy_lookup; }
+    bool copy_drafts() const override { return copy_drafts_on; }
+    int window_limit(int64_t pos) const override { return limit_from >= 0 && pos >= limit_from ? max_win : 0; }
     Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         counts.full_reads += r.pos == 0;
         counts.read_tokens += r.n_tokens;
@@ -79,10 +92,11 @@ struct Session final : basalt::model::ModelSession {
     }
     Result decode_window(const basalt::model::DecodeRequest& r) override {
         if (r.pos > 0 && r.pos < whole_from) return {Status::Error, "the window needs rows left short"};
+        if (r.n_tokens > max_seen_window) max_seen_window = r.n_tokens;
         for (int i = 0; i < r.n_tokens; ++i) {
             const auto result = feed(r.tokens + i, 1, r.pos + i);
             if (!result.ok()) return result;
-            const int32_t next = (int32_t) (state.hash % 200) + 1;
+            const int32_t next = next_token ? next_token(r.pos + i) : (int32_t) (state.hash % 200) + 1;
             if (r.row_tokens) r.row_tokens[i] = next;
             if (r.next_token) *r.next_token = next;
         }
