@@ -95,7 +95,8 @@ struct MappedVram {
     }
     /// True while every mapped card still keeps the headroom needed for later staging allocations.
     bool has_headroom() const {
-        return cuda > kCudaHeadroom && (!has_nvml || nvml > kNvmlHeadroom);
+        // nvml stays at UINT64_MAX without readings. Keep every available reading even if another card has none.
+        return cuda > kCudaHeadroom && nvml > kNvmlHeadroom;
     }
     /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
     uint64_t pin_limit() const {
