@@ -29,7 +29,7 @@ HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool na
 
 def json_bytes(obj) -> bytes:
     # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
-    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="backslashreplace")
 
 
 class ChatRoutes:
