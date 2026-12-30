@@ -86,6 +86,16 @@ inline uint64_t file_stride(uint64_t largest, uint64_t align) {
     return ((largest + align - 1) / align + 1) * align;
 }
 
+// Both pinned buffers are allocated in unpadded slots. Each file read needs room for its aligned ends.
+struct FileStage {
+    size_t stride, places;
+};
+
+inline FileStage file_stage(size_t pieces, size_t slot, size_t align) {
+    const size_t stride = file_stride(slot, align);
+    return {stride, pieces * slot / stride};
+}
+
 // Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
 inline int file_pieces(uint64_t slot, uint64_t align) {
     if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
@@ -103,6 +113,23 @@ inline bool stq_file_reader_allowed(int cards, bool peer, bool all_stq) {
 // may dispatch uniform non-STQ layers to moe_iq when the kernel supports their format and geometry.
 inline bool iq_prefill_allowed(int cards, bool is_exl3, bool per_expert) {
     return cards == 1 && !is_exl3 && !per_expert;
+}
+
+// Allow one launch's worth of reads for a full chunk, scaled down with the attention work available to hide them.
+// The previous chunk's first launches are in expert ID order. Fill unused places from the startup ranking.
+template<class Rank, class Issue>
+void prime_iq_experts(int rows, size_t places, const std::vector<int>& recent, int experts, Rank rank, Issue issue) {
+    if (rows < kShortPrompt) return;
+    const size_t limit = std::min(places, (size_t) rows * kStageExperts / kHomeChunk);
+    size_t count = 0;
+    for (int e : recent) {
+        if (count == limit) return;
+        if (issue(e)) ++count;
+    }
+    for (int r = 0; r < experts && count < limit; ++r) {
+        const int e = rank(r);
+        if (!std::binary_search(recent.begin(), recent.end(), e) && issue(e)) ++count;
+    }
 }
 
 // Two launches share these slots. A short layer leaves less time to copy before its first product.

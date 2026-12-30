@@ -679,6 +679,111 @@ int main() {
         if (!open_tier(tier, true)) return 1;
         dev_bytes_right(tier);
     }
+    {   // Per-expert layers (an expert's bytes differ from its neighbours', and a layer span need not be a
+        // multiple of 2 MiB) share the same region: the canonical packing puts each layer on a 2 MiB boundary and
+        // its experts at their exact cumulative sizes, so every replica maps the same offsets; a byte written
+        // through the owner's mapping is seen through the attacher's.
+        CHECK(setenv("BASALT_RAM_TABLE_SHARE", (token + "-perexpert").c_str(), 1) == 0);
+        const std::string ppath = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_shared_per_expert.bin";
+        std::vector<std::vector<uint64_t>> sizes((size_t) kLayers, std::vector<uint64_t>((size_t) kExperts));
+        std::vector<uint64_t> layer_off((size_t) kLayers, 0);
+        uint64_t ptotal = 0;
+        {
+            Lcg r{23};
+            for (int l = 0; l < kLayers; ++l) {
+                layer_off[(size_t) l] = ptotal;
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint64_t sz = kBlob - (uint64_t) (r.next() % 6) * 4096;
+                    sizes[(size_t) l][(size_t) e] = sz;
+                    ptotal += sz;
+                }
+            }
+        }
+        std::vector<uint8_t> pdata((size_t) ptotal);
+        {
+            Lcg rb{91};
+            for (uint8_t& b : pdata) b = (uint8_t) rb.next();
+        }
+        {
+            std::ofstream f(ppath, std::ios::binary | std::ios::trunc);
+            f.write((const char*) pdata.data(), (std::streamsize) pdata.size());
+        }
+        const int pfd = platform::open_fd_utf8(ppath);
+        CHECK(pfd >= 0);
+        if (pfd < 0) return 1;
+        auto pe_spec = [&] {
+            core::ExpertTierSpec spec;
+            spec.area = "basalt test";
+            spec.name = "test";
+            spec.n_layers = kLayers;
+            spec.n_expert = kExperts;
+            spec.top_k = 1;
+            spec.n_embd = spec.n_ff = kDim;
+            for (int l = 0; l < kLayers; ++l) {
+                core::ExpertTierSpec::Layer tl;
+                tl.gu_type = kQ4K;
+                tl.d_type = kQ4K;
+                tl.offset = layer_off[(size_t) l];
+                uint64_t mx = 0, cum = 0;
+                for (int e = 0; e < kExperts; ++e) {
+                    tl.expert_offset.push_back(cum);
+                    tl.expert_bytes.push_back(sizes[(size_t) l][(size_t) e]);
+                    cum += sizes[(size_t) l][(size_t) e];
+                    if (sizes[(size_t) l][(size_t) e] > mx) mx = sizes[(size_t) l][(size_t) e];
+                }
+                tl.blob_bytes = mx;
+                tl.expert_gu_type.assign((size_t) kExperts, kQ4K);
+                tl.expert_up_type.assign((size_t) kExperts, kQ4K);
+                tl.expert_d_type.assign((size_t) kExperts, kQ4K);
+                spec.layers.push_back(std::move(tl));
+            }
+            spec.path = ppath;
+            spec.fd = pfd;
+            spec.range = core::FileRange(ppath, 0, pdata.size());
+            spec.shared_ram_ok = true;
+            spec.admit_uses = 1;
+            return spec;
+        };
+        auto pe_src = [&](int l, int e) -> const uint8_t* {
+            uint64_t off = layer_off[(size_t) l];
+            for (int k = 0; k < e; ++k) off += sizes[(size_t) l][(size_t) k];
+            return pdata.data() + off;
+        };
+        {
+            core::ExpertTier pe_owner(pe_spec());
+            if (!open_tier(pe_owner, false)) return 1;
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = pe_owner.host_blob(l, e);
+                    CHECK(p != nullptr);
+                    if (p) CHECK(std::memcmp(p, pe_src(l, e), (size_t) sizes[(size_t) l][(size_t) e]) == 0);
+                    if (g_fail > 4) return 1;
+                }
+            core::ExpertTier pe_att(pe_spec());
+            if (!open_tier(pe_att, false)) return 1;
+            {   // one mapping behind both replicas: a byte changed through the owner is visible through the attacher
+                uint8_t* ob = const_cast<uint8_t*>(pe_owner.host_blob(1, 3));
+                const uint8_t* ab = pe_att.host_blob(1, 3);
+                CHECK(ob != nullptr && ab != nullptr);
+                if (ob && ab) {
+                    const uint8_t saved = ob[7];
+                    ob[7] = (uint8_t) (saved ^ 0xFF);
+                    CHECK(ab[7] == ob[7]);
+                    ob[7] = saved;
+                    CHECK(ab[7] == saved);
+                }
+            }
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = pe_att.host_blob(l, e);
+                    CHECK(p != nullptr);
+                    if (p) CHECK(std::memcmp(p, pe_src(l, e), (size_t) sizes[(size_t) l][(size_t) e]) == 0);
+                    if (g_fail > 4) return 1;
+                }
+        }
+        platform::close_fd(pfd);
+        std::remove(ppath.c_str());
+    }
     CHECK(unsetenv("BASALT_RAM_TABLE_SHARE") == 0);
     for (float* h : host_rows) cudaFreeHost(h);
     platform::close_fd(fd);

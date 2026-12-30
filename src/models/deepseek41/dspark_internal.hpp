@@ -12,6 +12,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -89,7 +90,9 @@ struct DsparkDrafter::Impl {
     bool head_on_main = false;     // true when head shares main's output.weight & vhead_proxy() on head_dev
     void* owned_vproxy = nullptr;  // 2-bit Q6_K proxy on drafter's own card when !head_on_main (freed in ~Impl)
     float *enc_norm = nullptr, *out_norm = nullptr, *conf_w = nullptr;
-    uint16_t *w1 = nullptr, *w2 = nullptr;
+    uint16_t* h_w1 = nullptr;         // pinned mapped host BF16 markov_w1 (freed in ~Impl)
+    const uint16_t* w1 = nullptr;     // device pointer for markov_w1 (mapped host or VRAM fallback)
+    uint16_t* w2 = nullptr;
     float* freq = nullptr;
     RopeTable rope;
     std::vector<float> mask_emb;

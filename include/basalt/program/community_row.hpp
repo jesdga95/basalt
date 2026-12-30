@@ -23,8 +23,9 @@ struct CommunityTest {
 };
 
 struct CommunityRow {
-    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, notes;   // notes is omitted when empty
-    // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16")
+    std::string submitter, date, commit, engine_version, preset, model, os, quant, kv, ple_io, notes;   // ple_io and notes are omitted when empty
+    // model: the adapter's model_name; kv: the KV cache format the engine reported ("int8", "fp16");
+    // ple_io: the n-gram table I/O mode ("direct" or "ram") reported by the engine for models with a PLE/Engram table
     std::vector<CommunityGpu> gpus;
     std::string cpu;           ///< "AMD Ryzen 9 9950X, 16 cores"; omitted when empty
     double ram_gib = 0, ram_gbps = 0;   ///< ram_gbps (host read speed) is omitted when 0
