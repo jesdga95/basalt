@@ -508,7 +508,7 @@ void Session::experts_beside(Work& w, int rows) {
     scan_fork_ = -1;
 }
 
-void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
+void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside, bool behind) {
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
@@ -521,7 +521,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
             prompt_->quantize_latent(w.lat, rows, stream_);
             scan_fork_ = mw.layer;
         } else {
-            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, behind ? nullptr : w.ex_rows, stream_);
         }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring);
@@ -739,6 +739,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         // so mid()'s latent_combine(..., w.latn) would overwrite w.xf before adapted_mlp() reads it.
         const bool scan_beside = !fork && b.b.kind == Kind::Gdp && prompt_->own_scan_bufs() &&
                                  !touched(w, At::Up) && !touched(w, At::Down);
+        // A routed read's experts are still on their way while the mixer runs; their products come where scan_beside collects its rows.
+        const bool experts_behind = !fork && b.moe.layer >= 0 && prompt_->mixer_first() && !touched(w, At::Up) && !touched(w, At::Down);
         if (b.moe.layer >= 0) {
             StreamRead routed_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
             if (!fork) {
@@ -770,6 +772,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 cudaEventRecord(join_ev_, side_);
             } else if (scan_beside) {
                 moe_start(w, b.moe, w.xr, rows, true, true);
+            } else if (experts_behind) {
+                moe_start(w, b.moe, w.xr, rows, true, false, true);
             } else {
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
@@ -785,7 +789,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         // In the prompt path, moe_finish uses act_ (w.upd), which is dead after the ffn step consumes the mixer update.
         ffn(b, b.moe.sh_up, b.moe.sh_down, [&] {
-            if (scan_beside) finish();
+            if (scan_beside || experts_behind) finish();
         });
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);

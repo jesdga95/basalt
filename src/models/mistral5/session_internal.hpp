@@ -406,7 +406,7 @@ private:
                    bool keys_only, bool xq = false, int state = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void experts_beside(Work& w, int rows);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside = false, bool behind = false);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const BlockWeights* next = nullptr,
                     bool overlap = false);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);

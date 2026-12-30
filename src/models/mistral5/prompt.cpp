@@ -80,7 +80,7 @@ PromptPath::~PromptPath() {
     close_files();
     routed_close();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
-                          ahead_ev_, free_ev_[0], free_ev_[1], products_ev_, kv_src_ready_, kv_copied_})
+                          ahead_ev_, free_ev_[0], free_ev_[1], products_ev_, behind_ev_, kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);

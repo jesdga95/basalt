@@ -166,6 +166,10 @@ public:
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    /// Whether a layer's experts take longer to arrive than its mixer runs, which reads the same input: a routed read's do. The mixer then goes
+    /// first: experts() without an `out` only sends for them, and their products run in cpu_merge(). Their latent rows have to outlast the
+    /// mixer (inp_alias_: in a buffer it does not use), and copies from memory that is not page-locked would hold the host.
+    bool mixer_first() const { return routed_ && staging_ && link_free() && inp_alias_; }
     /// The CPU's rows of a routed read into `out` (after experts(), before the rows are combined). Nothing otherwise.
     void cpu_merge(float* out, cudaStream_t st);
     // A routed read: at most a chunk of rows, every expert off the card in RAM, no second card. Copying in all of them costs the
@@ -332,6 +336,7 @@ private:
     bool take_open(cudaStream_t st, int rows);
     bool write_tables(cudaStream_t st);
     void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    void routed_products(int l, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;
     // From a layer's last copy until the next layer's choices are back the link has nothing to do. So the experts that layer most likely
     // needs come over meanwhile, as many as fit into that time: its rows that chose them find them on the card, the others are split as before.
@@ -351,6 +356,8 @@ private:
     std::vector<RowTime> products_;                 // [layer] the time from its last copy until then,
     double products_ms_ = 0;                        // that of the last layer in the read,
     int products_layer_ = -1, products_rows_ = 0;   // and the layer that products_ev_ times
+    cudaEvent_t behind_ev_ = nullptr;               // mixer_first(): the layer's experts and tables have landed,
+    int behind_layer_ = -1, behind_rows_ = 0;       // whose products cpu_merge() still has to run
     uint64_t r_ahead_ = 0, r_ahead_hit_ = 0;
     struct PoolPair {
         int pair, expert;      // [row * n_used + choice]

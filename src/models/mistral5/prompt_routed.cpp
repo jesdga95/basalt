@@ -71,7 +71,7 @@ void PromptPath::routed_measure() {
         cudaEventCreate(&link_ev_[0]) == cudaSuccess && cudaEventCreate(&link_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&pass_link_ev_[0]) == cudaSuccess && cudaEventCreate(&pass_link_ev_[1]) == cudaSuccess &&
         cudaEventCreate(&ahead_ev_) == cudaSuccess && cudaEventCreate(&free_ev_[0]) == cudaSuccess && cudaEventCreate(&free_ev_[1]) == cudaSuccess &&
-        cudaEventCreate(&products_ev_) == cudaSuccess) {
+        cudaEventCreate(&products_ev_) == cudaSuccess && cudaEventCreate(&behind_ev_) == cudaSuccess) {
         copy_ms_.probed((double) m_.pack().experts[0].blob_bytes / (gbps * 1e6), all_locked_ ? 0 : held_copy_ms());
         pass_copy_ms_ = copy_ms_.locked;
         choices_.open(g.n_moe, g.n_expert, g.n_used);
@@ -293,7 +293,7 @@ void PromptPath::routed_end() {
                           card_rows_ > 0 ? 1e3 * card_ms_ / card_rows_ : 0.);
     }
     r_layers_ = r_copies_ = r_cpu_ = r_off_ = r_ahead_ = r_ahead_hit_ = 0;
-    ahead_layer_ = products_layer_ = -1;
+    ahead_layer_ = behind_layer_ = products_layer_ = -1;
     routed_ = false;
 }
 
@@ -388,7 +388,11 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         const size_t e = (size_t) ahead_[(size_t) k];
         tab_h_[e] = at, tab_h_[NE + e] = at + down_off;
     }
-    if (came) cudaStreamWaitEvent(st, ahead_ev_, 0);   // also before this layer's own copies: they are timed alone
+    // Without an `out` the mixer runs on `st` next. All copies in share one queue of the card, so the small ones for the products go right behind
+    // the layer's own too: on `st` they would wait there for the experts ahead, and the mixer with them.
+    const bool behind = out == nullptr;
+    const cudaStream_t link = behind ? copy_ : st;
+    if (came && !behind) cudaStreamWaitEvent(st, ahead_ev_, 0);   // also before this layer's own copies: they are timed alone
     for (int k = 0; k < copies; ++k) {
         const int e = order_[(size_t) k];
         uint8_t* to = routed_slot(routed_stage_.own_at(l, k));
@@ -403,13 +407,13 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         cnt_[(size_t) e] = 0;   // the card's
     }
     const auto timed = [&](auto&& copy) {
-        const bool begun = copies > 0 && (!locked || batch_dst_.size() == (size_t) copies) && cudaEventRecord(link_ev_[0], st) == cudaSuccess;
+        const bool begun = copies > 0 && (!locked || batch_dst_.size() == (size_t) copies) && cudaEventRecord(link_ev_[0], link) == cudaSuccess;
         copy();
-        if (begun && cudaEventRecord(link_ev_[1], st) == cudaSuccess) link_timed_ = copies, link_locked_ = locked;
+        if (begun && cudaEventRecord(link_ev_[1], link) == cudaSuccess) link_timed_ = copies, link_locked_ = locked;
     };
     if (locked) {
-        timed([&] { flush_copies(cudaMemcpyHostToDevice, st); });
-        cudaEventRecord(free_ev_[0], st);
+        timed([&] { flush_copies(cudaMemcpyHostToDevice, link); });
+        cudaEventRecord(free_ev_[0], link);
     }
     // the pool's share: jobs of up to MAXT rows an expert, the rows past its room in turns (cpu_merge)
     std::fill(quant_.begin(), quant_.begin() + rows, 0);
@@ -445,15 +449,24 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         });
         cudaEventRecord(free_ev_[0], st);
     }
-    queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, st, "the card's share of the choices");
-    queue_copy((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
-    queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, st, "a layer's expert table");
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids_d_, rows,
-                    (int64_t) rows * g.n_used, out, st, tier->fmt(l).sparse_down, tier->fmt(l).down_sectors);
-    if (cudaEventRecord(products_ev_, st) == cudaSuccess) products_layer_ = l, products_rows_ = rows;
+    queue_copy(ids_d_, ids_h_, (size_t) n * 4, cudaMemcpyHostToDevice, link, "the card's share of the choices");
+    queue_copy((void*) (up_ptrs_ + (size_t) l * NE), tab_h_, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, link, "a layer's expert table");
+    queue_copy((void*) (dn_ptrs_ + (size_t) l * NE), tab_h_ + NE, (size_t) NE * sizeof(void*), cudaMemcpyHostToDevice, link, "a layer's expert table");
+    if (!behind) routed_products(l, rows, out, st);
+    else if (cudaEventRecord(behind_ev_, link) == cudaSuccess) behind_layer_ = l, behind_rows_ = rows;
+    else throw std::runtime_error("mistral5 prompt: a layer's experts cannot be waited for");
     ++r_layers_, r_copies_ += (uint64_t) copies, r_cpu_ += (uint64_t) cpu_n_ + late_.size(), r_off_ += (uint64_t) off;
     copy_ahead(l + 1);
+}
+
+// The card's rows of layer `l`, whose experts and tables are on the card.
+void PromptPath::routed_products(int l, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const bk::cpu::NativeFmt& f = m_.tier()->fmt(l);
+    const size_t at = (size_t) l * g.n_expert;
+    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + at), reinterpret_cast<const unsigned long long*>(dn_ptrs_ + at),
+                    route_act_, rows, ids_d_, rows, (int64_t) rows * g.n_used, out, st, f.sparse_down, f.down_sectors);
+    if (cudaEventRecord(products_ev_, st) == cudaSuccess) products_layer_ = l, products_rows_ = rows;
 }
 
 void PromptPath::pool_turn() {
@@ -477,6 +490,10 @@ void PromptPath::pool_pair(const PoolPair& p) {
 }
 
 void PromptPath::cpu_merge(float* out, cudaStream_t st) {
+    if (behind_layer_ >= 0) {
+        cudaStreamWaitEvent(st, behind_ev_, 0);
+        routed_products(std::exchange(behind_layer_, -1), behind_rows_, out, st);
+    }
     if (!cpu_pending_) return;
     cpu_pending_ = false;
     const double ms = cpu_fut_.get();
