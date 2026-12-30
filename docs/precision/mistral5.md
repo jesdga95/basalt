@@ -92,12 +92,12 @@ Over the whole suite: top-1 agreement **97.32%**, PPL ratio **1.0053**. The erro
 [suite](quality-suite.md#design). Most of the weights are the release's own bits, and what the pack rounds (MXFP8 under the release's block
 scales) is the format the model was trained in.
 
-`--kv int8` is not scored in the main table above; a second card (`--gpu-mode peer`) runs the same expert bits on the peer
-card as on the main card. During prompt prefill (`PeerPrompt`), peer-resident routed experts accumulate their weighted
-latent outputs into an FP32 partial sum on the peer card, which is transferred to the main card and added into
-`latent_combine_add` before RMSNorm; the changed FP32 reduction order between local and peer slots can move a row by a few
-FP32 ulps (matching `latent_combine_add` parity within `< 1e-4` relative error vs FP64) and occasionally flip a close greedy
-tie-break on long prompts. The earlier peer implementation was scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode peer --kv fp8 --spec 0`, 491,059 assistant rows,
+`--kv int8` is absent from the main table above. In `--gpu-mode peer`, the peer card runs its resident experts with the same
+weights as the main card. During prompt prefill, `PeerPrompt` returns each peer result to its router slot. The main card
+then runs the usual `latent_combine` in slot order, even when every slot belongs to the peer.
+
+The following measurements cover an earlier implementation that added a peer subtotal before RMSNorm. It was scored
+on the full 417-conversation suite (`--gpu 0,1 --gpu-mode peer --kv fp8 --spec 0`, 491,059 assistant rows,
 `--quality-max-context 34000`, 2× RTX 5060 Ti 16 GB, 4,760 peer experts, 27 active `PeerPrompt` launches covering 149,514
 prompt tokens up to 31,051 tokens): baseline scores mean KLD **0.006026 ± 0.000160**, top-1 agreement **97.29 ± 0.06%**,
 and PPL ratio **1.005363 ± 0.000204**; peer prompt prefill scores mean KLD **0.006028 ± 0.000159**
