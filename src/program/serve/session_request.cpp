@@ -267,10 +267,10 @@ Flow SessionRequest::load_disk(const basalt::core::ConversationStore::Match& m, 
     bool failed = false;
     {
         // the future's end waits for the worker, so it never outlives what it reads and writes
+        const uint64_t start = runtime_.disk.landed();   // before the worker: bytes it lands at once are counted too
         std::future<bool> read = std::async(std::launch::async, [&] {
             return runtime_.disk.load(m, out, error, in_files ? &incoming_kv : nullptr);
         });
-        const uint64_t start = runtime_.disk.landed();
         uint64_t seen = start;
         do {
             // a STOP ends no running slot: its windows go on, as beside a prompt chunk
