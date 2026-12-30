@@ -130,6 +130,8 @@ public:
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
+    /// Bytes the loads have read from files so far, counted as they land: whether a load on another thread moves.
+    uint64_t landed() const { return landed_.load(std::memory_order_relaxed); }
 
     /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
     /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
@@ -272,7 +274,7 @@ private:
     std::timed_mutex write_mu_;               ///< held while a conversation's files are written
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
-    std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
+    std::map<std::string, int> reading_;      ///< files a load or a ConversationKvRead is reading: removed once it is done
     std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
@@ -282,6 +284,7 @@ private:
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;
     Stats stats_;
+    std::atomic<uint64_t> landed_{0};
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;
