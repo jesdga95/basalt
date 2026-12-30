@@ -444,8 +444,11 @@ bool FileExpertSource::plan_cache_complement(
     // (no explicit budget) backs every expert, so adaptive swaps need no spare place. A lend-only plan is eligible
     // too. arena_kind_ is settled after the shared attempt below, so a failed plan reports no shared kind.
     const bool want_adaptive = spares_want_ > 0 || xstage_cap_ > 0;
-    bool shared_canonical = !share_group.empty() && (bytes > 0 || lend || empty_deferred || lend_requested) && explicit_budget == 0;
-    const bool share_packed = !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
+    std::string identity;
+    // The packed retry needs the same stable file identity as the canonical mapping.
+    const bool can_share = !share_group.empty() && file_ && file_->identity(identity);
+    bool shared_canonical = can_share && (bytes > 0 || lend || empty_deferred || lend_requested) && explicit_budget == 0;
+    const bool share_packed = can_share && bytes > 0 && explicit_budget != 0 && !want_adaptive;
     const bool sharing = shared_canonical || share_packed;   // shared_canonical is cleared by the fallbacks below
 
     if (sharing) {
@@ -528,8 +531,7 @@ bool FileExpertSource::plan_cache_complement(
         }
         return true;
     };
-    std::string identity;
-    if ((bytes > 0 || shared_canonical) && sharing && file_->identity(identity)) {
+    if (sharing) {
         uint64_t fingerprint = shared_canonical
                                    ? complement_fingerprint(path_, identity, file_off_, region_bytes, canonical)
                                    : complement_fingerprint(path_, identity, file_off_, bytes, offsets);
