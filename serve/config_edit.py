@@ -17,7 +17,7 @@ import re
 import shlex
 import stat
 import subprocess
-import tempfile
+from serve.util.atomic_file import create_temp_file
 import threading
 import unicodedata
 from pathlib import Path
@@ -321,7 +321,7 @@ def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> st
 
 def _put(path: str, data: bytes, like: os.stat_result) -> None:
     """Write `path` atomically, readable by whoever could read the file `like` describes and by nobody else."""
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".basalt-config-", suffix=".tmp")
+    fd, tmp = create_temp_file(os.path.dirname(os.path.abspath(path)), prefix=".basalt-config-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)

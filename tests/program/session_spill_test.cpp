@@ -297,6 +297,7 @@ struct EngineCfg {
     int64_t queue_mib = 256;
     ParkMode mode = ParkMode::Auto;
     bool can_stream = true;
+    bool park_before_exit = false;
     size_t head_dim = 32;
     size_t run_bytes = 4096;
 };
@@ -424,6 +425,14 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
             CHECK(first.rt->spill_to_disk(/*at_exit=*/false, 1) == 1);
             first.rt->disk.flush();
         } else {
+            if (cfg.park_before_exit) {
+                first.rt->conversations.emplace(16u << 20, 4);
+                first.rt->conversations->set_spill(true);
+                first.rt->bs.resize(1);
+                (void) first.rt->park_idle_slot(-1);
+                CHECK(first.rt->live.empty() && first.rt->conversations->size() == 1);
+                CHECK(first.rt->disk.stats().written == 0);
+            }
             first.quit();
         }
         r.save_cells = first.sess->save_cells_calls;
@@ -474,7 +483,8 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
-void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed,
+                    size_t slots = 1) {
     remove_dir(dir);
     {
         EngineCfg cfg;
@@ -486,7 +496,7 @@ void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode
         e.rt->conversations.emplace(16u << 20, 4);
         e.rt->conversations->set_spill(e.rt->disk.enabled());
         e.run_gen(32, make_tokens(1024, 11));
-        e.rt->bs.resize(1);
+        e.rt->bs.resize(slots);
         if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
         else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
         CHECK(e.rt->live.empty());
@@ -597,6 +607,19 @@ void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     CHECK(between0.bcs == ctrl.bcs);
     CHECK(between0.reopened_tokens == 1023 && between0.follow_reply == ctrl.follow_reply);
 
+    // The session has released its cells. Only the RAM park can supply the restart.
+    for (int cap : {0, 1, 256}) {
+        EngineCfg cfg = base;
+        cfg.queue_mib = cap;
+        cfg.park_before_exit = true;
+        const auto parked = run_restart_case(base_dir + "-park" + std::to_string(cap), cfg, prompt1024, extra128);
+        CHECK(parked.save_cells == 1 && parked.cells_source == 0);
+        CHECK(parked.streamed == (cap == 256 ? 0u : 1u));
+        CHECK(parked.written == 1 && parked.bcs == ctrl.bcs);
+        CHECK(parked.reopened_tokens == 1023 && parked.restore_calls == 1 && parked.restored_pos == 1023);
+        CHECK(parked.follow_reply == ctrl.follow_reply);
+    }
+
     // Forced image with queue 0: skips the save without streaming or capturing.
     EngineCfg image0_cfg = base;
     image0_cfg.queue_mib = 0;
@@ -606,6 +629,15 @@ void test_pre_capture_queue_cap_spill_and_restart(const std::string& base_dir) {
     CHECK(image0.written == 0 && image0.streamed == 0 && image0.bcs.empty());
     CHECK(image0.reopened_tokens == 0 && image0.restore_calls == 0);
     CHECK(image0.follow_reply == cold.follow_reply);
+
+    // An existing park still respects forced image mode and the disk budget.
+    EngineCfg small_disk = auto0_cfg;
+    small_disk.disk_mib = 1;
+    for (auto cfg : {image0_cfg, small_disk}) {
+        cfg.park_before_exit = true;
+        const auto skipped = run_restart_case(base_dir + "-park-refused", cfg, prompt1024, extra128);
+        CHECK(skipped.written == 0 && skipped.bcs.empty() && skipped.restore_calls == 0);
+    }
 
     // Non-streaming model in auto with queue 0: skips the save cleanly.
     EngineCfg nostream_cfg = auto0_cfg;
@@ -728,6 +760,7 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
         test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+        test_idle_park(dir, pool, false, ParkMode::Auto, 0, false, /*slots=*/0);  // an engine without batch slots
         test_idle_image_short_ram(dir, pool, 0);
     }
     test_idle_image_short_ram(base_dir + "-idle", true, 256);

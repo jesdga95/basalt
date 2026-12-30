@@ -411,6 +411,15 @@ if(BUILD_TESTING)
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;neon")
   else()
     set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND Python3_Interpreter_FOUND)
+      basalt_cpu_test(NAME mxfp4_prefetch_test
+                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/kernels/cpu/mxfp4_prefetch_test.py
+                              "${CMAKE_CXX_COMPILER}"
+                              "$<FILTER:$<TARGET_OBJECTS:kernels_cpu>,INCLUDE,/mxfp4_avx2(_vnni)?([.]cpp)?[.]obj$>"
+                      COMMAND_EXPAND_LISTS)
+      set_tests_properties(mxfp4_prefetch_test PROPERTIES TIMEOUT 60 LABELS "cpu;avx2"
+                           DISABLED "$<NOT:$<CONFIG:Release>>")
+    endif()
   endif()
 
   # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
