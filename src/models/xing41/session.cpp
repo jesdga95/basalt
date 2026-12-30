@@ -352,6 +352,14 @@ int XingSession::max_window() const {
     return std::clamp(model_.spec_window(), 1, kExpertRows);
 }
 
+double XingSession::window_capture_ms() const {
+    double ms = 0.0;
+    for (int c = 0; c < cards_; ++c) {
+        if (forward_[c]) ms += forward_[c]->last_capture_ms();
+    }
+    return ms;
+}
+
 model::Result XingSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     draft_armed_ = false;
     if (!model_.mtp_enabled() || max_window() < 2 || n < 1) return {};

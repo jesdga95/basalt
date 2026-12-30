@@ -293,6 +293,7 @@ bool PromptMoe::ensure_buffers(int tokens, bool peer_share, std::string& err) {
 }
 
 void PromptMoe::release_buffers() {
+    prepared_layer_ = -1;
     if (core::ExpertTier* tier = m_.tier(card_)) tier->release_peer_reduce();
     if (!stage_[0].blobs && !scratch_base_) return;
     const core::OnDevice here(m_.card_device(card_));
@@ -360,6 +361,78 @@ void PromptMoe::group_pairs(int T, const int32_t* ids) {
     }
 }
 
+prefill::PeerShare::Layer PromptMoe::make_share_layer(int il) const {
+    const int F = m_.geo().n_ff_exp;
+    const ExpertLayer& el = m_.pack().experts[(size_t) il];
+    prefill::PeerShare::Layer sl;
+    sl.gu_type = el.gu_type;
+    sl.d_type = el.d_type;
+    sl.blob_bytes = el.blob_bytes;
+    sl.stride = stride_;
+    sl.gu_stride = stride_;
+    sl.down_off = m_.expert_layout(il).down_off;
+    sl.d_stride = stride_;
+    const bool nvfp4 = (el.gu_type == GGML_TYPE_NVFP4 || el.d_type == GGML_TYPE_NVFP4);
+    const int d_type = el.d_type;
+    const size_t stride = stride_;
+    const size_t tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
+    if ((F % 4) == 0) {
+        sl.act_quant = [F, nvfp4, d_type, stride, tail_off](const float* gu, void* hq,
+                                                            const prefill::PeerShare::Launch& l, void* stream) {
+            mmq::ClampedTails tails;
+            if (nvfp4) {
+                tails.blobs = l.stage + stride * (size_t) l.q0;
+                tails.stride = stride;
+                tails.tail_off = tail_off;
+                tails.bounds = l.bounds;
+                tails.n = l.n;
+            }
+            mmq::swiglu_clamped_quantize(gu, nullptr, hq, d_type, l.rows, F, /*limit=*/0.0f, stream,
+                                         nvfp4 ? &tails : nullptr, /*exact_exp=*/true);
+        };
+    } else {
+        sl.act = [F, nvfp4, stride, tail_off](const float* gu, float* h, const prefill::PeerShare::Launch& l,
+                                              void* stream) {
+            if (nvfp4) {
+                mmq::SwigluForm form;
+                form.tail_stride = stride;
+                mmq::swiglu(gu, h, l.rows, F, /*interleaved=*/false, stream,
+                            reinterpret_cast<const float*>(l.stage + stride * (size_t) l.q0 + tail_off), l.bounds,
+                            l.n, form);
+            } else {
+                kernels::swiglu_scaled(gu, gu + F, nullptr, nullptr, h, l.rows, F, 2 * (int64_t) F, stream);
+            }
+        };
+    }
+    return sl;
+}
+
+void PromptMoe::prepare_layer(int il) {
+    if (prepared_layer_ == il || il < 0 || il >= m_.geo().n_layers) return;
+    core::ExpertTier* tier = m_.tier(card_);
+    if (!tier) return;
+    const int tl = m_.tier_layer(il);
+    if (tl < 0) return;
+    prefill::PeerShare* share = tier->share_for(tl);
+    if (!share) return;
+    const int cap = share->stage_capacity();
+    if (cap <= 0) return;
+    const int NE = m_.geo().n_expert;
+    std::vector<prefill::PeerShare::Expert> ex;
+    ex.reserve((size_t) std::min(NE, cap));
+    for (int e = 0; e < NE && (int) ex.size() < cap; ++e) {
+        const core::ExpertTier::Source src = tier->locate(tl, e);
+        if (!src.peer) continue;
+        prefill::PeerShare::Expert x1;
+        x1.blob = src.peer;
+        x1.on_peer = true;
+        ex.push_back(x1);
+    }
+    if (ex.empty()) return;
+    share->prepare(make_share_layer(il), ex);
+    prepared_layer_ = il;
+}
+
 bool PromptMoe::start_peer(int il, int T, const float* x, const float* w, const std::vector<int>& experts, int64_t& at,
                            prefill::PeerShare::Reduce& red, std::vector<int32_t>& peer_counts, std::string& err) {
     red = prefill::PeerShare::Reduce{};
@@ -367,8 +440,6 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const float* w, const 
     if (experts.empty()) return true;
     const Geometry& g = m_.geo();
     const int K = g.n_used;
-    const int F = g.n_ff_exp;
-    const ExpertLayer& el = m_.pack().experts[(size_t) il];
     core::ExpertTier* tier = m_.tier(card_);
     const int tl = m_.tier_layer(il);
 
@@ -411,47 +482,7 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const float* w, const 
         ex.push_back(x1);
     }
 
-    prefill::PeerShare::Layer sl;
-    sl.gu_type = el.gu_type;
-    sl.d_type = el.d_type;
-    sl.blob_bytes = el.blob_bytes;
-    sl.stride = stride_;
-    sl.gu_stride = stride_;
-    sl.down_off = m_.expert_layout(il).down_off;
-    sl.d_stride = stride_;
-    const bool nvfp4 = (el.gu_type == GGML_TYPE_NVFP4 || el.d_type == GGML_TYPE_NVFP4);
-    const int d_type = el.d_type;
-    const size_t stride = stride_;
-    const size_t tail_off = el.blob_bytes - kernels::cpu::kNvfp4Tail;
-    if ((F % 4) == 0) {
-        sl.act_quant = [F, nvfp4, d_type, stride, tail_off](const float* gu, void* hq,
-                                                            const prefill::PeerShare::Launch& l, void* stream) {
-            mmq::ClampedTails tails;
-            if (nvfp4) {
-                tails.blobs = l.stage + stride * (size_t) l.q0;
-                tails.stride = stride;
-                tails.tail_off = tail_off;
-                tails.bounds = l.bounds;
-                tails.n = l.n;
-            }
-            mmq::swiglu_clamped_quantize(gu, nullptr, hq, d_type, l.rows, F, /*limit=*/0.0f, stream,
-                                         nvfp4 ? &tails : nullptr, /*exact_exp=*/true);
-        };
-    } else {
-        sl.act = [F, nvfp4, stride, tail_off](const float* gu, float* h, const prefill::PeerShare::Launch& l,
-                                              void* stream) {
-            if (nvfp4) {
-                mmq::SwigluForm form;
-                form.tail_stride = stride;
-                mmq::swiglu(gu, h, l.rows, F, /*interleaved=*/false, stream,
-                            reinterpret_cast<const float*>(l.stage + stride * (size_t) l.q0 + tail_off), l.bounds,
-                            l.n, form);
-            } else {
-                kernels::swiglu_scaled(gu, gu + F, nullptr, nullptr, h, l.rows, F, 2 * (int64_t) F, stream);
-            }
-        };
-    }
-
+    const prefill::PeerShare::Layer sl = make_share_layer(il);
     red.w_main = w;
     red.w_count = (int64_t) T * (int64_t) K;
     red.acc_dst = peer_acc_;
@@ -580,22 +611,26 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
 
     // Partition active experts between main GPU and Peer GPU (if present).
+    const bool had_prepared = (prepared_layer_ == il);
+    prepared_layer_ = -1;
     std::vector<int> main_e, peer_e;
     {
         std::vector<int> ram_all;
         int64_t main_rows = 0, peer_rows = 0;
         double main_bytes = 0.0;
         for (int e = 0; e < NE; ++e) {
-            if (!n_rows(e)) continue;
+            const int64_t nr = n_rows(e);
             const core::ExpertTier::Source src = tier->locate(tl, e);
-            if (share && src.peer) {
+            if (share && src.peer && (nr > 0 || had_prepared)) {
                 peer_e.push_back(e);
-                peer_rows += n_rows(e);
+                peer_rows += nr;
+            } else if (nr == 0) {
+                continue;
             } else if (share && src.pinned) {
                 ram_all.push_back(e);
             } else {
                 main_e.push_back(e);
-                main_rows += n_rows(e);
+                main_rows += nr;
                 if (!src.dev) main_bytes += (double) el.blob_bytes;
             }
         }

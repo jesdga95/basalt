@@ -255,13 +255,22 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     // 2. Layer-45 MLA + Full Lightning Indexer Attention (T = 1)
     kernels::rms_norm_rows(mtp_cur_, aw, s_.normed, 1, E, geo_.rms_eps, st);
     const DevTensor* w_qa = model_.tensor("mtp.attn_q_a.weight");
+    const DevTensor* w_kva = model_.tensor("mtp.attn_kv_a_mqa.weight");
+    const DevTensor* w_ik = model_.tensor("mtp.indexer.wk.weight");
     if (!quantize_act(s_.normed, 1, E, w_qa ? w_qa->type : -1, err)) return false;
-    if (!proj(w_qa, s_.normed, s_.q_a, 1, q_lora, E, err, /*q8_ready=*/true)) return false;
-    if (!proj(model_.tensor("mtp.attn_kv_a_mqa.weight"), s_.normed, s_.kv_a, 1, kv_lora + qk_rope, E, err,
-              /*q8_ready=*/true))
-        return false;
-    if (!proj(model_.tensor("mtp.indexer.wk.weight"), s_.normed, s_.ik, 1, idim, E, err, /*q8_ready=*/true))
-        return false;
+    if (dq8_ && q8x_mmvq_supported(E) && w_qa && w_kva && w_ik && w_qa->type == 8 && w_kva->type == 8 &&
+        w_ik->type == 8) {
+        const Q8xMat mats[3] = {
+            {w_qa->ptr, dq8_, s_.q_a, q_lora},
+            {w_kva->ptr, dq8_, s_.kv_a, kv_lora + qk_rope},
+            {w_ik->ptr, dq8_, s_.ik, idim},
+        };
+        q8x_mmvq(mats, 3, E, 1, st);
+    } else {
+        if (!proj(w_qa, s_.normed, s_.q_a, 1, q_lora, E, err, /*q8_ready=*/true)) return false;
+        if (!proj(w_kva, s_.normed, s_.kv_a, 1, kv_lora + qk_rope, E, err, /*q8_ready=*/true)) return false;
+        if (!proj(w_ik, s_.normed, s_.ik, 1, idim, E, err, /*q8_ready=*/true)) return false;
+    }
     if (!proj(model_.tensor("mtp.indexer.weights_proj.weight"), s_.normed, s_.iw, 1, ih, E, err)) return false;
 
     kernels::rms_norm_rows(s_.q_a, q_a_norm, s_.q_resid, 1, q_lora, geo_.lora_rms_eps, st);
@@ -373,11 +382,16 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
         const DevTensor* w_g = model_.tensor("mtp.ffn_gate_shexp.weight");
         const DevTensor* w_u = model_.tensor("mtp.ffn_up_shexp.weight");
         const DevTensor* w_d = model_.tensor("mtp.ffn_down_shexp.weight");
-        if (!proj(w_g, s_.normed, s_.ff_g, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_) ||
-            !proj(w_u, s_.normed, s_.ff_u, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_) ||
-            !swiglu_down(w_d, 1, sh, s_.sh_out, err)) {
-            return false;
+        if (q8x_mmvq_supported(E) && w_g && w_u && w_g->type == 8 && w_u->type == 8) {
+            const Q8xMat mats[2] = {{w_g->ptr, mtp_x_q8_, s_.ff_g, sh}, {w_u->ptr, mtp_x_q8_, s_.ff_u, sh}};
+            q8x_mmvq(mats, 2, E, 1, st);
+        } else {
+            if (!proj(w_g, s_.normed, s_.ff_g, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_) ||
+                !proj(w_u, s_.normed, s_.ff_u, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_)) {
+                return false;
+            }
         }
+        if (!swiglu_down(w_d, 1, sh, s_.sh_out, err)) return false;
     }
 
     core::JoinWord jw;

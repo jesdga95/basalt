@@ -96,13 +96,25 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
         int32_t* sel_s = s_.sel_idx + (size_t) a0 * (size_t) top_k;
         float* sub_s = s_.sub_out + (size_t) a0 * (size_t) E;
 
-        // 1. All projections reading `normed_s`: quantize once and reuse across q_a, kv_a, and indexer.wk.
+        // 1. All projections reading `normed_s`: quantize once and fuse Q8_0 decode GEMVs via q8x_mmvq.
         if (!quantize_act(normed_s, A, E, norm_wtype, err)) return false;
-        if (!proj(w_qa, normed_s, s_.q_a, A, q_lora, E, err, /*q8_ready=*/true)) return false;
-        if (!proj(w_kva, normed_s, s_.kv_a, A, kv_lora + qk_rope, E, err, /*q8_ready=*/true)) return false;
-        if (full_idx) {
-            if (!proj(w_ik, normed_s, s_.ik, A, idim, E, err, /*q8_ready=*/true)) return false;
-            if (!proj(w_iw, normed_s, s_.iw, A, ih, E, err)) return false;
+        const bool fuse_q8x = (A <= kMmvqCols) && dq8_ && q8x_mmvq_supported(E) && w_qa && w_kva &&
+                              w_qa->type == 8 && w_kva->type == 8 && (!full_idx || (w_ik && w_ik->type == 8));
+        if (fuse_q8x) {
+            Q8xMat mats[3];
+            int nm = 0;
+            mats[nm++] = {w_qa->ptr, dq8_, s_.q_a, q_lora};
+            mats[nm++] = {w_kva->ptr, dq8_, s_.kv_a, kv_lora + qk_rope};
+            if (full_idx) mats[nm++] = {w_ik->ptr, dq8_, s_.ik, idim};
+            q8x_mmvq(mats, nm, E, A, st);
+            if (full_idx && !proj(w_iw, normed_s, s_.iw, A, ih, E, err)) return false;
+        } else {
+            if (!proj(w_qa, normed_s, s_.q_a, A, q_lora, E, err, /*q8_ready=*/true)) return false;
+            if (!proj(w_kva, normed_s, s_.kv_a, A, kv_lora + qk_rope, E, err, /*q8_ready=*/true)) return false;
+            if (full_idx) {
+                if (!proj(w_ik, normed_s, s_.ik, A, idim, E, err, /*q8_ready=*/true)) return false;
+                if (!proj(w_iw, normed_s, s_.iw, A, ih, E, err)) return false;
+            }
         }
 
         // 2. Q_a RMSNorm (eps = lora_rms_eps = 1e-6) -> Q_b (and on full layers, indexer.wq_b) sharing q_resid.
@@ -152,13 +164,14 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t pos0,
                                               sel_s + (size_t) t0 * (size_t) top_k, st);
                 }
             } else {
+                const int use_stride = (A <= kMmvqCols && idx_graph_stride_ >= stride) ? idx_graph_stride_ : stride;
                 const int slice = std::min(A, kIdxScoreRows);
-                if (!ensure_scores_buf(slice, stride, err)) return false;
+                if (!ensure_scores_buf(slice, use_stride, err)) return false;
                 for (int t0 = 0; t0 < A; t0 += kIdxScoreRows) {
                     const int tw = std::min(kIdxScoreRows, A - t0);
                     dsa_indexer_topk(s_.iq + (size_t) t0 * (size_t) ih * (size_t) idim,
                                      s_.iw + (size_t) t0 * (size_t) ih, idx_cache, pos_s + t0, tw, ih, idim, top_k, fp8,
-                                     idx_scores_, stride, sel_s + (size_t) t0 * (size_t) top_k, st);
+                                     idx_scores_, use_stride, sel_s + (size_t) t0 * (size_t) top_k, st);
                 }
             }
         }

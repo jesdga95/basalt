@@ -4,11 +4,12 @@
 add_library(xing41_kernels STATIC
     src/models/xing41/kernels/ops.cu
     src/models/xing41/kernels/mla_dsa.cu
+    src/models/xing41/kernels/q8x.cu
 )
 target_include_directories(xing41_kernels
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(xing41_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(xing41_kernels PUBLIC kernels ${_gpu_runtime_target})
 
 add_library(model_xing41 STATIC
     src/models/xing41/adapter.cpp

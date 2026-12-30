@@ -1,6 +1,9 @@
 // src/models/xing41/forward.hpp - Xing4.1-Flash single-stream forward pass (MLA + DSA + IndexShare + Dense/MoE).
 #pragma once
 
+#include "basalt/core/expert_tier.hpp"
+#include "basalt/core/window_sync.hpp"
+#include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/pack.hpp"
 
 #include <cublas_v2.h>
@@ -75,6 +78,7 @@ public:
     int window_cap() const { return cap_; }
     uint64_t held_bytes() const { return held_bytes_; }
     uint64_t scratch_bytes() const;
+    double last_capture_ms() const { return last_capture_ms_; }
 
 private:
     struct Scratch {
@@ -138,6 +142,9 @@ private:
     bool run_layer_range(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err,
                          int logit_rows = 1);
     bool ensure_row_logits(std::string& err);
+    bool finish_pending_moe(std::string& err);
+    void invalidate_graphs();
+    bool prepare_graph_scores(int T, int64_t max_pos, std::string& err);
 
     // Layer-45 MTP drafter helpers (implemented in forward_mtp.cpp)
     bool init_mtp(std::string& err);
@@ -214,6 +221,26 @@ private:
     // Dynamic indexer score scratch
     float* idx_scores_ = nullptr;
     size_t idx_scores_floats_ = 0;
+    int idx_graph_stride_ = 0;
+
+    // Deferred CPU/Peer MoE join state (overlaps Layer l CPU/Peer finish with Layer l+1 Attention launch)
+    struct PendingMoe {
+        bool active = false;
+        int tl = -1;
+        core::ExpertTier* tier = nullptr;
+        core::PeerExperts* peer = nullptr;
+        bool cpu = false;
+        bool reading = false;
+        core::ExpertTier::Lookup lk{};
+        core::ExpertTier::Use use[kMaxSumRows]{};
+        core::JoinWord jw{};
+    } pend_;
+
+    // Per-(layer, T) decode CUDA graphs (Attention + residual + ffn_norm + Router/DenseMLP) and head graphs
+    bool graphs_on_ = true;
+    std::vector<cudaGraphExec_t> gx_layer_;   // [n_layers * kExpertRows]
+    cudaGraphExec_t gx_head_[kExpertRows]{};
+    double last_capture_ms_ = 0.0;
 
     // Multi-row verify logits [kExpertRows, n_vocab] on head card (allocated lazily when logit_rows > 1)
     float* row_logits_ = nullptr;
@@ -235,8 +262,12 @@ private:
     void* mtp_ex_scr_ = nullptr;
     float* mtp_ex_rows_ = nullptr;
 
-    // Per-window scratch
+    // Per-window scratch: persistent decode scratch (T <= kExpertRows) keeps CUDA graph pointers stable across prompts;
+    // wide prefill scratch (T > kExpertRows) is allocated lazily and freed on release_wide_window().
     Scratch s_{};
+    Scratch dec_s_{};
+    Scratch prefill_s_{};
+    void* dec_scratch_base_ = nullptr;
     void* scratch_base_ = nullptr;
     uint64_t scratch_bytes_ = 0;
     int cap_ = 0;

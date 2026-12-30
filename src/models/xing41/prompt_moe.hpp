@@ -60,6 +60,9 @@ public:
     bool start_ids(const int32_t* d_ids, int32_t* h_ids, int T, std::string& err);
     bool wait_ids(std::string& err);
 
+    /// Pre-stages Peer GPU resident experts for layer `il` while main GPU runs attention (no-op without PeerShare).
+    void prepare_layer(int il);
+
     /// Accumulates `out[t] += sum_k w[t][k] * expert(ids[t][k])(x[t])` over T tokens of layer `il`.
     /// Caller initializes `out` (to shared_experts output or zero) before calling.
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, std::string& err);
@@ -71,6 +74,7 @@ private:
     void group_pairs(int T, const int32_t* ids);
     bool start_peer(int il, int T, const float* x, const float* w, const std::vector<int>& experts, int64_t& at,
                     prefill::PeerShare::Reduce& red, std::vector<int32_t>& peer_counts, std::string& err);
+    prefill::PeerShare::Layer make_share_layer(int il) const;
     bool copy_expert(int il, int e, uint8_t* dst, std::string& err);
     void products(int il, int T, const uint8_t* blobs, const void* const* w_gu, const void* const* w_d,
                   const int32_t* bounds, int nb, int64_t pos, int64_t rows, int64_t max_rows);
@@ -128,6 +132,7 @@ private:
     uint8_t* cpu_act_ = nullptr;
     std::vector<int32_t> start_, fill_, pairs_;
     std::vector<int32_t> peer_tok_flat_, peer_pair_flat_;
+    int prepared_layer_ = -1;
 };
 
 }  // namespace basalt::models::xing41

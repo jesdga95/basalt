@@ -11,6 +11,8 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/router.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
@@ -21,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace basalt::models::xing41 {
@@ -292,17 +295,26 @@ XingForward::XingForward(XingSession& session, int card, std::string& err)
     if (card_ == model_.head_card() && model_.mtp_enabled() && model_.draft_tier()) {
         if (!init_mtp(err)) return;
     }
+    gx_layer_.assign((size_t) geo_.n_layers * (size_t) kExpertRows, nullptr);
 
     ok_ = true;
 }
 
 XingForward::~XingForward() {
     const core::OnDevice here(device_);
+    std::string ign;
+    (void) finish_pending_moe(ign);
     if (session_.stream(card_)) cudaStreamSynchronize(session_.stream(card_));
+    invalidate_graphs();
     free_mtp();
     if (row_logits_) cudaFree(row_logits_);
     prompt_moe_.reset();
     free_scratch();
+    invalidate_graphs();
+    if (dec_scratch_base_) {
+        cudaFree(dec_scratch_base_);
+        dec_scratch_base_ = nullptr;
+    }
     if (idx_scores_) cudaFree(idx_scores_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
@@ -349,56 +361,114 @@ void XingForward::free_prefill_kvb() {
     prefill_kvb_bytes_ = 0;
 }
 
+void XingForward::invalidate_graphs() {
+    bool any = false;
+    for (cudaGraphExec_t& ex : gx_layer_) {
+        if (ex) {
+            cudaGraphExecDestroy(ex);
+            ex = nullptr;
+            any = true;
+        }
+    }
+    for (cudaGraphExec_t& ex : gx_head_) {
+        if (ex) {
+            cudaGraphExecDestroy(ex);
+            ex = nullptr;
+            any = true;
+        }
+    }
+    if (any) cudaDeviceGraphMemTrim(device_);
+}
+
+bool XingForward::prepare_graph_scores(int T, int64_t max_pos, std::string& err) {
+    const int need_len = (int) std::max<int64_t>(max_pos + 1, 1);
+    if (idx_graph_stride_ >= need_len && idx_scores_floats_ >= (size_t) std::max(T, kExpertRows) * (size_t) idx_graph_stride_) {
+        return true;
+    }
+    int stride = (int) std::min<uint64_t>(session_.context(), 65536ull);
+    if (stride < need_len) {
+        stride = 4096;
+        while (stride < need_len && stride < (int) session_.context()) stride *= 2;
+        stride = std::min(stride, (int) session_.context());
+    }
+    stride = std::max(stride, need_len);
+    const size_t need_floats = (size_t) kExpertRows * (size_t) stride;
+    if (need_floats > idx_scores_floats_) {
+        invalidate_graphs();
+        if (!ensure_scores_buf(kExpertRows, stride, err)) return false;
+    } else if (idx_graph_stride_ != stride) {
+        invalidate_graphs();
+    }
+    idx_graph_stride_ = stride;
+    return true;
+}
+
 void XingForward::free_scratch() {
     if (scratch_base_) {
         cudaFree(scratch_base_);
         scratch_base_ = nullptr;
     }
-    s_ = Scratch{};
+    prefill_s_ = Scratch{};
+    s_ = dec_s_;
     scratch_bytes_ = 0;
     cap_ = 0;
 }
 
 bool XingForward::grow_scratch(int T, std::string& err) {
-    if (T <= cap_) return true;
+    auto bind_views = [](Scratch& dst, void* raw, const ScratchPlan& p) {
+        uint8_t* base = static_cast<uint8_t*>(raw);
+        auto at_f = [&](uint64_t off) { return reinterpret_cast<float*>(base + off); };
+        auto at_i = [&](uint64_t off) { return reinterpret_cast<int32_t*>(base + off); };
+        dst.pos = at_i(p.off_pos);
+        dst.x = at_f(p.off_x);
+        dst.normed = at_f(p.off_normed);
+        dst.sub_out = at_f(p.off_ffn_out);
+        dst.ffn_out = at_f(p.off_ffn_out);
+        dst.q_a = at_f(p.off_q_a);
+        dst.q_resid = at_f(p.off_q_resid);
+        dst.q = at_f(p.off_q);
+        dst.kv_a = at_f(p.off_kv_a);
+        dst.q_nope_ht_f16 = reinterpret_cast<uint16_t*>(base + p.off_q_nope_ht);
+        dst.q_lat = at_f(p.off_q_lat);
+        dst.o_lat = at_f(p.off_o_lat);
+        dst.o_ht = at_f(p.off_o_ht);
+        dst.o_th = at_f(p.off_o_th);
+        dst.iq = at_f(p.off_iq);
+        dst.ik = at_f(p.off_ik);
+        dst.iw = at_f(p.off_iw);
+        dst.idx_q_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_q_bf16) : nullptr;
+        dst.idx_k_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_k_bf16) : nullptr;
+        dst.idx_dots = p.has_tc_idx ? at_f(p.off_idx_dots) : nullptr;
+        dst.sel_idx = at_i(p.off_sel_idx);
+        dst.ff_g = at_f(p.off_ff_g);
+        dst.ff_u = at_f(p.off_ff_u);
+        dst.ff_h = at_f(p.off_ff_h);
+        dst.sh_out = at_f(p.off_sh_out);
+        dst.rlogits = at_f(p.off_rlogits);
+        dst.rids = at_i(p.off_rids);
+        dst.rweights = at_f(p.off_rweights);
+    };
+
+    if (T <= kExpertRows) {
+        if (!dec_scratch_base_) {
+            const ScratchPlan p = plan_scratch(geo_, kExpertRows);
+            if (!ck(cudaMalloc(&dec_scratch_base_, (size_t) p.total), "decode window scratch", err)) return false;
+            bind_views(dec_s_, dec_scratch_base_, p);
+            held_bytes_ += p.total;
+        }
+        s_ = dec_s_;
+        return true;
+    }
+
+    if (T <= cap_ && scratch_base_) {
+        s_ = prefill_s_;
+        return true;
+    }
     const ScratchPlan p = plan_scratch(geo_, T);
     free_scratch();
     if (!ck(cudaMalloc(&scratch_base_, (size_t) p.total), "window scratch", err)) return false;
-    uint8_t* base = static_cast<uint8_t*>(scratch_base_);
-    auto at_f = [&](uint64_t off) { return reinterpret_cast<float*>(base + off); };
-    auto at_i = [&](uint64_t off) { return reinterpret_cast<int32_t*>(base + off); };
-
-    s_.pos = at_i(p.off_pos);
-    s_.x = at_f(p.off_x);
-    s_.normed = at_f(p.off_normed);
-    s_.sub_out = at_f(p.off_ffn_out);
-    s_.ffn_out = at_f(p.off_ffn_out);
-
-    s_.q_a = at_f(p.off_q_a);
-    s_.q_resid = at_f(p.off_q_resid);
-    s_.q = at_f(p.off_q);
-    s_.kv_a = at_f(p.off_kv_a);
-    s_.q_nope_ht_f16 = reinterpret_cast<uint16_t*>(base + p.off_q_nope_ht);
-    s_.q_lat = at_f(p.off_q_lat);
-    s_.o_lat = at_f(p.off_o_lat);
-    s_.o_ht = at_f(p.off_o_ht);
-    s_.o_th = at_f(p.off_o_th);
-    s_.iq = at_f(p.off_iq);
-    s_.ik = at_f(p.off_ik);
-    s_.iw = at_f(p.off_iw);
-    s_.idx_q_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_q_bf16) : nullptr;
-    s_.idx_k_bf16 = p.has_tc_idx ? reinterpret_cast<uint16_t*>(base + p.off_idx_k_bf16) : nullptr;
-    s_.idx_dots = p.has_tc_idx ? at_f(p.off_idx_dots) : nullptr;
-    s_.sel_idx = at_i(p.off_sel_idx);
-
-    s_.ff_g = at_f(p.off_ff_g);
-    s_.ff_u = at_f(p.off_ff_u);
-    s_.ff_h = at_f(p.off_ff_h);
-    s_.sh_out = at_f(p.off_sh_out);
-    s_.rlogits = at_f(p.off_rlogits);
-    s_.rids = at_i(p.off_rids);
-    s_.rweights = at_f(p.off_rweights);
-
+    bind_views(prefill_s_, scratch_base_, p);
+    s_ = prefill_s_;
     scratch_bytes_ = p.total;
     cap_ = T;
     return true;
@@ -416,9 +486,11 @@ void XingForward::release_wide_window() {
     }
     free_prefill_kvb();
     if (idx_scores_ && idx_scores_floats_ > (size_t) kIdxScoreRows * 4096u) {
+        invalidate_graphs();
         cudaFree(idx_scores_);
         idx_scores_ = nullptr;
         idx_scores_floats_ = 0;
+        idx_graph_stride_ = 0;
     }
     if (mmq_cap_ > 0) {
         if (mmq_xq_) { cudaFree(mmq_xq_); mmq_xq_ = nullptr; }
@@ -722,35 +794,122 @@ bool XingForward::run_layer_range(const int32_t* tokens, int n_tokens, int64_t p
                                   std::string& err, int logit_rows) {
     const int E = geo_.n_embd;
     cudaStream_t st = session_.stream(card_);
+    last_capture_ms_ = 0.0;
+    const bool use_graph = graphs_on_ && n_tokens <= kExpertRows && (geo_.kv_lora % 128 == 0);
+    if (use_graph && !prepare_graph_scores(n_tokens, pos0 + n_tokens - 1, err)) return false;
 
+    // RAII safety: always drain any pending CPU/Peer MoE join on error exits so GPU wait_flag_ge never hangs.
+    struct PendGuard {
+        XingForward* self = nullptr;
+        ~PendGuard() {
+            if (self && self->pend_.active) {
+                std::string ign;
+                (void) self->finish_pending_moe(ign);
+            }
+        }
+    } pguard{this};
+
+    auto run_graph_part = [&](cudaGraphExec_t& ex, auto&& body) -> bool {
+        if (!use_graph) return body();
+        if (ex) {
+            return ck(core::window_sync::timed_graph_launch(ex, st), "decode graph launch", err);
+        }
+        // Drain any pending wait_flag_ge BEFORE first-time capture/instantiate (avoids CUDA driver lock inversion).
+        if (!finish_pending_moe(err)) return false;
+        const auto cap_t0 = std::chrono::steady_clock::now();
+        if (!ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "graph begin capture", err)) return false;
+        const kernels::PdlState prev_pdl = kernels::pdl_state();
+        kernels::pdl_state().on = kernels::pdl_requested();
+        kernels::pdl_state().plain = 1;
+        const bool ok_body = body();
+        kernels::pdl_state() = prev_pdl;
+        cudaGraph_t g = nullptr;
+        const cudaError_t ce_end = cudaStreamEndCapture(st, &g);
+        if (!ok_body || ce_end != cudaSuccess) {
+            if (g) cudaGraphDestroy(g);
+            if (ok_body) err = std::string("xing41 graph capture: ") + cudaGetErrorString(ce_end);
+            return false;
+        }
+        cudaGraphExec_t ne = nullptr;
+        const cudaError_t ce_inst = cudaGraphInstantiateWithFlags(&ne, g, 0);
+        cudaGraphDestroy(g);
+        last_capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap_t0).count();
+        if (ce_inst != cudaSuccess) {
+            if (ne) cudaGraphExecDestroy(ne);
+            err = std::string("xing41 graph instantiate: ") + cudaGetErrorString(ce_inst);
+            return false;
+        }
+        ex = ne;
+        return ck(core::window_sync::timed_graph_launch(ex, st), "decode graph first launch", err);
+    };
+
+    const bool do_peer_prep = (n_tokens > kExpertRows && prompt_moe_ != nullptr);
     for (int l = l_begin_; l < l_end_; ++l) {
-        const float* attn_norm = f32_weight(l, "attn_norm.weight", err);
-        if (!attn_norm) return false;
-        kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+        if (do_peer_prep && model_.has_experts(l)) prompt_moe_->prepare_layer(l);
+        const bool dense_l = geo_.is_dense_mlp(l);
+        cudaGraphExec_t& gx = gx_layer_[(size_t) l * (size_t) kExpertRows + (size_t) (n_tokens - 1)];
+        const bool ok_l = run_graph_part(gx, [&]() -> bool {
+            const float* attn_norm = f32_weight(l, "attn_norm.weight", err);
+            if (!attn_norm) return false;
+            kernels::rms_norm_rows(s_.x, attn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
 
-        if (!attention(l, s_.normed, n_tokens, pos0, err)) return false;
-        kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
+            if (!attention(l, s_.normed, n_tokens, pos0, err)) return false;
+            kernels::add_inplace(s_.x, s_.sub_out, (int64_t) n_tokens * E, st);
 
-        const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);
-        if (!ffn_norm) return false;
-        kernels::rms_norm_rows(s_.x, ffn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
+            const float* ffn_norm = f32_weight(l, "ffn_norm.weight", err);
+            if (!ffn_norm) return false;
+            kernels::rms_norm_rows(s_.x, ffn_norm, s_.normed, n_tokens, E, geo_.rms_eps, st);
 
-        if (!mlp(l, s_.normed, n_tokens, err)) return false;
-        kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+            if (dense_l) {
+                if (!mlp(l, s_.normed, n_tokens, err)) return false;
+                kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+            } else {
+                const float* gate = f32_weight(l, "ffn_gate_inp.weight", err);
+                const float* bias = f32_weight(l, "ffn_exp_probs_b", err);
+                if (!gate || !bias) return false;
+                kernels::RouterArgs ra;
+                ra.n_expert = geo_.n_expert;
+                ra.n_embd = E;
+                ra.k = geo_.n_used;
+                ra.weight_scale = geo_.routed_scale;
+                ra.gate = kernels::RouterGate::Sigmoid;
+                for (int a0 = 0; a0 < n_tokens; a0 += kAttStripe) {
+                    const int A = std::min(kAttStripe, n_tokens - a0);
+                    kernels::router(s_.normed + (size_t) a0 * (size_t) E, gate, bias, A, ra, s_.rlogits,
+                                    s_.rids + (size_t) a0 * (size_t) geo_.n_used,
+                                    s_.rweights + (size_t) a0 * (size_t) geo_.n_used, st);
+                }
+            }
+            return true;
+        });
+        if (!ok_l) return false;
+
+        if (!dense_l) {
+            if (!mlp(l, s_.normed, n_tokens, err)) return false;
+            kernels::add_inplace(s_.x, s_.ffn_out, (int64_t) n_tokens * E, st);
+        }
     }
+
+    if (!finish_pending_moe(err)) return false;
 
     if (want_logits && card_ == model_.head_card()) {
         const int lr = std::clamp(logit_rows, 1, std::min(n_tokens, kExpertRows));
-        const float* out_norm = f32_weight(-1, "output_norm.weight", err);
-        if (!out_norm) return false;
-        const float* tail_x = s_.x + (size_t) (n_tokens - lr) * (size_t) E;
-        kernels::rms_norm_rows(tail_x, out_norm, s_.normed, lr, E, geo_.rms_eps, st);
-        if (lr == 1) {
-            if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err))
-                return false;
+        if (lr > 1 && !ensure_row_logits(err)) return false;
+        const bool head_graph = use_graph && (lr == n_tokens);
+        auto run_head = [&]() -> bool {
+            const float* out_norm = f32_weight(-1, "output_norm.weight", err);
+            if (!out_norm) return false;
+            const float* tail_x = s_.x + (size_t) (n_tokens - lr) * (size_t) E;
+            kernels::rms_norm_rows(tail_x, out_norm, s_.normed, lr, E, geo_.rms_eps, st);
+            if (lr == 1) {
+                return proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err);
+            }
+            return proj(model_.tensor("output.weight"), s_.normed, row_logits_, lr, geo_.n_vocab, E, err);
+        };
+        if (head_graph) {
+            if (!run_graph_part(gx_head_[lr - 1], run_head)) return false;
         } else {
-            if (!ensure_row_logits(err)) return false;
-            if (!proj(model_.tensor("output.weight"), s_.normed, row_logits_, lr, geo_.n_vocab, E, err)) return false;
+            if (!run_head()) return false;
         }
         last_logit_rows_ = lr;
     }

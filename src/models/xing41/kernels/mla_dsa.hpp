@@ -192,4 +192,21 @@ bool dsa_mla_attention_preabsorbed_f16(const float* q_lat, const float* q_full, 
                                        const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
                                        float attn_scale, bool fp8, uint16_t* o_lat_f16, void* stream);
 
+// ---- Fused multi-matrix Q8_0 decode GEMV (q8x.cu) ----
+
+inline constexpr int kQ8xMats = 4;
+
+struct Q8xMat {
+    const void* w = nullptr;   ///< Q8_0 weight [n_out, n_in]
+    const void* x = nullptr;   ///< Q8_1 activation [ncols, n_in]
+    float* y = nullptr;        ///< FP32 output [ncols, n_out]
+    int n_out = 0;
+};
+
+/// Whether `n_in` has a fused Q8x kernel specialization (1024, 2048, 4096, 8192).
+bool q8x_mmvq_supported(int n_in);
+
+/// Runs 1..kQ8xMats Q8_0 GEMVs sharing input width `n_in` and `ncols` (1..8) in a single fused launch.
+void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
+
 }  // namespace basalt::models::xing41

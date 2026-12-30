@@ -3,6 +3,7 @@
 
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -647,6 +648,62 @@ void test_mla_mma512(bool fp8) {
     check(diff < 3e-3, "mla_mma512 matches scalar FP32 within 3e-3");
 }
 
+void test_q8x_mmvq() {
+    std::mt19937 rng(7331);
+    const int K = 4096;
+    const int N0 = 1536, N1 = 576, N2 = 128;
+    const int bpr = K / 32;
+    auto make_q80 = [&](int N) {
+        std::vector<uint8_t> buf((size_t) N * (size_t) bpr * 34u);
+        std::uniform_int_distribution<int> qd(-120, 120);
+        for (int r = 0; r < N; ++r) {
+            for (int b = 0; b < bpr; ++b) {
+                uint8_t* p = buf.data() + ((size_t) r * bpr + b) * 34u;
+                // FP16 0.03125 = 0x2800
+                p[0] = 0x00;
+                p[1] = 0x28;
+                for (int i = 0; i < 32; ++i) p[2 + i] = static_cast<uint8_t>((int8_t) qd(rng));
+            }
+        }
+        return buf;
+    };
+    const auto w0 = make_q80(N0), w1 = make_q80(N1), w2 = make_q80(N2);
+    DevBuf<uint8_t> dw0(w0.size()), dw1(w1.size()), dw2(w2.size());
+    dw0.upload(w0);
+    dw1.upload(w1);
+    dw2.upload(w2);
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "q8x stream create");
+    for (int NC : {1, 4, 8}) {
+        auto hx = rand_vec(rng, (size_t) NC * K, 0.5f);
+        DevBuf<float> dx(hx.size());
+        dx.upload(hx);
+        DevBuf<uint8_t> dq8(basalt::kernels::native_q8_1_bytes(K, NC));
+        basalt::kernels::native_quantize_q8_1(dx.p, dq8.p, K, NC, st);
+
+        DevBuf<float> yr0((size_t) NC * N0), yr1((size_t) NC * N1), yr2((size_t) NC * N2);
+        DevBuf<float> yx0((size_t) NC * N0), yx1((size_t) NC * N1), yx2((size_t) NC * N2);
+        basalt::kernels::native_q8_0_mmvq(dw0.p, dq8.p, yr0.p, K, N0, NC, st);
+        basalt::kernels::native_q8_0_mmvq(dw1.p, dq8.p, yr1.p, K, N1, NC, st);
+        basalt::kernels::native_q8_0_mmvq(dw2.p, dq8.p, yr2.p, K, N2, NC, st);
+
+        const Q8xMat mats[3] = {
+            {dw0.p, dq8.p, yx0.p, N0},
+            {dw1.p, dq8.p, yx1.p, N1},
+            {dw2.p, dq8.p, yx2.p, N2},
+        };
+        q8x_mmvq(mats, 3, K, NC, st);
+        ck(cudaStreamSynchronize(st), "q8x_mmvq sync");
+        const double d0 = rel_l2(yx0.download(), yr0.download());
+        const double d1 = rel_l2(yx1.download(), yr1.download());
+        const double d2 = rel_l2(yx2.download(), yr2.download());
+        std::printf("  q8x_mmvq (K=%d, NC=%d, 3 mats): rel_l2=(%.3e, %.3e, %.3e)\n", K, NC, d0, d1, d2);
+        check(d0 < 1e-6 && d1 < 1e-6 && d2 < 1e-6, "q8x_mmvq matches native_q8_0_mmvq within 1e-6");
+    }
+    cudaStreamDestroy(st);
+}
+
 }  // namespace
 
 int main() {
@@ -665,6 +722,7 @@ int main() {
     test_tc_indexer(true);
     test_mla_mma512(false);
     test_mla_mma512(true);
+    test_q8x_mmvq();
     if (g_fail) {
         std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
         return 1;
