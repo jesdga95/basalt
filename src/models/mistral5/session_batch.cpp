@@ -40,12 +40,8 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     return true;
 }
 
-// Longer contexts launch per-segment index selection with the cache addresses and row ranges by value.
-// In the short window the kernels read all session-specific pointers and offsets from staged tables.
-bool Session::batch_captured() const {
-    return !segs_.empty() && !m_.experts()->peer() &&
-           std::all_of(segs_.begin(), segs_.end(), [&](const Seg& sg) { return sg.keys <= g_.top_k; });
-}
+// Both the recurrence and the indexer read the current window's row ranges and cache addresses on device.
+bool Session::batch_captured() const { return !segs_.empty() && !m_.experts()->peer(); }
 
 // On the leader: the experts' tables follow the last window's choices, the segments and their keys' bounds (the graph's
 // launches depend on them), every row's token and position to the card.
@@ -64,18 +60,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
-    int64_t most = 1;
+    batch_keys_ = 1;
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
-        most = std::max(most, keys);
+        batch_keys_ = std::max(batch_keys_, keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
     adapted_ = adapter_ >= 0;   // a batch's rows are all the base model's or all adapters'
-    // GDP launches by segment count and attention by the greatest key bound. The driver adds total rows.
-    key.insert(key.end(), {(uint64_t) v.n, (uint64_t) most, m_.experts()->off_card()});
+    // keys_of rounds up to a power of two capped at context. Only this bucket changes the indexer's grid and pitch.
+    key.insert(key.end(), {(uint64_t) v.n, (uint64_t) batch_keys_, m_.experts()->off_card()});
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card(), adapted_);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
@@ -139,7 +135,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, batch_keys_, true);
     } catch (const std::exception& e) {
         err = e.what();
         return false;

@@ -32,7 +32,41 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_segs_kernel
                             (int64_t) (blockIdx.x - first) * kDecScoreKeys);
 }
 
+// One block per segment and key tile. Intersect the device range with this pass before reading its cache.
+// The score stage masks each row at pos[r]+1 and skips short rows and tiles beyond the last visible key.
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_batch_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
+    const GdpSeg* __restrict__ segs, const uint8_t* const* __restrict__ row_idx, int64_t stride,
+    float* __restrict__ scores, int64_t ld, int base, int rows) {
+    bk::pdl_wait();
+    const GdpSeg& sg = segs[blockIdx.y];
+    const int first = max(0, sg.row0 - base), end = min(rows, sg.row0 + sg.rows - base);
+    for (int r = first; r < end; r += kDecScoreRows) {
+        if (r != first) __syncthreads();   // the preceding query tile has finished reading shared memory
+        idx_scores_decode_stage(qf, qw, pos, end, top_k, row_idx[sg.row0], stride, scores, ld, r,
+                                (int64_t) blockIdx.x * kDecScoreKeys);
+    }
+}
+
 }  // namespace
+
+void idx_select_batch(const float* qf, const float* qw, const int32_t* pos, int rows, const GdpSeg* segs, int count,
+                      const uint8_t* const* row_idx, int64_t stride, int heads, int top_k, int64_t max_keys,
+                      float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads || score_cap < max_keys) basalt::throw_runtime("mistral5 idx_select_batch: invalid score shape");
+    // Tiling by rows alone keeps the launches independent of the segments, even when a pass splits one.
+    const int pass = (int) std::min<int64_t>(rows, score_cap / max_keys);
+    const dim3 grid((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) count);
+    for (int base = 0; base < rows; base += pass) {
+        const int n = std::min(pass, rows - base);
+        bk::launch_pdl(idx_scores_batch_kernel, grid, dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream,
+                       qf + base * heads * kIdxDim, qw + base * heads, pos + base, top_k, segs, row_idx, stride,
+                       scores, max_keys, base, n);
+        check("idx_scores_batch");
+        idx_topk(scores, max_keys, pos + base, n, top_k, max_keys, sel + (size_t) base * top_k, scratch, stream);
+    }
+}
 
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream) {
