@@ -46,4 +46,5 @@ private:
     const uint8_t* guest_at(int layer, int expert, bool keep); std::vector<uint64_t> heat_at_;         ///< lab: [layer] the token its heat stands at (LAB_HEAT_ALL)
     std::vector<float> heat_;               ///< lab: [layer * n_expert + e]
     int64_t heated_ = 0, heated_card_ = 0; bool open_later(std::string& err); void later_land(bool wait); bool lands_late() const;   ///< lab: LAB_LAZY
+    void land_arrived(int layer); std::vector<uint8_t> arrived_;   ///< lab: ... the copies that are there take their places
     bool on_its_way(int layer, int e) const;   ///< lab: a copy of the expert to the card is queued or running

@@ -83,15 +83,9 @@ void ExpertTier::publish_held(cudaStream_t stream) {
         std::memcpy(counts_was_, counts_pin_, 64);
         cudaMemcpyAsync(counts_pin_, route_counts_, 64, cudaMemcpyDeviceToHost, stream);   // the windows until now; read at the next one's start
     }
-    if (addr_dev_ != nullptr && lands_late()) {   // lab: whatever has landed counts from this window on
-        size_t still = 0;
-        for (size_t i = 0; i < pending_.size(); ++i) {
-            const Pending p = pending_[i];
-            if (cudaEventQuery(events_[(size_t) p.event]) == cudaSuccess) apply(p);
-            else pending_[still++] = p;
-        }
-        pending_.resize(still);
-    }
+    // lab: whatever has landed counts from this window on. After a failure nothing does, but the table still goes out: an expert whose
+    // slot was claimed has left it, and the card must not find the next one's bytes under its name.
+    if (addr_dev_ != nullptr && lands_late()) land_arrived(-1);
     const size_t ne = (size_t) n_expert_;
     static const bool ram_counts = std::getenv("LAB_HELD_RAM") != nullptr;
     const bool flat = peers_.empty();

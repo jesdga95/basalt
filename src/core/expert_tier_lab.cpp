@@ -746,6 +746,30 @@ bool ExpertTier::lands_late() const {
     return on && span_ > 0 && homes_.main == 0 && peers_.empty();
 }
 
+// lab: the copies that have arrived take their places (layer < 0: every layer's), the others stay on the list. All are asked before any
+// takes its place, as in land(): a failed query fails the tier, and then nothing lands any more. land_all() drops the whole list.
+void ExpertTier::land_arrived(int layer) {
+    if (tier_failed_ || pending_.empty()) return;
+    arrived_.assign(pending_.size(), 0);
+    for (size_t i = 0; i < pending_.size(); ++i) {
+        if (layer >= 0 && pending_[i].layer != layer) continue;
+        const cudaError_t ce = cudaEventQuery(events_[(size_t) pending_[i].event]);
+        if (ce != cudaSuccess && ce != cudaErrorNotReady) {
+            basalt::log::error(s_.area.c_str(), "tier late landing layer %d expert %d: %s", pending_[i].layer, pending_[i].expert, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+        arrived_[i] = ce == cudaSuccess;
+    }
+    size_t still = 0;
+    for (size_t i = 0; i < pending_.size(); ++i) {
+        const Pending p = pending_[i];
+        if (arrived_[i]) apply(p);
+        else pending_[still++] = p;
+    }
+    pending_.resize(still);
+}
+
 bool ExpertTier::on_its_way(int layer, int e) const {
     if (bulk_late_ && bulk_src_[(size_t) layer * n_expert_ + e] != 0) return true;   // lab: with the refill behind a prompt
     for (const Pending& p : pending_)
