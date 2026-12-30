@@ -62,11 +62,10 @@ public:
     VisionEncoder(const VisionEncoder&) = delete;
     VisionEncoder& operator=(const VisionEncoder&) = delete;
 
-    /// Stages the projector `mp` (a deepseek41v file) on the current device. When the tower has more than two layers
-    /// and page-locked host memory is available, only the global weights and two device layer slots reside in VRAM and
-    /// layers stream asynchronously over a copy stream; otherwise all weights upload resident. `blas` is opened here when
-    /// it is not yet, and must outlive the encoder. False when the card has no room for the weights; no CUDA error is
-    /// left behind.
+    /// Stages the deepseek41v projector on the current device. Towers with more than two layers keep the global
+    /// weights and two layer slots in VRAM. If pinning fails, copies from pageable host memory can block the host
+    /// but use the same two slots. Smaller towers stay resident. Opens `blas` if needed. It must outlive the encoder.
+    /// Returns false if the weights do not fit and leaves no CUDA error behind.
     bool init(const basalt::vision::Mmproj& mp, VisionBlas& blas, std::string& err);
     /// Sizes the work buffers for `plan` (they only grow); false with `err` when the card has no room for them, and the
     /// caller makes room. No CUDA error is left behind.
