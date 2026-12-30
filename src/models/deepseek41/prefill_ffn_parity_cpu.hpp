@@ -118,7 +118,7 @@ inline void test_cpu_rows(Verdict& v, cudaStream_t st, int n, int ff, float limi
 // pool) against the GPU STQ routed path's rows over the same blobs - fused exl3_expert_grouped at <= kStqFusedRows,
 // FP16 dequant + clamped-SwiGLU cuBLAS GEMMs above. The fused rate covers 2 x 6-row experts; the GEMM rate covers 4
 // x 40-row experts over 160 distinct tokens (>= 128, so run() takes the parallel quantize branch). Cross-path bars:
-// fused <= 5e-3, GEMM <= 1e-2 (fp16-activation reference domain). Runs on the GPU in the :18033 bench window, not in QA.
+// fused <= 5e-3, GEMM <= 1e-2 (fp16-activation reference domain). Needs a GPU/engine context to run.
 inline void test_cpu_rows_exl3(Verdict& v, cudaStream_t st, int n, int ff, float limit) {
     using namespace basalt::models::deepseek41;
     namespace cpu = basalt::kernels::cpu;
@@ -258,7 +258,7 @@ inline void test_cpu_rows_exl3(Verdict& v, cudaStream_t st, int n, int ff, float
             std::printf("EXL3 CPU rows (%s rate %d expert %d, %d rows): max_abs %.3g rms_rel %.3g\n",
                         fused ? "fused" : "GEMM", gu_t, k, rows, e.max_abs, e.rms_rel);
             v.expect(finite, "EXL3 CPU rows are finite");
-            const double bar = fused ? 5e-3 : 1e-2;   // measured: fused 1.74-1.76e-3; fp16-activation GEMM 2.69-2.92e-3
+            const double bar = fused ? 5e-3 : 1e-2;   // cross-path bar: the fused reference is tighter than the fp16-activation GEMM path
             char what[192];
             std::snprintf(what, sizeof(what),
                           "EXL3 CPU rows match the GPU STQ %s reference (rate %d expert %d, %d rows, rms_rel <= %s)",

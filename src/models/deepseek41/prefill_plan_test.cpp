@@ -836,8 +836,8 @@ int main() {
         CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 0.0, hw.size()) == 0);
         CHECK(stq_cpu_share_take(hr, hw, xb, 100000, 1e-12, hw.size()) == 0);
 
-        // W2-shaped widening control: with the W2 calibration rates and a 0.052 s span, the 0.039 s budget reaches past
-        // the old <=8-row head into the 9-24-row bucket and stops on the priced makespan.
+        // Widening control on a 3/16/60-row mix with link-bound rates and a 0.052 s span: the 0.039 s budget reaches
+        // past the old <=8-row head into the 9-24-row bucket and stops on the priced makespan.
         CpuPrefillRates w2;
         w2.link0 = 28.4e9;
         w2.batch_base_s = 1.902e-4;
