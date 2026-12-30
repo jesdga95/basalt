@@ -335,7 +335,7 @@ def convert(a) -> None:
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
             arch.check(kv, own)
-        arch.check_tensors({n: t for n, _, _, _, t in tensors})
+        arch.check_tensors({n: t for n, _, _, _, t in tensors}, kv)
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}

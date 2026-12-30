@@ -171,7 +171,7 @@ class SourceModel:
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
-        self.files = [GGUFFile(p) for p in self.paths]
+        self.files = [GGUFFile(p, keep_dims=True) for p in self.paths]   # remove writer padding only after identifying expert axes
         self.sizes = [p.stat().st_size for p in self.paths]
         check_split(self.files)
         arch_name = self.files[0].metadata.get("general.architecture")

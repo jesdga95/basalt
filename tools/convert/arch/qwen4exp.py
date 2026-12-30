@@ -157,7 +157,7 @@ class Qwen4Exp(Arch):
         return lic
 
     def check_tensors(self, tensors: dict, kv: dict | None = None) -> None:
-        if kv is not None and kv.get("general.architecture") != "qwen4exp":
+        if kv is not None and kv.get("general.architecture", "qwen4exp") != "qwen4exp":
             return
         t = tensors.get(PLE_TENSOR)
         if t is None:
