@@ -76,7 +76,8 @@ FullStage classify_full_stage(bool stage_ok, bool full_refused, bool pinned,
 Geometry small_vision_geo() {
     Geometry g;
     g.vision = true;
-    g.n_embd = g.v_width = 64; g.v_ff = 128; g.v_heads = 4;
+    // The shared attention tile consumes 128 columns per head, and packs require a multiple of 256.
+    g.n_embd = g.v_width = 256; g.v_ff = 128; g.v_heads = 2;
     g.v_patch = 14; g.v_merge = 2; g.v_image = 56; g.v_layers = 3;
     return g;
 }
@@ -122,7 +123,8 @@ int pageable_fallback_gpu_case() {
     Pack pack;
     pack.geo = small_vision_geo();
     const Geometry& g = pack.geo;
-    const uint64_t W = g.v_width, F = g.v_ff, E = g.n_embd, pp = 3ull * g.v_patch * g.v_patch, bf16 = W * pp * 2 + 1024;
+    const uint64_t W = g.v_width, F = g.v_ff, E = g.n_embd, pp = 3ull * g.v_patch * g.v_patch;
+    const uint64_t bf16 = std::max(W * pp * 2, W * W * 8) + 1024; // patch or merger, plus tensor offsets
     std::vector<uint16_t> weights(bf16 / 2);
     for (uint32_t i = 0, s = 1; i < weights.size(); ++i) {
         s = s * 1664525u + 1013904223u;
