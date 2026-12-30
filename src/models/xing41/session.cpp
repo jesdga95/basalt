@@ -352,6 +352,10 @@ int XingSession::max_window() const {
     return std::clamp(model_.spec_window(), 1, kExpertRows);
 }
 
+int XingSession::max_lookup_window() const {
+    return model_.wide_windows_asked() ? kExpertRows : 1;
+}
+
 double XingSession::window_capture_ms() const {
     double ms = 0.0;
     for (int c = 0; c < cards_; ++c) {

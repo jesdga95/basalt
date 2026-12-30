@@ -704,6 +704,30 @@ void test_q8x_mmvq() {
     cudaStreamDestroy(st);
 }
 
+void test_argmax_softmax_top1() {
+    std::mt19937 rng(9123);
+    const int V = 131072;
+    auto h = rand_vec(rng, V, 3.0f);
+    // Inject an exact tie to verify lowest-index tie-breaking.
+    h[42100] = 14.25f;
+    h[99001] = 14.25f;
+    DevBuf<float> d_log(V), d_conf(1);
+    DevBuf<int32_t> d_id(1);
+    d_log.upload(h);
+    argmax_softmax_top1(d_log.p, V, d_id.p, d_conf.p, nullptr);
+    ck(cudaDeviceSynchronize(), "argmax_softmax_top1 sync");
+    const int32_t got_id = d_id.download()[0];
+    const float got_conf = d_conf.download()[0];
+    double ref_sum = 0.0;
+    for (int i = 0; i < V; ++i) ref_sum += std::exp((double) h[i] - 14.25);
+    const double ref_conf = 1.0 / ref_sum;
+    const double rel = std::abs((double) got_conf - ref_conf) / std::max(ref_conf, 1e-12);
+    std::printf("  argmax_softmax_top1 (V=%d): id=%d (exp 42100) conf=%.7f (ref=%.7f rel=%.3e)\n",
+                V, got_id, got_conf, ref_conf, rel);
+    check(got_id == 42100, "argmax_softmax_top1 lowest-index tie break");
+    check(rel < 1e-5, "argmax_softmax_top1 matches FP64 softmax top-1 within 1e-5");
+}
+
 }  // namespace
 
 int main() {
@@ -723,6 +747,7 @@ int main() {
     test_mla_mma512(false);
     test_mla_mma512(true);
     test_q8x_mmvq();
+    test_argmax_softmax_top1();
     if (g_fail) {
         std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
         return 1;

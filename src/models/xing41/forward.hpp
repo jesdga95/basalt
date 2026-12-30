@@ -257,7 +257,10 @@ private:
     float* mtp_logits_ = nullptr;
     int32_t* mtp_pos_ = nullptr;
     int32_t* mtp_h_pos_ = nullptr;
-    float* mtp_h_logits_ = nullptr;
+    int32_t* mtp_pick_d_ = nullptr;
+    float* mtp_conf_d_ = nullptr;
+    int32_t* mtp_pick_h_ = nullptr;
+    float* mtp_conf_h_ = nullptr;
     void* mtp_x_q8_ = nullptr;
     void* mtp_ex_scr_ = nullptr;
     float* mtp_ex_rows_ = nullptr;

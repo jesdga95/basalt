@@ -209,4 +209,7 @@ bool q8x_mmvq_supported(int n_in);
 /// Runs 1..kQ8xMats Q8_0 GEMVs sharing input width `n_in` and `ncols` (1..8) in a single fused launch.
 void q8x_mmvq(const Q8xMat* mats, int n, int n_in, int ncols, void* stream);
 
+/// Computes argmax (lowest index on tie) and top-1 softmax probability over `logits[0..n_vocab)` on GPU.
+void argmax_softmax_top1(const float* logits, int n_vocab, int32_t* out_id, float* out_conf, void* stream);
+
 }  // namespace basalt::models::xing41

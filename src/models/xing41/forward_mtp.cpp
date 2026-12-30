@@ -79,12 +79,17 @@ bool XingForward::init_mtp(std::string& err) {
         !ck(cudaMalloc(&mtp_x_q8_, xq_b), "mtp_x_q8", err) ||
         !ck(cudaMalloc(&mtp_ex_scr_, scr_b), "mtp_ex_scr", err) ||
         !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_ex_rows_), exr_b), "mtp_ex_rows", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_pick_d_), sizeof(int32_t)), "mtp_pick_d", err) ||
+        !ck(cudaMalloc(reinterpret_cast<void**>(&mtp_conf_d_), sizeof(float)), "mtp_conf_d", err) ||
         !ck(cudaHostAlloc(reinterpret_cast<void**>(&mtp_h_pos_), pos_b, cudaHostAllocDefault), "mtp_h_pos", err) ||
-        !ck(cudaHostAlloc(reinterpret_cast<void**>(&mtp_h_logits_), log_b, cudaHostAllocDefault), "mtp_h_logits", err)) {
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&mtp_pick_h_), sizeof(int32_t), cudaHostAllocDefault),
+            "mtp_pick_h", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&mtp_conf_h_), sizeof(float), cudaHostAllocDefault),
+            "mtp_conf_h", err)) {
         free_mtp();
         return false;
     }
-    held_bytes_ += prev_b + emb_b + cat_b + cur_b + log_b + pos_b + xq_b + scr_b + exr_b;
+    held_bytes_ += prev_b + emb_b + cat_b + cur_b + log_b + pos_b + xq_b + scr_b + exr_b + 8u;
     mtp_ready_ = true;
     return true;
 }
@@ -97,11 +102,14 @@ void XingForward::free_mtp() {
     if (mtp_cur_) { cudaFree(mtp_cur_); mtp_cur_ = nullptr; }
     if (mtp_logits_) { cudaFree(mtp_logits_); mtp_logits_ = nullptr; }
     if (mtp_pos_) { cudaFree(mtp_pos_); mtp_pos_ = nullptr; }
+    if (mtp_pick_d_) { cudaFree(mtp_pick_d_); mtp_pick_d_ = nullptr; }
+    if (mtp_conf_d_) { cudaFree(mtp_conf_d_); mtp_conf_d_ = nullptr; }
     if (mtp_x_q8_) { cudaFree(mtp_x_q8_); mtp_x_q8_ = nullptr; }
     if (mtp_ex_scr_) { cudaFree(mtp_ex_scr_); mtp_ex_scr_ = nullptr; }
     if (mtp_ex_rows_) { cudaFree(mtp_ex_rows_); mtp_ex_rows_ = nullptr; }
     if (mtp_h_pos_) { cudaFreeHost(mtp_h_pos_); mtp_h_pos_ = nullptr; }
-    if (mtp_h_logits_) { cudaFreeHost(mtp_h_logits_); mtp_h_logits_ = nullptr; }
+    if (mtp_pick_h_) { cudaFreeHost(mtp_pick_h_); mtp_pick_h_ = nullptr; }
+    if (mtp_conf_h_) { cudaFreeHost(mtp_conf_h_); mtp_conf_h_ = nullptr; }
     mtp_prev_pos0_ = -1;
     mtp_keep_ = 0;
 }
@@ -415,29 +423,20 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     if (cpu || reading) dt->promote(0, lk);
     dt->mark_gap(st);
 
-    // 4. Shared output head: shared_head_norm -> output.weight -> argmax + softmax confidence
+    // 4. Shared output head: shared_head_norm -> output.weight -> GPU single-pass argmax + softmax confidence
     kernels::rms_norm_rows(mtp_cur_, sw, s_.normed, 1, E, geo_.rms_eps, st);
     if (!proj(model_.tensor("output.weight"), s_.normed, mtp_logits_, 1, geo_.n_vocab, E, err)) return false;
+    argmax_softmax_top1(mtp_logits_, geo_.n_vocab, mtp_pick_d_, mtp_conf_d_, st);
 
-    const int V = geo_.n_vocab;
-    if (!ck(cudaMemcpyAsync(mtp_h_logits_, mtp_logits_, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost, st),
-            "mtp logits download", err) ||
-        !ck(core::window_sync::host_sync(st), "mtp logits sync", err)) {
+    if (!ck(cudaMemcpyAsync(mtp_pick_h_, mtp_pick_d_, sizeof(int32_t), cudaMemcpyDeviceToHost, st),
+            "mtp pick download", err) ||
+        !ck(cudaMemcpyAsync(mtp_conf_h_, mtp_conf_d_, sizeof(float), cudaMemcpyDeviceToHost, st),
+            "mtp conf download", err) ||
+        !ck(core::window_sync::host_sync(st), "mtp pick sync", err)) {
         return false;
     }
-
-    int best = 0;
-    float best_v = mtp_h_logits_[0];
-    for (int v = 1; v < V; ++v) {
-        if (mtp_h_logits_[v] > best_v) {
-            best_v = mtp_h_logits_[v];
-            best = v;
-        }
-    }
-    double sum = 0.0;
-    for (int v = 0; v < V; ++v) sum += std::exp((double) mtp_h_logits_[v] - (double) best_v);
-    out_id = best;
-    out_conf = sum > 0.0 ? (float) (1.0 / sum) : 0.0f;
+    out_id = *mtp_pick_h_;
+    out_conf = *mtp_conf_h_;
     return ck(cudaGetLastError(), "mtp step", err);
 }
 

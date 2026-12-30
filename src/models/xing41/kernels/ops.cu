@@ -493,4 +493,102 @@ void put_words(const void* src, void* dst, int n_words, void* stream) {
     k_put_words<<<1, 256, 0, (cudaStream_t) stream>>>(s, reinterpret_cast<int*>(dst), n_words);
 }
 
+namespace {
+
+__global__ void k_argmax_softmax_top1(const float* __restrict__ logits, int n_vocab,
+                                      int32_t* __restrict__ out_id, float* __restrict__ out_conf) {
+    constexpr int kThreads = 256;
+    constexpr int kWarps = kThreads / 32;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float best_v = -INFINITY;
+    int32_t best_i = 0;
+    float sum = 0.0f;
+
+    auto update = [&](float v, int32_t idx) {
+        if (v > best_v || (v == best_v && idx < best_i)) {
+            sum = isfinite(best_v) ? (sum * expf(best_v - v) + 1.0f) : 1.0f;
+            best_v = v;
+            best_i = idx;
+        } else {
+            sum += expf(v - best_v);
+        }
+    };
+
+    const int vec4_n = n_vocab / 4;
+    const float4* __restrict__ v4 = reinterpret_cast<const float4*>(logits);
+    for (int j = tid; j < vec4_n; j += kThreads) {
+        const float4 q = v4[j];
+        const int32_t b = j * 4;
+        update(q.x, b);
+        update(q.y, b + 1);
+        update(q.z, b + 2);
+        update(q.w, b + 3);
+    }
+    for (int i = vec4_n * 4 + tid; i < n_vocab; i += kThreads) {
+        update(logits[i], i);
+    }
+
+    auto merge_pair = [](float& av, int32_t& ai, float& as, float bv, int32_t bi, float bs) {
+        if (bs == 0.0f) return;
+        if (as == 0.0f) {
+            av = bv;
+            ai = bi;
+            as = bs;
+            return;
+        }
+        if (bv > av || (bv == av && bi < ai)) {
+            as = as * expf(av - bv) + bs;
+            av = bv;
+            ai = bi;
+        } else {
+            as = as + bs * expf(bv - av);
+        }
+    };
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best_v, off);
+        const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, off);
+        const float os = __shfl_down_sync(0xffffffffu, sum, off);
+        merge_pair(best_v, best_i, sum, ov, oi, os);
+    }
+
+    __shared__ float s_v[kWarps];
+    __shared__ int32_t s_i[kWarps];
+    __shared__ float s_s[kWarps];
+    if (lane == 0) {
+        s_v[warp] = best_v;
+        s_i[warp] = best_i;
+        s_s[warp] = sum;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = lane < kWarps ? s_v[lane] : -INFINITY;
+        int32_t wi = lane < kWarps ? s_i[lane] : 0;
+        float ws = lane < kWarps ? s_s[lane] : 0.0f;
+#pragma unroll
+        for (int off = kWarps / 2; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, wv, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, wi, off);
+            const float os = __shfl_down_sync(0xffffffffu, ws, off);
+            merge_pair(wv, wi, ws, ov, oi, os);
+        }
+        if (lane == 0) {
+            *out_id = wi;
+            *out_conf = ws > 0.0f ? (1.0f / ws) : 0.0f;
+        }
+    }
+}
+
+}  // namespace
+
+void argmax_softmax_top1(const float* logits, int n_vocab, int32_t* out_id, float* out_conf, void* stream) {
+    if (n_vocab <= 0 || !logits || !out_id || !out_conf) return;
+    k_argmax_softmax_top1<<<1, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, out_id, out_conf);
+}
+
 }  // namespace basalt::models::xing41
