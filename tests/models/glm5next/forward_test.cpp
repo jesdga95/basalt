@@ -570,6 +570,16 @@ int main() {
         dr.tokens = bad.data();
         dr.n_tokens = 1;
         check(!sess->decode_window(dr).ok(), "a token id outside the vocab is refused");
+        // penalties are not taken: the window is Refused, and the session still runs the same window without them
+        basalt::kernels::SamplerParams penalised;
+        penalised.greedy = true;
+        penalised.penalty_last_n = 64;
+        penalised.penalty_freq = 0.1f;
+        dr.tokens = one.data();
+        dr.sampling = &penalised;
+        check(sess->decode_window(dr).status == basalt::model::Status::Refused, "a window with a penalty is refused");
+        dr.sampling = nullptr;
+        check(sess->decode_window(dr).ok(), "the session runs the same window without the penalty");
     }
 
     // --- the same tokens as one window and one token at a time, in both formats: a causal model cannot tell the two
