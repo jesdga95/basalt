@@ -58,6 +58,32 @@ int run_host_vmm_limit_test() {
         check(limit({{0, gib(0.25), false, 0}, second}, s) == 0, "a card at CUDA's headroom maps none");
     }
 
+    // Post-allocation headroom guard: trigger rollback before VRAM hits zero so staging still fits.
+    {
+        MappedVram ok{0, 0};
+        ok.add(0, gib(0.87), true, gib(1.61));
+        ok.add(1, gib(0.90), true, gib(1.80));
+        check(ok.has_headroom(), "cards above both CUDA and NVML headroom keep headroom");
+
+        MappedVram low_cuda{0, 0};
+        low_cuda.add(0, gib(0.25), true, gib(1.20));
+        low_cuda.add(1, gib(2.00), true, gib(2.00));
+        check(!low_cuda.has_headroom(), "card at CUDA 256 MiB headroom triggers rollback before query fails");
+
+        MappedVram low_nvml{0, 0};
+        low_nvml.add(0, gib(1.00), true, gib(0.50));
+        low_nvml.add(1, gib(2.00), true, gib(2.00));
+        check(!low_nvml.has_headroom(), "card at NVML 512 MiB headroom triggers rollback");
+
+        MappedVram no_nvml_ok{0, 0};
+        no_nvml_ok.add(0, gib(0.50), false, 0);
+        check(no_nvml_ok.has_headroom(), "without NVML, CUDA above 256 MiB keeps headroom");
+
+        MappedVram no_nvml_low{0, 0};
+        no_nvml_low.add(0, gib(0.25), false, 0);
+        check(!no_nvml_low.has_headroom(), "without NVML, CUDA at 256 MiB triggers rollback");
+    }
+
     // what the limits together leave: the least of them, none past one
     check(basalt::core::pin_left(gib(20), gib(36), gib(35)) == gib(1), "the tier's limit is nearer than the driver's budget");
     check(basalt::core::pin_left(gib(1), gib(36), gib(20)) == gib(1), "the driver's budget is nearer");

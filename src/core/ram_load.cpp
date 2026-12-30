@@ -603,7 +603,7 @@ bool RamAllocation::allocate(uint64_t bytes, bool pin, bool huge, bool all_devic
                     bool post_ok = true;
                     if constexpr (platform::kBoundHostRegistration) {
                         MappedVram after;
-                        post_ok = min_mapped_vram(after);
+                        post_ok = min_mapped_vram(after) && after.has_headroom();
                     }
                     if (!post_ok) {
                         vmm::free_host(data_, capacity_, at == nullptr);
