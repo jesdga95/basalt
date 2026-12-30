@@ -859,13 +859,18 @@ class Api(unittest.TestCase):
         unserved = [p for m in body["models"] if m["id"] != "Qwen4-35B-A3B" for p in m["packs"]]
         self.assertTrue(all(p["serve"] is None for p in unserved), unserved)
 
-    def test_an_unaliased_entry_shows_the_loaded_state_of_its_runtime_name(self):
+    def test_an_unaliased_entry_finds_its_runtime_row_through_the_pack_id(self):
+        # an entry without an alias is listed by the pack's file name but its runtime id is the id the pack names
+        # itself: the served state is found through router.service_for(file name) and that service's model id
         router = self.httpd.router
         front = router.front
         old = front.model
+        had_path = hasattr(front.engine, "model_path")
+        old_path = getattr(front.engine, "model_path", None)
         pack = Path(self.tmp.name) / "Qwen4-35B-A3B-NVFP4.basalt"
         pack.write_bytes(b"x" * 10)
-        front.model = pack.name                  # the runtime name an entry without an alias gets
+        front.model = "Qwen4-35B-A3B-NVFP4-Pack"
+        front.engine.model_path = str(pack)       # the service answers to the pack's file name too
         router.shared.config_entries = [{"model": str(pack)}]
         router.shared.config_dir = self.tmp.name
         try:
@@ -873,13 +878,18 @@ class Api(unittest.TestCase):
                 body = json.loads(r.read())
         finally:
             front.model = old
+            if had_path:
+                front.engine.model_path = old_path
+            else:
+                del front.engine.model_path
             router.shared.config_entries = []
             router.shared.config_dir = ""
         row = next(m for m in body["models"] if m["id"] == "Qwen4-35B-A3B")
         self.assertTrue(row["downloaded"] and row["configured"], row)
         listed = next(p for p in row["packs"] if p["file"] == pack.name)
         self.assertEqual(listed["alias"], pack.name)
-        self.assertEqual(listed["serve"], {"loaded": True, "loading": False, "asleep": False})
+        self.assertEqual(listed["serve"], {"loaded": True, "loading": False, "asleep": False},
+                         "the unaliased pack's serve state comes from its runtime row")
 
     def test_the_local_packs_carry_their_serve_state(self):
         router = self.httpd.router

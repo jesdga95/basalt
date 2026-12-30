@@ -65,8 +65,16 @@ def catalog_routes(router, shared):
             deleted = router.deleted_names()
 
             def attach_serve(pack: dict) -> None:
-                row = rows.get(pack.get("alias")) if pack.get("registered") else None
-                if row is None or pack.get("alias") in deleted:
+                alias = pack.get("alias")
+                if not pack.get("registered") or not alias:
+                    pack["serve"] = None
+                    return
+                # a service answers to the model id and to the pack's file name: an unaliased entry's catalog alias is
+                # the file name, while the runtime row is keyed by the id the pack names itself
+                svc = router.service_for(alias)
+                name = svc.model if svc is not None else alias
+                row = rows.get(name)
+                if row is None or name in deleted:
                     # a deleted model stays registered but shut until the next start: not one the server can load
                     pack["serve"] = None
                     return

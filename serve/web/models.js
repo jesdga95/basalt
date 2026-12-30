@@ -174,7 +174,7 @@ function card(model) {
   const badge = model.downloaded
     ? `<span class="mstate done" role="img" aria-label="${esc(BTI18N.t('models.badgeDownloaded'))}" title="${esc(BTI18N.t('models.badgeDownloaded'))}">${ICON.downloaded}</span>`
     : `<span class="mstate" role="img" aria-label="${esc(BTI18N.t('models.badgeNotDownloaded'))}" title="${esc(BTI18N.t('models.badgeNotDownloaded'))}">${ICON.notDownloaded}</span>`;
-  const isLive = packs.some(p => loaded.has(p.alias));
+  const isLive = packs.some(p => loaded.has(p.alias) || (p.serve && p.serve.loaded));
   const live = isLive ? `<span class="mstate hot" role="img" aria-label="${esc(BTI18N.t('ui.loaded'))}" title="${esc(BTI18N.t('ui.loaded'))}">${ICON.loaded}</span>` : "";
   const configured = model.configured
     ? `<span class="mstate cfg" role="img" aria-label="${esc(BTI18N.t('models.config'))}" title="${esc(BTI18N.t('models.config'))}">${ICON.configured}</span>` : "";

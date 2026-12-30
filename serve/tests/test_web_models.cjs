@@ -192,6 +192,24 @@ async function main() {
     console.log("models view: cards, packs, tags and the loaded mark pass");
   }
   
+  // a pack the catalog reports loaded marks its card even when the top bar stream names another runtime id
+  {
+    const { els, state, view } = boot();
+    const c = catalog();
+    c.models[1] = Object.assign({}, c.models[1], {
+      downloaded: true, configured: true,
+      packs: [{ alias: "Beta-File.basalt", file: "Beta-File.basalt", path: "/root/basalt-src/model/Beta-File.basalt",
+                size: 2 * 1024 ** 3, registered: true, serve: { loaded: true, loading: false, asleep: false } }],
+    });
+    state.answer = { status: 200, body: c };
+    view.start(); await tick();
+    view.state({ models: [{ id: "Beta-27B-Pack-Id", status: { value: "loaded" } }] });
+    assert.ok(els.grid.innerHTML.includes('data-live="1" data-model="Beta-27B"'),
+      "the catalog's loaded state marks the card when the runtime id is not the alias");
+    view.stop();
+    console.log("models view: a card follows the catalog's loaded state for an unaliased pack");
+  }
+
   // no local packs: the section stays empty
   {
     const { els, state, view } = boot();
