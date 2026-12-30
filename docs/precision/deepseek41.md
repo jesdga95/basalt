@@ -218,9 +218,25 @@ basalt-bench --model DeepSeek-V4.1-Flash-1214-UD-IQ1_M.basalt --gpu 0,1 --gpu-mo
 ### 1214 prompt planner
 
 On two 16 GiB cards at 360 W each, the peer-mode planner's cost estimates can move RAM experts between `moe_iq` on the main
-card and MMQ on the second, which changes their rounding. Scored with `--kld 100` against `dsv41-bf16-base.kld` (UD-IQ1_M,
-`--gpu-mode peer --kv fp8 --diag-tier-frozen`), all 25,500 rows match those of main at `98c3009b7` bit for bit. Those
-chunks prefill 257 tokens, so this is a short-prompt check: it does not test longer prompts, where the estimates change the plan.
+card, MMQ on the second card and the CPU, which changes their rounding. Scored with `--kld 100` against `dsv41-bf16-base.kld`
+(UD-IQ1_M, `--gpu-mode peer --kv fp8 --diag-tier-frozen`), all 25,500 rows match main's bit for bit. Those chunks prefill
+257 tokens.
+
+Longer prompts are scored against rows from the released `DeepSeek-V4.1-Flash-1214` weights run through DeepSeek's own
+inference code: 20 WikiText-2 validation windows, each 8,192 prompt tokens followed by 511 teacher-forced rows of 129,280 log
+probabilities (UD-IQ1_M, `--gpu 0,1 --gpu-mode peer --kv fp8 --max-context 262144 --spec 6 --peer-reserve-mib 600`). With
+frozen placement the split differs from main's in 702 of 780 layer steps, and 1,157 expert placements move between `moe_iq`
+and MMQ. Changes against main, paired over the windows with bootstrap 95% intervals; with moving placement each build ran
+twice and the two runs are averaged:
+
+| Placement | Decode window | Mean KLD | Top-1, points | PPL ratio |
+|---|---:|---|---|---|
+| moving | 3 | +0.000084 (-0.001419 to +0.001754) | +0.093 (-0.127 to +0.308) | 1.00017 (0.99744 to 1.00290) |
+| moving | 6 | +0.000409 (-0.001403 to +0.002186) | +0.181 (-0.054 to +0.440) | 0.99968 (0.99698 to 1.00232) |
+| frozen | 16 | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) |
+
+Main's second run against its first moved top-1 by -0.333 points (-0.597 to -0.078) at width 3 and -0.284 (-0.597 to
+-0.000) at width 6. In the frozen pair one main-card copy in layer 19 also differed.
 
 ### 1214 STQ packs
 
