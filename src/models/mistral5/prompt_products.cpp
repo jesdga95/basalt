@@ -347,7 +347,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                              mmq::read_past_bytes(el.gu_type, LT) == 0 && mmq::read_past_bytes(el.d_type, F) == 0;
         if (use_mmq) {
             // Native IQ/K-quant gateless experts on INT8 tensor cores via MMQ in bounded row tiles
-            // with reusable device scratch and pinned bounds readback.
+            // with reusable device scratch, max_rows = n (no per-tile host sync), and fused relu2 + quantize.
             if (!mmq_) mmq_ = std::make_unique<mmq::Context>();
             constexpr size_t kHiddenBudget = 96ull << 20;
             const int tile = std::max(1, std::min(rows, (int) (kHiddenBudget / ((size_t) k * (size_t) F * sizeof(float)))));
@@ -361,22 +361,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                              "mistral5 prompt mmq experts: out of device memory for hidden buffer");
             mmq_h_ = static_cast<float*>(h_raw);
             int32_t* id_tab = ensure_identity(mmq_ids_, mmq_ids_cap_, (size_t) max_pairs, st);
-            const size_t b_n = (size_t) NE + 1;
-            if (b_n > mmq_b_h_cap_) {
-                if (mmq_b_h_) { cudaFreeHost(mmq_b_h_); mmq_b_h_ = nullptr; mmq_b_h_cap_ = 0; }
-                if (cudaHostAlloc(&mmq_b_h_, b_n * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess)
-                    throw std::runtime_error("mistral5 prompt mmq experts: out of pinned host memory for bounds");
-                mmq_b_h_cap_ = b_n;
-            }
             for (int r0 = 0; r0 < rows; r0 += tile) {
                 const int n = std::min(tile, rows - r0);
                 const int pairs = n * k;
                 bk::moe_sort(ids + (size_t) r0 * k, n, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
-                cudaMemcpyAsync(mmq_b_h_, eb_.bounds, b_n * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-                cudaStreamSynchronize(st);
-                int maxr = 0;
-                for (int e = 0; e < NE; ++e) maxr = std::max(maxr, mmq_b_h_[e + 1] - mmq_b_h_[e]);
-                if (maxr <= 0) continue;
                 mmq::quantize(lat + (size_t) r0 * LT, eb_.tok, mmq_xq_, el.gu_type, LT, LT, pairs, st);
                 mmq::Product up;
                 up.w_ptrs = up_ptrs_ + (size_t) l * NE;
@@ -389,12 +377,11 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                 up.bounds = eb_.bounds;
                 up.ids = id_tab;
                 up.total_rows = pairs;
-                up.max_rows = maxr;
+                up.max_rows = n;
                 up.dst = mmq_h_;
                 up.ld_dst = F;
                 mmq_->run(up, st);
-                relu2(mmq_h_, mmq_h_, (int64_t) pairs * F, g.clamp, st);
-                mmq::quantize(mmq_h_, nullptr, mmq_xq_h_, el.d_type, F, F, pairs, st);
+                mmq::relu2_quantize(mmq_h_, mmq_xq_h_, el.d_type, pairs, F, g.clamp, st);
                 mmq::Product dn;
                 dn.w_ptrs = dn_ptrs_ + (size_t) l * NE;
                 dn.type = el.d_type;
@@ -406,7 +393,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
                 dn.bounds = eb_.bounds;
                 dn.ids = eb_.dst;
                 dn.total_rows = pairs;
-                dn.max_rows = maxr;
+                dn.max_rows = n;
                 dn.dst = out + (size_t) r0 * k * LT;
                 dn.ld_dst = LT;
                 mmq_->run(dn, st);
