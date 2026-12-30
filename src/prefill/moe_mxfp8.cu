@@ -712,7 +712,13 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             d[0] = lo.x; d[1] = lo.y; d[2] = hi.x; d[3] = hi.y;
                         } else {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            // Ada's FP8 MMA truncates low product bits even with FP32 output.
+                            // Widen exactly, then apply the same per-block scales.
+#if __CUDA_ARCH__ < 900
+                            kernels::mxmma::mma_e4m3_f32(d, af[mt], b0, b1);
+#else
                             kernels::mma_e4m3(d, af[mt], b0, b1);
+#endif
 #endif
                         }
                         acc[mt][r][0] = fmaf(d[0], fa0[mt] * fb0, acc[mt][r][0]);

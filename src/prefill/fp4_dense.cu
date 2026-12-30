@@ -13,6 +13,7 @@
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
 
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/silu.cuh"
 
@@ -56,12 +57,8 @@ __device__ __forceinline__ uint32_t e2m1_pair(float lo, float hi) {
         : "=h"(c) : "f"(lo), "f"(hi));   // the first source is the high nibble
     return (uint32_t) (c & 0xff);
 #else
-    const auto code = [](float v) -> uint32_t {
-        const float a = fabsf(v);
-        const uint32_t m = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
-        return m | (v < 0.0f && m ? 8u : 0u);
-    };
-    return code(lo) | (code(hi) << 4);
+    // Match cvt.rn.satfinite, including the sign of values rounded to zero.
+    return basalt::kernels::kv4_e2m1_code(lo) | (basalt::kernels::kv4_e2m1_code(hi) << 4);
 #endif
 }
 
@@ -171,21 +168,8 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
         uint32_t w[2] = {0, 0};
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-            unsigned short c;
-            asm("{ .reg .b8 t; cvt.rn.satfinite.e2m1x2.f32 t, %2, %1; cvt.u16.u8 %0, t; }"
-                : "=h"(c) : "f"(v[2 * j] * inv), "f"(v[2 * j + 1] * inv));   // the first source is the high nibble
-            w[j >> 2] |= (uint32_t) (c & 0xff) << (8 * (j & 3));
-#else
-            auto e2m1 = [](float val) -> uint32_t {
-                const float a = fabsf(val);
-                const uint32_t code = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3
-                                    : a <= 2.5f  ? 4 : a < 3.5f  ? 5 : a <= 5.0f  ? 6 : 7;
-                return code | (val < 0.0f && code ? 8u : 0u);
-            };
-            const uint32_t c = e2m1(v[2 * j] * inv) | (e2m1(v[2 * j + 1] * inv) << 4);
-            w[j >> 2] |= (c & 0xffu) << (8 * (j & 3));
-#endif
+            const uint32_t c = e2m1_pair(v[2 * j] * inv, v[2 * j + 1] * inv);
+            w[j >> 2] |= c << (8 * (j & 3));
         }
         *reinterpret_cast<uint2*>(codes + r * (cols / 2) + 8 * b) = make_uint2(w[0], w[1]);
         srow[(tile_base + b / 16) * kScaleTileBytes + (b & 15)] = (uint8_t) sb;
