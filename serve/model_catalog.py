@@ -13,10 +13,13 @@ so a pack copied there shows up on the page without a config edit, and the page 
 """
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
 from pathlib import Path
+
+from serve.config import config_dir, read_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCS = ROOT / "docs" / "models" / "models.json"
@@ -220,6 +223,15 @@ def write_settings(path, data: dict) -> None:
     except OSError as e:
         tmp.unlink(missing_ok=True)
         raise ValueError(f"cannot save the model folder: {e.strerror or e}") from None
+
+
+def attach(shared, config) -> None:
+    """The models page's starting state on shared: the --config file's model entries and directory, and the folder the
+    page chose for packs. Read once here; the page's routes re-read the config file as the console saves it."""
+    if config:
+        shared.config_entries = copy.deepcopy(read_config(config)["models"])
+        shared.config_dir = str(config_dir(config))
+    shared.model_dir = load_dir(shared)
 
 
 def load_dir(shared):
