@@ -151,7 +151,8 @@ modes it runs.
 ## Long prompts
 
 - Chunks are 16,384 tokens, halved down to 256 to fit memory. A rest of at most 4,096 tokens after the full chunks is
-  spread over them (16,484 tokens read as one chunk) when the larger workspace fits. Not on a split run or beside a second card's experts.
+  spread over them (a call of 16,484 tokens reads as one chunk) when the larger workspace fits. Not for a call of at most 16,384
+  tokens, on a split run or beside a second card's experts.
 - A read of more than 2,048 tokens normally gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
   a main card without homes gives back all its slots. Afterwards the planned slots reopen, empty, and refill from routing
   order; if the card cannot hold them all beside the prompt workspaces and KV growth, it opens the number that fits and
