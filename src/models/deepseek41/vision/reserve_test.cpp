@@ -340,7 +340,7 @@ int main() {
     const bool ok_small = enc.encode(small.rows, small.plan, out, err);
     check("small picture after the large one" + (ok_small ? std::string() : ": " + err), ok_small && same(out, ref_small));
 
-    // Multi-layer 2-slot streaming parity: 5-layer and 4-layer streamed vs forced-pageable resident must match
+    // Multi-layer 2-slot streaming parity: pinned and pageable transfers must match resident weights
     // bit-for-bit across consecutive encodes and buffer growth, and use strictly fewer device weight bytes.
     for (int layers : {5, 4}) {
         const std::string spath = (tmp.dir / ("ds41_vision_stream_" + std::to_string(layers) + ".gguf")).string();
@@ -350,15 +350,21 @@ int main() {
         const bool opened = smp.open(basalt::core::FileRange(spath), err, "deepseek41v");
         check(std::to_string(layers) + "-layer projector open", opened);
         if (!opened) continue;
-        VisionEncoder streamed, resident;
-        resident.set_fail_pinned_weights(true);
+        VisionEncoder streamed, resident, pageable;
+        resident.set_weight_test_mode(VisionEncoder::WeightTestMode::Resident);
+        pageable.set_weight_test_mode(VisionEncoder::WeightTestMode::Pageable);
         std::string serr, rerr;
         const bool init_ok = streamed.init(smp, blas, serr) && resident.init(smp, blas, rerr);
         check(std::to_string(layers) + "-layer streamed and resident init", init_ok);
         if (!init_ok) continue;
-        check(std::to_string(layers) + "-layer forced-pageable stays resident", !resident.layers_streamed());
-        if (!streamed.layers_streamed())
-            return skip("page-locked memory unavailable", "cannot exercise deepseek41 2-layer vision streaming");
+        check(std::to_string(layers) + "-layer reference stays resident", !resident.layers_streamed());
+        std::string perr;
+        if (!pageable.init(smp, blas, perr)) {
+            check("pageable init: " + perr, false);
+            continue;
+        }
+        check(std::to_string(layers) + "-layer pin refusal keeps the two-slot device budget",
+              pageable.layers_streamed() && pageable.device_weight_bytes() == streamed.device_weight_bytes());
         check(std::to_string(layers) + "-layer streamed weights smaller than resident",
               streamed.device_weight_bytes() < resident.device_weight_bytes());
         std::vector<float> s_small1, s_small2, r_small, s_large, r_large;
@@ -370,6 +376,11 @@ int main() {
         check(std::to_string(layers) + "-layer streamed multi-encode & growth vs resident bitwise parity",
               enc_ok && finite(s_small1) && finite(s_large) && same(s_small1, r_small) &&
                   same(s_small2, r_small) && same(s_large, r_large));
+        std::vector<float> out;
+        check(std::to_string(layers) + "-layer pageable parity across growth and reuse",
+              enc_ok && pageable.encode(small.rows, small.plan, out, perr) && same(out, r_small) &&
+                  pageable.encode(large.rows, large.plan, out, perr) && same(out, r_large) &&
+                  pageable.encode(small.rows, small.plan, out, perr) && same(out, r_small));
     }
 
     check("no CUDA error at the end", cudaDeviceSynchronize() == cudaSuccess && cudaGetLastError() == cudaSuccess);

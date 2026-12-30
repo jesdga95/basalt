@@ -76,8 +76,9 @@ public:
     int width() const;
     bool layers_streamed() const;
     size_t device_weight_bytes() const;
-    /// Test hook: makes the next `init` see the driver refuse page-locked memory and fall back to resident weights.
-    void set_fail_pinned_weights(bool fail);
+    /// Test the pin-refusal path and compare it against a fully resident reference.
+    enum class WeightTestMode { Normal, Pageable, Resident };
+    void set_weight_test_mode(WeightTestMode mode);
 
     struct Impl;
 

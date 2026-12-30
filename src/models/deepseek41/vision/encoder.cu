@@ -173,7 +173,7 @@ struct VisionEncoder::Impl {
     std::vector<Layer> L;
     uint8_t* host_image = nullptr;
     bool host_pinned = false;
-    bool fail_pinned_weights = false;
+    WeightTestMode weight_test_mode = WeightTestMode::Normal;
     bool layerwise = false;
     size_t o_layers = 0, layer_bytes = 0, wbytes = 0;
     uint8_t* d_weights = nullptr;
@@ -329,12 +329,14 @@ struct VisionEncoder::Impl {
         layer_bytes = (cur - o_layers) / (size_t) layers;
         wbytes = cur;
 
-        // Stage into page-locked host RAM for 2-layer async streaming when layers > 2; fall back to pageable + resident
-        // on refusal or when layers <= 2 (where streaming is unused and host_image is freed immediately after upload).
-        if (layers > 2) {
+        // The room calculation budgets two device layers even when pinning fails. Pageable transfers can
+        // block the host, but still use the same copy stream and slot fences.
+        layerwise = layers > 2 && weight_test_mode != WeightTestMode::Resident;
+        if (layerwise) {
             void* hbuf = nullptr;
-            const cudaError_t pin_err = fail_pinned_weights ? cudaErrorMemoryAllocation
-                                                            : cudaHostAlloc(&hbuf, wbytes, cudaHostAllocDefault);
+            const cudaError_t pin_err = weight_test_mode == WeightTestMode::Pageable
+                                            ? cudaErrorMemoryAllocation
+                                            : cudaHostAlloc(&hbuf, wbytes, cudaHostAllocDefault);
             if (pin_err == cudaSuccess) {
                 host_image = static_cast<uint8_t*>(hbuf);
                 host_pinned = true;
@@ -398,7 +400,6 @@ struct VisionEncoder::Impl {
             return false;
         }
 
-        layerwise = host_pinned && layers > 2;
         const size_t dev_bytes = layerwise ? (o_layers + 2 * layer_bytes) : wbytes;
         void* dbuf = nullptr;
         if (cudaMalloc(&dbuf, dev_bytes) != cudaSuccess) {
@@ -494,7 +495,7 @@ VisionEncoder::~VisionEncoder() = default;
 int VisionEncoder::width() const { return impl_->proj; }
 bool VisionEncoder::layers_streamed() const { return impl_->layerwise; }
 size_t VisionEncoder::device_weight_bytes() const { return impl_->d_weight_bytes; }
-void VisionEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }
+void VisionEncoder::set_weight_test_mode(WeightTestMode mode) { impl_->weight_test_mode = mode; }
 
 struct VisionBlas::Impl {
     cublasHandle_t blas = nullptr;

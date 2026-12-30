@@ -118,9 +118,10 @@ slots beside them adapt. The engine logs which at the start; no flag.
   `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The caches, prompts and images
   take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's global weights, two streamed
-  ViT layer slots (copying the next layer from page-locked host memory while the current one runs), and work buffers from
-  the tier's copies beside the homes (all the copies when those do not hold them), and the tier takes them back and
-  refills them when the pictures are read.
+  ViT layer slots and work buffers from the tier's copies beside the homes (all the copies when those do not hold them).
+  The encoder copies the next layer from page-locked host memory while the current one runs. If the driver refuses to pin
+  the weights, transfers from pageable memory can stall the host but still use just two device slots. The tier takes its
+  copies back and refills them when the pictures are read.
   The homes keep 1,152 MiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
   request's pictures can open the encoder at any time. `--vision off` reclaims that room: the homes keep shrinks by it, so where
   homes are live an off start plans more homes per layer than a dynamic one, and in copies-only regimes both flags plan alike.
