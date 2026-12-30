@@ -391,6 +391,8 @@ bool KvDiskBacking::RestoreSession::write_codes(int layer, int part, uint64_t by
                         return false;
                     }
                     vic.spilled = true;
+                    written_blocks_ += (uint64_t) vblks;
+                    written_batches_ += 1;
                     cv_.notify_all();
                     acquired = vbuf;
                 }

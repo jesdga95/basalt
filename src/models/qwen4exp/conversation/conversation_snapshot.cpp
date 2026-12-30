@@ -399,6 +399,20 @@ bool settle_resident(const QsaState& st, const ModelGeometry& g, int64_t upto, s
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
     return false;
 }
+
+// Rebuilds the compact INT8 prefetch index over complete restored blocks once pooled keys have arrived.
+bool index_restored(const QsaState& st, int64_t upto, bool index, std::string& error) {
+    if (!index || st.kv_disk == nullptr || st.idx_pooled == nullptr) return true;
+    const int64_t blocks = upto / basalt::kernels::qsa_real_shapes().idx_block;
+    if (blocks <= 0) return true;
+    basalt::kernels::kv_disk_idx_q8p_quantize_range(st.idx_pooled, st.idx_pooled_stride,
+                                                    st.kv_disk->prefetch_dev(st.kv_disk_layer), 0, blocks, nullptr);
+    if (const cudaError_t e = cudaStreamSynchronize(nullptr); e != cudaSuccess) {
+        error = std::string("conversation snapshot prefetch index restore: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
@@ -428,7 +442,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
             })) return false;
     }
     if (disk_restore && !disk_restore->finish(error)) return false;
-    return settle_resident(st, g, upto, error);
+    if (!settle_resident(st, g, upto, error)) return false;
+    return index_restored(st, upto, index, error);
 }
 
 bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<ConversationKvTarget>& targets,
@@ -496,8 +511,10 @@ bool conversation_kv_restore(ConversationKvRead& kv, const std::vector<Conversat
         error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
         return false;
     }
-    for (size_t j = 0; j < n; ++j)
+    for (size_t j = 0; j < n; ++j) {
         if (!settle_resident(*targets[j].state, g, upto, error)) return false;
+        if (!index_restored(*targets[j].state, upto, targets[j].include_index, error)) return false;
+    }
     return true;
 }
 
