@@ -917,13 +917,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                                                         models::kMuseglimmerReserve.mib, 0).mib * kMiB;
         pack.geo.chunk = auto_chunk(pack, req, want, kv, gran, rows, spare, c.free > w ? c.free - w : 0);
     }
-    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense)
-                                           : plan_single_card_placement(pack, req, want, kv, c.free, true, host_pinnable, adapters.dense);
+    // Place against the free the load will see after the weights go down (see kRuntimeBytes), so the
+    // embedding-spill decision matches the load's post-placement re-measure instead of the pre-start reading.
+    const uint64_t place_free = c.free > kRuntimeBytes ? c.free - kRuntimeBytes : 0;
+    const SingleCardPlacement pl = kv_auto ? plan_auto_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense)
+                                           : plan_single_card_placement(pack, req, want, kv, place_free, true, host_pinnable, adapters.dense);
     c.weights = pl.gpu_weights;
     c.reserve = pl.reserve;
     c.kv_full = pl.conv;
+    c.runtime = kRuntimeBytes;
     p.host.pinned = pl.host_embedding;
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    // The load re-measures free after placing the weights and refuses against that reading, which is
+    // kRuntimeBytes below the plan's pre-start reading minus the weights (see kRuntimeBytes). Size the
+    // verdict against the same figure so --gpu-plan does not say fits for a start the load refuses.
+    const uint64_t free_b = c.free > c.weights + c.runtime ? c.free - c.weights - c.runtime : 0;
     if (kv_auto) {   // plan()'s choice: every cell in VRAM, else the mixed layout
         kv_host_vmm = !device_kv_fits(kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, gran), req.kv_floor, pl.workspace,
                                       pl.reserve, pl.conv, free_b);

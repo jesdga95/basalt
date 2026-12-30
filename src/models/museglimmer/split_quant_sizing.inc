@@ -79,6 +79,9 @@ void check_stq_sizing(const basalt::model::GpuCards& c) {
                 const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq, false, kRows, false, -1, false, true);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace also stays bounded at 256K");
+                check(plan.cards.size() == 2 && plan.cards[0].runtime == kRuntimeBytes &&
+                          plan.cards[1].runtime == kRuntimeBytes,
+                      "split plan reports the post-placement runtime overhead on every card");
             }
 
             // Hold the layer cut fixed. Losing even one byte of the wider fit on either side

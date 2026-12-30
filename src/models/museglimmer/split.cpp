@@ -264,6 +264,9 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::plan_split(cards, ask.cards, spec, sk, p);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
+        // Reported so used() counts what the start takes past the weights (see kRuntimeBytes); the cut
+        // itself is sized from the cards' free readings and the load's split_fit re-measure, as before.
+        m.runtime = kRuntimeBytes;
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells, true) : kSplitMargin;
         const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.stq_trunk(), pack.mx8, rows, kv_host_vmm,
                                                   stage_slots, !ask.req.vision, true, pack.stq_drafter(), pack.drafter_blas) +

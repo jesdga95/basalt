@@ -229,6 +229,13 @@ inline constexpr uint64_t kAutoUncounted = 192ull << 20;
 /// What `auto` keeps free past device_kv_fits' sum when token_embd stays on the card: page rounding and an image encoder's
 /// modules past their estimate. Without it a start at the edge keeps the table and then cannot attach its KV.
 inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
+/// What the start takes on the card past the weights, before the workspace and one conversation: the CUDA context,
+/// cuBLAS handle, kernel modules and the image encoder's stage, loaded between the plan's free reading and the
+/// post-placement re-measure the load refuses against. Measured on an RTX 5080 (Windows): 0.94-1.28 GiB between the
+/// --gpu-plan free reading and the free left after placing the STQ-3.50 pack's weights (the spread is other
+/// processes' NVML growth, not the engine). The plan subtracts it so --gpu-plan's verdict matches the load's; the
+/// load itself still re-measures and refuses if less is actually free.
+inline constexpr uint64_t kRuntimeBytes = 1024ull << 20;
 
 /// Whether `--kv-resident auto` keeps every global layer in VRAM on one card: what `--kv-resident 0` starts with fits
 /// `free_b`, the card's free bytes beside its weights (no CUDA calls; CPU-testable). As there, several slots share the
