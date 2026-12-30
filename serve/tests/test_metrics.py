@@ -109,7 +109,7 @@ class Http(unittest.TestCase):
         self.engine.info = {"gpu_weight_bytes": 19756849562, "host_weight_bytes": 0, "host_embedding_bytes": 2576980378, "host_vision_bytes": 900000000, "spill_experts": 0, "spill_total": 0, "spill_bytes": 0}
         e = self.call("/metrics")[1]["engine"]
         self.assertEqual((e["host_weight_bytes"], e["host_embedding_bytes"], e["expert_total"], e["spill"]), (0, 2576980378, 0, None))
-        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "console-experts.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("num(eng.host_weight_bytes)", js)          # the page tells a dense model by the field only it reports
         self.assertIn("function drawWeights", js)
@@ -120,7 +120,7 @@ class Http(unittest.TestCase):
         self.assertNotIn("Vision encoder in RAM", js)
 
     def test_the_experts_card_reads_the_engine_when_there_is_no_ledger(self):
-        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
+        js = "\n".join((TEMPLATE.parent / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "console-experts.js", "app.js"))
         en = (TEMPLATE.parent / "web/i18n-en.js").read_text(encoding="utf-8")   # English wording lives in the dictionary
         self.assertIn("eng.expert_slots >= eng.expert_total", js)
         self.assertIn("All in VRAM", en)
@@ -235,6 +235,39 @@ class Http(unittest.TestCase):
         timed, rejected = list(self.svc.monitor.records)
         self.assertEqual(self.call("/api/monitor?id=" + timed["id"])[1]["timings"]["predicted_per_second"], 50)
         self.assertEqual(self.call("/api/monitor?id=" + rejected["id"])[1]["timings"], {})
+
+    def test_monitor_reads_responses_terminal_event_timings(self):
+        # Streaming /v1/responses terminal events carry top-level timings (PR #4820); Monitor must record them on both
+        # response.completed and response.incomplete, overriding any earlier note_timings fallback and copying the dict.
+        for kind, terminal_rate in (("response.completed", 75.0), ("response.incomplete", 60.0)):
+            rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+            self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+            payload = {"predicted_per_second": terminal_rate, "predicted_n": 4}
+            events = [
+                {"type": "response.created", "response": {"id": "resp_1"}, "timings": {"predicted_per_second": 999.0}},
+                {"type": "response.output_text.delta", "delta": "hi"},
+                {"type": kind, "response": {"id": "resp_1", "usage": {"input_tokens": 3, "output_tokens": 4}},
+                 "timings": payload},
+            ]
+            self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+            payload["predicted_per_second"] = 1.0   # caller mutation must not alter the recorded copy
+            self.svc.monitor.finish()
+            detail = self.call("/api/monitor?id=" + rec["id"])[1]
+            self.assertEqual(detail["timings"]["predicted_per_second"], terminal_rate)
+            self.assertEqual(detail["timings"]["predicted_n"], 4)
+            self.assertEqual(detail["usage"], {"input_tokens": 3, "output_tokens": 4})
+
+        # A subsequent request whose terminal event has no timings keeps its own note_timings fallback.
+        rec = self.svc.monitor.begin("/v1/responses", {"model": "basalt", "input": "hi", "stream": True})
+        self.svc.monitor.note_timings({"predicted_per_second": 25.0, "predicted_n": 2})
+        events = [
+            {"type": "response.output_text.delta", "delta": "ok"},
+            {"type": "response.completed", "response": {"id": "resp_2", "usage": {"input_tokens": 2, "output_tokens": 1}}},
+        ]
+        self.assertEqual(list(self.svc.monitor.capture(events, "responses")), events)
+        self.svc.monitor.finish()
+        detail = self.call("/api/monitor?id=" + rec["id"])[1]
+        self.assertEqual(detail["timings"], {"predicted_per_second": 25.0, "predicted_n": 2})
 
     def test_api_monitor_shell_and_empty_trace(self):
         with urllib.request.urlopen(self.base + "/api-monitor", timeout=10) as r:

@@ -33,7 +33,7 @@ static void plan_split_memory(const model::MemoryAsk& ask, const GgufFile& gg, c
         kv.layer_token.push_back((slots * dense::session_layer_bytes(g, il, o.max_context + 1024, o.kv_format(), o.kv_resident) - at) / 1024);
     }
     model::plan_split(ask.req.gpus, ask.cards, spec, kv, p);
-    const uint64_t scratch = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = dense::shared_bytes(g, o, true);
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = split_keep(i, reserve_mib);
@@ -152,7 +152,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
     const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
     if (loaded + reserve > c.free) {
         p.why = "qwen35: out of device memory for " + std::to_string((unsigned long long) (loaded >> 20)) + " MiB of weights";

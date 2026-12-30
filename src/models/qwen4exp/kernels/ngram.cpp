@@ -696,10 +696,22 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
+        std::unique_ptr<uint8_t[]> raw(new uint8_t[n * impl_->rb]);
+        const auto ticket = impl_->reader.issue(rows, n, raw.get());
         if (!impl_->reader.collect(ticket, err, spin)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        if (n >= 1024) {
+            struct Ctx { const Impl* im; const uint32_t* rows; const uint8_t* raw; float* out; size_t n; } ctx{
+                impl_, rows, raw.get(), out, n};
+            constexpr size_t kChunk = 128;
+            gather_pool().run([](const void* p, size_t c) {
+                const Ctx& x = *static_cast<const Ctx*>(p);
+                const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+                for (size_t i = c * kChunk; i < i1; ++i)
+                    x.im->decode(x.rows[i], x.raw + i * x.im->rb, x.out + i * x.im->hd);
+            }, &ctx, (n + kChunk - 1) / kChunk);
+        } else {
+            for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.get() + i * impl_->rb, out + i * impl_->hd);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -732,8 +744,9 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
 
 bool PleTable::warm_rows(const uint32_t* rows, size_t n_tokens, std::string& err) {
     if (impl_->mode != PleIo::Direct) return true;
-    std::vector<uint8_t> raw(n_tokens * (size_t) PLE_N_HEADS * impl_->rb);
-    return impl_->reader.collect(impl_->reader.issue(rows, n_tokens * (size_t) PLE_N_HEADS, raw.data()), err);
+    const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    std::unique_ptr<uint8_t[]> raw(new uint8_t[n * impl_->rb]);
+    return impl_->reader.collect(impl_->reader.issue(rows, n, raw.get()), err);
 }
 
 uint64_t PleTable::cache_rows() const {
