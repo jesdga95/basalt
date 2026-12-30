@@ -133,8 +133,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
     using basalt::models::qwen4exp::Proj;
     const int64_t KVW = s.n_head_kv * s.head_dim;
-    // the indexer's products read the int8 copies the first product's plane holds, or are BF16 matrices of their own
+    // the indexer's products read the int8 copies the first product's plane holds, are BF16 matrices of their own,
+    // or hold the dense STQ-Trellis form (meta.dense_stq): the BF16 image's rows, their FP32 rows left as they are
     const bool idx_i8 = wiq->i8 != nullptr && wik->i8 != nullptr;
+    const bool idx_stq = wiq->has_stq() || wik->has_stq();
     auto indexer_bf16 = [&]() {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
@@ -144,25 +146,36 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
+                        &m, m.mixed_bf) ||
+            !(idx_stq ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                    {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                   i8::Epilogue::Store, &m, m.mixed_bf)
+                      : idx_i8 ? dense_proj(m.gemm, false, v,
+                                            (g.native_dense || (wq->has_stq() && wk->has_stq() && wv->has_stq())) ? m.mixed_h : nullptr,
+                                            T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                               : indexer_bf16()))
             return false;
         adapt(v.layer(), {{Proj::Q, m.Qfb, 2 * ZV}, {Proj::K, m.Kb, KVW}, {Proj::V, m.Vb, KVW}}, m.mixed_h);
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     } else {
-        if (idx_i8 && !g.native_dense) {
+        if ((idx_i8 || idx_stq) && !g.native_dense) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
                             {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                            i8::Epilogue::Store, &m, m.mixed_bf))
                 return false;
         } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
-                   !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                            : indexer_bf16())) {
+                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err,
+                               i8::Epilogue::Store, &m, m.mixed_bf) ||
+                   !(idx_stq ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                           {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                                              i8::Epilogue::Store, &m, m.mixed_bf)
+                             : idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                                    {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                      : indexer_bf16())) {
             return false;
         }
         adapt(v.layer(), {{Proj::Q, m.Qf, 2 * ZV}, {Proj::K, m.Kc, KVW}, {Proj::V, m.Vc, KVW}}, m.mixed_h, true);
@@ -505,8 +518,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // 16 query heads (Qwen4-35B-A3B, Qwen4-MoE): the block-union kernel, its unions in m.attn (free on the gated path)
     // the union path's epilogue also writes the o-projection's int8 activations into the bound plane
     // under TP the plane is filled after the attention, each row scaled by the full row's amax (both ranks' heads)
+    // a dense STQ-Trellis attn_output reads the attention's FP16 rows: no plane for the attention's epilogue to fill
+    const bool stq_o = wo->has_stq();
     const bool tp_rows = m.tp_sync != nullptr && !g.native_dense;
-    void* plane = !g.native_dense && !tp_rows ? m.gemm.i8_plane() : nullptr;
+    void* plane = !g.native_dense && !tp_rows && !stq_o ? m.gemm.i8_plane() : nullptr;
     if (m.qsa_bf16 && (!basalt::kernels::qsa_prompt_attn_union_bf16(
                                                m.qb, pools, m.sel_ids, m.steps_dev, m.cap, s, m.Qfb, m.attn_h, T, m.attn,
                                                tp_bytes, m.cs, (int8_t*) plane,
@@ -544,8 +559,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           (void*) m.tp_sync, m.cs);
     const bool from_plane = rows_i8 || tp_rows;
     if (!(from_plane && defer_output(wo)) &&
-        !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
-                    err, out_epi()))
+        !dense_proj(m.gemm, g.native_dense, v, (from_plane && !stq_o) ? nullptr : m.attn_h, T,
+                    {{"attn_output.weight", wo, out_rows()}}, err, out_epi(), &m, nullptr))
         return false;
     adapt(v.layer(), {{Proj::O, m.bo, N}}, m.attn_h);
     // Warm-seed the streamed layer's resident VRAM pool from the current stage pool on the prompt's final chunk so decode
