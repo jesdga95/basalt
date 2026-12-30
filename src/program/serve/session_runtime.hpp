@@ -227,7 +227,7 @@ public:
         }
     }
     uint64_t idle_kv_bytes(int slot) const;
-    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1);
+    bool pool_park(int b, bool yield, bool* failed = nullptr, int requester = -1, bool skip_ram = false);
     bool pool_trim_partials(int b);
     bool release_partials(int b);
     basalt::model::Result pool_admit(int b, int64_t positions, int64_t prompt_tokens = 0);

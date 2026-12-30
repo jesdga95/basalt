@@ -37,7 +37,9 @@ struct Shared {
     int read_parks = 0;    // prompt_room_wanted wants room until this many did
     bool copies = false;   // a slot's checkpoint can be copied to another slot
     bool stop_at_back = false;
-    int host_pressure_at = 0;   // >0: kv_back call >= this returns Refused with host_pressure=true
+    int host_pressure_at = 0;      // >0: kv_back call >= this returns Refused with host_pressure=true
+    int host_pressure_parks = 0;   // >0: kv_back returns host_pressure until this many conversations left
+    int state_saves = 0;           // running_state(save=true) calls (captures to RAM)
     std::string events;    // what happened to which slot, in order
     void note(const char* what, int slot) { events += what + std::to_string(slot) + " "; }
 };
@@ -53,6 +55,8 @@ struct FakeSession final : basalt::model::ModelSession {
         ++sh->kv_back_calls;
         sh->note("back", slot);
         if (sh->stop_at_back) return {basalt::model::Status::Error, "test seam: stop at the back"};
+        if (sh->parks < sh->host_pressure_parks)
+            return {basalt::model::Status::Refused, "host RAM full", true};
         if (sh->host_pressure_at > 0 && sh->kv_back_calls >= sh->host_pressure_at)
             return {basalt::model::Status::Refused, "host RAM full", true};
         if (sh->small_limit > 0)
@@ -80,6 +84,7 @@ struct FakeSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override {
+        if (save) ++sh->state_saves;
         return sh->copies ? basalt::model::Result{} : ModelSession::running_state(pos, save, s);   // an empty state copies
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override {
@@ -451,16 +456,27 @@ void test_host_pressure_frees_idle_and_skips_active_swap() {
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
         CHECK(h.sh->parks == 2);
     }
-    // Transition from VRAM refusal (call 1) to host pressure (call 2) succeeds once an idle drop frees enough RAM.
-    {
+    // Transition from VRAM refusal (call 1) to host pressure (call 2) falls through to yield=false drops on both paths.
+    for (const bool force : {false, true}) {
         Harness h(3);
         h.idle(1);
         h.idle(2);
         h.sh->parks_needed = 2;
         h.sh->host_pressure_at = 2;
-        const basalt::model::Result r = h.rt->pool_back(0, 128, true, false);
+        const basalt::model::Result r = h.rt->pool_back(0, 128, true, force);
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
         CHECK(h.sh->parks == 2);
+    }
+    // Under host pressure with min_tokens=0, idle conversations skip RAM capture and drop instead of moving RAM->RAM.
+    for (const bool force : {false, true}) {
+        Harness h(3);
+        h.opts.conversation_cache_min_tokens = 0;
+        h.rt->conversations.emplace(0, 0);
+        h.idle(1);
+        h.idle(2);
+        h.sh->host_pressure_parks = 1;
+        CHECK(h.rt->pool_back(0, 128, true, force).ok());
+        CHECK(h.sh->parks == 1 && h.sh->state_saves == 0);
     }
     // pool_admit with host pressure does NOT preempt/swap out a younger active slot.
     {
@@ -470,7 +486,7 @@ void test_host_pressure_frees_idle_and_skips_active_swap() {
         h.sh->host_pressure_at = 1;
         const basalt::model::Result r = h.rt->pool_admit(0, 128, 128);
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
-        CHECK(h.rt->bs[1].active && !h.rt->bs[1].swapped);
+        CHECK(h.rt->bs[1].active && !h.rt->bs[1].swapped && h.sh->state_saves == 0);
     }
     // pool_admit with host pressure and nothing running still releases a partial read.
     {
@@ -492,7 +508,7 @@ void test_host_pressure_frees_idle_and_skips_active_swap() {
         h.rt->bs[1].p = 50;
         h.sh->host_pressure_at = 1;
         h.rt->next_batch_window();
-        CHECK(h.rt->bs[0].active && !h.rt->bs[0].swapped);
+        CHECK(h.rt->bs[0].active && !h.rt->bs[0].swapped && h.sh->state_saves == 0);
         CHECK(!h.rt->bs[1].swapped);
     }
 }
