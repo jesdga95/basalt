@@ -71,8 +71,10 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exac
     return t.bytes;
 }
 
-bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err) {
+bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err,
+                         uint64_t* host_pinned) {
     bytes = 0;
+    if (host_pinned) *host_pinned = 0;
     if (pack.dspark.empty() || pack.dspark.bytes == 0) return true;   // the pack carries none
     if (experts.stages.size() != kDsparkStages || experts.stages.front().empty()) {
         err = "missing DSpark expert selection";
@@ -81,7 +83,13 @@ bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_
     const size_t keep = experts.stages.front().size();
     try {
         GgufFile g(pack.dspark.path, pack.dspark.offset, pack.dspark.bytes);
-        for (const TensorInfo& t : g.tensors()) bytes += dspark_detail::dspark_tensor_weight_bytes(t, keep);
+        for (const TensorInfo& t : g.tensors()) {
+            if (t.name == "markov_w1.weight" && t.type == 30) {
+                if (host_pinned) *host_pinned += tensor_payload_bytes(t);
+                continue;
+            }
+            bytes += dspark_detail::dspark_tensor_weight_bytes(t, keep);
+        }
     } catch (const std::exception& e) {
         err = std::string("the drafter's section: ") + e.what();
         return false;
@@ -291,6 +299,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
     s.admit_margin = kAdmitMargin;
+    s.shared_ram_ok = true;  // pool replicas may share one canonical RAM expert region (ExpertTier gates it)
     s.lend_segment = 128ull << 20;
     if (g.n_layers == 40 && s.n_expert == 384 && lo >= 0 && n > 0 && lo + n <= 40)
         s.layer_weights.assign(kLayerSlotWeights + lo, kLayerSlotWeights + lo + n);

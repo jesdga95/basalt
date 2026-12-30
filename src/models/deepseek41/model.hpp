@@ -70,9 +70,10 @@ constexpr int kMaxSecondCards = 4;
 constexpr uint64_t kDrafterScratch = 1ull << 30;
 /// The device bytes `name` takes as it loads (BF16 routers stay BF16; verified exact-BF16 F32 routers pack to BF16).
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t, bool exact_bf16_router = false);
-/// Estimate the drafter's weight bytes from the DSpark section, scaling the routed matrices and router rows to the
-/// kept expert count. The drafter needs kDrafterScratch beside its weights.
-bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err);
+/// Device weight bytes with routed matrices and router rows scaled to the kept experts. The mapped Markov
+/// table counts toward host_pinned. The drafter needs kDrafterScratch beside its device weights.
+bool dspark_weight_bytes(const Pack& pack, const DsparkExperts& experts, uint64_t& bytes, std::string& err,
+                         uint64_t* host_pinned = nullptr);
 /// The device bytes of a session's drafter feature rows (DsparkDrafter::feature_floats over its window), 0 for a pack with
 /// no drafter.
 uint64_t dspark_feature_bytes(const Pack& pack);
