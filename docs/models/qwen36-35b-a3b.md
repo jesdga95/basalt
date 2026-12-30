@@ -12,6 +12,8 @@ One `.basalt` file (21.1 GiB) converted from the official BF16 checkpoint ([Qwen
 - Download: [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) (`hf download jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt --local-dir models`).
 - Build from a BF16 checkpoint: [model file](../model-file/qwen36-35b-a3b.md).
 
+For a `qwen35moe` checkpoint without a next-token head, the converter accepts a missing or zero `mtp_num_hidden_layers` when there are no `mtp.*` weights. The resulting pack has no MTP drafter.
+
 ## Architecture
 
 The `qwen35moe` architecture: 40 layers (30 gated delta-net, 10 gated attention), hidden size 2,048, 32 value heads, and 256 routed experts per layer (top-8 active) plus one shared expert. It shares the GDN, attention, tokenizer, chat dialect, and vision stack with `qwen35`, adding GPU-resident NVFP4 routed-expert FFN kernels for decode and prefill.
