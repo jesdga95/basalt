@@ -382,7 +382,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         return false;
     }
     progress_at("verify window: launching graph at position", pos0);
-    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_);
+    // a layer-split window's first stage (layer 0) starts the window's staging; later stages keep what it staged
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_, lb_ == 0);
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
@@ -685,7 +686,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     if (!ar_plan_intact(err)) return false;
     // The send-stats window closes at a success return below - after every check, the head sampling included - so
     // a window that fails any of them is never committed.  A tensor-parallel window is closed by rank 0's run()
-    // once both ranks' run_end pass, so run_end closes only a standalone verifier's (tp_rank_ < 0) own window.
+    // once both ranks' run_end pass, so run_end closes only a standalone verifier's (tp_rank_ < 0) own window - and
+    // for a layer-split standalone verifier only its LAST stage reaches that return (earlier stages return above),
+    // so the window closes once with every stage's samples staged on this thread.
     if (fl_.do_ple && ple_dev_ != nullptr) {   // --exp ple_dev=2: the device's rows against the host's
         const size_t nf = (size_t) T * (size_t) g.n_embd;
         std::vector<float> dv(nf);
@@ -721,7 +724,9 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // the position it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
     if (le_ < g.n_layers || tp_rank_ == 1) {   // earlier stage or TP=2 rank 1: no host sampling or pick readback
-        if (basalt::core::send_stats::enabled() && tp_rank_ < 0) basalt::core::send_stats::window_end();
+        // An earlier stage of a layer-split window does not close it - its samples are staged for the window the LAST
+        // stage (le_ == n_layers) closes at the success return below.  TP=2 rank 1 never closes a TP window (rank 0's
+        // run() does, once both ranks pass), so neither case window_ends here.
         ++windows;
         return true;
     }

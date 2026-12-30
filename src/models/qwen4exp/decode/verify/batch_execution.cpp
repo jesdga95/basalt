@@ -326,7 +326,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
-    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_);
+    // a layer-split window's first stage (layer 0) starts the window's staging; later stages keep what it staged
+    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::exec_begin(send_exec_, cs_, lb_ == 0);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
@@ -448,7 +449,9 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
     }
     if (!ar_plan_intact(err)) return false;
     if (fold_ != nullptr && !fold_window_check(err)) return false;   // check mode: a difference fails the window
-    if (basalt::core::send_stats::enabled()) basalt::core::send_stats::window_end();   // every check passed: close the window
+    // every check passed: the LAST stage (the one reaching the final layer) closes the window - a layer-split
+    // window's stages all staged into this one window on this host thread, and only the final stage commits it
+    if (basalt::core::send_stats::enabled() && le_ >= g.n_layers) basalt::core::send_stats::window_end();
     fold_end.ok = true;
     if (prof_on_) collect_profile();
     ++windows;
