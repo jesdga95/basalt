@@ -167,8 +167,10 @@ void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, c
                              const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
                              int norm_row0, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_add_norm_pack_kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn,
-               ld_dyn, base, res, norm_w, eps, (uint16_t*) out16, xn, H, group, norm_row0, segs ? *segs : WindowSegs{});
+    const auto kernel = H == 2048 && group == 16 ? dyn_conv2_add_norm_pack_kernel<2048, 16>
+                                                 : dyn_conv2_add_norm_pack_kernel<0, 0>;
+    launch_pdl(kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, res,
+               norm_w, eps, (uint16_t*) out16, xn, H, group, norm_row0, segs ? *segs : WindowSegs{});
     check("dyn_conv2_add_norm_pack");
 }
 

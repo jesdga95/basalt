@@ -416,8 +416,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         : use_tiered_est  ? tiered_ram_bytes_for(homes, base_counts_for(homes.main > 0 ? homes.main : p.copies, homes.main == 0))
                           : ((uint64_t) homes.ram + ram_extra) * ram_each(p, core::policy::place_slack(homes));
     homes_ = homes;
-    p.swap_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
-    if (s_.resident_budget > 0) p.swap_ram_room = std::min(p.swap_ram_room, s_.resident_budget);
+    p.avail_ram_room = core::ram_tier_room(ram_avail_for(usable, p.main_homes), plan_extra + tier_extra, true);
+    p.swap_ram_room = s_.resident_budget > 0 ? std::min(p.avail_ram_room, s_.resident_budget) : p.avail_ram_room;
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += est_ram_bytes;
     if (reads.planned_ram_bytes > free_raw)
@@ -698,10 +698,18 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
                     (double) resident_bytes / 1e9, pool_->workers());
         std::fflush(stdout);
     }
-    if (log_ram_floor)   // "free" is then the free commit charge, which bounds the reading
+    if (log_ram_floor) {   // "free" is then the free commit charge, which bounds the reading
+        if (!shared_held_ && !direct_vram_ssd_ &&
+            core::policy::resident_budget_limited_by_ram(s_.resident_budget, p.avail_ram_room, homes_.file,
+                                                         s_.diag_tier_ram >= 0))
+            basalt::log::warn(s_.area.c_str(),
+                              "--resident-budget-gib %.2f: limiting the RAM expert tier to %.1f GiB "
+                              "to leave the RAM floor free",
+                              (double) s_.resident_budget / 1073741824.0, (double) p.avail_ram_room / 1073741824.0);
         basalt::log::info("basalt generate", "RAM floor %.1f GiB of %.1f GiB free%s%s", (double) ram_floor / 1073741824.0,
                           (double) avail / 1073741824.0, commit_short ? " commit charge" : "",
                           commit_short ? (platform::commit_headroom_note() + "; a larger page file raises it").c_str() : "");
+    }
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
         if (split_.on())

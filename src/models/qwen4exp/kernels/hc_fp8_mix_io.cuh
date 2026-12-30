@@ -46,6 +46,11 @@ struct Inputs {
     int columns;
 };
 
+// A full warp of nonnegative magnitudes. Unsigned bit order is float order from +0 to +inf.
+__device__ __forceinline__ float warp_magnitude_max(float value) {
+    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(value)));
+}
+
 __device__ __forceinline__ float gate_of(const Inputs& o, int row) { return 2.F * sigmoid(o.inj_prev[row] * .25F); }
 
 // Eight consecutive block-output values of token t at feature d.

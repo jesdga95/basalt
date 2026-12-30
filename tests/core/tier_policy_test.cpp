@@ -863,6 +863,17 @@ int main() {
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
     }
+    // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
+    {
+        constexpr uint64_t GiB = 1ull << 30;
+        CHECK(!resident_budget_limited_by_ram(0, 8 * GiB, 10));                      // automatic sizing (no explicit budget)
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 0));                // all off-card experts fit in RAM
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 13 * GiB, 10));              // user budget itself was the limit
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 20 * GiB, 10));              // ample free RAM above budget
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 10, true));         // --diag-tier-ram overrides budget
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 9 * GiB, 1));                 // explicit budget cut with file spill
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 0, 64));                      // zero available RAM room with spill
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

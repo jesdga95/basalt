@@ -72,6 +72,22 @@ void ExpertTier::land(int layer) {
     if (tier_failed_) return;
     issue(layer, 0);
     if (tier_failed_) return;
+    // Every copy is waited for before any expert takes its place: after a failed wait, land_all() drops them all.
+    for (const Pending& p : pending_) {
+        if (p.layer != layer) continue;
+        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+    }
+    for (const PeerMove& m : peer_moves_) {
+        std::string err;
+        if (m.layer != layer || peers_[(size_t) m.card]->read_until(m.in_mark, err)) continue;
+        basalt::log::error(s_.area.c_str(), "tier land layer %d second card %d: %s", layer, m.card, err.c_str());
+        tier_failed_ = true;
+        return;
+    }
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
         const Pending p = pending_[i];
@@ -79,13 +95,10 @@ void ExpertTier::land(int layer) {
             pending_[keep++] = p;
             continue;
         }
-        if (const cudaError_t ce = cudaEventSynchronize(events_[(size_t) p.event]); ce != cudaSuccess)
-            basalt::log::error(s_.area.c_str(), "tier land layer %d sync: %s", layer, cudaGetErrorString(ce));
         apply(p);
     }
     pending_.resize(keep);
     if (peer_moves_.empty()) return;
-    std::string err;
     keep = 0;
     for (size_t i = 0; i < peer_moves_.size(); ++i) {
         const PeerMove m = peer_moves_[i];
@@ -93,7 +106,6 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peers_[(size_t) m.card]->read_until(m.in_mark, err);
         apply(m);
     }
     peer_moves_.resize(keep);
