@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -32,6 +33,7 @@ public:
     std::vector<std::array<std::vector<uint8_t>, 5>> data;
     uint64_t chunk = 37;
     long long fail_after = -1;
+    bool throw_on_failure = false;
     long long pieces = 0;
     size_t layers() const override { return data.size(); }
     uint64_t bytes(size_t l, int p) const override { return data[l][p].size(); }
@@ -39,7 +41,11 @@ public:
         for (size_t l = 0; l < data.size(); ++l)
             for (int p = 0; p < 5; ++p)
                 for (uint64_t at = 0; at < data[l][p].size(); at += chunk) {
-                    if (fail_after >= 0 && pieces >= fail_after) { error = "injected read failure"; return false; }
+                    if (fail_after >= 0 && pieces >= fail_after) {
+                        if (throw_on_failure) throw std::runtime_error("injected read exception");
+                        error = "injected read failure";
+                        return false;
+                    }
                     const uint64_t n = std::min<uint64_t>(chunk, data[l][p].size() - at);
                     if (!sink(l, p, at, data[l][p].data() + at, n)) return false;
                     ++pieces;
@@ -176,10 +182,17 @@ void test_mid_delivery_failure() {
     int after = -1;
     cuda_check(cudaGetDevice(&after));
     check(after == 0, "the calling thread's device is restored after a failed restore");
-    // The contract leaves partial bytes to the caller to invalidate; the driver must not have written the
-    // part whose pieces never arrived past the failure point: piece 5 was in part 0 (16 pieces), so part 1
-    // is untouched. Its fill must still be whatever cudaMalloc left: compare against nothing - the point is
-    // the driver returned before reaching it.
+    kv.pieces = 0;
+    kv.throw_on_failure = true;
+    error.clear();
+    cuda_check(cudaMemset(a, 0xa5, 4096));
+    cuda_check(cudaMemset(b, 0xa5, 4096));
+    check(!conversation_kv_stream_restore(kv, layers, error), "a throwing reader fails the restore");
+    check(!error.empty(), "a throwing reader reports a reason");
+    auto expected = kv.data[0][0];
+    std::fill(expected.begin() + 5 * kv.chunk, expected.end(), 0xa5);
+    check(read_back(a, 4096) == expected, "only the delivered prefix landed");
+    check(read_back(b, 4096) == std::vector<uint8_t>(4096, 0xa5), "the undelivered part stayed untouched");
     cuda_check(cudaFree(a));
     cuda_check(cudaFree(b));
 }

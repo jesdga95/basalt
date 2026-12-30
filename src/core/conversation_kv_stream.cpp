@@ -193,7 +193,16 @@ bool conversation_kv_stream_restore(ConversationKvRead& kv, const std::vector<Co
             }
         return ok;
     };
-    const bool read_ok = kv.read(sink, error);
+    // A reader can throw after delivering some pieces. Finish outstanding copies
+    // and restore the device before even allocating a diagnostic for the failure.
+    bool read_ok = false;
+    try {
+        read_ok = kv.read(sink, error);
+    } catch (...) {
+        // The caller invalidates partial destinations on a failed read.
+    }
+    const bool drained = drain_devices();
+    const bool restored = restore_caller();
     if (!read_ok) {
         std::lock_guard<std::mutex> lk(fail_mu);
         if (error.empty())
@@ -201,8 +210,6 @@ bool conversation_kv_stream_restore(ConversationKvRead& kv, const std::vector<Co
     }
     // Every read outcome drains the destination devices and restores the caller's device before returning. Cleanup
     // failures are appended without hiding the first read error; a false read stays false even if cleanup also fails.
-    const bool drained = drain_devices();
-    const bool restored = restore_caller();
     if (!drained) {
         if (!error.empty()) error += "; ";
         error += std::string(kWhat) + ": a destination device did not finish";
