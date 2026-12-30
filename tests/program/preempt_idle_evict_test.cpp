@@ -283,7 +283,7 @@ void test_parked_branch_longer_than_prompt() {
             basalt::core::RunningState state;
             CHECK(src.running_state(src.state.position, true, state).ok());
             c.state_a.resize(state.head.size());
-            std::memcpy(c.state_a.data(), state.head.data(), state.head.size());
+            std::memcpy(c.state_a.edit(), state.head.data(), state.head.size());
         };
         capture(image.checkpoints.emplace_back(), 0);
         capture(image.live, 30000);

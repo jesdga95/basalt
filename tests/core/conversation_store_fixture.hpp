@@ -57,7 +57,7 @@ inline std::mt19937_64 rng(7);
 
 inline void fill(CheckpointBytes& b, size_t n) {
     b.resize(n);
-    for (auto& x : b) x = (uint8_t) rng();
+    std::generate_n(b.edit(), n, [] { return (uint8_t) rng(); });
 }
 inline void fill(ConversationBuffer& b, size_t n) {
     b.resize(n);

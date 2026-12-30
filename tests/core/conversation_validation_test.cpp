@@ -133,18 +133,18 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reject([](auto& s){s.live.stage_parts.emplace_back();}, "layer-split live state rejected before writes");
     reject([](auto& s){s.checkpoints[0].stage_parts.emplace_back();}, "layer-split checkpoint rejected before writes");
     reject([](auto& s){s.kv.pop_back();}, "missing KV layer rejected");
-    reject([](auto& s){s.live.state_a.pop_back();}, "bad live recurrence rejected");
-    reject([](auto& s){s.checkpoints.back().state_a.pop_back();}, "bad retained checkpoint rejected");
+    reject([](auto& s){s.live.state_a.resize(s.live.state_a.size() - 1);}, "bad live recurrence rejected");
+    reject([](auto& s){s.checkpoints.back().state_a.resize(s.checkpoints.back().state_a.size() - 1);}, "bad retained checkpoint rejected");
     reject([](auto& s){s.checkpoints.back().ids[0] = 99;}, "foreign checkpoint prefix rejected");
     reject([](auto& s){s.checkpoints.back().imgs[0].hash++;}, "foreign checkpoint image rejected");
     reject([](auto& s){s.live.imgs[0].start = -1;}, "negative image position rejected");
     reject([](auto& s){s.live.ids[0] = -1;}, "negative live token rejected");
-    reject([](auto& s){s.live.state_b.push_back(0);}, "PLE size/enabled mismatch rejected");
-    reject([](auto& s){s.live.state_c.push_back(0);}, "tail size/zero-QSA mismatch rejected");
+    reject([](auto& s){s.live.state_b.resize(s.live.state_b.size() + 1);}, "PLE size/enabled mismatch rejected");
+    reject([](auto& s){s.live.state_c.resize(s.live.state_c.size() + 1);}, "tail size/zero-QSA mismatch rejected");
     if (!zero_qsa) {
         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
-        reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
-        reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
+        reject([](auto& s){s.live.state_d.resize(s.live.state_d.size() - 1);}, "missing indexer spare key rejected");
+        reject([](auto& s){s.live.state_e.resize(s.live.state_e.size() - 1);}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
         check(!conversation_snapshot_validate(image,ss,g,draft.st,error), "missing QSA targets rejected");
         ss.qsa_states = layers.data();

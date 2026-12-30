@@ -27,9 +27,10 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
     const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, uint64_t adapter) {
         if (at_exit) disk.flush();   // one image in RAM at a time
         const int64_t positions = (int64_t) ids.size();
-        const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions) +
-                                  ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey) +
-                                  park_checkpoint_bytes(cks, false).image;
+        const uint64_t base = session().running_bytes() + session().cells_bytes(positions) +
+                              ids.size() * sizeof(int32_t) + imgs.size() * sizeof(ImgKey);
+        const auto chain = park_checkpoint_bytes(cks);
+        const uint64_t snapshot = base + chain.image, allocation = base + chain.allocation;
         const uint64_t cap = disk_queue_cap();
         const auto write_from_session = [&](bool* refused_out) {
             const auto t0 = Clock::now();
@@ -52,7 +53,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         // session, with no image of it in RAM; the writer's queue holds none of it, so its cap does not apply
         // (write_streamed asks the disk tier whether it takes it)
         const bool stream_tried = chosen_park_route(session().streams_cells(), snapshot > cap,
-                                                    capture_admit(snapshot, floor)) ==
+                                                    capture_admit(allocation, floor)) ==
                                   basalt::program::serve::ParkRoute::Stream;
         if (stream_tried) {
             bool refused_before = false;
@@ -62,7 +63,7 @@ size_t SessionRuntime::spill_to_disk(bool at_exit, size_t limit) {
         }
         if (!disk.fits(snapshot, cap)) return;   // no copy the writer drops
         if (!disk.takes(snapshot, cap)) return;   // nor one its queue refuses now (the next idle spell asks again)
-        if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
+        if (!admit_parking(allocation, floor, "disk write", ids.size(), snapshot)) return;
         basalt::core::SavedConversation image;
         std::string se;
         if (!capture(image, ids, imgs, cks, adapter, se)) {
@@ -170,7 +171,7 @@ bool SessionRuntime::park_idle_slot(int b) {
             // Keep reusable prefixes when even reclaiming every parked entry cannot admit the capture.
             basalt::core::Admission drop_why;
             if (!capture_admit(need, floor, &drop_why) &&
-                drop_why.may_admit_after_reclaim(conversations->evictable_bytes()) &&
+                drop_why.may_admit_after_reclaim(conversations->reclaimable_bytes()) &&
                 conversations->drop_superseded(ids, imgs, cks, adapter))
                 release_park_heap();
             fits = capture_admit_shedding(need, floor, &ram_why);

@@ -268,7 +268,7 @@ struct Fixture {
         basalt::core::SavedConversation saved;
         saved.live.ids = ids;
         saved.live.state_a.resize(sizeof(Session::Head));
-        std::memcpy(saved.live.state_a.data(), &source.state, sizeof source.state);
+        std::memcpy(saved.live.state_a.edit(), &source.state, sizeof source.state);
         saved.checkpoints.push_back(saved.live);
         check(source.save_cells(saved.kv, (int64_t) ids.size()).ok(), "the fixture image has all positional cells");
         return saved;

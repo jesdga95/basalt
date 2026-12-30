@@ -152,19 +152,23 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
         return false;
     }
     (void) shed_park_pool();
-    (void) conversations->take_freed();
-    basalt::platform::release_free_heap();
+    // the checkpoint pool keeps freed blocks for reuse, so they go back to the OS as well
+    const auto give_back = [this] {
+        (void) conversations->take_freed();
+        (void) basalt::core::CheckpointBytes::allocator_type::release_pooled();
+        basalt::platform::release_free_heap();
+    };
+    give_back();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
-    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
+    if (!why.may_admit_after_reclaim(conversations->reclaimable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
-            (void) conversations->take_freed();
-            basalt::platform::release_free_heap();
+            give_back();
             return capture_admit(need, floor);
         },
         [&] {

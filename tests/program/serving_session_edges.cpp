@@ -161,7 +161,7 @@ void serving_session_edges() {
     {
         Fixture fixture(false);
         auto invalid = fixture.image(prefix);
-        invalid.live.state_a.pop_back();
+        invalid.live.state_a.resize(invalid.live.state_a.size() - 1);
         check(fixture.runtime->conversations->put(std::move(invalid)), "the obsolete checkpoint image parks");
         check(fixture.admit(0, fixture.hold(prompt)) == 0, "an obsolete checkpoint layout rereads safely");
         check(fixture.runtime->conversations->size() == 0, "an invalid borrowed image is discarded");

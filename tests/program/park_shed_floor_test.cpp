@@ -1,5 +1,6 @@
 // tests/program/park_shed_floor_test.cpp - Runtime::capture_admit_shedding's log line (CPU only): the floor it names is
-// the one the admission applied, also when that is not --conversation-cache-min-free-mib.
+// the one the admission applied, also when that is not --conversation-cache-min-free-mib.  The shed leaves no freed
+// block in the checkpoint pool.
 #include "state.hpp"
 
 #include <cstdio>
@@ -63,6 +64,7 @@ void test_shed_line_names_the_applied_floor() {
     basalt::core::SavedConversation image;
     image.live.ids = {1, 2, 3};
     image.live.ids.reserve((size_t) (1024 * kMiB / sizeof(int32_t)));   // counted, never written: it takes no RAM
+    image.live.state_a.assign(2 * basalt::core::CheckpointPool::kMinBytes, 1);
     CHECK(rt.conversations->put(std::move(image)));
 
     const std::string path = (std::filesystem::current_path() / "park_shed_floor_test.txt").string();
@@ -87,6 +89,7 @@ void test_shed_line_names_the_applied_floor() {
     std::filesystem::remove(after, ec);   // still held on Windows: an empty file stays
 
     CHECK(rt.conversations->size() == 0);
+    CHECK(basalt::core::CheckpointPool::release_pooled() == 0);
     const std::string want = "(need 1 MiB plus " + std::to_string(floor / kMiB) + " MiB floor)";
     CHECK(log.find("RAM admission short, shed 1 parked conversation ") != std::string::npos);
     CHECK(log.find(want) != std::string::npos);

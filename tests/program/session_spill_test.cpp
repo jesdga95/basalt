@@ -652,12 +652,13 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     const auto extra128 = make_tokens(128, 409);
 
     // Tune pre-capture snapshot at 1,056 live tokens + 1 turn checkpoint (1,023 tokens) to 128 bytes under 1 MiB:
-    //   snapshot = run_bytes + cells_bytes(1056) + 1056*4 + (1023*4 + run_bytes) = 1,048,448 <= 1,048,576 (1 MiB)
-    // SavedConversation::bytes() then adds 12 ConversationKv + 1 ConversationCheckpoint vector capacities (> 2 KiB),
+    //   snapshot = run_bytes + cells_bytes(1056) + 1056*4 + (entry + 1023*4 + run_bytes) = 1,048,448 <= 1,048,576 (1 MiB)
+    // SavedConversation::bytes() then adds 12 ConversationKv vector capacities (> 2 KiB),
     // pushing image.bytes() past 1 MiB after capture().
     EngineCfg base;
     base.head_dim = 16;          // 12 * 16 * 4 = 768 B/tok -> cells_bytes(1056) = 811,008 B
-    base.run_bytes = 114562;     // 2 * 114,562 + 811,008 + 4,224 + 4,092 = 1,048,448 B (128 B below 1 MiB)
+    constexpr size_t entry = sizeof(basalt::core::ConversationCheckpoint);
+    base.run_bytes = 114562 - entry / 2;   // 2 * run_bytes + entry + 811,008 + 4,224 + 4,092 = 1,048,448 B (128 B below 1 MiB)
 
     EngineCfg ctrl_cfg = base;
     ctrl_cfg.queue_mib = 256;
@@ -684,15 +685,16 @@ void test_post_capture_vector_capacity_fallback_and_restart(const std::string& b
     CHECK(auto1.reopened_tokens == 1023 && auto1.restore_calls == 1 && auto1.restored_pos == 1023);
     CHECK(auto1.follow_reply == ctrl.follow_reply);
 
-    // Forced image mode at the same post-capture overflow edge never falls back to streaming; disk.put refuses it.
+    // Forced image mode at the same edge never streams. The store keeps the conversation up to its checkpoint, and
+    // without the live state past it the image fits the queue.
     EngineCfg image1_cfg = base;
     image1_cfg.queue_mib = 1;
     image1_cfg.mode = ParkMode::Image;
     const RunOutcome image1 = run_restart_case(base_dir + "-cap-image1", image1_cfg, prompt1024, extra128);
     CHECK(image1.save_cells == 1 && image1.cells_source == 0);
-    CHECK(image1.written == 0 && image1.streamed == 0 && image1.bcs.empty());
-    CHECK(image1.reopened_tokens == 0 && image1.restore_calls == 0);
-    CHECK(image1.follow_reply == cold.follow_reply);
+    CHECK(image1.written == 1 && image1.streamed == 0 && image1.bcs == ctrl.bcs);
+    CHECK(image1.reopened_tokens == 1023 && image1.restore_calls == 1);
+    CHECK(image1.follow_reply == ctrl.follow_reply);
 }
 
 void test_refused_park_keeps_superseded_prefix(bool oversized) {

@@ -75,7 +75,8 @@ bool SessionRuntime::copy_from_slot(int b, const ConvCheckpoint* at, std::string
             return false;
         }
         const size_t estimate = cells + 2 * state + sizeof(ConvCheckpoint);
-        if (!capture_admit(estimate, untiered_park_floor()) || !conversations->make_room(estimate)) {
+        if (!capture_admit(estimate - 2 * at->state_bytes(), untiered_park_floor()) ||   // the image shares the states
+            !conversations->make_room(estimate)) {
             e = "the RAM tier has no room for a shared checkpoint";
             return false;
         }

@@ -119,12 +119,10 @@ at least `prefill_between_min_rows` or a window of rows left), and like a fresh 
 
 ## Restored conversation buffers
 
-When a single slot switches to a different text conversation with the disk tier off, it can transfer its
-checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
-after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
-for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
-already in RAM.
-A request resuming part of the live chain keeps that chain in the session.
+A parked image and the slot's checkpoints hold the same running states: a park and a restore share those bytes instead
+of copying them, with any number of slots. A pending save finishes before the park. Code that writes to a shared state
+gets its own copy first. The RAM budget counts a shared state once for each parked checkpoint or live state that holds
+it. The free RAM check adds only the checkpoint entries and their token ids to the capture cost.
 
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.

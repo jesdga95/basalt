@@ -357,7 +357,7 @@ Flow SessionRequest::read_to(int64_t to) {
         return prompt_yield_queue(runtime_.in_lines, yield_slot);
     };
     const auto park_prompt = [&](int64_t chunk_rows) {
-        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host; the copy below reads it
+        rt_.ckd_finish();   // a turn checkpoint's state may still be on its way to the host, and one that fails leaves the chain
         BSlot& sl = rt_.bs[(size_t) yield_slot];
         sl.ids.assign(ids32.begin(), ids32.begin() + at);
         sl.cached = true;
@@ -592,8 +592,8 @@ Flow SessionRequest::read_to(int64_t to) {
                         return true;   // the extra checkpoint is optional
                     }
                     pass->source = ConvCheckpoint::kPeriodic;
-                    std::copy(st.head.begin(), st.head.end(), pass->state_a.begin());
-                    return basalt::core::running_copy_out(st, pass->state_a.data(), error);
+                    std::copy(st.head.begin(), st.head.end(), pass->state_a.edit());
+                    return basalt::core::running_copy_out(st, pass->state_a.edit(), error);
                 };
             }
             bool failed = false;

@@ -1,5 +1,7 @@
 #include "serving_session_fixture.hpp"
 
+#include <algorithm>
+
 using namespace serving_session_test;
 
 void serving_session_lifetime() {
@@ -30,6 +32,49 @@ void serving_session_lifetime() {
         check(reused == (evicted ? 0 : 8192), "a moved checkpoint is re-found and an evicted checkpoint safely misses");
         check(fixture.counts.full_reads == reads + (evicted ? 1 : 0),
               "source-chain changes never mount another checkpoint at the stale extent");
+        fixture.finish();
+    }
+    // Two conversations take turns in slot 0: a park and a restore hand over the running states, never their bytes.
+    for (const int slots : {1, 2}) {
+        Fixture fixture(false, 16 << 20, slots);
+        auto& rt = *fixture.runtime;
+        std::vector<std::vector<int32_t>> talk{std::vector<int32_t>(4000, 17), std::vector<int32_t>(4000, 23)};
+        const auto states = [](const std::vector<ConvCheckpoint>& chain) {
+            std::vector<const uint8_t*> at;
+            for (const ConvCheckpoint& c : chain) at.push_back(c.state_a.data());
+            return at;
+        };
+        const auto turn = [&](size_t now) {
+            const int64_t from = fixture.admit(0, fixture.hold(talk[now]));
+            fixture.finish();
+            talk[now] = rt.bs[0].ids;
+            talk[now].insert(talk[now].end(), 100, 40);
+            return from;
+        };
+        turn(0);
+        const auto first = states(rt.bs[0].checks);
+        check(!first.empty(), "the first conversation has checkpoints");
+        turn(1);
+        std::vector<const uint8_t*> parked;
+        for (size_t i = 0; i < rt.conversations->size(); ++i) {
+            auto image = rt.conversations->take(i);
+            if (image.live.ids[0] == 17) parked = states(image.checkpoints);
+            check(rt.conversations->put(std::move(image)), "the image goes back");
+        }
+        check(parked == first, "the parked image holds the slot's own states");
+        check(turn(0) > 4000, "the first conversation goes on from its image");
+        const auto resumed = states(rt.bs[0].checks);
+        const auto kept = std::count_if(resumed.begin(), resumed.end(), [&](const uint8_t* p) {
+            return std::find(first.begin(), first.end(), p) != first.end();
+        });
+        check(kept > 0, "the slot goes on with the states of the image");
+        // The parks go while the slot holds their states, which stay good to resume from.
+        rt.conversations->clear();
+        auto rewritten = std::vector<int32_t>(rt.bs[0].checks.back().ids);
+        rewritten.insert(rewritten.end(), 50, 91);
+        const int reads = fixture.counts.full_reads;
+        check(fixture.admit(0, fixture.hold(rewritten)) > 0 && fixture.counts.full_reads == reads,
+              "a checkpoint shared with a dropped park still mounts");
         fixture.finish();
     }
     {

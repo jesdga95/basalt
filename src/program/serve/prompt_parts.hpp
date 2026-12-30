@@ -377,8 +377,6 @@ void mark_turn_anchor(std::vector<Checkpoint>& checks, int64_t to) {
 /// equals `live.size()`, which is where `in_slot` admissions leave `live` when the turn checkpoint sits at `n - 1`
 /// before any decode step runs.  `out` takes them shortest first, as a chain holds them (conv_cache.hpp); the others
 /// stay in `checks`, in their order. Optional media boundaries and the strides share the existing pool budget.
-/// Moved, not copied: a checkpoint is the model's whole running state, and the
-/// admission waits for its copy.
 template <class Checkpoint, class IdsEqual>
 void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live, IdsEqual ids_equal,
                              std::vector<Checkpoint>& out, int64_t media_a = -1, int64_t media_b = -1,

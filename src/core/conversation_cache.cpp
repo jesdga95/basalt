@@ -1,6 +1,8 @@
 // src/core/conversation_cache.cpp - the conversation cache's bookkeeping (conversation_cache.hpp).
 #include "basalt/core/conversation_cache.hpp"
 
+#include <unordered_map>
+
 namespace basalt::core {
 
 size_t ConversationCheckpoint::bytes() const {
@@ -8,6 +10,12 @@ size_t ConversationCheckpoint::bytes() const {
            state_a.capacity() + state_b.capacity() + state_c.capacity() + state_d.capacity() + state_e.capacity() +
            stage_parts.capacity() * sizeof(ConversationCheckpoint);
     for (const auto& part : stage_parts) n += part.bytes();
+    return n;
+}
+
+size_t ConversationCheckpoint::state_bytes() const {
+    size_t n = state_a.size() + state_b.size() + state_c.size() + state_d.size() + state_e.size();
+    for (const auto& part : stage_parts) n += part.state_bytes();
     return n;
 }
 
@@ -105,6 +113,39 @@ bool untiered_shares_turn(const std::vector<ConversationCheckpoint>& outgoing,
 std::shared_ptr<std::atomic<size_t>> ConversationCache::prefault_counter() {
     if (!prefault_reserved_) prefault_reserved_ = std::make_shared<std::atomic<size_t>>(0);
     return prefault_reserved_;
+}
+
+namespace {
+template <class F>
+void each_state(const ConversationCheckpoint& c, F&& visit) {
+    for (const CheckpointBytes* s : {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e})
+        if (s->block() != nullptr) visit(*s);
+    for (const auto& part : c.stage_parts) each_state(part, visit);
+}
+template <class F>
+void each_state(const SavedConversation& e, F&& visit) {
+    each_state(e.live, visit);
+    for (const auto& c : e.checkpoints) each_state(c, visit);
+    for (const auto& s : e.stage_images) each_state(s, visit);
+}
+}  // namespace
+
+size_t ConversationCache::reclaimable_bytes() const {
+    std::unordered_map<const void*, long> parked;   // a state's block -> its holders among the parks
+    size_t n = bytes_;
+    for (const auto& e : entries_)
+        each_state(e, [&](const CheckpointBytes& s) {
+            const long here = ++parked[s.block()];
+            if (here > 1) n -= s.capacity();
+        });
+    for (const auto& e : entries_)
+        each_state(e, [&](const CheckpointBytes& s) {
+            const auto it = parked.find(s.block());
+            if (it == parked.end()) return;
+            if (s.holders() > it->second || CheckpointPool::is_reserved(s.data())) n -= s.capacity();
+            parked.erase(it);
+        });
+    return n;
 }
 
 size_t ConversationCache::prefault_bytes() const {

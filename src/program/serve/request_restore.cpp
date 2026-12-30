@@ -595,7 +595,7 @@ Flow Request::restore() {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }
     if (incoming && incoming_lent) {
-        // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
+        // another conversation that shares this prompt's start: the request shares the checkpoints up to
         // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;

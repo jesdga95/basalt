@@ -54,6 +54,8 @@ struct ConversationCheckpoint {
     std::vector<ConversationCheckpoint> stage_parts;
 
     size_t bytes() const;
+    /// Its running state's bytes alone, every card's part: what a copy of the checkpoint shares.
+    size_t state_bytes() const;
 };
 
 // A shared root alone is not a continuation of the outgoing turn.
@@ -171,9 +173,11 @@ public:
     /// the idle slots' conversations among them (put_slot) and their bytes
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
-    /// First-tier reclaimable bytes: every parked conversation's, idle slots' included - a global accounting lets
-    /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
+    /// What dropping every parked conversation, idle slots' included, takes off the budget.  Retained K/V is excluded.
     size_t evictable_bytes() const { return bytes_; }
+    /// The RAM it gives back: a running state counts once, and not at all while something else holds it too or its
+    /// block is one the checkpoint pool keeps.
+    size_t reclaimable_bytes() const;
     size_t evictions() const { return evictions_; }
     /// Called with each park destroyed for room, before its memory goes; one handed to the disk tier is not dropped.
     void on_drop(std::function<void(const SavedConversation&, ConversationDrop)> note) { drop_note_ = std::move(note); }

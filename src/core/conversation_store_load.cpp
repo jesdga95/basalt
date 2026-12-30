@@ -364,7 +364,7 @@ bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) {
-                                 std::memcpy(d.data() + o, p, n);
+                                 std::memcpy(d.edit() + o, p, n);
                                  return true;
                              }});
         }
