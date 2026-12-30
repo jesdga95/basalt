@@ -86,14 +86,16 @@ private:
     void free_scratch();
     bool ensure_scores_buf(int rows, int stride, std::string& err);
     bool ensure_host_rows(int T, std::string& err);
+    bool ensure_emb_host(int T, std::string& err);
     bool grow_mmq(int rows, std::string& err);
     const void* mmq_weight(const DevTensor& w, int K, std::string& err);
 
     bool embed(const int32_t* tokens, int T, float* out, std::string& err);
     bool proj(const DevTensor* w, const float* x, float* y, int T, int N, int K, std::string& err,
               bool q8_ready = false);
-    bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err);
-    bool quantize_act(const float* x, int T, int K, std::string& err);
+    bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err,
+                  bool xq_ready = false);
+    bool quantize_act(const float* x, int T, int K, int w_type, std::string& err);
     const float* f32_weight(int layer, const char* suffix, std::string& err);
 
     bool attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err);
@@ -120,6 +122,9 @@ private:
     int32_t* mmq_bounds_ = nullptr;
     int mmq_cap_ = 0;
     int mmq_ids_n_ = 0;
+    int mmq_xq_type_ = -1;
+    int mmq_xq_k_ = 0;
+    int mmq_xq_t_ = 0;
     std::vector<int64_t> mmq_tiles_;
     std::vector<const void*> mmq_src_;
     std::vector<void*> mmq_pad_;
@@ -138,11 +143,13 @@ private:
     float* h_x_ = nullptr;
     int h_cap_ = 0;
 
-    // Race-free host staging for per-run positions and embeddings
+    // Race-free pinned host staging for per-run positions, embeddings, and MMQ bounds
     cudaEvent_t emb_done_ = nullptr;
-    std::vector<int32_t> h_pos_;
-    std::vector<float> h_emb_;
-    std::vector<int32_t> host_bounds_;
+    int32_t* h_pos_ = nullptr;
+    float* h_emb_ = nullptr;
+    int h_emb_cap_ = 0;
+    int32_t* h_bounds_ = nullptr;
+    std::vector<uint8_t> h_raw_emb_;
 
     // Dynamic indexer score scratch
     float* idx_scores_ = nullptr;

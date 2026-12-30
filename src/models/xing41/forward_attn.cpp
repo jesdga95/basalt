@@ -36,26 +36,34 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
     const int v_dim = geo_.v_dim;
     const bool fp8 = session_.caches().fp8();
 
-    // 1. Q & KV low-rank projections (q_a and kv_a read the same normed input).
-    const bool reuse_norm_q8 = (T <= 8);
-    if (reuse_norm_q8 && !quantize_act(normed, T, E, err)) return false;
+    // 1. All projections reading `normed`: quantize once and reuse across q_a, kv_a, and (on full layers) indexer.wk.
+    const bool full_idx = geo_.is_full_indexer(layer);
+    const DevTensor* w_qa = model_.tensor(layer, "attn_q_a.weight");
+    const int norm_wtype = w_qa ? w_qa->type : -1;
+    if (!quantize_act(normed, T, E, norm_wtype, err)) return false;
 
-    if (!proj(model_.tensor(layer, "attn_q_a.weight"), normed, s_.q_a, T, q_lora, E, err, reuse_norm_q8))
-        return false;
+    if (!proj(w_qa, normed, s_.q_a, T, q_lora, E, err, /*q8_ready=*/true)) return false;
     if (!proj(model_.tensor(layer, "attn_kv_a_mqa.weight"), normed, s_.kv_a, T, kv_lora + qk_rope, E, err,
-              reuse_norm_q8))
+              /*q8_ready=*/true))
         return false;
+    if (full_idx) {
+        if (!proj(model_.tensor(layer, "indexer.wk.weight"), normed, s_.ik, T, geo_.idx_dim, E, err,
+                  /*q8_ready=*/true))
+            return false;
+        if (!proj(model_.tensor(layer, "indexer.weights_proj.weight"), normed, s_.iw, T, geo_.idx_heads, E, err))
+            return false;
+    }
 
-    // 2. Q_a RMSNorm (eps = lora_rms_eps = 1e-6) -> Q_b projection.
+    // 2. Q_a RMSNorm (eps = lora_rms_eps = 1e-6) -> Q_b (and on full layers, indexer.wq_b) sharing q_resid.
     const float* q_a_norm = f32_weight(layer, "attn_q_a_norm.weight", err);
     if (!q_a_norm) return false;
     kernels::rms_norm_rows(s_.q_a, q_a_norm, s_.q_resid, T, q_lora, geo_.lora_rms_eps, st);
 
-    const bool reuse_qres_q8 = (T <= 8) && geo_.is_full_indexer(layer);
-    if (reuse_qres_q8 && !quantize_act(s_.q_resid, T, q_lora, err)) return false;
+    const DevTensor* w_qb = model_.tensor(layer, "attn_q_b.weight");
+    const bool reuse_qres = full_idx;
+    if (reuse_qres && !quantize_act(s_.q_resid, T, q_lora, w_qb ? w_qb->type : -1, err)) return false;
 
-    if (!proj(model_.tensor(layer, "attn_q_b.weight"), s_.q_resid, s_.q, T, H * qk_hd, q_lora, err, reuse_qres_q8))
-        return false;
+    if (!proj(w_qb, s_.q_resid, s_.q, T, H * qk_hd, q_lora, err, reuse_qres)) return false;
 
     // 3. Interleaved YaRN RoPE on Q_rot + RMSNorm(1e-6)/RoPE/store on KV_a -> MLA KV cache.
     const float* kv_a_norm = f32_weight(layer, "attn_kv_a_norm.weight", err);
@@ -64,7 +72,7 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
                            model_.rope_step_dev(), session_.caches().kv(layer), fp8, st);
 
     // 4. Lightning Indexer (full layers) OR IndexShare reuse of s_.sel_idx (shared layers).
-    if (geo_.is_full_indexer(layer)) {
+    if (full_idx) {
         const int ih = geo_.idx_heads;
         const int idim = geo_.idx_dim;
         const int slot = geo_.indexer_slot[(size_t) layer];
@@ -73,10 +81,8 @@ bool XingForward::attention(int layer, const float* normed, int T, int64_t max_p
             return false;
         }
         if (!proj(model_.tensor(layer, "indexer.wq_b.weight"), s_.q_resid, s_.iq, T, ih * idim, q_lora, err,
-                  reuse_qres_q8))
+                  reuse_qres))
             return false;
-        if (!proj(model_.tensor(layer, "indexer.wk.weight"), normed, s_.ik, T, idim, E, err)) return false;
-        if (!proj(model_.tensor(layer, "indexer.weights_proj.weight"), normed, s_.iw, T, ih, E, err)) return false;
 
         const float* kn_w = f32_weight(layer, "indexer.k_norm.weight", err);
         const float* kn_b = f32_weight(layer, "indexer.k_norm.bias", err);

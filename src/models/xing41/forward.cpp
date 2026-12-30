@@ -189,7 +189,12 @@ XingForward::XingForward(XingSession& session, std::string& err)
         return;
     held_bytes_ += uk_bytes + uv_bytes;
 
-    if (!ck(cudaEventCreateWithFlags(&emb_done_, cudaEventDisableTiming), "embedding event", err)) return;
+    if (!ck(cudaEventCreateWithFlags(&emb_done_, cudaEventDisableTiming), "embedding event", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_bounds_), 2 * sizeof(int32_t), cudaHostAllocDefault),
+            "pinned mmq bounds", err))
+        return;
+    h_bounds_[0] = 0;
+    h_bounds_[1] = 0;
 
     if (kqmax_ > 0) {
         const size_t qbytes = kernels::native_q8_1_bytes(kqmax_, kMmvqCols) + kQ8Slack;
@@ -223,10 +228,14 @@ XingForward::XingForward(XingSession& session, std::string& err)
 }
 
 XingForward::~XingForward() {
+    if (session_.stream()) cudaStreamSynchronize(session_.stream());
     free_scratch();
     if (idx_scores_) cudaFree(idx_scores_);
     if (h_ids_) cudaFreeHost(h_ids_);
     if (h_x_) cudaFreeHost(h_x_);
+    if (h_pos_) cudaFreeHost(h_pos_);
+    if (h_emb_) cudaFreeHost(h_emb_);
+    if (h_bounds_) cudaFreeHost(h_bounds_);
     if (h_join_) cudaFreeHost(h_join_);
     if (plan_dev_[0]) cudaFree(plan_dev_[0]);
     if (plan_dev_[1]) cudaFree(plan_dev_[1]);
@@ -311,6 +320,9 @@ void XingForward::release_wide_window() {
         if (mmq_ids_) { cudaFree(mmq_ids_); mmq_ids_ = nullptr; }
         mmq_cap_ = 0;
         mmq_ids_n_ = 0;
+        mmq_xq_type_ = -1;
+        mmq_xq_k_ = 0;
+        mmq_xq_t_ = 0;
     }
 }
 
@@ -342,6 +354,20 @@ bool XingForward::ensure_host_rows(int T, std::string& err) {
     return true;
 }
 
+bool XingForward::ensure_emb_host(int T, std::string& err) {
+    if (T <= h_emb_cap_) return true;
+    if (h_pos_) { cudaFreeHost(h_pos_); h_pos_ = nullptr; }
+    if (h_emb_) { cudaFreeHost(h_emb_); h_emb_ = nullptr; }
+    h_emb_cap_ = 0;
+    const size_t pos_b = (size_t) T * sizeof(int32_t);
+    const size_t emb_b = (size_t) T * (size_t) geo_.n_embd * sizeof(float);
+    if (!ck(cudaHostAlloc(reinterpret_cast<void**>(&h_pos_), pos_b, cudaHostAllocDefault), "pinned pos", err) ||
+        !ck(cudaHostAlloc(reinterpret_cast<void**>(&h_emb_), emb_b, cudaHostAllocDefault), "pinned emb", err))
+        return false;
+    h_emb_cap_ = T;
+    return true;
+}
+
 bool XingForward::grow_mmq(int rows, std::string& err) {
     if (rows <= mmq_cap_) return true;
     void* xq = nullptr;
@@ -364,6 +390,9 @@ bool XingForward::grow_mmq(int rows, std::string& err) {
     mmq_ids_ = ids;
     mmq_cap_ = rows;
     mmq_ids_n_ = 0;
+    mmq_xq_type_ = -1;
+    mmq_xq_k_ = 0;
+    mmq_xq_t_ = 0;
     return true;
 }
 
@@ -386,7 +415,8 @@ const void* XingForward::mmq_weight(const DevTensor& w, int K, std::string& err)
     return pad;
 }
 
-bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err) {
+bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err,
+                           bool xq_ready) {
     namespace mmq = prefill::mmq;
     if (!grow_mmq(T, err)) return false;
     const void* wdev = mmq_weight(w, K, err);
@@ -399,14 +429,20 @@ bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, 
     if (mmq_ids_n_ != T) {
         if (mmq_ids_n_ != 0 && !ck(cudaStreamSynchronize(session_.stream()), "mmq bounds sync", err)) return false;
         mmq::iota(mmq_ids_, T, session_.stream());
-        host_bounds_ = {0, T};
-        if (!ck(cudaMemcpyAsync(mmq_bounds_, host_bounds_.data(), 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
+        h_bounds_[0] = 0;
+        h_bounds_[1] = T;
+        if (!ck(cudaMemcpyAsync(mmq_bounds_, h_bounds_, 2 * sizeof(int32_t), cudaMemcpyHostToDevice,
                                 session_.stream()),
                 "mmq bounds upload", err))
             return false;
         mmq_ids_n_ = T;
     }
-    mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
+    if (!xq_ready) {
+        mmq::quantize(x, nullptr, mmq_xq_, w.type, K, K, T, session_.stream());
+        mmq_xq_type_ = w.type;
+        mmq_xq_k_ = K;
+        mmq_xq_t_ = T;
+    }
     mmq::Product p;
     p.w = wdev;
     p.type = w.type;
@@ -425,10 +461,17 @@ bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, 
     return true;
 }
 
-bool XingForward::quantize_act(const float* x, int T, int K, std::string& err) {
-    (void) err;
-    if (dq8_ && T <= kMmvqCols) {
-        kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+bool XingForward::quantize_act(const float* x, int T, int K, int w_type, std::string& err) {
+    if (T <= kMmvqCols) {
+        if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, session_.stream());
+        return true;
+    }
+    if (mmq_ && w_type >= 0 && prefill::mmq::supported(w_type)) {
+        if (!grow_mmq(T, err)) return false;
+        prefill::mmq::quantize(x, nullptr, mmq_xq_, w_type, K, K, T, session_.stream());
+        mmq_xq_type_ = w_type;
+        mmq_xq_k_ = K;
+        mmq_xq_t_ = T;
     }
     return true;
 }
@@ -468,7 +511,8 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
         return true;
     }
     if (mmq_ && prefill::mmq::supported(w->type) && prefill::mmq::fits(w->type, N)) {
-        return proj_mmq(*w, x, y, T, N, K, err);
+        const bool xq_ok = q8_ready && mmq_xq_type_ == w->type && mmq_xq_k_ == K && mmq_xq_t_ == T;
+        return proj_mmq(*w, x, y, T, N, K, err, xq_ok);
     }
     // Fallback for small synthetic shapes where MMQ tile does not fit N: chunked MMVQ (8 cols at a time).
     for (int t0 = 0; t0 < T; t0 += kMmvqCols) {
@@ -516,8 +560,7 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
         return false;
     }
 
-    h_emb_.resize((size_t) T * (size_t) E);
-    std::vector<uint8_t> raw_buf(te->type == kF32 ? 0 : (size_t) row);
+    if (te->type != kF32 && h_raw_emb_.size() < (size_t) row) h_raw_emb_.resize((size_t) row);
     for (int t = 0; t < T; ++t) {
         const int32_t v = tokens[t];
         if (v < 0 || v >= geo_.n_vocab) {
@@ -525,13 +568,13 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
                   std::to_string(geo_.n_vocab) + ")";
             return false;
         }
-        float* dst = h_emb_.data() + (size_t) t * (size_t) E;
-        void* raw = te->type == kF32 ? static_cast<void*>(dst) : static_cast<void*>(raw_buf.data());
+        float* dst = h_emb_ + (size_t) t * (size_t) E;
+        void* raw = te->type == kF32 ? static_cast<void*>(dst) : static_cast<void*>(h_raw_emb_.data());
         if (!platform::pread_all(model_.read_fd(), raw, (size_t) row, te->offset + (uint64_t) v * row)) {
             err = "xing41 forward: failed reading token_embd row " + std::to_string(v);
             return false;
         }
-        const uint8_t* p = raw_buf.data();
+        const uint8_t* p = h_raw_emb_.data();
         if (te->type == kBF16) {
             for (int i = 0; i < E; ++i) {
                 uint16_t u16 = 0;
@@ -549,7 +592,7 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
             for (int b = 0; b < E / 256; ++b) dequantize_q6_K(p + b * 210, dst + b * 256);
         }
     }
-    return ck(cudaMemcpyAsync(out, h_emb_.data(), h_emb_.size() * sizeof(float), cudaMemcpyHostToDevice,
+    return ck(cudaMemcpyAsync(out, h_emb_, (size_t) T * (size_t) E * sizeof(float), cudaMemcpyHostToDevice,
                               session_.stream()),
               "embedding upload", err);
 }
@@ -567,10 +610,10 @@ bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool wa
 
     // Wait for any prior run's H2D pos/embedding upload before overwriting h_pos_ / h_emb_.
     if (!ck(cudaEventSynchronize(emb_done_), "previous embedding sync", err)) return false;
+    if (!ensure_emb_host(n_tokens, err)) return false;
 
-    h_pos_.resize((size_t) n_tokens);
-    for (int t = 0; t < n_tokens; ++t) h_pos_[(size_t) t] = (int32_t) (pos0 + t);
-    if (!ck(cudaMemcpyAsync(s_.pos, h_pos_.data(), (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
+    for (int t = 0; t < n_tokens; ++t) h_pos_[t] = (int32_t) (pos0 + t);
+    if (!ck(cudaMemcpyAsync(s_.pos, h_pos_, (size_t) n_tokens * sizeof(int32_t), cudaMemcpyHostToDevice,
                             session_.stream()),
             "pos upload", err))
         return false;

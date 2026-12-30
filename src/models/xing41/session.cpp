@@ -40,6 +40,10 @@ XingSession::XingSession(XingModel& model, uint64_t context, bool fp8, std::stri
         err = "xing41 session: failed to allocate pick buffer";
         return;
     }
+    if (cudaHostAlloc(reinterpret_cast<void**>(&h_pick_), sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+        err = "xing41 session: failed to allocate pinned pick buffer";
+        return;
+    }
     basalt::log::info("basalt xing41 session", "context=%llu kv=%s caches=%.2f MiB",
                       (unsigned long long) context_, fp8 ? "fp8" : "fp16",
                       (double) caches_.bytes() / 1048576.0);
@@ -49,6 +53,7 @@ XingSession::~XingSession() {
     forward_.reset();
     if (logits_) cudaFree(logits_);
     if (pick_) cudaFree(pick_);
+    if (h_pick_) cudaFreeHost(h_pick_);
     if (d_bias_) cudaFree(d_bias_);
     if (d_resample_bias_) cudaFree(d_resample_bias_);
     if (d_mask_) cudaFree(d_mask_);
@@ -124,7 +129,6 @@ model::Result XingSession::set_logit_bias(const float* bias) {
     }
     if (cudaMemcpyAsync(d_bias_, bias, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
         return {model::Status::Error, "xing41: logit bias upload failed"};
-    host_bias_.assign(bias, bias + n_vocab_);
     return {};
 }
 
@@ -164,11 +168,11 @@ model::Result XingSession::resample_row(int row, const uint32_t* allow_mask, con
     const int hist_len = hist_dev ? last_history_len_ : 0;
     if (!hist_dev) sp.penalty_last_n = 0;
     kernels::sample_tokens(logits_, 1, n_vocab_, hist_dev, hist_len, sp, pick_, stream_);
-    int32_t got = -1;
-    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess ||
-        cudaMemcpy(&got, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(h_pick_, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+        core::window_sync::host_sync(stream_) != cudaSuccess)
         return {model::Status::Error, "xing41: masked resample failed"};
-    token = got;
+    token = *h_pick_;
     return {};
 }
 
@@ -199,22 +203,28 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
         if (!f->run(r.tokens + done, piece, r.pos + done, last, err)) return {model::Status::Error, err};
     }
 
-    const bool sampled = r.sampling && !r.sampling->greedy;
+    const bool has_penalties =
+        r.sampling && r.sampling->penalty_last_n > 0 && r.history && r.history_len > 0;
+    const bool sampled = r.sampling && !r.sampling->greedy && r.sampling->temperature > 0.0f;
     sampling_ = r.sampling ? *r.sampling : kernels::SamplerParams{};
     if (!sampled) sampling_.greedy = true;
 
     int32_t picked = -1;
     last_history_len_ = 0;
-    if (sampled) {
+    if (sampled || has_penalties) {
         kernels::SamplerParams sp = *r.sampling;
+        if (!sampled) {
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+        }
         sp.counter = draws_++;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        if (kernels::sampler_list_len(sp.top_k, n_vocab_) > kernels::kSamplerNarrowMax &&
+        if (sampled && kernels::sampler_list_len(sp.top_k, n_vocab_) > kernels::kSamplerNarrowMax &&
             !kernels::sampler_wide_reserve(n_vocab_, stream_))
             return {model::Status::Error, "xing41: out of device memory for wide sampler"};
         const int32_t* hist_dev = nullptr;
         int hist_len = 0;
-        if (sp.penalty_last_n > 0 && r.history && r.history_len > 0) {
+        if (has_penalties) {
             if (r.history_len > d_history_cap_) {
                 if (d_history_) cudaFree(d_history_);
                 d_history_ = nullptr;
@@ -235,31 +245,33 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
         }
         kernels::sample_tokens(logits_, 1, n_vocab_, hist_dev, hist_len, sp, pick_, stream_);
         if (cudaGetLastError() != cudaSuccess ||
-            cudaMemcpyAsync(&picked, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(h_pick_, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
             core::window_sync::host_sync(stream_) != cudaSuccess)
             return {model::Status::Error, "xing41: sampled token pick failed"};
+        picked = *h_pick_;
         if (r.logits) {
             if (cudaMemcpy(r.logits, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
                 return {model::Status::Error, "xing41: logits copy failed"};
         }
     } else {
-        std::vector<float> host;
-        float* out = r.logits;
-        if (!out) {
-            host.resize((size_t) n_vocab_);
-            out = host.data();
+        if (!bias_on_ && kernels::sample_greedy_cluster(logits_, 1, n_vocab_, pick_, stream_)) {
+            // Cluster greedy argmax launched on GPU.
+        } else {
+            kernels::SamplerParams sp{};
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
+            kernels::sample_tokens(logits_, 1, n_vocab_, nullptr, 0, sp, pick_, stream_);
         }
-        if (!f->copy_logits(out, err)) return {model::Status::Error, err};
-        int best = 0;
-        float best_v = out[0] + (bias_on_ ? host_bias_[0] : 0.0f);
-        for (int v = 1; v < n_vocab_; ++v) {
-            const float val = out[v] + (bias_on_ ? host_bias_[v] : 0.0f);
-            if (val > best_v) {
-                best_v = val;
-                best = v;
-            }
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(h_pick_, pick_, sizeof(int32_t), cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
+            core::window_sync::host_sync(stream_) != cudaSuccess)
+            return {model::Status::Error, "xing41: greedy token pick failed"};
+        picked = *h_pick_;
+        if (r.logits) {
+            if (cudaMemcpy(r.logits, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                return {model::Status::Error, "xing41: logits copy failed"};
         }
-        picked = best;
     }
 
     if (r.row_tokens) r.row_tokens[0] = picked;

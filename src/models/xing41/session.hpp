@@ -59,13 +59,13 @@ private:
     int n_vocab_ = 0;
     float* logits_ = nullptr;
     int32_t* pick_ = nullptr;
+    int32_t* h_pick_ = nullptr;
     float* d_bias_ = nullptr;
     float* d_resample_bias_ = nullptr;
     uint32_t* d_mask_ = nullptr;
     int32_t* d_history_ = nullptr;
     int d_history_cap_ = 0;
     int last_history_len_ = 0;
-    std::vector<float> host_bias_;
     bool bias_on_ = false;
     uint64_t draws_ = 0;
     kernels::SamplerParams sampling_{};
