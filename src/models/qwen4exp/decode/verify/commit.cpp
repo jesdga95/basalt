@@ -407,6 +407,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
 
 bool Verifier::wait_commit(std::string& err) {
     if (!commit_flush(err)) return false;
+    if (prof_on_) decode_gaps().hlast = {};
     if (commit_pending_ || lz_pending_) {
         const OnDevice on_device(device_);
         apply_lazy();

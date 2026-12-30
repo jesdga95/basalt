@@ -32,6 +32,7 @@ struct Session final : basalt::model::ModelSession {
     Status copy_status = Status::Ok, restore_status = Status::Ok;
     int refuse_backs = 0;
     int window_rows_ = 0;
+    int64_t between_min_rows_ = 0, burst_rows_ = 0;
     int max_win = 1, max_lookup = 1, max_greedy_lookup = 1;
     bool copy_drafts_on = false;
     int64_t limit_from = -1;
@@ -64,6 +65,8 @@ struct Session final : basalt::model::ModelSession {
         return pos == 0 || pos >= whole_from || (pos >= state.position && stop - kWindow >= whole_from);
     }
     int prefill_window_rows() const override { return window_rows_; }
+    int64_t prefill_between_min_rows() const override { return between_min_rows_; }
+    int64_t prefill_burst_rows() const override { return burst_rows_; }
     int64_t beside_step_tokens() const override { return step_tokens_; }
     int max_window() const override { return max_win; }
     int max_lookup_window() const override { return max_lookup; }
