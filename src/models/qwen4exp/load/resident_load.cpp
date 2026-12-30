@@ -37,7 +37,7 @@ int resident_load(Context& context) {
     // cache into RAM as fit.  Decode, prompts and adaptive swaps can read the rest from the file.  Built here,
     // after the prompt path's lend plan is known: the slots it may lend (the cache's last ones) have their experts
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows (not on an
-    // integrated GPU: lent_slots_backed).  The
+    // integrated GPU: lent_backed).  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
@@ -154,10 +154,8 @@ int resident_load(Context& context) {
             // incoming expert, so the reserve validity is unproven there; stay quota-free.
             if (uniform_capacity) victim_quota_ptr = &victim_quota;
         }
-        const bool backed = lent_slots_backed(basalt::core::current_device_integrated(),
-                                              o.gpus.mode == basalt::program::GpuMode::One, o.resident_budget_given);
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only,
-                                                     backed ? lend_from : -1, resident_headroom, o.resident_budget, &rank,
+                                                     o.lent_backed ? lend_from : -1, resident_headroom, o.resident_budget, &rank,
                                                      false, o.gpus.mode != basalt::program::GpuMode::One,
                                                      victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
         // Only the prompt slots kept beside the copy show whether the arena needed more than that room.

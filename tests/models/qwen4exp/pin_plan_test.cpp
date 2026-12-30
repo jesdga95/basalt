@@ -19,6 +19,11 @@ static void check_prompt_chunks() {
     using basalt::models::qwen4exp::serve::PromptHead;
     using basalt::models::qwen4exp::serve::can_overlap_ple;
     using basalt::program::GpuMode;
+    using basalt::models::qwen4exp::serve::beside_loan_limit;
+    check(beside_loan_limit(1216, true, 3000, 0) == 1216, "a backed loan beside decoding slots stops at the cap");
+    check(beside_loan_limit(1216, true, 3000, 2500) == 500, "the KV's share leaves the backed slots still live");
+    check(beside_loan_limit(1216, true, 3000, 4000) == 0, "no backed slot is left once the KV took them all");
+    check(beside_loan_limit(1216, false, 0, 4000) == 1216, "an unbacked loan is not cut to RAM copies nobody keeps");
     check(can_overlap_ple(GpuMode::One, 1000, 1000, 2100, 2100), "the pinned copy covers the loan and KV tail");
     check(!can_overlap_ple(GpuMode::One, 1000, 999, 2100, 2100), "a partially registered copy keeps one pass");
     check(!can_overlap_ple(GpuMode::One, 0, 0, 0, 0), "no RAM copy keeps one pass");
