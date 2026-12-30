@@ -119,6 +119,8 @@ int main(int argc, char** argv) {
         }
         return stand_in(argv[2]);
     }
+    // Match basalt-bench when the batch-exit child closes stdin during a write.
+    basalt::platform::ignore_broken_pipe();
     check(basalt::program::fixture_vocab_refusal(120831, 120832, "d").empty(), "fixtures inside the vocabulary run");
     check(basalt::program::fixture_vocab_refusal(248069, 0, "d").empty(), "an unknown vocabulary refuses nothing");
     check(basalt::program::fixture_vocab_refusal(248069, 120832, "d").find("token id 248069, past this model's vocabulary of 120832") != std::string::npos,
