@@ -19,6 +19,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -451,30 +452,49 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
     // allows: the scores scratch (sel_batch rows of max_blocks) holds proportionally more queries a call, so a short
     // context scores and selects wide windows (full grids, few launches) where a long one keeps its rows.  Every
     // kernel takes the row stride as a parameter and writes only below the query's own block count: the ids do not change.
-    int64_t sel_win = m.sel_batch, sel_stride = m.max_blocks;
+    int64_t sel_win = m.sel_batch, stream_win = m.sel_batch, sel_stride = m.max_blocks;
     const bool bf_ready = basalt::kernels::qsa_block_scores_bf16_ready(s);
     if (bf_ready) {
-        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
-        // a window's scores stay in the L2 between the scorer and the select (96 MB on the 5090)
-        constexpr int64_t kWindowScoreBytes = 24ll << 20;
-        const int64_t rows = std::min((m.sel_batch * m.max_blocks) / cols, kWindowScoreBytes / (cols * 4)) / 256 * 256;
-        if (rows > m.sel_batch) {
-            sel_win = std::min<int64_t>(rows, 4096);
-            sel_stride = cols;
-        } else if (!tp_check && cols < sel_stride) {
-            sel_stride = cols;
+        static std::atomic<int> l2_bytes[64];
+        int dev = 0;
+        cudaGetDevice(&dev);
+        int l2 = (dev >= 0 && dev < 64) ? l2_bytes[dev].load(std::memory_order_relaxed) : 0;
+        if (l2 == 0 && dev >= 0 && dev < 64) {
+            cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
+            l2_bytes[dev].store(l2 > 0 ? l2 : -1, std::memory_order_relaxed);
         }
+        const int64_t cols = std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        // Keep a materialized score window resident in L2 between scorer and top-k: cap at 24 MiB on large L2 cards
+        // and 3/4 of smaller L2s, aligned to BF_QT = 128. Streaming selection does not materialize scores, so keep
+        // its window at full 256-row slices (stream_win) instead of shrinking it with the L2 score cap.
+        const int64_t l2_cap = l2 > 0 ? (int64_t) l2 * 3 / 4 : (24ll << 20);
+        const int64_t budget = std::min<int64_t>(24ll << 20, l2_cap);
+        const int64_t max_rows = std::min<int64_t>((m.sel_batch * m.max_blocks) / cols, 4096);
+        const int64_t lo = std::min<int64_t>(128, max_rows);
+        sel_win = std::clamp<int64_t>((budget / (cols * 4)) / 128 * 128, lo, max_rows);
+        stream_win = max_rows >= 256 ? (max_rows / 256 * 256) : max_rows;
+        sel_stride = cols;
     }
-    for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
-        const int64_t nb = std::min(sel_win, T - t0);
+    const bool stream_ok = bf_ready && IDXQ == 512 && IDXD == 128 && !tp_check;
+    for (int64_t t0 = 0; t0 < T;) {
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
+        if (stream_ok) {
+            const int64_t snb = std::min<int64_t>(stream_win, T - t0);
+            const int64_t sact = (int64_t) m.steps_host[(size_t) ((t0 + snb - 1) * basalt::kernels::kStepCount +
+                                                                  basalt::kernels::kStepNBid)] + 1;
+            if (sact > 16384 &&
+                basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
+                                                    m.steps_host.data() + t0 * basalt::kernels::kStepCount, snb,
+                                                    sel_stride, m.cap, s, m.sel_scores, m.sel_ids + t0 * m.cap,
+                                                    m.attn, tp_bytes, m.cs)) {
+                t0 += snb;
+                continue;
+            }
+        }
+        const int64_t nb = std::min<int64_t>(sel_win, T - t0);
         // the grid reaches the batch's last query's n_bid (they rise with the position)
         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * basalt::kernels::kStepCount +
                                                                 basalt::kernels::kStepNBid)] + 1;
-        if (bf_ready && active > 16384 && IDXQ == 512 && IDXD == 128 && !tp_check &&
-            basalt::kernels::qsa_prompt_stream(st.idx_pooled, st.idx_pooled_stride, m.q_idx + t0 * IDXQ, steps0,
-                                                m.steps_host.data() + t0 * basalt::kernels::kStepCount, nb, sel_stride, m.cap,
-                                                s, m.sel_scores, m.sel_ids + t0 * m.cap, m.attn, tp_bytes, m.cs)) continue;
         // the scores in BF16 MMA (NInfer's indexer scorer); a card without tensor cores keeps the FP32 scorers
         const bool bf_call = basalt::kernels::qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, m.q_idx + t0 * IDXQ,
                                                                     steps0, nb, sel_stride, s, m.sel_scores, m.cs,
@@ -534,6 +554,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
                                       (long long) m.max_blocks);
             }
         }
+        t0 += nb;
     }
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
