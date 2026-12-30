@@ -79,7 +79,7 @@ private:
 };
 
 /// WDDM keeps host VMM mapped into a card up to a multiple of the VRAM that is free there, less a headroom.
-inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24;
+inline constexpr uint64_t kNvmlHeadroom = 512ull << 20, kNvmlPinRatio = 24, kCudaHeadroom = 256ull << 20;
 
 /// The free VRAM of the cards a host VMM span is mapped into: the least of NVML's readings and of cudaMemGetInfo's.
 struct MappedVram {
@@ -93,10 +93,13 @@ struct MappedVram {
         if (nvml_ok) nvml = std::min(nvml, nvml_free + (device == slots_device ? slots : 0));
         else has_nvml = false;
     }
+    /// True while every mapped card still keeps the headroom needed for later staging allocations.
+    bool has_headroom() const {
+        return cuda > kCudaHeadroom && (!has_nvml || nvml > kNvmlHeadroom);
+    }
     /// The host VMM they allow, from NVML's reading or, where a card has none, from cudaMemGetInfo's.
     uint64_t pin_limit() const {
         if (has_nvml) return nvml > kNvmlHeadroom ? (nvml - kNvmlHeadroom) * kNvmlPinRatio : 0;
-        constexpr uint64_t kCudaHeadroom = 256ull << 20;
         return cuda > kCudaHeadroom ? (cuda - kCudaHeadroom) * 64ull : 0;
     }
 };
