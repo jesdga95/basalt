@@ -166,6 +166,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 
 class StqPeerPrefill {
 public:
+    static bool direct_link(int main, int peer);
     struct Dims {
         int main_device = 0;
         int peer_device = 1;

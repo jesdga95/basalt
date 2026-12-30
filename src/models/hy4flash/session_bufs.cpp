@@ -233,9 +233,17 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     // launch (up to kLaunchRows, never more than R * n_used pairs in this chunk); the SwiGLU outputs likewise.
     // All-STQ cards use stq_gu_/xq2_ for routed experts and never enter MMQ or NVFP4 prompt paths, saving ~214 MiB.
     const bool all_stq = m_.all_stq_layers() || all_card_layers_exl3();
-    const bool stq_direct_pre = all_stq && R > kMaxWindow;
+    // Keep per-expert rows for short prompts with a host-staged peer. For long chunks
+    // returning every row costs more than staging the weights and summing on the main card.
+    bool stq_direct = all_stq && R > kMaxWindow;
+    if (stq_direct && R >= 64 && R <= kShortChunk && !split_ && tier_)
+        for (const auto& peer : tier_->peers())
+            if (!StqPeerPrefill::direct_link(m_.card_device(0), peer->device())) {
+                stq_direct = false;
+                break;
+            }
     const int64_t launch_rows = all_stq ? 0 : std::min<int64_t>(kLaunchRows, (int64_t) R * g_.n_used);
-    const int64_t shexp_r = stq_direct_pre ? (int64_t) A : (int64_t) R;
+    const int64_t shexp_r = stq_direct ? (int64_t) A : (int64_t) R;
     int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * shexp_r * g_.n_ff_exp, 2 * launch_rows * g_.n_ff_exp});
     const int64_t h_n = std::max<int64_t>({(int64_t) A * g_.n_ff, shexp_r * g_.n_ff_exp, launch_rows * g_.n_ff_exp});
     const bool fp4_geom = !all_stq && R >= kFp4MinRows && g_.n_expert <= 512 &&
@@ -275,7 +283,6 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
     b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
     b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
-    const bool stq_direct = all_stq && R > kMaxWindow;
     if (stq_direct) {
         b.pair_rows = nullptr;
         b.pair_map = nullptr;

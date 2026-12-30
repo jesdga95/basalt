@@ -9,6 +9,7 @@
 
 #include "models/hy4flash/stq_gemm_lt.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -231,18 +232,7 @@ struct StqPeerPrefill::Impl {
         chunk_rows_ = std::min<int64_t>(picked, d.max_rows);
         v8_max_rows_ = v8_max_rows_for(chunk_rows_, d.n_embd, d.n_ff);
 
-        auto p2p = [&](int from, int to) -> bool {
-            int can = 0;
-            OnDevice od(from);
-            if (cudaDeviceCanAccessPeer(&can, from, to) == cudaSuccess && can) {
-                const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-                if (e == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
-                if (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) return true;
-            }
-            cudaGetLastError();
-            return false;
-        };
-        has_p2p_ = p2p(peer_device, main_device) && p2p(main_device, peer_device);
+        has_p2p_ = StqPeerPrefill::direct_link(main_device, peer_device);
         reduce_on_peer_ = d.reduce_on_peer && has_p2p_;
 
         OnDevice od(peer_device);
@@ -855,6 +845,10 @@ int64_t StqPeerPrefill::chunk_rows() const { return m_ && m_->open_ ? m_->chunk_
 int StqPeerPrefill::peer_device() const { return m_ && m_->open_ ? m_->peer_device : -1; }
 
 double StqPeerPrefill::peer_scale() const { return m_ ? m_->tuner_.scale() : 1.0; }
+
+bool StqPeerPrefill::direct_link(int main, int peer) {
+    return core::can_access_peer(peer, main) && core::can_access_peer(main, peer);
+}
 
 bool StqPeerPrefill::open(const Dims& d, std::string& err) { return m_->open(d, err); }
 
