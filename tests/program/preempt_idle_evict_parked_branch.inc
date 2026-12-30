@@ -73,6 +73,14 @@ void test_parked_branch_past_the_pool() {
         }
         if (mode == idle_short || mode == idle_no_ram) CHECK(other.cached && h.sh->slot_kv_bytes[1] == 60 * K);
         if (mode == short_match) CHECK(other.active && !other.swapped);
+        if (!mounted) {   // the refused mount gave the slot's KV back: the prompt's room is backed again before it is read
+            const auto& ev = h.sh->events;
+            const std::string b = std::to_string(run.slot);
+            const auto refused = std::find(ev.begin(), ev.end(), "refused:" + b);
+            const auto prefill = std::find(refused, ev.end(), "prefill:" + b + ":39999");
+            CHECK(refused != ev.end() && prefill != ev.end());
+            CHECK(std::find_if(refused, prefill, [&](const std::string& e) { return e.rfind("kv_back:" + b + ":", 0) == 0; }) != prefill);
+        }
         // BGEN leaves the final prompt token for decode, but for slot 0 its first window has run
         const size_t fed = prompt.size() - (run.slot == 0 ? 0 : 1);
         uint64_t hash = 0;
