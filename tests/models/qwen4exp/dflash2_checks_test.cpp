@@ -64,6 +64,18 @@ int main() {
           "target layers at int's and uint64's edges are refused, not wrapped");
     check(!dflash2_target_ok(layer("0"), 1) && !dflash2_target_ok(layer("0"), 0), "a model without a next layer has no targets");
 
+    const std::vector<int> taps{5, 15, 25, 35, 45};
+    const Json noncausal = layer("false");
+    check(dflash2_legacy_flash_mean(2560, 48, noncausal, taps), "legacy Flash-Next taps use stream means");
+    check(!dflash2_legacy_flash_mean(2560, 48, layer("true"), taps) &&
+              !dflash2_legacy_flash_mean(2560, 48, layer("0"), taps),
+          "only an explicit non-causal setting selects legacy means");
+    check(!dflash2_legacy_flash_mean(2048, 48, noncausal, taps) && !dflash2_legacy_flash_mean(2560, 50, noncausal, taps),
+          "other target geometries keep block-input taps");
+    check(!dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 35}) &&
+              !dflash2_legacy_flash_mean(2560, 48, noncausal, {5, 15, 25, 45, 35}),
+          "a partial or reordered set of projection inputs keeps block-input taps");
+
     // the limits hold whatever the section holds: shapes a huge section would hold, past the row limit
     check(dflash2_shapes_bounded(2048, 16, 2, 128, 6144, 16, 5, 256, 2048), "the Qwen4 drafter's shapes are inside the limits");
     check(dflash2_shapes_fit(2048, 1, 1 << 23, 1 << 23, 128, 6144, 16, 5, UINT64_MAX) &&

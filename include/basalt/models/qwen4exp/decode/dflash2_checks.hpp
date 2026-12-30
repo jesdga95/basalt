@@ -3,9 +3,13 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <iterator>
+#include <vector>
 
 namespace basalt::core {
 
@@ -26,6 +30,14 @@ inline bool dflash2_span(const Json* t, uint64_t bytes, uint64_t section_bytes, 
 /// checked on the parsed magnitude before it is narrowed.
 inline bool dflash2_target_ok(const Json& x, int64_t n_layers) {
     return x.type == Json::Type::Int && !x.neg && n_layers > 1 && x.u < (uint64_t) (n_layers - 1);
+}
+
+/// Before mean_layers, the non-causal Flash-Next drafter listed its stream means as ordinary targets.
+/// Match its ordered projection inputs so other non-causal drafters keep their block-input taps.
+inline bool dflash2_legacy_flash_mean(int64_t width, int64_t layers, const Json& causal, const std::vector<int>& targets) {
+    constexpr int taps[] = {5, 15, 25, 35, 45};
+    return width == models::qwen4exp::kFlash.embd && layers == 48 && causal.type == Json::Type::Bool && !causal.b &&
+           std::equal(targets.begin(), targets.end(), std::begin(taps), std::end(taps));
 }
 
 /// The most rows a drafter projection, a convolution or the selector may have, and the most positions its window may

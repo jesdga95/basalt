@@ -85,6 +85,10 @@ of each target layer's hyper-connection streams:
 python3 tools/convert/convert.py --drafter Qwen3.8-Flash-Next-DFlash2 --drafter-hc-mean --into PACK.basalt --undo-dir UNDO
 ```
 
+Older Flash-Next packs can list this non-causal drafter's taps under `target_layers` or `target_layer_ids`.
+On the 48-layer, 2560-wide model, the loader recognizes the ordered taps `[5, 15, 25, 35, 45]` and reads the
+stream means for both prompt processing and decoding. New packs should specify `mean_layers` through `--drafter-hc-mean`.
+
 With the default eight-row MTP window and multiple server slots, a single active request can use idle verification
 rows for a complete repeating series during greedy, unconstrained decoding. On one GPU, the request needs
 sustained high acceptance and time for the adaptive cache to learn its experts. In peer mode, the adaptive
