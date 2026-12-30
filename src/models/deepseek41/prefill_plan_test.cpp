@@ -187,6 +187,10 @@ int main() {
     CHECK(engram_scratch_rows(kMinChunk) == 5 * kMinChunk);
     CHECK(engram_scratch_rows(kGridChunk) == 5120);
     CHECK(engram_scratch_rows(kMaxChunk) == kMaxChunk);
+    // a rest of at most kRideRows is spread over the full chunks; a longer one, or no full chunk, keeps the plan
+    CHECK(ride_chunk(16384 + 100) == 16484 && ride_chunk(16384 + kRideRows) == 16384 + kRideRows);
+    CHECK(ride_chunk(16384 + kRideRows + 1) == 0 && ride_chunk(16384) == 0 && ride_chunk(9000) == 0);
+    CHECK(ride_chunk(3 * 16384 + 100) == 16384 + 34);
     CHECK(engram_stripe(kMinChunk) == kMinChunk);
     CHECK(engram_stripe(kHomeChunk) == 1024);
     CHECK(engram_stripe(kMaxChunk) == 3072);
@@ -195,6 +199,7 @@ int main() {
     // a short chunk's launches hold its rows only; the long ones are capped
     CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    CHECK(stage_rows(6, kMaxChunk + kRideRows, 384) == kMaxChunk + kRideRows);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     {

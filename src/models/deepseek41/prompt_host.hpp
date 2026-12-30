@@ -64,7 +64,7 @@ public:
     bool act_pinned = false;            ///< an STQ pack: act is page-locked and read_cpu_inputs fills it directly
     std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
-    std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
+    std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][(kMaxChunk + kRideRows) * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
 
     struct Image {

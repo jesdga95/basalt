@@ -19,6 +19,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
         std::string err;
         const int batched = r.n_tokens;
+        call_tokens_ = r.n_tokens;
         // a read closed between chunks for the windows reopens for its remaining tokens, so a short
         // trailing remainder stays on the short-prompt path beside the warm VRAM tier instead of re-lending it
         const int prev_plan = reopen_plan_;
@@ -348,7 +349,11 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         err = "deepseek41: " + fit.error;
         return false;
     }
-    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+    // the rest of a long read rides with its full chunks when one workspace that much larger fits
+    if (const int ride = ride_chunk(tokens);
+        ride && fit.chunk == prefillp::kMaxChunk && prefillp::chunk_bytes(d, ride, tokens) + margin <= free_b)
+        fit.chunk = ride;
+    for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = cap > prefillp::kMaxChunk ? prefillp::kMaxChunk : cap / 2) {
         std::string e;
         LayerOps* ops_a[2] = {op_[0].get(), op_[1].get()};
         void* sts[2] = {stream_on(0), stream_on(head_)};
@@ -371,17 +376,27 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
         prefill_.reset();
         cudaGetLastError();   // nor is its error the next size's: the first kernel launched there would end the engine with it
         if (!e.empty()) err = e;
-        if (retained) return false;
+        if (retained && cap <= prefillp::kMaxChunk) return false;
     }
     cudaGetLastError();   // decode windows may follow on this thread
     if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
     return false;
 }
 
+// prefillp::ride_chunk for this session: none for a call that holds no chunk over kMaxChunk, for a split run, nor
+// beside a second card's experts (its buffers hold kMaxChunk rows).
+int Session::ride_chunk(int tokens) const {
+    if (split_ || call_tokens_ <= prefillp::kMaxChunk) return 0;
+    std::string e;
+    const core::ExpertTier* t = ops_->expert_tier(e);
+    return t && t->peer() ? 0 : prefillp::ride_chunk(tokens);
+}
+
 uint64_t Session::prefill_lend_bytes(int tokens) const {
     const prefillp::Dims d = m_.prompt_dims();
     int c = prefillp::kMaxChunk;
     while (c / 2 >= tokens && c / 2 >= prefillp::kMinChunk) c /= 2;
+    if (const int ride = ride_chunk(tokens)) c = ride;
     return prefillp::chunk_bytes(d, c, tokens) + prefillp::kMargin + (256ull << 20);
 }
 

@@ -21,6 +21,7 @@ constexpr int engram_stripe(int cap) {
 constexpr int engram_scratch_rows(int cap) { return std::max(cap, 5 * engram_stripe(cap)); }
 
 constexpr int kMaxChunk = 16384;
+constexpr int kRideRows = 4096;   // the longest rest a long read's full chunks take with them (ride_chunk)
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr int kGridChunk = 4096;                   // the canonical grid of a slot's prompt reads: its chunks end at multiples of it
@@ -202,6 +203,13 @@ inline uint64_t per_token_bytes(const Dims& d) {
            tok_act + d.attn_token_bytes + d.engram_row_bytes;
 }
 
+/// The chunk that reads `tokens` in as many chunks as it has full ones of kMaxChunk, the rest spread over them; 0 when
+/// there is no full chunk, no rest, or the rest is over kRideRows (then the usual plan stands).
+inline int ride_chunk(int tokens) {
+    const int k = tokens / kMaxChunk, r = tokens % kMaxChunk;
+    return k >= 1 && r > 0 && r <= kRideRows ? kMaxChunk + (r + k - 1) / k : 0;
+}
+
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // Flash 1214: 32 experts average 4096 routed rows at 8K. Allow 3x skew,
@@ -209,7 +217,9 @@ inline int64_t stage_rows(int64_t n_used, int chunk, int64_t experts = 0) {
     // at expert boundaries rather than halving the entire prompt chunk.
     if (experts == 384 && n_used == 6 && chunk == kHomeChunk) return 3 * kHomeChunk / 2;
     const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
-    return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+    // a chunk over kMaxChunk (ride_chunk) raises the cap with it: one expert may take every token
+    const int64_t most = chunk > kStageRows ? chunk : kStageRows;
+    return rows < least ? least : rows > most ? most : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
