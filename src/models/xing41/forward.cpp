@@ -126,6 +126,14 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
             kqmax = std::max(kqmax, (int) t.shape[0]);
         }
     }
+    if (pack.mtp.present) {
+        for (const auto& [name, t] : pack.mtp.tensors) {
+            if (t.type != kF32 && t.type != kBF16 && !t.shape.empty()) {
+                kqmax = std::max(kqmax, (int) t.shape[0]);
+            }
+        }
+        bytes += 8ull << 20;  // Layer-45 MTP fixed scratch + multi-row logits
+    }
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols) + kQ8Slack;
 
     bool any_moe = false;
@@ -281,12 +289,18 @@ XingForward::XingForward(XingSession& session, int card, std::string& err)
         }
     }
 
+    if (card_ == model_.head_card() && model_.mtp_enabled() && model_.draft_tier()) {
+        if (!init_mtp(err)) return;
+    }
+
     ok_ = true;
 }
 
 XingForward::~XingForward() {
     const core::OnDevice here(device_);
     if (session_.stream(card_)) cudaStreamSynchronize(session_.stream(card_));
+    free_mtp();
+    if (row_logits_) cudaFree(row_logits_);
     prompt_moe_.reset();
     free_scratch();
     if (idx_scores_) cudaFree(idx_scores_);
@@ -696,7 +710,16 @@ bool XingForward::embed(const int32_t* tokens, int T, float* out, std::string& e
     return true;
 }
 
-bool XingForward::run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+bool XingForward::ensure_row_logits(std::string& err) {
+    if (row_logits_) return true;
+    const size_t bytes = (size_t) kExpertRows * (size_t) geo_.n_vocab * sizeof(float);
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&row_logits_), bytes), "multi-row logits", err)) return false;
+    held_bytes_ += bytes;
+    return true;
+}
+
+bool XingForward::run_layer_range(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits,
+                                  std::string& err, int logit_rows) {
     const int E = geo_.n_embd;
     cudaStream_t st = session_.stream(card_);
 
@@ -717,17 +740,30 @@ bool XingForward::run_layer_range(int n_tokens, int64_t pos0, bool want_logits, 
     }
 
     if (want_logits && card_ == model_.head_card()) {
+        const int lr = std::clamp(logit_rows, 1, std::min(n_tokens, kExpertRows));
         const float* out_norm = f32_weight(-1, "output_norm.weight", err);
         if (!out_norm) return false;
-        const float* last_x = s_.x + (size_t) (n_tokens - 1) * (size_t) E;
-        kernels::rms_norm_rows(last_x, out_norm, s_.normed, 1, E, geo_.rms_eps, st);
-        if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err)) return false;
+        const float* tail_x = s_.x + (size_t) (n_tokens - lr) * (size_t) E;
+        kernels::rms_norm_rows(tail_x, out_norm, s_.normed, lr, E, geo_.rms_eps, st);
+        if (lr == 1) {
+            if (!proj(model_.tensor("output.weight"), s_.normed, session_.logits(), 1, geo_.n_vocab, E, err))
+                return false;
+        } else {
+            if (!ensure_row_logits(err)) return false;
+            if (!proj(model_.tensor("output.weight"), s_.normed, row_logits_, lr, geo_.n_vocab, E, err)) return false;
+        }
+        last_logit_rows_ = lr;
+    }
+
+    if (card_ == model_.head_card() && mtp_ready_ && tokens) {
+        if (!mtp_update_cache(tokens, n_tokens, pos0, err)) return false;
     }
 
     return ck(cudaGetLastError(), "forward launch", err);
 }
 
-bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err,
+                      int logit_rows) {
     const core::OnDevice here(device_);
     if (!ok_) {
         err = "xing41 forward: pass is not initialized";
@@ -751,7 +787,7 @@ bool XingForward::run(const int32_t* tokens, int n_tokens, int64_t pos0, bool wa
     if (!embed(tokens, n_tokens, s_.x, err)) return false;
     if (!ck(cudaEventRecord(emb_done_, session_.stream(card_)), "embedding event record", err)) return false;
 
-    return run_layer_range(n_tokens, pos0, want_logits, err);
+    return run_layer_range(tokens, n_tokens, pos0, want_logits, err, logit_rows);
 }
 
 bool XingForward::prepare_split_input(int n_tokens, int64_t pos0, std::string& err) {
@@ -776,15 +812,22 @@ bool XingForward::prepare_split_input(int n_tokens, int64_t pos0, std::string& e
     return ck(cudaEventRecord(emb_done_, session_.stream(card_)), "split pos event record", err);
 }
 
-bool XingForward::run_from_hidden(int n_tokens, int64_t pos0, bool want_logits, std::string& err) {
+bool XingForward::run_from_hidden(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits,
+                                  std::string& err, int logit_rows) {
     const core::OnDevice here(device_);
-    return run_layer_range(n_tokens, pos0, want_logits, err);
+    return run_layer_range(tokens, n_tokens, pos0, want_logits, err, logit_rows);
 }
 
-bool XingForward::copy_logits(float* out, std::string& err) {
+bool XingForward::copy_logits(float* out, std::string& err, int row) {
     const core::OnDevice here(device_);
+    const int rows = std::max(last_logit_rows_, 1);
+    if (row < 0 || row >= rows) {
+        err = "xing41 forward: logits row " + std::to_string(row) + " out of range [0, " + std::to_string(rows) + ")";
+        return false;
+    }
     if (!ck(core::window_sync::host_sync(session_.stream(card_)), "logits sync", err)) return false;
-    return ck(cudaMemcpy(out, session_.logits(), (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
+    const float* src = (rows == 1) ? session_.logits() : (row_logits_ + (size_t) row * (size_t) geo_.n_vocab);
+    return ck(cudaMemcpy(out, src, (size_t) geo_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost),
               "logits download", err);
 }
 

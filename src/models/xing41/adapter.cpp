@@ -7,6 +7,7 @@
 //   - Reasoning uses `<think>` / `</think>`.
 #include "models/xing41/adapter.hpp"
 
+#include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/kv_formats.hpp"
 #include "basalt/program/glm_forms.hpp"
@@ -51,8 +52,19 @@ public:
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt xing41")) return code;
         if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
-        if (o.spec >= 2 && o.spec_oracle.empty()) {
-            basalt::log::warn("basalt xing41", "--spec %d off: no drafter loaded", o.spec);
+        core::ModelFile file;
+        std::string err;
+        const bool opened = !o.model.empty() && file.open(o.model, err);
+        const bool drafter = opened && file.find("mtp") != nullptr;
+        if (!o.spec_given) {
+            o.spec = (drafter || o.suffix_draft > 0) ? 6 : 0;
+            if (opened && !drafter) {
+                basalt::log::info("basalt xing41", "no mtp section: %s",
+                                  o.spec >= 2 ? "prompt lookup" : "plain decode");
+            }
+        }
+        if (o.spec >= 2 && o.spec_oracle.empty() && !drafter && o.suffix_draft <= 0) {
+            basalt::log::warn("basalt xing41", "--spec %d off: the pack has no mtp section", o.spec);
             o.spec = 0;
         }
         return std::nullopt;

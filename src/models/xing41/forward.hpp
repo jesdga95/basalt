@@ -5,6 +5,7 @@
 
 #include <cublas_v2.h>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -42,21 +43,29 @@ public:
     XingForward(const XingForward&) = delete;
     XingForward& operator=(const XingForward&) = delete;
 
-    /// Card 0 (or single GPU): embeds `tokens` and runs layers [0, l_end_). Computes logits if head card & want_logits.
-    bool run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+    /// Card 0 (or single GPU): embeds `tokens` and runs layers [0, l_end_). Computes `logit_rows` trailing logits if head card & want_logits.
+    bool run(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err, int logit_rows = 1);
 
     /// Card 1 (split mode): prepares scratch and uploads `pos` for `n_tokens` before receiving handoff into hidden/sel_idx.
     bool prepare_split_input(int n_tokens, int64_t pos0, std::string& err);
 
     /// Card 1 (split mode): runs layers [l_begin_, l_end_) from already-populated `s_.x` (and `s_.sel_idx` if needed).
-    bool run_from_hidden(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+    bool run_from_hidden(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err,
+                         int logit_rows = 1);
 
     /// Device buffers for cross-card split handoff.
     float* hidden_dev() const { return s_.x; }
     int32_t* sel_idx_dev() const { return s_.sel_idx; }
 
-    /// Copies the last row's logits [n_vocab] from session.logits() to host `out`.
-    bool copy_logits(float* out, std::string& err);
+    /// Copies row `row` (0 .. last_logit_rows()-1) of logits [n_vocab] to host `out`.
+    bool copy_logits(float* out, std::string& err, int row = 0);
+    float* row_logits_dev() const { return row_logits_; }
+    int last_logit_rows() const { return last_logit_rows_; }
+
+    /// Layer-45 MTP speculative drafter (active on head card when pack carries `mtp` section).
+    bool mtp_ready() const { return mtp_ready_; }
+    bool draft_chain(int32_t anchor, int64_t pos, int max_steps, int32_t* out_ids, float* out_conf, int& out_n,
+                     const std::function<bool(const float*, int, int)>& need, std::string& err);
 
     /// Releases wide prompt scratch back down to decode size.
     void release_wide_window();
@@ -126,7 +135,22 @@ private:
     bool shared_experts(int layer, const float* normed, int T, float* out, std::string& err,
                         const void* q8_override = nullptr);
     bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);
-    bool run_layer_range(int n_tokens, int64_t pos0, bool want_logits, std::string& err);
+    bool run_layer_range(const int32_t* tokens, int n_tokens, int64_t pos0, bool want_logits, std::string& err,
+                         int logit_rows = 1);
+    bool ensure_row_logits(std::string& err);
+
+    // Layer-45 MTP drafter helpers (implemented in forward_mtp.cpp)
+    bool init_mtp(std::string& err);
+    void free_mtp();
+    int mtp_keep_row(int64_t pos) const {
+        if (mtp_keep_ <= 0 || pos < mtp_prev_pos0_ || pos >= mtp_prev_pos0_ + mtp_keep_) return -1;
+        return (int) (pos - mtp_prev_pos0_);
+    }
+    const float* mtp_f32(const char* name, std::string& err);
+    bool mtp_kv_store_slice(const float* h_prev, const int32_t* next_tokens, int n, int64_t cache_pos0,
+                            std::string& err);
+    bool mtp_update_cache(const int32_t* tokens, int n_tokens, int64_t pos0, std::string& err);
+    bool mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, float& out_conf, std::string& err);
 
     XingSession& session_;
     const XingModel& model_;
@@ -190,6 +214,26 @@ private:
     // Dynamic indexer score scratch
     float* idx_scores_ = nullptr;
     size_t idx_scores_floats_ = 0;
+
+    // Multi-row verify logits [kExpertRows, n_vocab] on head card (allocated lazily when logit_rows > 1)
+    float* row_logits_ = nullptr;
+    int last_logit_rows_ = 0;
+
+    // Layer-45 MTP drafter state on head card
+    bool mtp_ready_ = false;
+    float* mtp_prev_h_ = nullptr;
+    int64_t mtp_prev_pos0_ = -1;
+    int mtp_keep_ = 0;
+    float* mtp_emb_ = nullptr;
+    float* mtp_cat_ = nullptr;
+    float* mtp_cur_ = nullptr;
+    float* mtp_logits_ = nullptr;
+    int32_t* mtp_pos_ = nullptr;
+    int32_t* mtp_h_pos_ = nullptr;
+    float* mtp_h_logits_ = nullptr;
+    void* mtp_x_q8_ = nullptr;
+    void* mtp_ex_scr_ = nullptr;
+    float* mtp_ex_rows_ = nullptr;
 
     // Per-window scratch
     Scratch s_{};

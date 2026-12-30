@@ -301,6 +301,60 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     const std::string layout_text(layout_bytes.begin(), layout_bytes.end());
     if (!parse_experts_layout(layout_text, g, exp->bytes, p.experts, err)) return false;
 
+    // Optional Layer-45 MTP speculative drafter section (`mtp` + `meta["mtp"]`).
+    if (const core::ModelFile::Section* ms = p.file.find("mtp")) {
+        const Json* jm = meta.get("mtp");
+        if (!jm || !jm->is_object()) {
+            err = path + ": has mtp section but missing meta.mtp";
+            return false;
+        }
+        p.mtp.layer = opt_int(*jm, "layer", g.n_layers);
+        const Json* mt = jm->get("tensors");
+        if (!mt || !mt->is_object()) {
+            err = path + ": meta.mtp missing tensors object";
+            return false;
+        }
+        for (const auto& [name, jt] : mt->members) {
+            if (!jt.is_object()) continue;
+            TensorRef tr;
+            tr.name = name;
+            if (!req_int(jt, "type_id", tr.type, path + " mtp tensor " + name, err) ||
+                !req_unsigneds(jt, "shape", tr.shape, path + " mtp tensor " + name, err) ||
+                !req_u64(jt, "offset", tr.offset, path + " mtp tensor " + name, err) ||
+                !req_u64(jt, "bytes", tr.bytes, path + " mtp tensor " + name, err)) {
+                return false;
+            }
+            if (tr.type < 0 || tr.bytes == 0 || tr.offset > ms->bytes || tr.bytes > ms->bytes - tr.offset) {
+                err = path + ": mtp tensor '" + tr.name + "' exceeds mtp section";
+                return false;
+            }
+            tr.offset += ms->offset;
+            p.mtp.tensors.emplace(tr.name, std::move(tr));
+        }
+        const Json* me = jm->get("experts");
+        if (!me || !me->is_object()) {
+            err = path + ": meta.mtp missing experts object";
+            return false;
+        }
+        int gu_t = 0, d_t = 0, n_exp = 0;
+        uint64_t exp_off = 0, blob_b = 0;
+        if (!req_int(*me, "gu_type", gu_t, path + " meta.mtp.experts", err) ||
+            !req_int(*me, "d_type", d_t, path + " meta.mtp.experts", err) ||
+            !req_int(*me, "n_expert", n_exp, path + " meta.mtp.experts", err) ||
+            !req_u64(*me, "offset", exp_off, path + " meta.mtp.experts", err) ||
+            !req_u64(*me, "blob_bytes", blob_b, path + " meta.mtp.experts", err)) {
+            return false;
+        }
+        const uint64_t total_exp_bytes = (uint64_t) n_exp * blob_b;
+        if (n_exp != g.n_expert || blob_b == 0 || exp_off > ms->bytes || total_exp_bytes > ms->bytes - exp_off) {
+            err = path + ": meta.mtp.experts out of bounds or mismatched n_expert";
+            return false;
+        }
+        p.mtp.experts = {true, gu_t, d_t, 0, blob_b};
+        p.mtp.experts_range = core::FileRange(path, ms->offset + exp_off, total_exp_bytes);
+        p.mtp.present = true;
+    }
+
     return true;
 }
 

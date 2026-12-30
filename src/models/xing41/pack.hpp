@@ -82,12 +82,26 @@ struct ExpertLayer {
     uint64_t blob_bytes = 0;   ///< one expert's packed [gate | up | down] blob bytes
 };
 
+struct MtpPack {
+    bool present = false;
+    int layer = 45;
+    std::map<std::string, TensorRef> tensors;
+    ExpertLayer experts;
+    core::FileRange experts_range;
+
+    const TensorRef* find(const std::string& n) const {
+        auto it = tensors.find(n);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+};
+
 struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;   ///< indexed by layer [0..n_layers-1]; present=false for dense layers
     core::FileRange experts_range;
+    MtpPack mtp;
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

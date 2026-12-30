@@ -70,15 +70,22 @@ public:
     int profile_save_min() const { return req_.expert_profile_save_min; }
     int total_moe_layers() const { return total_moe_layers_; }
     bool kv_fp8() const { return kv_fp8_; }
+    bool mtp_enabled() const { return mtp_active_; }
+    bool wide_windows_asked() const { return req_.spec >= 2; }
+    int spec_window() const { return req_.spec; }
     uint64_t footprint_bytes(int card = 0) const { return footprint_[card]; }
     const float* rope_step_dev(int card = 0) const { return d_rope_step_[card]; }
 
     core::ExpertTier* tier(int card = 0) const { return tier_[card].get(); }
+    core::ExpertTier* draft_tier() const { return draft_tier_.get(); }
     float* host_rows(int card = 0) const { return h_rows_[card]; }
     float* host_rows_dev(int card = 0) const { return h_rows_dev_[card]; }
     float* host_act(int card = 0) const { return h_act_[card]; }
+    float* mtp_host_rows() const { return h_mtp_rows_; }
+    float* mtp_host_rows_dev() const { return h_mtp_rows_dev_; }
 
     const kernels::NativeExpertLayout& expert_layout(int layer) const { return elayouts_[(size_t) layer]; }
+    const kernels::NativeExpertLayout& mtp_expert_layout() const { return mtp_elayout_; }
     bool has_experts(int layer) const {
         return layer >= 0 && layer < (int) pack_.experts.size() && pack_.experts[(size_t) layer].blob_bytes != 0;
     }
@@ -111,13 +118,19 @@ private:
     uint64_t footprint_[2] = {0, 0};
     float* d_rope_step_[2] = {nullptr, nullptr};
     std::shared_ptr<core::ExpertTier> tier_[2];
+    std::shared_ptr<core::ExpertTier> draft_tier_;
     mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;
     float* h_rows_[2] = {nullptr, nullptr};
     float* h_rows_dev_[2] = {nullptr, nullptr};
     float* h_act_[2] = {nullptr, nullptr};
+    float* h_mtp_rows_ = nullptr;
+    float* h_mtp_rows_dev_ = nullptr;
     std::vector<kernels::NativeExpertLayout> elayouts_;
+    kernels::NativeExpertLayout mtp_elayout_{};
     std::vector<int> tier_idx_;
     int total_moe_layers_ = 0;
+    bool mtp_active_ = false;
+    int mtp_vram_experts_ = 0;
 
     mutable model::SplitSpec split_spec_;
     mutable std::vector<uint64_t> split_room_;

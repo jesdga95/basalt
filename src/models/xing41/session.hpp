@@ -41,7 +41,9 @@ public:
     model::Result copy_logits(int row, float* out) override;
     model::Result set_logit_bias(const float* bias) override;
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
-    int max_window() const override { return 1; }
+    int max_window() const override;
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     void end_prompt() override;
     void between_requests() override;
     void end_serving() override;
@@ -56,7 +58,8 @@ private:
     int window_cap(int want_tokens);
     int window_cap_card(int card, int want_tokens);
     bool ensure_handoff_host(int tokens, std::string& err);
-    bool run_piece(const int32_t* tokens, int piece, int64_t pos0, bool want_logits, std::string& err);
+    bool run_piece(const int32_t* tokens, int piece, int64_t pos0, bool want_logits, std::string& err,
+                   int logit_rows = 1);
 
     XingModel& model_;
     int cards_ = 1;
@@ -92,6 +95,12 @@ private:
 
     std::chrono::steady_clock::time_point profile_saved_at_ = std::chrono::steady_clock::now();
     int64_t saved_lookups_ = 0;
+
+    // Layer-45 MTP draft request (armed by draft_begin, executed lazily with policy `need` in draft_end)
+    int32_t draft_anchor_ = 0;
+    int64_t draft_pos_ = -1;
+    int draft_want_ = 0;
+    bool draft_armed_ = false;
 };
 
 std::unique_ptr<model::ModelSession> make_session_impl(XingModel& model, uint64_t context, bool fp8, std::string& err);

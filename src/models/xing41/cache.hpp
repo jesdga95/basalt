@@ -54,6 +54,7 @@ struct CacheLayout {
         }
         return total;
     }
+    uint64_t mtp_bytes(uint64_t context) const { return kv_layer_bytes(context) + idx_layer_bytes(context); }
 };
 
 /// Owns per-layer compressed MLA KV buffers and IndexShare full-indexer K buffers on one card's device.
@@ -69,11 +70,14 @@ public:
         return alloc_range(g, 0, g.n_layers, context, fp8, err);
     }
     bool alloc_range(const Geometry& g, int l_begin, int l_end, uint64_t context, bool fp8, std::string& err);
+    bool alloc_mtp(std::string& err);
     void free();
     void reset(void* stream);
 
     uint8_t* kv(int layer) const { return kv_[(size_t) layer]; }
     uint8_t* idx_k(int full_slot) const { return idx_k_[(size_t) full_slot]; }
+    uint8_t* mtp_kv() const { return mtp_kv_; }
+    uint8_t* mtp_idx_k() const { return mtp_idx_k_; }
 
     const CacheLayout& layout() const { return layout_; }
     uint64_t context() const { return context_; }
@@ -86,6 +90,8 @@ private:
     uint64_t total_bytes_ = 0;
     std::vector<uint8_t*> kv_;
     std::vector<uint8_t*> idx_k_;
+    uint8_t* mtp_kv_ = nullptr;
+    uint8_t* mtp_idx_k_ = nullptr;
 };
 
 }  // namespace basalt::models::xing41

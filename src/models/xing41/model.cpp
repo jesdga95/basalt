@@ -34,6 +34,9 @@ constexpr uint64_t kExpertLendSegment = 256ull << 20;
 constexpr uint64_t kWindowMargin = 64ull << 20;
 constexpr int kFetchScratchBlobs = 12;              // non-evicting PCIe fetch scratch (auto-scales to 1-2 banks)
 constexpr uint64_t kFetchScratchReserve = 256ull << 20;
+constexpr uint64_t kSplitFetchReserve = 256ull << 20;
+constexpr int kMtpExpertsSplit = 16;                // ~216 MiB for hot Layer-45 MTP experts on split head card
+constexpr int kMtpExpertsRoomy = 32;                // ~432 MiB on >= 24 GB single/peer GPUs
 constexpr int kAdmitUses = 2;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
@@ -43,6 +46,10 @@ constexpr int kAdmitMargin = 2;
 
 XingModel::~XingModel() {
     // Release tiers before freeing pinned host buffers they write into.
+    if (draft_tier_) {
+        const core::OnDevice here(card_dev_[head_card()]);
+        draft_tier_.reset();
+    }
     for (int c = 0; c < 2; ++c) {
         if (tier_[c]) {
             const core::OnDevice here(card_dev_[c]);
@@ -67,6 +74,7 @@ XingModel::~XingModel() {
         if (h_rows_[c]) cudaFreeHost(h_rows_[c]);
         if (h_act_[c]) cudaFreeHost(h_act_[c]);
     }
+    if (h_mtp_rows_) cudaFreeHost(h_mtp_rows_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
 }
 
@@ -137,6 +145,10 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
     for (const auto& [name, t] : pack_.tensors) {
         if (name == "token_embd.weight") continue;
         if (model::pack_json::tensor_layer(name) < 0) head_side += t.bytes;
+    }
+    if (mtp_enabled()) {
+        for (const auto& [name, t] : pack_.mtp.tensors) head_side += t.bytes;
+        head_side += cl.mtp_bytes(ctx) + (uint64_t) kMtpExpertsSplit * pack_.mtp.experts.blob_bytes;
     }
     const uint64_t fp = xing41_forward_footprint_bytes(g, pack_);
     const uint64_t short_win = xing41_window_bytes(pack_, ctx, (int) std::min<uint64_t>(kShortPrefillChunk, ctx));
@@ -255,6 +267,38 @@ bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
         dev_.emplace(name, std::move(d));
     }
 
+    if (mtp_enabled()) {
+        const int hcard = head_card();
+        const int hdev = card_device(hcard);
+        const core::OnDevice here(hdev);
+        uint64_t mtp_dense = 0;
+        for (const auto& [name, t] : pack_.mtp.tensors) {
+            DevTensor d;
+            d.name = name;
+            d.device = hdev;
+            d.type = t.type;
+            d.bytes = t.bytes;
+            d.shape = t.shape;
+            if (cudaMalloc(&d.ptr, (size_t) d.bytes) != cudaSuccess) {
+                err = "out of device memory loading MTP tensor " + name + " on CUDA" + std::to_string(hdev);
+                return false;
+            }
+            core::LoadItem it;
+            it.file = dense_file;
+            it.off = t.offset;
+            it.bytes = t.bytes;
+            it.dev = d.ptr;
+            it.device = hdev;
+            it.conv = core::Conv::Copy;
+            reads.add(it);
+            total[hcard] += d.bytes;
+            mtp_dense += d.bytes;
+            dev_.emplace(name, std::move(d));
+        }
+        basalt::log::info("basalt xing41", "Layer-%d MTP drafter: %zu dense tensors (%.2f MiB on CUDA%d)",
+                          pack_.mtp.layer, pack_.mtp.tensors.size(), (double) mtp_dense / 1048576.0, hdev);
+    }
+
     // Upload the 32-float YaRN inverse-frequency table onto every active card.
     const RopeTable rt = make_yarn_rope_table(g.qk_rope, g.rope_theta, g.yarn_factor, g.yarn_orig_ctx,
                                               g.yarn_beta_fast, g.yarn_beta_slow);
@@ -309,6 +353,20 @@ bool XingModel::check_expert_layouts(std::string& err) {
             return false;
         }
         elayouts_[(size_t) l] = L;
+    }
+    if (pack_.mtp.present) {
+        const ExpertLayer& e = pack_.mtp.experts;
+        if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
+            err = "xing41: MTP experts have no native grouped kernel";
+            return false;
+        }
+        const kernels::NativeExpertLayout L =
+            kernels::native_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp, 0.0f);
+        if (L.bytes != e.blob_bytes) {
+            err = "xing41: MTP expert blob bytes mismatch";
+            return false;
+        }
+        mtp_elayout_ = L;
     }
     return true;
 }
@@ -439,13 +497,89 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
         }
 
         tier_[c] = std::make_shared<core::ExpertTier>(tier_spec(c));
+        const uint64_t split_fetch = (split() && wide_windows_asked()) ? kSplitFetchReserve : 0;
+        // Pick a modest MTP expert VRAM cap based on head-card free VRAM so 16 GB peer/1-GPU cards never OOM.
+        int mtp_vram_exp = 0;
+        if (mtp_enabled() && c == head_card()) {
+            size_t fb = 0, tb = 0;
+            const uint64_t free_head = (core::gpu_mem_info(&fb, &tb) == cudaSuccess) ? (uint64_t) fb : 0;
+            if (split()) {
+                mtp_vram_exp = (free_head >= (8ull << 30)) ? kMtpExpertsSplit : 0;
+            } else if (free_head >= (12ull << 30)) {
+                mtp_vram_exp = kMtpExpertsRoomy;
+            } else if (free_head >= (8ull << 30)) {
+                mtp_vram_exp = kMtpExpertsSplit;
+            } else {
+                mtp_vram_exp = 0;  // tight 16 GB peer/1-GPU: keep all VRAM for main tier, run Layer 45 on CPU
+            }
+        }
+        const uint64_t mtp_room = (uint64_t) mtp_vram_exp * pack_.mtp.experts.blob_bytes;
         core::ExpertTier::Reserve r;
-        r.copies = cache_bytes_[c] + kModuleRoom;
-        r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom;
-        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve;
+        r.copies = cache_bytes_[c] + kModuleRoom + split_fetch + mtp_room;
+        r.homes = cache_bytes_[c] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin + kModuleRoom +
+                  mtp_room;
+        r.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve +
+                         mtp_room;
         r.modules = kModuleRoom;
         if (!tier_[c]->open(r, h_rows_[c], reads, err)) {
             tier_[c].reset();
+            return false;
+        }
+        if (mtp_enabled() && c == head_card()) mtp_vram_experts_ = mtp_vram_exp;
+    }
+
+    if (mtp_enabled() && !draft_tier_) {
+        const int hc = head_card();
+        const core::OnDevice here(card_device(hc));
+        constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;
+        const size_t rows_bytes = (size_t) kExpertRows * (size_t) g.n_used * (size_t) g.n_embd * sizeof(float);
+        if (cudaHostAlloc(reinterpret_cast<void**>(&h_mtp_rows_), rows_bytes, kPinned) != cudaSuccess ||
+            cudaHostGetDevicePointer(reinterpret_cast<void**>(&h_mtp_rows_dev_), h_mtp_rows_, 0) != cudaSuccess) {
+            err = "cannot allocate pinned MTP expert rows";
+            return false;
+        }
+        core::ExpertTierSpec ds;
+        ds.area = "basalt xing41 mtp";
+        ds.name = "xing41-mtp";
+        ds.n_expert = g.n_expert;
+        ds.top_k = g.n_used;
+        ds.n_embd = g.n_embd;
+        ds.n_ff = g.n_ff_exp;
+        const ExpertLayer& me = pack_.mtp.experts;
+        ds.layers.push_back({me.gu_type, me.d_type, 0, me.blob_bytes, 0.0f});
+        ds.n_layers = 1;
+        ds.path = path_;
+        ds.fd = read_fd_;
+        ds.range = pack_.mtp.experts_range;
+        ds.gpus.mode = program::GpuMode::One;
+        ds.gpus.cards.push_back({});
+        ds.gpus.cards.back().device = card_device(hc);
+        ds.vram_reserve_mib = req_.vram_reserve_mib;
+        if (tier_[hc] && tier_[hc]->pool_shared()) {
+            ds.shared_pool = tier_[hc]->pool_shared();
+        } else {
+            ds.pool_workers = req_.pool_workers;
+            ds.pool_affinity = req_.pool_affinity;
+            ds.pool_affinity_given = req_.pool_affinity_given;
+        }
+        ds.lend_segment = 0;
+        ds.fetch_scratch = 0;
+        ds.diag_tier_vram = mtp_vram_experts_;
+        ds.admit_uses = 1;
+        ds.claims_per_row = 32;
+        ds.victim_half_life = 128;
+        ds.admit_margin = 1;
+
+        draft_tier_ = std::make_shared<core::ExpertTier>(ds);
+        const uint64_t split_fetch = (split() && wide_windows_asked()) ? kSplitFetchReserve : 0;
+        core::ExpertTier::Reserve dr;
+        dr.copies = cache_bytes_[hc] + kModuleRoom + split_fetch;
+        dr.homes = cache_bytes_[hc] + xing41_window_bytes(pack_, (uint64_t) ctx, win_full) + kWindowMargin +
+                   kModuleRoom;
+        dr.beside_homes = xing41_window_bytes(pack_, (uint64_t) ctx, win_short) + kWindowMargin + kFetchScratchReserve;
+        dr.modules = kModuleRoom;
+        if (!draft_tier_->open(dr, h_mtp_rows_, reads, err)) {
+            draft_tier_.reset();
             return false;
         }
     }
@@ -467,6 +601,7 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     req_ = req;
     req_.sessions = 1;
     req_.max_context = context;
+    mtp_active_ = pack_.mtp.present && req_.spec >= 2 && req_.draft;
 
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
         if (req.expert_cache > 0) {
@@ -476,11 +611,41 @@ model::Result XingModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!split_open(req.gpus, err)) return {model::Status::Error, "xing41: " + err};
     }
 
+    // On single/peer 16 GB cards where main dense weights + KV + minimum top_k expert copies leave no headroom for
+    // Layer-45 MTP (~210 MiB dense + MTP KV), disable MTP cleanly instead of failing tier allocation with OOM.
+    if (mtp_active_ && !split()) {
+        const core::OnDevice here(card_device(head_card()));
+        size_t fb = 0, tb = 0;
+        if (core::gpu_mem_info(&fb, &tb) == cudaSuccess) {
+            const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
+            uint64_t main_dense = 0, mtp_dense = 0, min_copies = 0;
+            for (const auto& [name, t] : pack_.tensors) {
+                if (name != "token_embd.weight") main_dense += t.bytes;
+            }
+            for (const auto& [name, t] : pack_.mtp.tensors) mtp_dense += t.bytes;
+            for (const ExpertLayer& e : pack_.experts) {
+                if (e.blob_bytes != 0) min_copies += (uint64_t) g.n_used * e.blob_bytes;
+            }
+            const uint64_t vres = (uint64_t) std::max(req_.vram_reserve_mib, kScratchReserveMib + 16) << 20;
+            const uint64_t need = main_dense + cl.total_bytes((uint64_t) context) + min_copies + kModuleRoom + vres +
+                                  mtp_dense + cl.mtp_bytes((uint64_t) context) + (768ull << 20);
+            if ((uint64_t) fb < need) {
+                mtp_active_ = false;
+                basalt::log::info("basalt xing41",
+                                  "Layer-%d MTP drafter off on CUDA%d (%.2f GiB free < %.2f GiB needed beside main model; "
+                                  "use --gpu-mode split or smaller --max-context to enable MTP)",
+                                  pack_.mtp.layer, card_device(head_card()), (double) fb / (double) (1ull << 30),
+                                  (double) need / (double) (1ull << 30));
+            }
+        }
+    }
+
     if (!load_dense_weights(reads, err)) return {model::Status::Error, "xing41: " + err};
 
     const CacheLayout cl = CacheLayout::from_geo(g, kv_fp8_);
     for (int c = 0; c < cards(); ++c) {
         cache_bytes_[c] = cl.range_bytes(g, layer_begin(c), layer_end(c), (uint64_t) context);
+        if (mtp_enabled() && c == head_card()) cache_bytes_[c] += cl.mtp_bytes((uint64_t) context);
         footprint_[c] = xing41_forward_footprint_bytes(g, pack_);
     }
 
@@ -498,6 +663,10 @@ model::Result XingModel::attach(const model::LoadRequest&, std::vector<std::uniq
         if (!tier_[c]) continue;
         const core::OnDevice here(card_device(c));
         if (!tier_[c]->attach(err)) return {model::Status::Error, "xing41: " + err};
+    }
+    if (draft_tier_) {
+        const core::OnDevice here(card_device(head_card()));
+        if (!draft_tier_->attach(err)) return {model::Status::Error, "xing41 mtp: " + err};
     }
     return {};
 }

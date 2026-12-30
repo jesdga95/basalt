@@ -51,6 +51,26 @@ bool XingCaches::alloc_range(const Geometry& g, int l_begin, int l_end, uint64_t
     return true;
 }
 
+bool XingCaches::alloc_mtp(std::string& err) {
+    if (mtp_kv_ && mtp_idx_k_) return true;
+    const uint64_t kv_bytes = layout_.kv_layer_bytes(context_);
+    const uint64_t idx_bytes = layout_.idx_layer_bytes(context_);
+    void* p_kv = nullptr;
+    void* p_idx = nullptr;
+    if (cudaMalloc(&p_kv, (size_t) kv_bytes) != cudaSuccess ||
+        cudaMalloc(&p_idx, (size_t) idx_bytes) != cudaSuccess) {
+        if (p_kv) cudaFree(p_kv);
+        if (p_idx) cudaFree(p_idx);
+        err = std::string("xing41 cache: failed to allocate Layer-45 MTP KV/Indexer cache: ") +
+              cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    mtp_kv_ = static_cast<uint8_t*>(p_kv);
+    mtp_idx_k_ = static_cast<uint8_t*>(p_idx);
+    total_bytes_ += kv_bytes + idx_bytes;
+    return true;
+}
+
 void XingCaches::free() {
     for (uint8_t* p : kv_) {
         if (p) cudaFree(p);
@@ -58,6 +78,8 @@ void XingCaches::free() {
     for (uint8_t* p : idx_k_) {
         if (p) cudaFree(p);
     }
+    if (mtp_kv_) { cudaFree(mtp_kv_); mtp_kv_ = nullptr; }
+    if (mtp_idx_k_) { cudaFree(mtp_idx_k_); mtp_idx_k_ = nullptr; }
     kv_.clear();
     idx_k_.clear();
     total_bytes_ = 0;

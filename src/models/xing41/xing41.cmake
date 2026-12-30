@@ -19,6 +19,7 @@ add_library(model_xing41 STATIC
     src/models/xing41/forward.cpp
     src/models/xing41/forward_attn.cpp
     src/models/xing41/forward_mlp.cpp
+    src/models/xing41/forward_mtp.cpp
     src/models/xing41/session.cpp
 )
 target_include_directories(model_xing41
