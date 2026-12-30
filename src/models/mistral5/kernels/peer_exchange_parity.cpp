@@ -6,12 +6,13 @@
 
 #include <cuda_runtime.h>
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <chrono>
 #include <numeric>
 #include <random>
 #include <thread>

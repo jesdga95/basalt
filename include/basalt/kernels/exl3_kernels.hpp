@@ -73,6 +73,9 @@ struct Exl3ExpertDesc {
 /// Build one `Exl3ExpertDesc` for a PAIR1 (gu_type, d_type) expert at geometry `(n_embd, n_ff)`.
 Exl3ExpertDesc exl3_expert_desc_pair1(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 
+/// Whether exl3_expert_grouped_v8_dev is built for the geometry: both widths a multiple of four or of five 128-value blocks.
+bool exl3_expert_v8_dev_supported(int64_t n_embd, int64_t n_ff) noexcept;
+
 /// Device-planned, CUDA-graph-capturable multi-rate v8 PAIR1 grouped dispatch: reads each active group's
 /// descriptor via `expert_descs[ent_expert_ids[ent_dst[grp_start[g]]]]` with no host sync and block-uniform rate dispatch.
 void exl3_expert_grouped_v8_dev(int64_t n_embd, int64_t n_ff, const Exl3ExpertDesc* expert_descs,
@@ -93,5 +96,8 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
                                void* stream);
 void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const* blobs, uint16_t* const* dst, int n,
                                  void* stream);
+/// One expert blob's gate/up and down matrices as fp16 in a single launch when gu_type == d_type.
+void exl3_dequant_expert_f16(const NativeExpertLayout& L, const void* blob, uint16_t* dst_gu, uint16_t* dst_dn,
+                             void* stream);
 
 }  // namespace basalt::kernels

@@ -1,13 +1,13 @@
 // tests/platform/memory_test.cpp - lock_resident on 256 MiB (or what the locked-memory limit allows), the RAM floor, the
 // file cache decisions and the read-ahead hint on a mapped file view (CPU only, no GPU, no model; one temp file).
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/working_set.hpp"
 
 #include "basalt/platform/file.hpp"
 
 #include "memory_test_fixture.hpp"
 
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -291,6 +291,15 @@ int guard_pause_cases() {
     const uint64_t after_wake = epoch.sample();
     epoch.set_paused(false);
     check("a duplicate unpause keeps a fresh sample eligible", epoch.accepts(after_wake));
+    epoch.invalidate();
+    check("a pre-refresh sample is rejected after synchronous refresh", !epoch.accepts(after_wake));
+    const uint64_t after_refresh = epoch.sample();
+    check("refresh preserves the running state", !RamGuardEpoch::paused(after_refresh));
+    check("the next polling sample after refresh is accepted", epoch.accepts(after_refresh));
+    epoch.set_paused(true);
+    epoch.invalidate();
+    check("refresh while paused preserves the pause bit", RamGuardEpoch::paused(epoch.sample()));
+    epoch.set_paused(false);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);

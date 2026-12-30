@@ -3,6 +3,7 @@
 // result does not depend on the other rows or on how many there are.
 #include "basalt/kernels/mma_f16.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "basalt/throw.hpp"
 #include "mla_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -12,7 +13,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <stdexcept>
 
 namespace basalt::models::hy4flash {
 namespace {
@@ -214,8 +214,8 @@ int gemv_rows_log2(int rows, int nb, int n_tok, int cap) {
     int ltr = 0;
     const auto fits = [&](int tr) { return tr <= rows && rows % tr == 0 && tr * nb * 34 <= cap && gemv_smem(tr, nb, n_tok) <= 48 * 1024; };
     while (fits(2 << ltr)) ++ltr;
-    if (((1 << ltr) * nb * 34) % 16) throw std::invalid_argument("hy4flash: a heads product tile is not a multiple of 16 bytes");
-    if (gemv_smem(1 << ltr, nb, n_tok) > 48 * 1024) throw std::invalid_argument("hy4flash: a heads product tile needs too much shared memory");
+    if (((1 << ltr) * nb * 34) % 16) basalt::throw_invalid("hy4flash: a heads product tile is not a multiple of 16 bytes");
+    if (gemv_smem(1 << ltr, nb, n_tok) > 48 * 1024) basalt::throw_invalid("hy4flash: a heads product tile needs too much shared memory");
     return ltr;
 }
 
@@ -511,6 +511,7 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
     // address is resolved once per lane, then reused for every part of the row.
     constexpr int kLanes = 8 * G, kParts = 64 / kLanes;
     constexpr bool kFp8Wide = G == 2 && std::is_same_v<C, uint8_t>;
+    constexpr bool kInt8Wide = G == 2 && std::is_same_v<C, RowPacked<KvRow::Int8>>;
     const int c_load = tid / kLanes, part = tid % kLanes;
     uint4 pre[kParts], pre_r;
     float4 pre_s;
@@ -523,6 +524,13 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
             pre[1] = vc ? reinterpret_cast<const uint4*>(row)[16 + part] : make_uint4(0, 0, 0, 0);
             pre_r = (vc && part < 8) ? reinterpret_cast<const uint4*>(row + kFp8RopeOff)[part] : make_uint4(0, 0, 0, 0);
             pre_s = (vc && part == 0) ? *reinterpret_cast<const float4*>(row + kFp8ScaleOff) : make_float4(0.f, 0.f, 0.f, 0.f);
+        } else if constexpr (kInt8Wide) {
+            using K = KvLatent<KvRow::Int8>;
+            const uint8_t* row = cache[cell].bytes;
+            pre[0] = vc ? reinterpret_cast<const uint4*>(row)[part] : make_uint4(0, 0, 0, 0);
+            pre[1] = vc ? reinterpret_cast<const uint4*>(row)[16 + part] : make_uint4(0, 0, 0, 0);
+            pre_r = (vc && part < 8) ? reinterpret_cast<const uint4*>(row + K::rope)[part] : make_uint4(0, 0, 0, 0);
+            pre_s.x = vc ? reinterpret_cast<const float*>(row + K::scales)[part] : 0.f;
         } else {
 #pragma unroll
             for (int i = 0; i < kParts; ++i)
@@ -548,6 +556,23 @@ __device__ __forceinline__ void attend_mma(int t, int h0, int tid, unsigned char
                 *reinterpret_cast<uint4*>(dst + ch * 8) = half8(cache, lo, ch);
                 *reinterpret_cast<uint4*>(dst + ch * 8 + 8) = half8(cache, hi, ch + 1);
             }
+        } else if constexpr (kInt8Wide) {
+            const int hw_root = lane & 16;
+            const float sc0 = __shfl_sync(0xffffffffu, pre_s.x, hw_root + (part >> 1));
+            const float sc1 = __shfl_sync(0xffffffffu, pre_s.x, hw_root + 8 + (part >> 1));
+            const auto cvt4 = [](uint32_t w, float s) -> uint2 {
+                const __half2 h01 = __floats2half2_rn(static_cast<int8_t>(w) * s, static_cast<int8_t>(w >> 8) * s);
+                const __half2 h23 = __floats2half2_rn(static_cast<int8_t>(w >> 16) * s, static_cast<int8_t>(w >> 24) * s);
+                return make_uint2(*reinterpret_cast<const uint32_t*>(&h01), *reinterpret_cast<const uint32_t*>(&h23));
+            };
+            const auto store16 = [&](uint16_t* out, const uint4& v, float s) {
+                const uint2 a = cvt4(v.x, s), b = cvt4(v.y, s);
+                const uint2 c = cvt4(v.z, s), d = cvt4(v.w, s);
+                *reinterpret_cast<uint4*>(out) = make_uint4(a.x, a.y, b.x, b.y);
+                *reinterpret_cast<uint4*>(out + 8) = make_uint4(c.x, c.y, d.x, d.y);
+            };
+            store16(dst + 16 * part, pre[0], sc0);
+            store16(dst + 256 + 16 * part, pre[1], sc1);
         } else {
 #pragma unroll
             for (int i = 0; i < kParts; ++i) {
@@ -704,7 +729,7 @@ template <typename C>
 void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
                  int max_cells, void* work, float* o_lat, void* stream) {
     if (n_tok <= 0) return;
-    if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) throw std::invalid_argument("mla_attend: a 512 + 64 row and heads in eights");
+    if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) basalt::throw_invalid("mla_attend: a 512 + 64 row and heads in eights");
     cudaStream_t st = (cudaStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
@@ -730,7 +755,7 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     }
     using R = typename RowOf<C>::T;
     const int max_ch = chunks_of(max_cells);
-    if (max_ch > kMaxChunks) throw std::invalid_argument("mla_attend: more than 8,192 cells a row");
+    if (max_ch > kMaxChunks) basalt::throw_invalid("mla_attend: more than 8,192 cells a row");
     int* counters = (int*) work;
     float* ml = (float*) ((char*) work + counters_bytes(a.heads));
     for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {
@@ -758,8 +783,8 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
 template <typename C>
 void query_impl(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm, const MlaArgs& a, const int32_t* pos, int n_tok,
                 int ring, float* qcur, C* cache, void* stream) {
-    if (n_tok < 1 || n_tok > kAttTok) throw std::invalid_argument("mla_query: 1 to 8 rows");
-    if (a.nope != 192 || ((uintptr_t) w_kb & 15)) throw std::invalid_argument("mla_query: k_b rows of 192, 16-byte aligned");
+    if (n_tok < 1 || n_tok > kAttTok) basalt::throw_invalid("mla_query: 1 to 8 rows");
+    if (a.nope != 192 || ((uintptr_t) w_kb & 15)) basalt::throw_invalid("mla_query: k_b rows of 192, 16-byte aligned");
     const int nb = a.nope / 32, ltr = gemv_rows_log2(a.rank, nb, n_tok, kQueryTile), tr = 1 << ltr;
     query_kernel<C, 6><<<a.heads * (a.rank / tr) + n_tok, kThreads, gemv_smem(tr, nb, n_tok), (cudaStream_t) stream>>>(
         (const uint8_t*) w_kb, q, kv_raw, kv_norm, a, pos, n_tok, ring, ltr, qcur, cache);
@@ -778,7 +803,7 @@ void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* st
 void q8_0_heads_gemv(const void* w, const float* x, int x_head_stride, int x_tok_stride, int heads, int rows, int k, int n_tok,
                      float* y, void* stream) {
     if (heads <= 0 || rows <= 0 || n_tok <= 0) return;
-    if ((k != 512 && k != 192) || ((uintptr_t) w & 15)) throw std::invalid_argument("q8_0_heads_gemv: rows of 512 or 192, 16-byte aligned");
+    if ((k != 512 && k != 192) || ((uintptr_t) w & 15)) basalt::throw_invalid("q8_0_heads_gemv: rows of 512 or 192, 16-byte aligned");
     const int nb = k / 32;
     const auto kern = nb == 16 ? heads_gemv_kernel<16> : heads_gemv_kernel<6>;   // v_b's rows (the latent), k_b's (the query's nope part)
     for (int t0 = 0; t0 < n_tok; t0 += kAttTok) {

@@ -11,6 +11,9 @@
 #include <vector>
 #include "basalt/platform/compiler.hpp"
 #include <sstream>
+#if defined(BASALT_ARCH_X86)
+#include <emmintrin.h>
+#endif
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -159,6 +162,18 @@ bool cpu_avxvnni_int8_ok() {
         if (r[0] < 1) return false;                        // leaf 7 has no sub-leaf 1
         platform::cpuid(7, 1, r);
         return ((r[3] >> 4) & 1u) != 0;                    // AVX-VNNI-INT8
+    }();
+    return ok;
+}
+
+bool cpu_avxneconvert_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (r[0] < 1) return false;
+        platform::cpuid(7, 1, r);
+        return (r[3] & (1u << 5)) != 0;
     }();
     return ok;
 }

@@ -17,6 +17,7 @@
 #pragma once
 
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -52,7 +53,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <climits>
 #include <cstring>
 #include <map>
@@ -315,6 +315,7 @@ public:
     size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
     size_t running_bytes() const override;
+    bool disk_identity_extra(std::string& out) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
 

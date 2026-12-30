@@ -20,13 +20,13 @@
 #include "conversation_store_format.hpp"
 
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -297,6 +297,18 @@ void ConversationStore::each_live(uint64_t adapter, const std::function<void(con
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
         if (e->mine && e->adapter == adapter && !e->ids.empty()) f(e->ids, e->imgs);
+}
+
+void ConversationStore::each_checkpoint(uint64_t adapter, const std::function<void(std::span<const int32_t>,
+                                                                                   const std::vector<ConversationImageKey>&)>& f) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& e : entries_) {
+        if (!e->mine || e->adapter != adapter) continue;
+        const std::span<const int32_t> ids = e->ids;
+        for (int64_t len : e->checks)
+            if (len > 0 && (size_t) len < ids.size()) f(ids.first((size_t) len), imgs_below(e->imgs, len));
+    }
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,

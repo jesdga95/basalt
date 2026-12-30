@@ -130,7 +130,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     }
     const int64_t stage_cells = kv_host_vmm ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8, min_stage_bytes, split));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -149,7 +149,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
     Shared s;
     lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, Shared::Role::Later, false, has_stq, mx8,
                kv_stage_bytes, kv_stage_slots);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8));
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8, 0, true));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, Role role, std::string& err) {
@@ -220,6 +220,7 @@ Session::~Session() {
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (pipe_ev_) cudaEventDestroy(pipe_ev_);
     if (stream_) cudaStreamDestroy(stream_);
 }
 
@@ -337,6 +338,9 @@ bool Session::init(std::string& err) {
     else if (ok && ds_) pinned_.push_back(tree_h_);
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && m_.cut().cards() == 2 && m_.device_of(0) != m_.device_of(1) && m_.sessions() > 1 &&
+        cudaEventCreateWithFlags(&pipe_ev_, cudaEventDisableTiming) != cudaSuccess)
+        ok = false;
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the session";

@@ -97,11 +97,11 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
     }
     if (cudaHostAlloc(&sc.h_plan, sizeof(WindowPlan), cudaHostAllocPortable) != cudaSuccess) ok = false;
     else sc.pinned.push_back(sc.h_plan);
-    // the STQ / EXL3 prompt path: the FP16 dequant ring (the gate/up and down rows of two experts), the fused path's
-    // scratch and plans, the gate/up GEMM's intermediate, and the stream and events that overlap dequant with GEMMs
+    // the STQ / EXL3 prompt path: the FP16 dequant ring (the gate/up and down rows of kStqDqSlots experts), the fused
+    // path's scratch and plans, the gate/up GEMM's intermediate, and the stream and events that overlap dequant with GEMMs
     if (m_.has_stq_layers()) {
         const int64_t L = g_.n_latent, F = g_.n_ff_exp;
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < kStqDqSlots; ++i) {
             sc.stq_dq_gu[i] = alloc((size_t) 2 * F * L * 2, ok);
             sc.stq_dq_dn[i] = alloc((size_t) L * F * 2, ok);
         }
@@ -114,7 +114,7 @@ bool Session::build_scratch(Scratch& sc, std::string& err) {
             sc.pinned.push_back(sc.h_stq_fused_plan);
         else ok = false;
         if (ok && cudaStreamCreateWithFlags(&sc.stq_dq_stream, cudaStreamNonBlocking) != cudaSuccess) ok = false;
-        for (int i = 0; ok && i < 2; ++i)
+        for (int i = 0; ok && i < kStqDqSlots; ++i)
             ok = cudaEventCreateWithFlags(&sc.stq_dq_done[i], cudaEventDisableTiming) == cudaSuccess &&
                  cudaEventCreateWithFlags(&sc.stq_dq_free[i], cudaEventDisableTiming) == cudaSuccess;
     }
@@ -141,7 +141,7 @@ void Session::adopt(Scratch& sc) {
     xq1_ = sc.xq1; xq2_ = sc.xq2; heads_ids_ = sc.heads_ids; heads_bounds_ = sc.heads_bounds; rowptr_d_ = sc.rowptr_d;
     h_rowptr_ = sc.h_rowptr; bounds_tab_ = sc.bounds_tab; h_plan_ = (WindowPlan*) sc.h_plan;
     h_ids_ = sc.h_ids; d_ids_ = sc.d_ids; h_words_ = sc.h_words; d_words_ = sc.d_words; stage_h_ = sc.stage_h; stage_d_ = sc.stage_d;
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kStqDqSlots; ++i) {
         stq_dq_gu_[i] = (uint16_t*) sc.stq_dq_gu[i];
         stq_dq_dn_[i] = (uint16_t*) sc.stq_dq_dn[i];
         stq_dq_done_[i] = sc.stq_dq_done[i];
@@ -303,7 +303,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
     }
     // the STQ prompt path: the chunk's latent rows in FP16 (its GEMMs gather from them), the per-parity pinned
     // staging of the launches' token rows and of the v8 plans (the streams read them asynchronously), and the
-    // largest Phase-1 batch rows whose grouped-kernel scratch fits gu -- zero extra VRAM, DeepSeek's rule
+    // largest grouped batch whose scratch fits gu
     const bool stq_prompt = m_.has_stq_layers() && R > kMaxWindow;
     int64_t stq_v8_max = 0;
     if (stq_prompt) {
@@ -314,6 +314,11 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             else hi = mid - 1;
         }
         stq_v8_max = lo;
+        // Only the prompt and its size probe need batch slots. The wide decode window also uses make_bufs.
+        if ((count || &b == &big_) && stq_v8_max >= kStqFusedRows && (!tier_ || !tier_->all_on_main())) {
+            const size_t stq_batch_b = (size_t) kStageExperts * m_.expert_stride();
+            for (uint8_t*& blobs : b.stq_batch_blobs) blobs = (uint8_t*) f((int64_t) ((stq_batch_b + 3) / 4));
+        }
     }
     const int64_t engram_in = m_.pack().engram.present
                                   ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
@@ -391,7 +396,7 @@ bool Session::make_bufs(Bufs& b, int R, std::string& err, uint64_t* count) {
             b.stq_x_f16 = (uint16_t*) q;
         }
         const int64_t n_pairs = (int64_t) R * g_.n_used;
-        const int64_t v8_words = std::max<int64_t>(kMaxV8Words, (int64_t) 8 * g_.n_expert + 32);
+        const int64_t v8_words = stq_v8_host_words(g_.n_expert);
         for (int i = 0; ok && i < 2; ++i) {
             b.stq_tok_h[i] = (int32_t*) pin(n_pairs);
             b.stq_v8_h[i] = (uint32_t*) pin(v8_words);
@@ -447,6 +452,7 @@ void Session::use(const Bufs& b) {
     gu_bytes_ = b.gu_bytes; h_bytes_ = b.h_bytes; pair_rows_bytes_ = b.pair_rows_bytes;
     stq_x_f16_ = b.stq_x_f16; stq_v8_max_rows_ = b.stq_v8_max_rows;
     for (int i = 0; i < 2; ++i) {
+        stq_batch_blobs_[i] = b.stq_batch_blobs[i];
         stq_tok_h_[i] = b.stq_tok_h[i];
         stq_v8_h_[i] = b.stq_v8_h[i];
     }

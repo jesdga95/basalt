@@ -1,12 +1,11 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 #include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
 #include <limits>
-#include <stdexcept>
-#include <string>
 
 namespace basalt::kernels {
 namespace {
@@ -400,9 +399,11 @@ __global__ void __launch_bounds__(256, 2) bf16_f32_mmvf_pair_x2048_kernel(const 
 template <int BLOCK_SIZE, int NT, int R>
 __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w0,
                                          float* __restrict__ y0, int64_t ldy0, int n0, const uint16_t* __restrict__ w1,
-                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok) {
+                                         float* __restrict__ y1, int64_t ldy1, int n1, int n_in, int n_tok,
+                                         const int32_t* count, int skip_through) {
     const int t = threadIdx.x;
     const int r0 = blockIdx.x * R, k0 = blockIdx.y * NT;
+    const bool conditional = count != nullptr && r0 >= n0;
     x += (size_t) k0 * ldx;
     n_tok = min(n_tok - k0, NT);
     const int n_out = n0 + n1;
@@ -412,17 +413,20 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
         const int g = min(r0 + r, n_out - 1);
         wr[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * n_in : w1 + (size_t) (g - n0) * n_in);
     }
-    // the weights are constant data: each row's first pair is staged and the rest are pulled into L2 before pdl_wait, so
-    // the rows' bytes arrive during the previous kernel's tail
+    // Stage unconditional weights while the producer finishes. Use one wait
+    // on every path before reading either the row count or the input.
     const int npairs = n_in / 2;
-    uint32_t first_weight[R];
+    uint32_t first_weight[R] = {};
+    if (!conditional) {
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        first_weight[r] = t < npairs ? wr[r][t] : 0u;
-        for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        for (int r = 0; r < R; ++r) {
+            first_weight[r] = t < npairs ? wr[r][t] : 0u;
+            for (int pair = t + BLOCK_SIZE; pair < npairs; pair += BLOCK_SIZE)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(wr[r] + pair));
+        }
     }
     pdl_wait();
+    if (conditional && *count <= skip_through) return;
     float acc[R][NT];
 #pragma unroll
     for (int r = 0; r < R; ++r)
@@ -436,7 +440,7 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             if (r0 + r >= n_out) break;
-            const uint32_t weight = pair == t ? first_weight[r] : wr[r][pair];
+            const uint32_t weight = !conditional && pair == t ? first_weight[r] : wr[r][pair];
             const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
@@ -581,7 +585,7 @@ void launch_xs(int rb, const float* x, int64_t ldx, const uint16_t* w, float* y,
     if (rb == 32) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 32, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
     else if (rb == 16) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 16, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
     else if (rb == 8) launch_pdl(bf16_f32_mmvf_xwide_kernel<BS, PPT, 8, MINB>, g, dim3(BS), 0, st, x, ldx, w, y, ldy, n_tok, n_out);
-    else throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
+    else basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
 }
 
 // bf16_f32_mmvf_xs_kernel for n_in 384, 768 or 3072 and a window of up to 32 tokens (false: another shape, or x/w not
@@ -629,7 +633,7 @@ bool mmvf_xs(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t
     launch_pdl(fn, dim3((unsigned) (b0 + b1), (unsigned) ((n_tok + nt - 1) / nt)), dim3(n_in == 3072 ? 256 : 192), 0, st,
                x, ldx, w0, y0, ldy0, n0, n1 > 0 ? w1 : w0, n1 > 0 ? y1 : y0, n1 > 0 ? ldy1 : ldy0, n1, b0, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf xs launch: ") + cudaGetErrorString(e));
+    if (e != cudaSuccess) basalt::throw_runtime("bf16_gemv_fp32_mmvf xs launch: %s", cudaGetErrorString(e));
     return true;
 }
 
@@ -643,7 +647,7 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
+        basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
     const cudaStream_t st = (cudaStream_t) stream;
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
     // row read once per block)
@@ -652,7 +656,7 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
     const int bs = mmvf_block_size(n_in);
     const bool g2048 = n_in == 2048 && bs == 256, g3072 = n_in == 3072 && bs == 256, g768 = n_in == 768 && bs == 192;
     if (rb > 0 && !(g2048 || g3072 || g768))
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: no activation-stationary tile for this n_in");
+        basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: no activation-stationary tile for this n_in");
     // a narrow product (under 512 weight rows) in a window the tiled kernel still takes two rows a block for (up to 24 tokens)
     // has too few blocks for the wide tile
     const bool narrow = rb < 0 && !g2048 && n_out < 512 && tiles < 4;
@@ -666,13 +670,13 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
             if (pick == 32) launch_pdl(bf16_f32_mmvf_x2048_kernel<32>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
             else if (pick == 16) launch_pdl(bf16_f32_mmvf_x2048_kernel<16>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
             else if (pick == 8) launch_pdl(bf16_f32_mmvf_x2048_kernel<8>, g2, dim3(256), 0, st, x, ldx, w, y, ldy, n_tok, (int) n_out);
-            else throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
+            else basalt::throw_invalid("bf16_gemv_fp32_mmvf_multi_rb: rb is 0, 8, 16 or 32");
         }
         else if (g3072) launch_xs<256, 6, 1>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
         else launch_xs<192, 2, 3>(pick, x, ldx, w, y, ldy, n_tok, (int) n_out, tiles, st);
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)
-            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(r2));
+            basalt::throw_runtime("bf16_gemv_fp32_mmvf_multi launch: %s", cudaGetErrorString(r2));
         return;
     }
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
@@ -700,7 +704,7 @@ void bf16_gemv_fp32_mmvf_multi_rb(const float* x, int64_t ldx, const uint16_t* w
 #undef MMVF_M
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));
+        basalt::throw_runtime("bf16_gemv_fp32_mmvf_multi launch: %s", cudaGetErrorString(result));
 }
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
@@ -712,12 +716,12 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
                          int64_t n_in, int64_t n_out, void* stream) {
     if (n_in <= 0 || (n_in & 1) != 0 || n_in > std::numeric_limits<int>::max() ||
         n_out <= 0 || n_out > std::numeric_limits<int>::max())
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf: require positive even n_in and positive n_out <= INT_MAX");
+        basalt::throw_invalid("bf16_gemv_fp32_mmvf: require positive even n_in and positive n_out <= INT_MAX");
     if (x == nullptr || w == nullptr || y == nullptr ||
         (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
         (reinterpret_cast<uintptr_t>(w) & 3u) != 0 ||
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
+        basalt::throw_invalid("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define MMVF_CASE(N) case N: \
     launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
@@ -734,7 +738,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
 #undef MMVF_CASE
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") + cudaGetErrorString(result));
+        basalt::throw_runtime("bf16_gemv_fp32_mmvf launch: %s", cudaGetErrorString(result));
 }
 
 
@@ -753,11 +757,11 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
 
 void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0,
                               const uint16_t* w1, float* y1, int64_t ldy1, int64_t n1, int64_t n_in, int n_tok,
-                              void* stream) {
+                              void* stream, const int32_t* count, int skip_through) {
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n0 < 1 || n1 < 1 || n0 + n1 > std::numeric_limits<int>::max() ||
         (ldx & 1) != 0 || !x || !w0 || !w1 || !y0 || !y1 || (reinterpret_cast<uintptr_t>(x) & 7u) != 0 ||
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
-        throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
+        basalt::throw_invalid("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const cudaStream_t st = (cudaStream_t) stream;
     if (mmvf_xs(x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_in, n_tok, st)) return;
     const int n_out = (int) (n0 + n1);
@@ -782,16 +786,18 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
                        w1, y1, ldy1, (int) n1, b0_count, n_tok);
         const cudaError_t r2 = cudaGetLastError();
         if (r2 != cudaSuccess)
-            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(r2));
+            basalt::throw_runtime("bf16_gemv_fp32_mmvf_pair launch: %s", cudaGetErrorString(r2));
         return;
     }
     // one tile: as few rows a block as keep the launch to one wave; wider windows: the multi kernel's choice
     const int sms = sm_count();
-    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : n_out <= sms ? 1 : n_out <= 2 * sms ? 2 : 4;
+    // For a conditional pair, spread the unconditional rows across the wave.
+    const int active = count ? (int) n0 : n_out;
+    const int rows = tiles >= 4 ? 4 : tiles > 1 ? 2 : active <= sms ? 1 : active <= 2 * sms ? 2 : 4;
     const dim3 grid((unsigned) ((n_out + rows - 1) / rows), tiles);
     const int ni = (int) n_in, n0i = (int) n0, n1i = (int) n1;
 #define MMVF_P(N, NT, R) launch_pdl(bf16_f32_mmvf_pair_kernel<N, NT, R>, grid, dim3(N), 0, st, x, ldx, w0, y0, ldy0, n0i, \
-                                    w1, y1, ldy1, n1i, ni, n_tok)
+                                    w1, y1, ldy1, n1i, ni, n_tok, count, skip_through)
 #define MMVF_PR(N, NT) \
     if (rows == 4) MMVF_P(N, NT, 4); \
     else if (rows == 2) MMVF_P(N, NT, 2); \
@@ -810,7 +816,7 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
 #undef MMVF_P
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
-        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+        basalt::throw_runtime("bf16_gemv_fp32_mmvf_pair launch: %s", cudaGetErrorString(result));
 }
 
 }  // namespace basalt::kernels

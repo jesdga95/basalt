@@ -131,6 +131,9 @@ public:
     void close();
 
     bool valid() const { return base_ != nullptr; }
+    /// Fixed arenas only. The same addresses must be readable by the host and the device.
+    void request_shared(bool on) { shared_requested_ = on; }
+    bool shared() const { return shared_bytes_ != 0; }
     /// The slots usable now: all of them, unless `shrink` gave the tail's VRAM back - then the ones wholly inside the
     /// VRAM still backed, always a prefix.  The prompt path's loan (the last slots) and every report follow this;
     /// `full_slots()` is what `open` allocated.
@@ -259,7 +262,9 @@ public:
     /// `fill_slot_queued` for a list of (layer * n_expert + expert, slot): the blobs that left RAM are read side by side
     /// first, so no copy waits for its pages one fault at a time.  `src` keeps its blobs in place during the call.
     bool refill_queued(ExpertSource& src, const std::vector<std::pair<int32_t, int32_t>>& fills, std::string& err);
-    bool sync_queued(std::string& err);
+    /// With `drain_on_failure`, confirm completion or retire before the caller can reuse the slots.
+    /// A failed stream wait still returns false after a successful device drain.
+    bool sync_queued(std::string& err, bool drain_on_failure = false);
 
     /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
     /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
@@ -282,6 +287,8 @@ private:
     int bounce_used_ = 0;
     bool bounce_failed_ = false;
     uint8_t* base_ = nullptr;
+    bool shared_requested_ = false;
+    uint64_t shared_bytes_ = 0;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one cudaMalloc)
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)

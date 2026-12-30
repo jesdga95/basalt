@@ -5,6 +5,7 @@
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/models/gemma4/context_refusal.hpp"
+#include "basalt/models/gemma4/vram_room.hpp"
 
 #include <cstdio>
 #include <string>
@@ -124,9 +125,10 @@ int main() {
         const uint64_t room = p.bytes(kKvFloorFull) - 100 * kMiB;
         const int64_t n = p.fit(room);
         check(n > 32768 && n < 4 * 32768 && p.bytes(n) <= room && p.bytes(n + 1) > room, "the count that fits, and one more does not");
-        const std::string e = kv_floor_refusal(kKvFloorFull, {{"m", p, room}});
+        const std::vector<KvFloorCard> cards{{"m", p, room}};
+        const std::string e = kv_floor_refusal(kKvFloorFull, cards);
         check(has(e, "m: --kv-pool full (4x32768) needs ") && has(e, "limit is --kv-pool " + std::to_string((long long) n)), "the refusal names it");
-        check(kv_floor_refusal(n, {{"m", p, room}}).empty() && !kv_floor_refusal(n + 1, {{"m", p, room}}).empty(),
+        check(kv_floor_refusal(n, cards).empty() && !kv_floor_refusal(n + 1, cards).empty(),
               "the count named starts, one more is refused");
         check(p.fit(first(1) - 1) == 0 && p.fit(p.bytes(kKvFloorFull)) == 4 * 32768, "the ends: nothing fits, everything fits");
         check(kv_pool_context_refusal("m", p, first(32768)).empty() && !kv_pool_context_refusal("m", p, first(32768) - 1).empty(),
@@ -147,6 +149,17 @@ int main() {
               "fp16: fp8 or nvfp4 is suggested when there is room");
         check(basalt::models::context_room_refusal(128000, 3125 * kMiB, 0, 1).find("<1 MiB available after weights") != std::string::npos,
               "a fraction of a MiB is not zero");
+    }
+    {   // Gemma 4 VRAM room: vision_room stays off avail, plan_free falls back to raw_free when avail_after_spare is 0
+        using namespace basalt::models::gemma4;
+        const VramRoom idle = compute_vram_room(1176 * kMiB, 1500 * kMiB, 1024 * kMiB, 0);
+        check(idle.avail == 1176 * kMiB && idle.plan_free == 2200 * kMiB, "reserve-adjusted room and pre-reserve total");
+        const VramRoom vis = compute_vram_room(1176 * kMiB, 1500 * kMiB, 1024 * kMiB, 500 * kMiB);
+        check(vis.avail == 676 * kMiB && vis.plan_free == 2200 * kMiB, "vision workspace subtracted separately from avail");
+        const VramRoom tight_vis = compute_vram_room(300 * kMiB, 1500 * kMiB, 1024 * kMiB, 500 * kMiB);
+        check(tight_vis.avail == 0, "vision workspace past avail clamps to 0");
+        const VramRoom zero = compute_vram_room(0, 900 * kMiB, 1024 * kMiB, 0);
+        check(zero.avail == 0 && zero.plan_free == 900 * kMiB, "zero availability falls back to raw free bytes");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;

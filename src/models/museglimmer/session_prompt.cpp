@@ -3,16 +3,36 @@
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "basalt/vision/video.hpp"
 #include "models/museglimmer/image_pair_plan.hpp"
 
-#include <chrono>
 #include <cstdlib>
 #include <future>
 #include <limits>
 
 namespace basalt::models::museglimmer {
+
+void Session::drain_split_prompt_error(const char* reason) const {
+    if (!m_.cut().split()) return;
+    // A failed submission may leave peer work without a fence on the primary stream.
+    const auto drain = [this] {
+        const cudaError_t primary = cudaStreamSynchronize(stream_);
+        return split_sync() && primary == cudaSuccess;
+    };
+    if (drain()) return;
+    (void) cudaGetLastError();
+    if (drain()) return;
+    try {
+        basalt::log::error("basalt museglimmer", "cannot drain the split after a prompt error (%s)", reason);
+    } catch (...) {
+        // Error reporting must not prevent retirement.
+    }
+    core::end_engine(1);
+}
 
 // A prompt read in pieces of the canonical grid (each ends at the next grid boundary): a
 // piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
@@ -40,11 +60,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
+    // the next chunk may start on the first card while this one runs on the second: always where this one leaves no taps,
+    // else where the second card has room to hold them
+    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), false);
+    const bool taps_wait = pipeline && split_ahead(m_.pack(), m_.cut(), true);
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -64,8 +87,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         }
         if ((at + n - 1) % grid >= kRows || !pics.empty()) {   // the prompt path
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const int next = pipeline && (!drafted || taps_wait) && !stop && left > kRows ? std::min(grid, left) : 0;
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
             const bool kv_only = at + n < end;
             try {
@@ -75,10 +98,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
-                if (pipeline) {
-                    cudaStreamSynchronize(ps);
-                    split_sync();
-                }
+                drain_split_prompt_error(e.what());
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
@@ -484,6 +504,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
             if (ds_) sh_->prompt.draft_commit(*ds_, n, at, stream_);
         } catch (const std::exception& e) {
+            drain_split_prompt_error(e.what());
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};
         }
         if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
