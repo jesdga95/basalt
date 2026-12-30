@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -105,6 +106,58 @@ class SidecarTest(unittest.TestCase):
         self.assertEqual(S.main(["spill", str(pack), "--out", str(sp0), "--ratio", "0.5", "--extent-mib", "1", "--phase", "0/2"]), 0)
         self.assertEqual(S.main(["spill", str(pack), "--out", str(sp1), "--ratio", "0.5", "--extent-mib", "1", "--phase", "1/2"]), 0)
         self.assertEqual(S.main(["verify", str(pack), "--ple", str(ple_out), "--spill", str(sp0), "--spill", str(sp1)]), 0)
+
+    def test_refuses_overwriting_source_pack_or_parts(self) -> None:
+        pack = self.tmp / "m.basalt"
+        _make_pack(pack)
+        orig = pack.read_bytes()
+
+        sub = self.tmp / "sub"
+        sub.mkdir()
+        rel_same = sub / ".." / "m.basalt"
+        bad_targets = [pack, rel_same]
+
+        link = self.tmp / "link.basalt"
+        try:
+            os.symlink(pack, link)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            bad_targets.append(link)
+
+        for target in bad_targets:
+            with self.subTest(target=str(target)):
+                with self.assertRaises(ValueError):
+                    S.write_ple(str(pack), str(target))
+                with self.assertRaises(ValueError):
+                    S.write_spill(str(pack), str(target))
+                self.assertEqual(S.main(["ple", str(pack), "--out", str(target)]), 2)
+                self.assertEqual(S.main(["spill", str(pack), "--out", str(target)]), 2)
+                self.assertEqual(pack.read_bytes(), orig)
+
+        # Multi-part pack: refuse overwriting any part (part 1 or later parts)
+        parts_dir = self.tmp / "parts"
+        parts_dir.mkdir()
+        parts = M.resplit(str(pack), str(parts_dir), limit=4 << 20)
+        self.assertGreater(len(parts), 1)
+        part_bytes = {p: Path(p).read_bytes() for p in parts}
+        for part in parts:
+            with self.subTest(part=os.path.basename(part)):
+                with self.assertRaises(ValueError):
+                    S.write_ple(parts[0], part)
+                with self.assertRaises(ValueError):
+                    S.write_spill(parts[0], part)
+                self.assertEqual(Path(part).read_bytes(), part_bytes[part])
+
+        # Replacing an existing older sidecar still works
+        ple_out = self.tmp / "m.basaltpl"
+        sp_out = self.tmp / "m.basaltxs"
+        ple_out.write_bytes(b"stale ple")
+        sp_out.write_bytes(b"stale spill")
+        S.write_ple(str(pack), str(ple_out))
+        S.verify_ple(str(pack), str(ple_out))
+        S.write_spill(str(pack), str(sp_out), ratio=0.5, extent_bytes=4096)
+        S.verify_spill(str(pack), str(sp_out))
 
 
 if __name__ == "__main__":

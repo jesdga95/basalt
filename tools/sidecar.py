@@ -51,6 +51,16 @@ def _sync(f) -> None:
     os.fsync(f.fileno())
 
 
+def _output_path(m: M.ModelFile, out_path: str) -> Path:
+    """The sidecar's path, never one of the pack's own files: the finished sidecar replaces whatever is there."""
+    out = Path(out_path)
+    tmp = out.with_suffix(out.suffix + ".part")
+    for cand in (out, tmp):
+        if cand.exists() and any(os.path.samefile(cand, part) for part in m.parts):
+            raise ValueError(f"{out_path}: --out is part of the source pack")
+    return out
+
+
 @dataclass(frozen=True)
 class PleSpec:
     source: str
@@ -153,7 +163,7 @@ def write_ple(pack: str, out_path: str) -> tuple[int, bytes]:
     ple = find_ple(m)
     if ple is None or ple.size == 0 or ple.n_rows == 0 or ple.row_bytes == 0:
         raise ValueError(f"{pack}: no PLE or Engram table found")
-    out = Path(out_path)
+    out = _output_path(m, out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".part")
     padded = _align_up(ple.size)
@@ -212,7 +222,7 @@ def write_spill(
         cur += length
     head += b"\0" * (data_off - len(head))
 
-    out = Path(out_path)
+    out = _output_path(m, out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(out.suffix + ".part")
     try:
