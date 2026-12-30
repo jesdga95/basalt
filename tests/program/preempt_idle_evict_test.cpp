@@ -85,6 +85,8 @@ struct PreemptSession final : basalt::model::ModelSession {
 
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override {
         sh->events.push_back("prefill:" + std::to_string(slot) + ":" + std::to_string(r.n_tokens));
+        if (needs_backing && sh->refuse_above_kv && sh->slot_kv_bytes[(size_t) slot] < (uint64_t) (r.pos + r.n_tokens) * sh->bytes_per_token)
+            sh->events.push_back("unbacked:" + std::to_string(slot));
         auto res = feed(r.tokens, r.n_tokens, r.pos);
         if (res.ok() && r.progress) r.progress(r.n_tokens);
         return res;
