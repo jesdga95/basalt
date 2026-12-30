@@ -15,7 +15,7 @@ const EN = {
   "models.configAdd": "Add to config", "models.delete": "Delete", "models.deleteAsk": "Delete this pack from disk?",
   "models.deleteAskConfig": "Delete this pack from disk and remove it from the config?",
   "models.packFailed": "Could not change the pack: {why}", "models.restartToLoad": "Restart the server to load this pack",
-  "models.pause": "Pause", "models.paused": "Paused", "models.progress": "{percent}% \u00b7 {done} / {total}",
+  "models.cancel": "Cancel", "models.pause": "Pause", "models.paused": "Paused", "models.progress": "{percent}% \u00b7 {done} / {total}",
   "models.repo": "Hugging Face", "models.resume": "Resume", "models.footHint": "The server loads the packs its config names",
   "models.noConfig": "This server was not started from a config file", "models.loading": "Loading the model list",
   "models.failed": "Could not read the model list", "models.needKey": "This server asks for a key",
@@ -302,10 +302,15 @@ async function main() {
     const running = els.grid.innerHTML;
     assert.ok(running.includes('data-act="pause"'), running.slice(0, 400));
     assert.ok(running.includes(">Pause<"), running.slice(0, 400));
+    assert.ok(running.includes('data-act="cancel"'), running.slice(0, 400));
+    assert.ok(running.includes(">Cancel<"), running.slice(0, 400));
     assert.ok(running.includes(">Resume<") === false, running.slice(0, 400));
     assert.ok(state.urls.some(u => u === "api/model-catalog/download/pause"), state.urls.join(","));
+    await view.cancel("Beta-27B");
+    await tick(); await tick();
+    assert.ok(state.urls.some(u => u === "api/model-catalog/download/cancel"), state.urls.join(","));
     view.stop();
-    console.log("models view: paused download actions pass");
+    console.log("models view: paused and running download actions pass");
   }
 
   // the folder line shows the path, Change posts a new one, and the answer draws the scanned count
@@ -394,7 +399,8 @@ async function main() {
     state.answer = { status: 409, body: { error: { message: "a request is running or queued" } } };
     click("load", "Delta-NVFP4");
     await tick(); await tick();
-    assert.ok(els.grid.innerHTML.includes("Could not change the loaded model: a request is running or queued"), els.grid.innerHTML);
+    const loadFail = "Could not change the loaded model: a request is running or queued";
+    assert.equal(els.grid.innerHTML.split(loadFail).length - 1, 1, "the refused load is shown once, in the pack's row");
     state.answer = { status: 200, body: catalog() };
     click("unload", "Alpha-NVFP4");
     await tick(); await tick();
@@ -405,6 +411,12 @@ async function main() {
     clickLocal("load", "Swift-Qwen4-35B-A3B-MXFP8");
     await tick(); await tick();
     assert.ok(state.posted.some(b => b && b.model === "Swift-Qwen4-35B-A3B-MXFP8"), "a local pack loads from its section");
+    state.answer = { status: 409, body: { error: { message: "the local pack is busy" } } };
+    clickLocal("load", "Swift-Qwen4-35B-A3B-MXFP8");
+    await tick(); await tick();
+    assert.equal(els.local.innerHTML.split("Could not change the loaded model: the local pack is busy").length - 1, 1,
+      "a local pack's refused load is shown once, in its own row");
+    assert.ok(!els.grid.innerHTML.includes("the local pack is busy"), "the local pack's failure does not leak into the cards");
     view.stop();
     console.log("models view: load and unload pass");
   }

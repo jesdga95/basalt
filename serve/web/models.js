@@ -104,6 +104,7 @@ function packRow(pack, live) {
   }
   const buttons = acts.filter(Boolean).join("");
   const why = packErr[pack.path];
+  const serveWhy = pack.alias ? serveErr[pack.alias] : "";
   const restart = pack.registered && pack.size != null && !pack.serve
     ? `<p class="mnote">${ICON.restart}<span>${esc(BTI18N.t('models.restartToLoad'))}</span></p>` : "";
   return `<div class="mpack">
@@ -113,6 +114,7 @@ function packRow(pack, live) {
       <span class="mmeta">${esc(pack.file)}${pack.size != null ? ` · ${esc(gib(pack.size))}` : ""}</span>
       ${restart}
       ${why ? `<p class="mfail">${ICON.warn}<span>${esc(BTI18N.t('models.packFailed', { why }))}</span></p>` : ""}
+      ${serveWhy ? `<p class="mfail">${ICON.warn}<span>${esc(BTI18N.t('models.serveFailed', { why: serveWhy }))}</span></p>` : ""}
     </div>`;
 }
 
@@ -144,7 +146,7 @@ function downloadBlock(model) {
     const speed = rec.state === "downloading" && rec.speed > 0 ? BTI18N.t('models.speed', { n: rate(rec.speed) }) : "";
     return `<div class="mdown">
       <div class="mprog" role="progressbar" aria-label="${name}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><i style="transform:scaleX(${pct / 100})"></i></div>
-      <div class="mprogline"><span class="mstat">${rec.state === "resolving" ? ICON.spinner : ICON.download}<span>${esc(line)}</span></span>${speed ? `<span>${esc(speed)}</span>` : ""}<button type="button" class="btn q sm" data-act="pause" data-model="${esc(model.id)}">${ICON.pause}<span>${esc(BTI18N.t('models.pause'))}</span></button></div>
+      <div class="mprogline"><span class="mstat">${rec.state === "resolving" ? ICON.spinner : ICON.download}<span>${esc(line)}</span></span>${speed ? `<span>${esc(speed)}</span>` : ""}<span class="macts"><button type="button" class="btn q sm" data-act="pause" data-model="${esc(model.id)}">${ICON.pause}<span>${esc(BTI18N.t('models.pause'))}</span></button><button type="button" class="btn q sm" data-act="cancel" data-model="${esc(model.id)}">${ICON.cancel}<span>${esc(BTI18N.t('models.cancel'))}</span></button></span></div>
     </div>`;
   }
   if (rec && rec.state === "paused") {
@@ -192,13 +194,11 @@ function card(model) {
     `<a href="${esc(model.pack)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.repo'))}</a>`]);
   const specHtml = spec.map(([k, v]) => `<div class="mcell"><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join("");
   const rows = packs.map(p => packRow(p, "")).join("");
-  const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
   return `<details class="mcard" role="listitem"${isLive ? ' data-live="1"' : ""} data-model="${esc(model.id)}"${expanded.has(model.id) ? " open" : ""}>
     <summary class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="msub">${sub}</div><div class="mflags">${badge}${configured}${live}</div></summary>
     <div class="mcard-body">
       <dl class="mspec">${specHtml}</dl>
       <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
-      ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
       ${downloadBlock(model)}
     </div>
   </details>`;
