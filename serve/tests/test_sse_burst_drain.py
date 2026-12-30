@@ -293,7 +293,11 @@ class TestSseBurstDrain(unittest.TestCase):
             nonlocal calls
             calls += 1
             if calls == 1:
-                yield from orig_gen(*a, **kw)
+                max_new = a[1]
+                for i, t in enumerate(orig_gen(*a, **kw)):
+                    if i >= max_new:
+                        break
+                    yield t
             else:
                 eng.last = {"finish": "stop", "reused": 0}
 
