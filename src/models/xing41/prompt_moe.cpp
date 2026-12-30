@@ -314,13 +314,14 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
     const int F = g.n_ff_exp;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     core::ExpertTier* tier = m_.tier(card_);
+    const int tl = m_.tier_layer(il);
     peer_tok_.resize(experts.size());
     std::vector<prefill::PeerShare::Expert> ex;
     ex.reserve(experts.size());
     const int64_t first = at;
     for (size_t j = 0; j < experts.size(); ++j) {
         const int e = experts[j];
-        const core::ExpertTier::Source src = tier->locate(il, e);
+        const core::ExpertTier::Source src = tier->locate(tl, e);
         std::vector<int32_t>& tk = peer_tok_[j];
         tk.clear();
         for (int32_t i = start_[(size_t) e]; i < start_[(size_t) e + 1]; ++i) {
@@ -329,7 +330,7 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
         }
         prefill::PeerShare::Expert x1;
         x1.blob = src.peer ? src.peer : src.pinned;
-        if (!x1.blob) x1.blob = tier->host_blob(il, e);
+        if (!x1.blob) x1.blob = tier->host_blob(tl, e);
         if (!x1.blob) {
             err = "xing41 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(il) +
                   " has no peer or host copy";
@@ -381,22 +382,23 @@ bool PromptMoe::start_peer(int il, int T, const float* x, const std::vector<int>
             }
         };
     }
-    return tier->share_for(il)->run(sl, x, T, ex, rows_ + (size_t) first * (size_t) g.n_embd, stream_, err);
+    return tier->share_for(tl)->run(sl, x, T, ex, rows_ + (size_t) first * (size_t) g.n_embd, stream_, err);
 }
 
 bool PromptMoe::copy_expert(int il, int e, uint8_t* dst, std::string& err) {
     core::ExpertTier* tier = m_.tier(card_);
+    const int tl = m_.tier_layer(il);
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
-    const core::ExpertTier::Source src = tier->locate(il, e);
+    const core::ExpertTier::Source src = tier->locate(tl, e);
     cudaError_t ce;
     if (src.dev) {
         ce = cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
     } else if (src.pinned) {
         ce = cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
-    } else if (const uint8_t* hb = tier->host_blob(il, e)) {
+    } else if (const uint8_t* hb = tier->host_blob(tl, e)) {
         ce = cudaMemcpyAsync(dst, hb, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
     } else if (src.peer) {
-        ce = cudaMemcpyPeerAsync(dst, m_.card_device(card_), src.peer, tier->peer_for(il)->device(), el.blob_bytes,
+        ce = cudaMemcpyPeerAsync(dst, m_.card_device(card_), src.peer, tier->peer_for(tl)->device(), el.blob_bytes,
                                  copy_);
     } else {
         err = "xing41 prompt: expert " + std::to_string(e) + " of layer " + std::to_string(il) + " has no copy";
@@ -497,9 +499,10 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
 
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     core::ExpertTier* tier = m_.tier(card_);
+    const int tl = m_.tier_layer(il);
     auto n_rows = [&](int e) { return (int64_t) (start_[(size_t) e + 1] - start_[(size_t) e]); };
 
-    prefill::PeerShare* share = tier->share_for(il);
+    prefill::PeerShare* share = tier->share_for(tl);
     std::vector<int> main_e, peer_e;
     {
         std::vector<int> ram;
@@ -507,7 +510,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         double main_bytes = 0.0;
         for (int e = 0; e < NE; ++e) {
             if (!n_rows(e)) continue;
-            const core::ExpertTier::Source src = tier->locate(il, e);
+            const core::ExpertTier::Source src = tier->locate(tl, e);
             if (share && src.peer) {
                 peer_e.push_back(e);
                 peer_rows += n_rows(e);
@@ -525,7 +528,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
             std::vector<int64_t> rr;
             rr.reserve(ram.size());
             for (int e : ram) rr.push_back(n_rows(e));
-            take = tier->peer_take(il, rr, main_rows, main_bytes, peer_rows, 0, 0.0);
+            take = tier->peer_take(tl, rr, main_rows, main_bytes, peer_rows, 0, 0.0);
         }
         peer_e.insert(peer_e.end(), ram.begin(), ram.begin() + take);
         for (size_t i = (size_t) take; i < ram.size(); ++i) main_e.push_back(ram[i]);
@@ -574,7 +577,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
         for (int q = 0; q < nb; ++q) {
             const int e = main_e[b0 + (size_t) q];
             if (zero_copy) {
-                const core::ExpertTier::Source src = tier->locate(il, e);
+                const core::ExpertTier::Source src = tier->locate(tl, e);
                 if (src.dev) {
                     B.w_gu_h[q] = src.dev;
                     B.w_d_h[q] = src.dev + down_off;
@@ -609,7 +612,7 @@ bool PromptMoe::routed(int il, int T, const float* x, const int32_t* ids, const 
 
 bool PromptMoe::finish(int il, int T, const float* w, float* out, bool peer, std::string& err) {
     const Geometry& g = m_.geo();
-    if (peer && !m_.tier(card_)->share_for(il)->join(stream_, err)) return false;
+    if (peer && !m_.tier(card_)->share_for(m_.tier_layer(il))->join(stream_, err)) return false;
     if (cudaMemcpyAsync(map_, map_pin_, (size_t) T * (size_t) g.n_used * sizeof(int32_t), cudaMemcpyHostToDevice,
                         stream_) != cudaSuccess) {
         err = "xing41 prompt: row map upload failed";

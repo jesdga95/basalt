@@ -137,47 +137,69 @@ XingForward* XingSession::forward(int card, std::string& err) {
     return forward_[card].get();
 }
 
-int XingSession::window_cap_card(int card) {
+int XingSession::window_cap_card(int card, int want_tokens) {
     const core::OnDevice here(card_dev_[card]);
     const Pack& pack = model_.pack();
+    const int goal = std::clamp(want_tokens, 1, kMaxPrefillChunk);
     const uint64_t held = forward_[card] ? forward_[card]->held_bytes() : 0;
     const uint64_t own_all = model_.footprint_bytes(card);
     const uint64_t own = own_all > held ? own_all - held : 0;
     const uint64_t scratch = forward_[card] ? forward_[card]->scratch_bytes() : 0;
 
-    for (int pass = 0;; ++pass) {
-        size_t free_now = 0, total_now = 0;
-        if (basalt::core::gpu_mem_info(&free_now, &total_now) != cudaSuccess) return kMaxPrefillChunk;
-        const uint64_t free_bytes = (uint64_t) free_now + scratch;
-        const uint64_t avail = free_bytes > (own + kWindowMargin) ? (free_bytes - own - kWindowMargin) : 0;
-
-        int cap = 0;
+    auto fit_cap = [&](uint64_t avail) -> int {
+        if (xing41_window_bytes(pack, context_, goal) <= avail) return goal;
         for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {
-            if (xing41_window_bytes(pack, context_, want) <= avail) {
-                cap = want;
-                break;
-            }
+            if (want >= goal) continue;
+            if (xing41_window_bytes(pack, context_, want) <= avail) return want;
             if (want == 1) break;
         }
-        if (cap > 0) return cap;
+        return 0;
+    };
+
+    for (int pass = 0;; ++pass) {
+        size_t free_now = 0, total_now = 0;
+        if (basalt::core::gpu_mem_info(&free_now, &total_now) != cudaSuccess) return goal;
+        const uint64_t free_bytes = (uint64_t) free_now + scratch;
+        const uint64_t avail = free_bytes > (own + kWindowMargin) ? (free_bytes - own - kWindowMargin) : 0;
+        const int cap = fit_cap(avail);
+
+        if (cap >= goal || (cap > 0 && (pass > 0 || goal <= kExpertRows))) return cap;
         if (pass > 0) return 0;
 
         core::ExpertTier* t = model_.tier(card);
-        if (!t) return 0;
-        const uint64_t one = xing41_window_bytes(pack, context_, 1);
-        const uint64_t need = (own + one + kWindowMargin > free_bytes) ? (own + one + kWindowMargin - free_bytes) : 1;
-        lent_[card] = true;
+        if (!t) return cap;
         if (!t->partial_lend()) {
+            lent_[card] = true;
             t->shrink();
-        } else if (!t->lend(need)) {
-            return 0;
+        } else {
+            bool borrowed = false;
+            auto try_lend = [&](int want) -> bool {
+                const uint64_t total_need = own + xing41_window_bytes(pack, context_, want) + kWindowMargin;
+                const uint64_t need_free = total_need > scratch ? (total_need - scratch) : 0;
+                return t->lend(need_free);
+            };
+            if (try_lend(goal)) {
+                borrowed = true;
+            } else {
+                for (int want = kMaxPrefillChunk; want >= 1; want = (want == 1 ? 0 : std::max(1, want / 2))) {
+                    if (want >= goal) continue;
+                    if (want <= cap) break;
+                    if (try_lend(want)) {
+                        borrowed = true;
+                        break;
+                    }
+                    if (want == 1) break;
+                }
+            }
+            if (!borrowed) return cap;
+            lent_[card] = true;
         }
     }
 }
 
-int XingSession::window_cap() {
-    int cap = kMaxPrefillChunk;
-    for (int c = 0; c < cards_; ++c) cap = std::min(cap, window_cap_card(c));
+int XingSession::window_cap(int want_tokens) {
+    int cap = std::clamp(want_tokens, 1, kMaxPrefillChunk);
+    for (int c = 0; c < cards_; ++c) cap = std::min(cap, window_cap_card(c, want_tokens));
     return cap;
 }
 
@@ -383,7 +405,7 @@ model::Result XingSession::decode_window(const model::DecodeRequest& r) {
         if (!forward(c, err)) return {model::Status::Error, err};
     }
 
-    const int cap = window_cap();
+    const int cap = window_cap(r.n_tokens);
     if (cap <= 0) return {model::Status::Refused, "xing41: insufficient device memory for decode window"};
 
     for (int done = 0; done < r.n_tokens; done += cap) {
@@ -477,7 +499,7 @@ model::Result XingSession::prefill_chunk(const model::PrefillRequest& r) {
         if (!forward(c, err)) return {model::Status::Error, err};
     }
 
-    const int cap = window_cap();
+    const int cap = window_cap(r.n_tokens);
     if (cap <= 0) return {model::Status::Refused, "xing41: insufficient device memory for prefill chunk"};
 
     if (r.pos == 0) {

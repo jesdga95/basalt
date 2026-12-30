@@ -79,6 +79,9 @@ public:
     bool has_experts(int layer) const {
         return layer >= 0 && layer < (int) pack_.experts.size() && pack_.experts[(size_t) layer].blob_bytes != 0;
     }
+    int tier_layer(int layer) const {
+        return (layer >= 0 && layer < (int) tier_idx_.size()) ? tier_idx_[(size_t) layer] : -1;
+    }
 
 protected:
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -110,6 +113,7 @@ private:
     float* h_rows_dev_[2] = {nullptr, nullptr};
     float* h_act_[2] = {nullptr, nullptr};
     std::vector<kernels::NativeExpertLayout> elayouts_;
+    std::vector<int> tier_idx_;
 
     mutable model::SplitSpec split_spec_;
     mutable std::vector<uint64_t> split_room_;

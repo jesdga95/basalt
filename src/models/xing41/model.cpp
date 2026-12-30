@@ -35,7 +35,6 @@ constexpr uint64_t kWindowMargin = 64ull << 20;
 constexpr int kClaimsPerRow = 128;
 constexpr int kVictimHalfLife = 256;
 constexpr int kAdmitMargin = 2;
-const ExpertLayer kNoExperts{};
 
 }  // namespace
 
@@ -290,8 +289,8 @@ bool XingModel::check_expert_layouts(std::string& err) {
     }
     elayouts_.assign((size_t) g.n_layers, {});
     for (int l = 0; l < g.n_layers; ++l) {
-        const ExpertLayer& e = l < (int) pack_.experts.size() ? pack_.experts[(size_t) l] : kNoExperts;
-        if (!e.blob_bytes) continue;
+        if (!has_experts(l)) continue;
+        const ExpertLayer& e = pack_.experts[(size_t) l];
         const std::string types = std::string(ggml_type_name((uint32_t) e.gu_type)) + " gate/up, " +
                                   ggml_type_name((uint32_t) e.d_type) + " down";
         if (!kernels::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff_exp)) {
@@ -318,16 +317,16 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     core::ExpertTierSpec s;
     s.area = "basalt xing41";
     s.name = "xing41";
-    s.n_layers = g.n_layers;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
     s.n_embd = g.n_embd;
     s.n_ff = g.n_ff_exp;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const bool mine = (l >= l_lo && l < l_hi);
-        const ExpertLayer& e = (mine && l < (int) pack_.experts.size()) ? pack_.experts[(size_t) l] : kNoExperts;
+    for (int l = l_lo; l < l_hi; ++l) {
+        if (!has_experts(l)) continue;
+        const ExpertLayer& e = pack_.experts[(size_t) l];
         s.layers.push_back({e.gu_type, e.d_type, e.offset, e.blob_bytes, 0.0f});
     }
+    s.n_layers = (int) s.layers.size();
     s.path = path_;
     s.fd = read_fd_;
     s.range = pack_.experts_range;
@@ -373,6 +372,16 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.pool_affinity = req_.pool_affinity;
     s.pool_affinity_given = req_.pool_affinity_given;
     s.expert_profile = req_.expert_profile;
+    if (split()) {
+        int total_moe = 0, moe_before = 0;
+        for (int l = 0; l < g.n_layers; ++l) {
+            if (!has_experts(l)) continue;
+            if (l < l_lo) ++moe_before;
+            ++total_moe;
+        }
+        s.profile_layers = total_moe;
+        s.profile_layer_lo = moe_before;
+    }
     s.lend_segment = kExpertLendSegment;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;
@@ -396,12 +405,13 @@ bool XingModel::ensure_tiers(core::LoadPlan& reads, std::string& err) {
     const int win_full = (int) std::min<int64_t>(kMaxPrefillChunk, std::max<int64_t>(ctx, 1));
     const int win_short = (int) std::min<int64_t>(kShortPrefillChunk, std::max<int64_t>(ctx, 1));
 
+    tier_idx_.assign((size_t) g.n_layers, -1);
     for (int c = 0; c < cards(); ++c) {
-        bool any_moe = false;
+        int next = 0;
         for (int l = layer_begin(c); l < layer_end(c); ++l) {
-            if (has_experts(l)) any_moe = true;
+            if (has_experts(l)) tier_idx_[(size_t) l] = next++;
         }
-        if (tier_[c] || !any_moe) continue;
+        if (tier_[c] || next == 0) continue;
 
         const core::OnDevice here(card_device(c));
         constexpr unsigned kPinned = cudaHostAllocMapped | cudaHostAllocPortable;

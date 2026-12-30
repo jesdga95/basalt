@@ -84,7 +84,8 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
 
     // MoE layers (n_dense..n_layers-1).
     core::ExpertTier* tier = model_.tier(card_);
-    if (!tier || !model_.has_experts(layer)) {
+    const int tl = model_.tier_layer(layer);
+    if (!tier || tl < 0 || !model_.has_experts(layer)) {
         err = "xing41 mlp: layer " + std::to_string(layer) + " has no opened expert tier";
         return false;
     }
@@ -125,7 +126,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         !ck(core::window_sync::host_sync(st), "router sync", err))
         return false;
 
-    core::PeerExperts* peer = tier->peer_for(layer);
+    core::PeerExperts* peer = tier->peer_for(tl);
     PeerArm armed;
 
     for (int t0 = 0; t0 < T; t0 += kExpertRows) {
@@ -136,7 +137,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
             if (!peer->arm(L, model_.host_act(card_), nt, K, core::policy::peer_groups(nt), err)) return false;
             armed.peer = peer;
         }
-        tier->pump(layer, 2 + nt);
+        tier->pump(tl, 2 + nt);
         kernels::native_quantize_q8_1(normed + (size_t) t0 * (size_t) E, x_q8_, E, nt, st);
 
         int32_t uniq[kMaxSumRows];
@@ -162,8 +163,8 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         }
 
         core::ExpertTier::Lookup lk;
-        if (!tier->lookup(layer, uniq, nu, lk, err)) return false;
-        const int n_fetched = tier->fetch(layer, lk, use);
+        if (!tier->lookup(tl, uniq, nu, lk, err)) return false;
+        const int n_fetched = tier->fetch(tl, lk, use);
 
         if (peer) {
             int32_t kind[kMaxSumRows];
@@ -171,7 +172,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
                 const int i = uidx[r];
                 kind[r] = !lk.peer[i] ? 0 : lk.fetched[i] ? 3 : 2;
             }
-            if (!peer->raise(layer, h_ids_ + (size_t) t0 * (size_t) K, kind, err)) return false;
+            if (!peer->raise(tl, h_ids_ + (size_t) t0 * (size_t) K, kind, err)) return false;
         }
 
         bool cpu = false;
@@ -180,7 +181,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
             cpu = cpu || (!lk.dev[i] && !lk.peer[i] && !lk.reading[i] && !lk.dropped[i]);
             reading = reading || lk.reading[i];
         }
-        if (cpu) tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_));
+        if (cpu) tier->start_cpu_window(tl, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_));
 
         RowPtrs rp{};
         for (int r = 0; r < nt * K; ++r) {
@@ -240,7 +241,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (cpu) tier->finish_cpu();
         if (reading) {
             if (!tier->await_reads(err)) return false;
-            tier->start_cpu_window(layer, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_),
+            tier->start_cpu_window(tl, h_x_ + (size_t) t0 * (size_t) E, lk, use, model_.host_rows(card_),
                                    /*reading=*/true);
             tier->finish_cpu();
         }
@@ -248,7 +249,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (peer) peer_ok = peer->finish(nullptr, err);
         jw.raise();
         if (!peer_ok) return false;
-        if (cpu || reading) tier->promote(layer, lk);
+        if (cpu || reading) tier->promote(tl, lk);
         tier->mark_gap(st);
     }
 

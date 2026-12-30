@@ -49,8 +49,8 @@ public:
     std::string info_words() const override;
 
 private:
-    int window_cap();
-    int window_cap_card(int card);
+    int window_cap(int want_tokens);
+    int window_cap_card(int card, int want_tokens);
     bool ensure_handoff_host(int tokens, std::string& err);
     bool run_piece(const int32_t* tokens, int piece, int64_t pos0, bool want_logits, std::string& err);
 
