@@ -1,6 +1,7 @@
 // Mixed-rate device-planned v8 decode benchmark (`exl3_expert_grouped_v8_dev` with PDL):
 // spans KIND=1 (N<=42) and KIND=2 (N>=44) around ~3.00 bpw avg at geometry `h x ff`.
-void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, int window = 16) {
+void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, int window = 16,
+                           int only_n = 0) {   // only_n: every expert at this rate, not the mix
     constexpr int kMixN16[5] = {40, 44, 48, 52, 56};   // mean N=48 (3.00 bpw), mixes KIND=1 and KIND=2
     constexpr int kMixN18[5] = {44, 48, 52, 56, 60};   // W18 window mix
     const int* kMixN = window == 18 ? kMixN18 : kMixN16;
@@ -10,7 +11,7 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, i
     std::vector<size_t> offs((size_t) groups + 1, 0);
     std::string err;
     for (int g = 0; g < groups; ++g) {
-        const int n = kMixN[g % 5];
+        const int n = only_n ? only_n : kMixN[g % 5];
         const int pt = pair_type(n, window);
         if (!cpu::native_fmt(pt, pt, h, ff, fmts[(size_t) g], err)) {
             std::printf("bench PAIR1 v8_dev (%dx%d): %s\n", h, ff, err.c_str());
@@ -109,9 +110,9 @@ void gpu_bench_pair_v8_dev(int h, int ff, int groups, int per, cudaStream_t s, i
     };
     const double warm = time(1, 200), cold = time(rot, 200);
     const double mb = (double) set_bytes / 1e6;
-    std::printf("bench PAIR1 v8_dev %s (%dx%d, mix ~3.00 bpw): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
+    std::printf("bench PAIR1 v8_dev %s (%dx%d, %s): %2d experts x %d token%s: warm %.1f us per call (%.0f GB/s), "
                 "cold over %.0f MB %.1f us (%.0f GB/s) of %.1f MB weights\n",
-                window == 18 ? "W18" : "W16", h, ff, groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot,
+                window == 18 ? "W18" : "W16", h, ff, only_n ? "one rate" : "mix ~3.00 bpw", groups, per, per > 1 ? "s" : "", warm, mb / warm * 1e3, mb * rot,
                 cold, mb / cold * 1e3, mb);
 
     cudaEventDestroy(e0); cudaEventDestroy(e1);

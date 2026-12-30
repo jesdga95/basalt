@@ -545,11 +545,20 @@ __device__ __forceinline__ void band_entries_pair_dyn(const uint32_t* __restrict
 
 // Static W18 dispatch for rows-v8 / v8_dev: every admitted W18 rate uses the compile-time LaneWin extractor; the
 // dynamic PairLaneWin loop remains only as an unexpected-rate fallback.
+// Below sm_90 every W18 rate takes the dynamic loop, the same bits: the eleven inlined rates make the kernel several
+// times larger, and every launch pays for it, W16 packs too.
 template<int NWARP>
 __device__ __forceinline__ void band_entries_w18_static_dispatch(
     int n, uint32_t mult, uint32_t mask0, uint32_t mask1, const uint32_t* __restrict__ tiles, const ActRef& x,
     int e0, int e1, int n_in, float* __restrict__ om, int n_out, int band, float (*part)[8][16],
     uint32_t (*wsmem)[2][4][32], bool preloaded_first, bool more_groups) {
+    if constexpr (!kRowsStaged) {
+        for (int e = e0; e < e1; e += 8)
+            band_entries_pair_dyn<2, NWARP, 18>(tiles, n, mult, mask0, mask1, x, (size_t) e, min(8, e1 - e), n_in,
+                                                om + (size_t) e * n_out, n_out, band, part, wsmem, false,
+                                                e + 8 < e1 || more_groups);
+        return;
+    }
 #define BASALT_W18R_CASE(N)                                                                                         \
     case N:                                                                                                         \
         for (int e = e0; e < e1; e += 8)                                                                            \

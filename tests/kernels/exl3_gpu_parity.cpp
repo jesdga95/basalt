@@ -644,6 +644,8 @@ int main(int argc, char** argv) {
             for (const auto& [groups, per] : {std::pair<int, int>{1, 1}, {10, 1}, {10, 4}, {40, 2}}) gpu_bench_pair(n, groups, per, s);
         for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}, {32, 2}})
             gpu_bench_pair_v8_dev(2048, 512, groups, per, s);
+        for (const auto& [groups, per] : {std::pair<int, int>{8, 1}, {8, 4}, {32, 2}})
+            gpu_bench_pair_v8_dev(2048, 512, groups, per, s, 16, 64);   // n 64, the STQ_P1_N64 rate
         return 0;
     }
     if (argc > 1 && std::string(argv[1]) == "--bench-w18") {
