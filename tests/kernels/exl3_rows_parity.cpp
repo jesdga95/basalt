@@ -493,6 +493,13 @@ int main() {
     failures += check_double_and_invariance("ds41 mixed n46/n56", 5120, 2304, 46, 56, 405u, s, 16, 18);
     failures += check_double_and_invariance("qwen4 W18 n48/n64", 2560, 640, 48, 64, 406u, s, 18, 18);
     failures += check_double_and_invariance("qwen4 mixed n46/n48", 2560, 640, 46, 48, 407u, s, 16, 18);
+    // every other W18 rate through the rows kernels (below sm_90 they share one run-time loop)
+    failures += check_double_and_invariance("qwen4 W18 n44/n46", 2560, 640, 44, 46, 408u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n50/n52", 2560, 640, 50, 52, 409u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n54/n58", 2560, 640, 54, 58, 410u, s, 18, 18);
+    failures += check_double_and_invariance("qwen4 W18 n60/n62", 2560, 640, 60, 62, 411u, s, 18, 18);
+    failures += check_double_and_invariance("ds41 W18 n52/n60", 5120, 2304, 52, 60, 412u, s, 18, 18);
+    failures += check_double_and_invariance("ds41 W18 n58/n44", 5120, 2304, 58, 44, 413u, s, 18, 18);
 
     CK(cudaStreamDestroy(s));
     std::printf("%s\n", failures ? "FAILED" : "PASS");
