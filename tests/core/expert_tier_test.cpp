@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -238,6 +239,94 @@ int main() {
         cudaFreeHost(h_rows);
     }
     check_bounded_lend(path, fd, data, blob);
+
+    // Two-prompt regression for BASALT_ADAPTIVE_TIER=1:
+    // Within one prompt, high frequency protects older expert 0 so low-frequency expert 1 is evicted.
+    // Across unrelated prompts, forget_use() clears adaptive frequency and window stats while preserving
+    // placements and recency stamps, so the next prompt evicts oldest expert 0 instead of expert 1.
+    {
+        struct ScopedAdaptiveEnv {
+            std::string prev;
+            bool had = false;
+            ScopedAdaptiveEnv() {
+                if (const char* v = std::getenv("BASALT_ADAPTIVE_TIER")) { had = true; prev = v; }
+#ifdef _WIN32
+                _putenv_s("BASALT_ADAPTIVE_TIER", "1");
+#else
+                setenv("BASALT_ADAPTIVE_TIER", "1", 1);
+#endif
+            }
+            ~ScopedAdaptiveEnv() {
+#ifdef _WIN32
+                _putenv_s("BASALT_ADAPTIVE_TIER", had ? prev.c_str() : "");
+#else
+                if (had) setenv("BASALT_ADAPTIVE_TIER", prev.c_str(), 1);
+                else unsetenv("BASALT_ADAPTIVE_TIER");
+#endif
+            }
+        } env_guard;
+
+        auto run_two_prompt_case = [&](bool call_forget, int expect_evicted, int expect_kept) {
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = call_forget ? "adaptive-two-prompt" : "adaptive-same-prompt";
+            sp.n_layers = 1;
+            sp.n_expert = 8;
+            sp.top_k = 1;
+            sp.n_embd = sp.n_ff = kDim;
+            sp.layers.push_back({kQ4K, kQ4K, 0, blob, 0.f});
+            sp.path = path;
+            sp.fd = fd;
+            sp.range = core::FileRange(path, 0, data.size());
+            sp.diag_tier_ram = 8;
+            sp.diag_tier_vram = 3;
+            sp.admit_uses = 2;
+            auto tp = std::make_unique<core::ExpertTier>(sp);
+            auto& t = *tp;
+            float* h_rows = nullptr;
+            CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+            core::LoadPlan pl;
+            std::string err;
+            core::ExpertTier::Reserve res = copies_only();
+            bool ok = t.open(res, h_rows, pl, err) && load_tier(t, pl, err);
+            CHECK(ok);
+            if (ok) {
+                // Prompt 1: expert 0 gets 32 rows (oldest, hot), expert 1 gets 1 row (newer, cold), expert 2 gets 32 rows (newest, hot).
+                auto step_one = [&](int32_t id, int count, bool do_promote) {
+                    t.begin_token(1);
+                    core::ExpertTier::Lookup lk;
+                    CHECK(t.lookup(0, &id, 1, lk, err, &count));
+                    if (do_promote) {
+                        t.promote(0, lk);
+                        t.pump(-1, core::ExpertTier::kAllPieces);
+                        t.settle();
+                    }
+                };
+                step_one(0, 32, false);
+                step_one(1, 1, false);
+                step_one(2, 32, false);
+                CHECK(t.locate(0, 0).dev != nullptr && t.locate(0, 1).dev != nullptr && t.locate(0, 2).dev != nullptr);
+
+                if (call_forget) {
+                    t.settle();
+                    t.forget_use();
+                    // Placements remain intact; frequency and window stats are reset so Prompt 2 admits with count=4 and evicts oldest (0).
+                    CHECK(t.locate(0, 0).dev != nullptr && t.locate(0, 1).dev != nullptr && t.locate(0, 2).dev != nullptr);
+                    step_one(3, 4, true);
+                } else {
+                    // Same prompt continues: expert 3 must beat the elevated prompt-1 window gate and evicts cold expert 1 (not hot older 0).
+                    step_one(3, 64, true);
+                }
+                CHECK(t.locate(0, 3).dev != nullptr);
+                CHECK(t.locate(0, expect_evicted).dev == nullptr);
+                CHECK(t.locate(0, expect_kept).dev != nullptr);
+            }
+            cudaFreeHost(h_rows);
+        };
+        run_two_prompt_case(/*call_forget=*/false, /*expect_evicted=*/1, /*expect_kept=*/0);
+        run_two_prompt_case(/*call_forget=*/true, /*expect_evicted=*/0, /*expect_kept=*/1);
+        std::printf("expert_tier_test: adaptive two-prompt forget_use ok\n");
+    }
 
     if (n_dev >= 2) check_peer_homes(path, fd, data, L);
 

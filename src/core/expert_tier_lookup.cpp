@@ -206,6 +206,14 @@ void ExpertTier::forget_use() {
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
     peer_gate_.reset();
+    if (adaptive_tier_) {
+        std::fill(freq_.begin(), freq_.end(), 0.0f);
+        std::fill(promo_eval_step_.begin(), promo_eval_step_.end(), (uint8_t) 0);
+        avg_inc_ = 1.0f;
+        hit_ema_ = 0.5f;
+        step_rows_sum_ = 0;
+        step_unique_sum_ = 0;
+    }
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const int* counts) {

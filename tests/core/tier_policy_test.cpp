@@ -923,6 +923,23 @@ int main() {
         CHECK(g.allow(0, 15, 0, 6, false));
     }
 
+    // Adaptive frequency victim selection: same-prompt picks lowest decayed frequency even when older slots are hotter;
+    // after a prompt-boundary reset (all frequencies zeroed, timestamps preserved), ties break by oldest recency.
+    {
+        const int32_t idx[4] = {0, 1, 2, -1};
+        const uint64_t stamp[4] = {10, 20, 30, 0};
+        const float freq_prompt1[4] = {31.04f, 1.0f, 32.0f, 0.0f};
+        const float freq_after_forget[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const int busy_e2[1] = {2};
+        CHECK(pick_victim_by_freq(idx, stamp, freq_prompt1, 4, busy_e2, 1) == 1);
+        CHECK(pick_victim_by_freq(idx, stamp, freq_after_forget, 4, busy_e2, 1) == 0);
+        const uint64_t caps[3] = {128, 256, 256};
+        const auto cap_of = [&](int32_t slot) { return caps[slot]; };
+        CHECK(pick_fitting_victim_by_freq(idx, stamp, freq_prompt1, 4, busy_e2, 1, 128, cap_of) == 1);
+        CHECK(pick_fitting_victim_by_freq(idx, stamp, freq_after_forget, 4, busy_e2, 1, 128, cap_of) == 0);
+        CHECK(pick_fitting_victim_by_freq(idx, stamp, freq_after_forget, 4, busy_e2, 1, 200, cap_of) == 1);
+    }
+
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");
     return 0;
