@@ -8,6 +8,7 @@ from serve.api.responses import error_body as responses_error_body
 from serve.engine.errors import EngineDied, EngineStuck, GpuBusy
 from serve.config_edit import Conflict
 from serve.docs_api import INDEX as DOCS_INDEX, DocsError
+from serve.live import request_fields
 from serve.service_core import LOG_FIRST_LINES, LOG_MAX_LINES
 from serve.handler_body import BadBody
 from serve.security import may_save, on_this_machine, own_page
@@ -57,6 +58,9 @@ def page_routes(router, shared):
             with shown.status_lock:
                 s = dict(shown.status)
                 live = list(shown.live_reqs.values())
+                if live or s.get("busy"):
+                    current = live[-1][0] if live else shown.status
+                    s.update(request_fields(shown.slot_requests.get(id(current))))
                 if live:                          # batch mode: self.status is a start-time copy;
                     st = dict(live[-1][0])        # serve the newest request
                     st.setdefault("started", shown.status.get("started"))

@@ -298,12 +298,13 @@ class Router(RouterQueue, RouterStatus):
         return out
 
     def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
-             forced: bool = False) -> Turn:
+             forced: bool = False, request_id: str | None = None) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         svc = base_of(svc)
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
         turn = Turn(svc, generation=generation, session=key, prefix=prefix, forced=forced, at=self.clock())
+        turn.request_id = request_id
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")

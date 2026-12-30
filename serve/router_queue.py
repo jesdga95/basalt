@@ -30,7 +30,7 @@ def prefix_length(prompt: str, previous: str) -> int:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "forced", "session", "prefix", "request_id")
 
     def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
                  forced: bool = False, at: float | None = None):
@@ -39,6 +39,7 @@ class Turn:
         self.replica, self.generation, self.session = svc, generation, session
         self.forced = forced
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.request_id = None
 
 
 def load_failure(name: str, e: Exception) -> Exception:
