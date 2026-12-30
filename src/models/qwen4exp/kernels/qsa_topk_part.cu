@@ -1,21 +1,18 @@
 // src/models/qwen4exp/kernels/qsa_topk_part.cu - see include/basalt/models/qwen4exp/kernels/qsa_select.hpp
 // (qsa_block_topk_part).
 //
-// The prompt path's block top-k as a partitioned radix select, adapted from NInfer (Apache-2.0, see
-// THIRD_PARTY_LICENSES), src/ops/softmax_attention/qsa/indexer/select.cuh (indexer_partition_select,
-// indexer_finish_kernel), rtx5090/radix.cuh (indexer_select_top512) and kernels/topk_512.cuh (select_top512). A block's
-// key is its score's order bits over the complement of its index (unique: ties go to the lower index), so the
-// selection is qsa_block_topk's, id for id: the tail block n_bid (scored +1e9) is always in, and of the complete blocks
-// the K best, the last of them giving its first cells only (K = 513, or 512 when the tail block has 3 cells; together
-// `width` cells). Each 4096-block partition of a query keeps its K best. A query with more than one partition then
-// selects among the partitions' candidates, FAN lists of candidates a CTA: past FAN partitions a level of merges
-// first leaves each group of FAN lists its K best (and again past FAN groups), so the context's depth adds levels and
-// never another kernel. The kept blocks' cells go out in ascending order.
+// Single-CTA exact top-k block selector for the prompt path (adapted from NInfer's 1-pass exponent histogram,
+// Apache-2.0, see THIRD_PARTY_LICENSES, and register-cached warp-ballot emission). Each CTA handles one query with zero
+// global scratch, zero candidate buffers, and no merge launch. For <= 32,768 blocks (128K context), select_single_kernel
+// caches 32-bit score order-bits in registers (512T for <= 16,384 blocks at 2 CTAs/SM, 1024T for <= 32,768 blocks).
+// Past 32,768 blocks, select_stream_kernel streams aligned float4 loads in two global passes (fixed 16-octave histogram
+// + SMEM bitonic sort of the <= 513 selected block IDs, falling back to an exact 4-pass 8-bit radix select for out-of-
+// range scores or heavy ties). Ties break to the lower block index and the visible tail block n_bid is always kept, so
+// the emitted cells match qsa_block_topk_ref bit for bit in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
 
-#include <cub/block/block_scan.cuh>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -25,14 +22,12 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int PT = 256;            // threads a CTA
-constexpr int PART = 4096;         // blocks a partition
-constexpr int PITEMS = PART / PT;  // keys a thread in a partition
-constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one that gives the last cells
-constexpr int RB = 4;              // cells a block
-constexpr int FAN = 16;            // candidate lists a merge reads
-
-using Scan = cub::BlockScan<int, PT>;
+constexpr int RB = 4;             // cells per block
+constexpr int kHistBins = 2048;   // adaptive 8-octave histogram (256 bins per octave)
+constexpr int kHistShift = 15;
+constexpr uint32_t kHistSpan = (uint32_t) (kHistBins - 1) << kHistShift;
+constexpr int kBoundaryLimit = 256;
+constexpr int kRegItems = 32;     // 32-bit score order keys cached per thread
 
 __device__ __forceinline__ uint32_t order_bits(float s) {
     const float v = s + 0.0f;
@@ -40,207 +35,11 @@ __device__ __forceinline__ uint32_t order_bits(float s) {
     const uint32_t b = __float_as_uint(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
-// 0 is no key (the low word of a real key is never all ones: block ids stay far below 2^32 - 1)
-__device__ __forceinline__ uint64_t block_key(float s, int b) {
-    return ((uint64_t) order_bits(s) << 32) | (uint32_t) (0xffffffffu - (uint32_t) b);
-}
-__device__ __forceinline__ int key_id(uint64_t k) { return (int) (0xffffffffu - (uint32_t) k); }
-
-struct Storage {
-    union {
-        int histogram[4][256];
-        unsigned differences[16];
-        Scan::TempStorage scan;
-        uint64_t ties[512];
-    } temp;
-    uint64_t prefix, anchor, mask;
-    int shift, remaining, selected_count;
-};
-
-// The exact radix select of the K largest of `count` unique keys (zero: no key), stored by store(rank, key) in no
-// particular rank order (NInfer's select_top512, K a parameter).
-template <int Items, class Store>
-__device__ void select_topk(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
-    constexpr int Bits = 8, Bins = 256, Copies = 4;
-    const int tid = threadIdx.x;
-    if (count <= K) {
-        int kept = 0;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) kept += keys[j] != 0;
-        int rank;
-        Scan(s.temp.scan).ExclusiveSum(kept, rank);
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < Items; ++j)
-            if (keys[j]) store(rank++, keys[j]);
-        return;
-    }
-    if (tid == 0) {
-        uint64_t a = 0;
-        for (int j = 0; j < Items && !a; ++j) a = keys[j];
-        s.anchor = a;
-    }
-    __syncthreads();
-    // a valid anchor: thread 0 may hold none; any thread's first key does
-    if (s.anchor == 0) {
-        __syncthreads();
-        uint64_t mine = 0;
-#pragma unroll
-        for (int j = 0; j < Items; ++j)
-            if (!mine && keys[j]) mine = keys[j];
-        if (mine) atomicMax((unsigned long long*) &s.anchor, (unsigned long long) mine);
-        __syncthreads();
-    }
-    const uint64_t anchor = s.anchor;
-    uint64_t difference = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j)
-        if (keys[j]) difference |= keys[j] ^ anchor;
-    const unsigned low = __reduce_or_sync(0xffffffffu, (unsigned) difference);
-    const unsigned high = __reduce_or_sync(0xffffffffu, (unsigned) (difference >> 32));
-    __syncthreads();
-    if (tid % 32 == 0) {
-        s.temp.differences[tid / 32] = low;
-        s.temp.differences[8 + tid / 32] = high;
-    }
-    __syncthreads();
-    if (tid < 32) {
-        const unsigned lo = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[tid] : 0u);
-        const unsigned hi = __reduce_or_sync(0xffffffffu, tid < 8 ? s.temp.differences[8 + tid] : 0u);
-        if (tid == 0) {
-            s.shift = ((hi ? 63 - __clz(hi) : 31 - __clz(lo)) / Bits) * Bits;
-            s.mask = s.shift >= 64 - Bits ? 0 : (~uint64_t(0) << (s.shift + Bits));
-            s.prefix = anchor & s.mask;
-            s.remaining = K;
-            s.selected_count = -1;
-        }
-    }
-    __syncthreads();
-    for (int shift = s.shift; shift >= 0; shift -= Bits) {
-        for (int i = tid; i < Copies * Bins; i += PT) (&s.temp.histogram[0][0])[i] = 0;
-        __syncthreads();
-        const uint64_t mask = s.mask, prefix = s.prefix;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const uint64_t key = keys[j];
-            if (key && (key & mask) == prefix) atomicAdd(&s.temp.histogram[tid / 32 % Copies][(key >> shift) & (Bins - 1)], 1);
-        }
-        __syncthreads();
-        int histogram = 0;
-#pragma unroll
-        for (int c = 0; c < Copies; ++c) histogram += s.temp.histogram[c][tid];
-        __syncthreads();
-        int below, total;
-        Scan(s.temp.scan).ExclusiveSum(histogram, below, total);
-        const int above = total - below - histogram;
-        const int remaining = s.remaining;
-        __syncthreads();
-        if (above < remaining && above + histogram >= remaining) {
-            s.prefix |= (uint64_t) tid << shift;
-            s.mask |= (uint64_t) (Bins - 1) << shift;
-            s.remaining = remaining - above;
-            s.selected_count = histogram;
-        }
-        __syncthreads();
-        if (s.selected_count == s.remaining) break;
-    }
-    const uint64_t threshold = s.prefix;
-    int kept = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) kept += keys[j] >= threshold && keys[j];
-    int rank;
-    Scan(s.temp.scan).ExclusiveSum(kept, rank);
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < Items; ++j)
-        if (keys[j] && keys[j] >= threshold) store(rank++, keys[j]);
-}
-
-// NInfer's indexer_select_top512 (K a parameter): one histogram over the top four exponent intervals of the scores
-// ranks most partitions at once; a boundary bin of up to 128 keys is ranked by pairwise comparison, a wider one takes
-// the exact select.
-template <int Items, class Store>
-__device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Storage& s, Store store) {
-    static_assert(Items <= 16);
-    if (count <= K) {
-        select_topk(keys, count, K, s, store);
-        return;
-    }
-    const int tid = threadIdx.x, lane = tid % 32;
-    unsigned highest = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) highest = max(highest, (unsigned) (keys[j] >> 32));
-    highest = __reduce_max_sync(~0u, highest);
-    if (lane == 0) s.temp.differences[tid / 32] = highest;
-    __syncthreads();
-    if (tid < 32) {
-        highest = __reduce_max_sync(~0u, tid < 8 ? s.temp.differences[tid] : 0u);
-        if (tid == 0) s.anchor = highest > (4u << 23) ? highest - (4u << 23) : 0u;
-    }
-    __syncthreads();
-    const unsigned base = (unsigned) s.anchor;
-    const auto bin_for = [&](uint64_t key) {
-        const unsigned score = (unsigned) (key >> 32);
-        return min(255u, (max(base, score) - base) >> 17);
-    };
-    for (int i = tid; i < 4 * 256; i += PT) s.temp.histogram[i / 256][i % 256] = 0;
-    __syncthreads();
-#pragma unroll
-    for (int j = 0; j < Items; ++j)
-        if (keys[j]) atomicAdd(&s.temp.histogram[(tid / 32) % 4][bin_for(keys[j])], 1);
-    __syncthreads();
-    int n = 0;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) n += s.temp.histogram[i][tid];
-    __syncthreads();
-    int below;
-    Scan(s.temp.scan).ExclusiveSum(n, below);
-    const int above = count - below - n;
-    __syncthreads();
-    if (above < K && above + n >= K) {
-        s.shift = tid;
-        s.remaining = K - above;
-        s.selected_count = n;
-    }
-    __syncthreads();
-    const unsigned cutoff = (unsigned) s.shift;
-    const int boundary = s.selected_count, keep = s.remaining;
-    __syncthreads();
-    if (boundary > 128 && keep != boundary) {
-        select_topk(keys, count, K, s, store);
-        return;
-    }
-    unsigned in = 0, equal = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        const unsigned bin = bin_for(keys[j]);
-        if (keys[j] && (bin > cutoff || (keep == boundary && bin == cutoff))) in |= 1u << j;
-        if (keys[j] && bin == cutoff && keep != boundary) equal |= 1u << j;
-    }
-    int rank;
-    // a partition holds at most 4096 keys: the two counts scan together in the halves of one integer
-    Scan(s.temp.scan).ExclusiveSum((__popc(in) << 16) + __popc(equal), rank);
-    __syncthreads();
-    uint64_t* ties = s.temp.ties;
-    int i = rank >> 16, t = rank & 65535;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (in & (1u << j)) store(i++, keys[j]);
-        if (equal & (1u << j)) ties[t++] = keys[j];
-    }
-    if (keep == boundary) return;
-    __syncthreads();
-    if (tid < boundary) {
-        const uint64_t key = ties[tid];
-        int better = 0;
-        for (int p = 0; p < boundary; ++p) better += ties[p] > key;
-        if (better < keep) store(K - keep + better, key);
-    }
-}
 
 struct Query {
     int n_kv, n_bid, width, K, tail_cells, last_cells;
 };
+
 __device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
     const int32_t* st = steps + qi * kStepCount;
     Query q;
@@ -255,143 +54,584 @@ __device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
     return q;
 }
 
-// The kept blocks (sel[0..K), any order) as cells in ascending order: block ids into a bitmap of the query's blocks
-// (`bits`, (n_bid + 31) / 32 words), its words scanned; the smallest key (the K-th best) gives its first last_cells
-// cells; the tail block's cells close the row.
-__device__ void emit_cells(const uint64_t* sel, const Query& q, unsigned* bits, unsigned long long& low, Storage& s,
-                           int32_t* out) {
-    const int tid = threadIdx.x;
-    const int words = (q.n_bid + 31) / 32;
-    for (int i = tid; i < words; i += PT) bits[i] = 0u;
-    if (tid == 0) low = ~0ull;
-    __syncthreads();
-    // Only a partial final block needs the K-th key. Reduce the 64-bit
-    // score and block-id keys lexicographically before touching low.
-    uint64_t local = ~uint64_t(0);
-    for (int i = tid; i < q.K; i += PT) {
-        const uint64_t key = sel[i];
-        const int b = key_id(key);
-        atomicOr(&bits[b >> 5], 1u << (b & 31));
-        if (key < local) local = key;
+template <int T>
+__device__ __forceinline__ int block_excl_scan(int v, int* warp_sums, int& total) {
+    constexpr int W = T / 32;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += y;
     }
-    if (q.last_cells != RB) {
-        const unsigned score = (unsigned) (local >> 32);
-        const unsigned best = __reduce_min_sync(~0u, score);
-        const unsigned id = __reduce_min_sync(~0u, score == best ? (unsigned) local : ~0u);
-        if ((tid & 31) == 0) atomicMin(&low, ((unsigned long long) best << 32) | id);
+    if (lane == 31) warp_sums[wid] = x;
+    __syncthreads();
+    if (wid == 0) {
+        const int w = lane < W ? warp_sums[lane] : 0;
+        int z = w;
+#pragma unroll
+        for (int o = 1; o < W; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, z, o);
+            if (lane >= o) z += y;
+        }
+        if (lane < W) warp_sums[lane] = z - w;
+        if (lane == W - 1) warp_sums[W] = z;
     }
     __syncthreads();
-    const int last = key_id((uint64_t) low);
-    // per thread a run of consecutive words
-    const int per = (words + PT - 1) / PT, w0 = tid * per, w1 = min(words, w0 + per);
-    int c = 0;
-    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
-    int run;
-    Scan(s.temp.scan).ExclusiveSum(c, run);
-    for (int w = w0; w < w1; ++w) {
-        unsigned m = bits[w];
-        while (m) {
-            const int bit = __ffs(m) - 1;
-            m &= m - 1;
-            const int b = w * 32 + bit;
-            int at = run * RB;
-            if (b > last) at -= RB - q.last_cells;
-            const int nc = b == last ? q.last_cells : RB;
-            for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
-            ++run;
+    const int r = warp_sums[wid] + x - v;
+    total = warp_sums[W];
+    __syncthreads();
+    return r;
+}
+
+template <int T>
+__device__ __forceinline__ uint32_t block_max(uint32_t v, uint32_t* warp_vals) {
+    constexpr int W = T / 32;
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    v = __reduce_max_sync(0xffffffffu, v);
+    if (lane == 0) warp_vals[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        const uint32_t m = __reduce_max_sync(0xffffffffu, lane < W ? warp_vals[lane] : 0u);
+        if (lane == 0) warp_vals[0] = m;
+    }
+    __syncthreads();
+    const uint32_t res = warp_vals[0];
+    __syncthreads();
+    return res;
+}
+
+template <int T>
+struct SingleStorage {
+    union {
+        int hist[kHistBins];
+        int hist4[4][256];
+        unsigned eq_mask[T];
+        struct {
+            uint32_t ord[kBoundaryLimit];
+            int id[kBoundaryLimit];
+        } bnd;
+    } u;
+    unsigned mask[T];
+    union {
+        int sums[T / 32 + 1];
+        uint32_t maxv[T / 32];
+    } warp;
+    uint32_t threshold;
+    int cutoff, boundary, keep, found, last_b;
+};
+
+// Emit the cells selected by `m` (32 blocks starting at `start + t * 32`) in ascending block order.
+// Returns the updated running block count for multi-chunk streaming.
+template <int T>
+__device__ __forceinline__ int emit_mask_chunk(unsigned m, int start, int base_run, int last_b, int last_cells,
+                                               int* warp_sums, int32_t* out) {
+    const int t = threadIdx.x;
+    int chunk_total = 0;
+    int run = base_run + block_excl_scan<T>(__popc(m), warp_sums, chunk_total);
+    while (m) {
+        const int bit = __ffs(m) - 1;
+        m &= m - 1;
+        const int b = start + t * 32 + bit;
+        const int at = run * RB - (b > last_b ? (RB - last_cells) : 0);
+        const int nc = (b == last_b) ? last_cells : RB;
+#pragma unroll
+        for (int k = 0; k < RB; ++k) {
+            if (k < nc) out[at + k] = b * RB + k;
+        }
+        ++run;
+    }
+    return base_run + chunk_total;
+}
+
+template <int T, int R, int MinBlocks>
+__global__ void __launch_bounds__(T, MinBlocks)
+select_single_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t max_blocks,
+                     int64_t cap, int32_t* __restrict__ ids) {
+    static_assert(kHistBins % T == 0 && T <= 1024 && (T % 32) == 0);
+    constexpr int CACHE = T * R;
+    constexpr int WARPS = T / 32;
+    constexpr int BPT = kHistBins / T;
+    __shared__ SingleStorage<T> s;
+    const int64_t qi = blockIdx.x;
+    const Query q = query_of(steps, qi);
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, lane = t & 31, wid = t >> 5;
+    if (q.n_kv <= q.width) {
+        for (int j = t; j < q.n_kv; j += T) out[j] = j;
+        return;
+    }
+    const int n = q.n_bid;
+    const float* sc = scores + qi * max_blocks;
+
+    // Pass 1: load up to CACHE block order-bits into registers and find the row maximum.
+    uint32_t ord[R];
+    uint32_t local_max = 0u;
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        const int b = j * T + t;
+        if (b < n) {
+            const uint32_t o = order_bits(__ldg(sc + b));
+            ord[j] = o;
+            if (o > local_max) local_max = o;
+        } else {
+            ord[j] = 0u;
+        }
+    }
+    for (int b = CACHE + t; b < n; b += T) {
+        const uint32_t o = order_bits(__ldg(sc + b));
+        if (o > local_max) local_max = o;
+    }
+    const uint32_t max_ord = block_max<T>(local_max, s.warp.maxv);
+    const uint32_t base = max_ord > kHistSpan ? max_ord - kHistSpan : 0u;
+    auto bin_for = [&](uint32_t o) -> uint32_t { return o <= base ? 0u : ((o - base) >> kHistShift); };
+
+    // Pass 2: 2048-bin adaptive exponent histogram over the top 8 octaves (skipping bin 0 to avoid zero-mass contention).
+#pragma unroll
+    for (int i = 0; i < BPT; ++i) s.u.hist[i * T + t] = 0;
+    if (t == 0) {
+        s.cutoff = 0;
+        s.boundary = 0;
+        s.keep = 0;
+        s.found = 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        if (j * T + t < n) {
+            const uint32_t bin = bin_for(ord[j]);
+            if (bin > 0u) atomicAdd(&s.u.hist[bin], 1);
+        }
+    }
+    for (int b = CACHE + t; b < n; b += T) {
+        const uint32_t bin = bin_for(order_bits(__ldg(sc + b)));
+        if (bin > 0u) atomicAdd(&s.u.hist[bin], 1);
+    }
+    __syncthreads();
+
+    const int first_bin = kHistBins - 1 - t * BPT;
+    int loc = 0;
+#pragma unroll
+    for (int i = 0; i < BPT; ++i) loc += s.u.hist[first_bin - i];
+    int total_gt0 = 0;
+    int pre = block_excl_scan<T>(loc, s.warp.sums, total_gt0);
+    if (pre < q.K && pre + loc >= q.K) {
+#pragma unroll
+        for (int i = 0; i < BPT; ++i) {
+            const int bin = first_bin - i;
+            const int c = s.u.hist[bin];
+            if (pre + c >= q.K) {
+                s.cutoff = bin;
+                s.boundary = c;
+                s.keep = q.K - pre;
+                break;
+            }
+            pre += c;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t cutoff = (uint32_t) s.cutoff;
+    const int boundary = s.boundary, keep = s.keep;
+    __syncthreads();
+
+    if (cutoff > 0u && boundary <= kBoundaryLimit) {
+        if (n <= CACHE) {
+            // Fast path (in-register, single pass): build selection bitmap for bins > cutoff while gathering boundary.
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                const int b = j * T + t;
+                const bool valid = b < n;
+                const uint32_t bin = valid ? bin_for(ord[j]) : 0u;
+                const unsigned hi = __ballot_sync(0xffffffffu, valid && bin > cutoff);
+                if (lane == 0) s.mask[j * WARPS + wid] = hi;
+                if (valid && bin == cutoff) {
+                    const int slot = atomicAdd(&s.found, 1);
+                    s.u.bnd.ord[slot] = ord[j];
+                    s.u.bnd.id[slot] = b;
+                }
+            }
+            __syncthreads();
+            if (t < boundary) {
+                const uint32_t v = s.u.bnd.ord[t];
+                const int id = s.u.bnd.id[t];
+                int rank = 0;
+                for (int i = 0; i < boundary; ++i) {
+                    const uint32_t ov = s.u.bnd.ord[i];
+                    rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
+                }
+                if (rank < keep) atomicOr(&s.mask[id >> 5], 1u << (id & 31));
+                if (rank + 1 == keep) s.last_b = id;
+            }
+            __syncthreads();
+            emit_mask_chunk<T>(s.mask[t], 0, 0, s.last_b, q.last_cells, s.warp.sums, out);
+        } else {
+            // Fast path (streaming past CACHE): gather boundary, find exact (threshold, last_b), then chunked emit.
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                const int b = j * T + t;
+                if (b < n && bin_for(ord[j]) == cutoff) {
+                    const int slot = atomicAdd(&s.found, 1);
+                    s.u.bnd.ord[slot] = ord[j];
+                    s.u.bnd.id[slot] = b;
+                }
+            }
+            for (int b = CACHE + t; b < n; b += T) {
+                const uint32_t o = order_bits(__ldg(sc + b));
+                if (bin_for(o) == cutoff) {
+                    const int slot = atomicAdd(&s.found, 1);
+                    s.u.bnd.ord[slot] = o;
+                    s.u.bnd.id[slot] = b;
+                }
+            }
+            __syncthreads();
+            if (t < boundary) {
+                const uint32_t v = s.u.bnd.ord[t];
+                const int id = s.u.bnd.id[t];
+                int rank = 0;
+                for (int i = 0; i < boundary; ++i) {
+                    const uint32_t ov = s.u.bnd.ord[i];
+                    rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
+                }
+                if (rank + 1 == keep) {
+                    s.threshold = v;
+                    s.last_b = id;
+                }
+            }
+            __syncthreads();
+            const uint32_t thr = s.threshold;
+            const int last_b = s.last_b;
+            int base_run = 0;
+            for (int start = 0; start < n; start += CACHE) {
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const int b = start + j * T + t;
+                    const bool valid = b < n;
+                    const uint32_t o = valid ? (start == 0 ? ord[j] : order_bits(__ldg(sc + b))) : 0u;
+                    const unsigned sel = __ballot_sync(0xffffffffu, valid && (o > thr || (o == thr && b <= last_b)));
+                    if (lane == 0) s.mask[j * WARPS + wid] = sel;
+                }
+                __syncthreads();
+                base_run = emit_mask_chunk<T>(s.mask[t], start, base_run, last_b, q.last_cells, s.warp.sums, out);
+                if (start + CACHE < n) __syncthreads();
+            }
+        }
+    } else {
+        // Exact fallback: 4-pass 8-bit radix over uint32_t order_bits (cached in ord[] for [0, CACHE), streamed past it).
+        uint32_t prefix = 0u;
+        int remaining = q.K;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int sh = 24 - pass * 8;
+            const uint32_t pmask = pass ? (0xffffffffu << (32 - 8 * pass)) : 0u;
+            for (int i = t; i < 4 * 256; i += T) s.u.hist4[i >> 8][i & 255] = 0;
+            __syncthreads();
+            const int copy = wid & 3;
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                if (j * T + t < n && (ord[j] & pmask) == prefix)
+                    atomicAdd(&s.u.hist4[copy][(ord[j] >> sh) & 255u], 1);
+            }
+            for (int b = CACHE + t; b < n; b += T) {
+                const uint32_t o = order_bits(__ldg(sc + b));
+                if ((o & pmask) == prefix) atomicAdd(&s.u.hist4[copy][(o >> sh) & 255u], 1);
+            }
+            __syncthreads();
+            int c = 0;
+            if (t < 256) {
+                const int d = 255 - t;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) c += s.u.hist4[k][d];
+            }
+            int dummy = 0;
+            const int prior = block_excl_scan<T>(c, s.warp.sums, dummy);
+            if (t < 256 && prior < remaining && prior + c >= remaining) {
+                s.cutoff = 255 - t;
+                s.keep = remaining - prior;
+            }
+            __syncthreads();
+            prefix |= (uint32_t) s.cutoff << sh;
+            remaining = s.keep;
+            __syncthreads();
+        }
+        const uint32_t thr = prefix;
+        const int budget = remaining;
+        if (t == 0) s.last_b = 0x7fffffff;
+        __syncthreads();
+        int skip = 0, base_run = 0;
+        for (int start = 0; start < n; start += CACHE) {
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                const int b = start + j * T + t;
+                const bool valid = b < n;
+                const uint32_t o = valid ? (start == 0 ? ord[j] : order_bits(__ldg(sc + b))) : 0u;
+                const unsigned gt_w = __ballot_sync(0xffffffffu, valid && o > thr);
+                const unsigned eq_w = __ballot_sync(0xffffffffu, valid && o == thr);
+                if (lane == 0) {
+                    s.mask[j * WARPS + wid] = gt_w;
+                    s.u.eq_mask[j * WARPS + wid] = eq_w;
+                }
+            }
+            __syncthreads();
+            unsigned ties = s.u.eq_mask[t];
+            const int nt = __popc(ties);
+            int chunk_ties = 0;
+            const int ties_before = skip + block_excl_scan<T>(nt, s.warp.sums, chunk_ties);
+            skip += chunk_ties;
+            unsigned m = s.mask[t];
+            const int take = min(nt, max(0, budget - ties_before));
+            for (int i = 0; i < take; ++i) {
+                const unsigned lsb = ties & -ties;
+                m |= lsb;
+                if (i + 1 == take && ties_before + take == budget) s.last_b = start + t * 32 + __ffs(lsb) - 1;
+                ties ^= lsb;
+            }
+            __syncthreads();
+            const int last_b = s.last_b;
+            base_run = emit_mask_chunk<T>(m, start, base_run, last_b, q.last_cells, s.warp.sums, out);
+            if (start + CACHE < n) __syncthreads();
+        }
+    }
+
+    const int head = q.width - q.tail_cells;
+    if (t < q.tail_cells) out[head + t] = q.n_bid * RB + t;
+}
+
+
+static_assert(qsa_stream::Bins == kHistBins);
+constexpr int kFixedBase = 0x8000 + qsa_stream::Base;
+constexpr int kMaxSelIds = 1024;
+
+__device__ __forceinline__ int fixed_bin(uint32_t o) {
+    const int b = (int) (o >> 16) - kFixedBase;
+    return b < 0 ? 0 : (b >= kHistBins ? kHistBins - 1 : b);
+}
+
+template <int SortN>
+__device__ __forceinline__ void sort_sel_ids(unsigned* sel_id, int k) {
+    const int t = threadIdx.x;
+    for (int i = k + t; i < SortN; i += blockDim.x) sel_id[i] = 0xffffffffu;
+    __syncthreads();
+    for (int size = 2; size <= SortN; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int p = t; p < SortN / 2; p += blockDim.x) {
+                const int idx = ((p & ~(stride - 1)) << 1) | (p & (stride - 1));
+                const int partner = idx + stride;
+                const bool asc = (idx & size) == 0;
+                const unsigned a = sel_id[idx];
+                const unsigned b = sel_id[partner];
+                if ((a > b) == asc) {
+                    sel_id[idx] = b;
+                    sel_id[partner] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+template <int T>
+struct StreamStorage {
+    union {
+        int hist[kHistBins];
+        int hist4[4][256];
+        struct {
+            uint32_t ord[kBoundaryLimit];
+            int id[kBoundaryLimit];
+        } bnd;
+    } u;
+    unsigned sel_id[kMaxSelIds];
+    int sums[T / 32 + 1];
+    int cutoff, boundary, keep, found, gt_n, rem, last_b;
+};
+
+template <int T, int MinBlocks>
+__global__ void __launch_bounds__(T, MinBlocks)
+select_stream_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps, int64_t max_blocks,
+                     int64_t cap, int32_t* __restrict__ ids) {
+    static_assert(kHistBins % T == 0 && T <= 1024 && (T % 32) == 0);
+    constexpr int BPT = kHistBins / T;
+    __shared__ StreamStorage<T> s;
+    const int64_t qi = blockIdx.x;
+    const Query q = query_of(steps, qi);
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x, wid = t >> 5;
+    if (q.n_kv <= q.width) {
+        for (int j = t; j < q.n_kv; j += T) out[j] = j;
+        return;
+    }
+    const int n = q.n_bid;
+    const float* sc = scores + qi * max_blocks;
+    const int align_off = (int) ((4u - (((uintptr_t) sc >> 2) & 3u)) & 3u);
+    const int head_end = n < align_off ? n : align_off;
+    const int vec_n = n > head_end ? (n - head_end) / 4 : 0;
+    const int tail_start = head_end + vec_n * 4;
+    const float4* sc4 = reinterpret_cast<const float4*>(sc + head_end);
+
+    auto visit = [&](auto fn) {
+        if (t < head_end) fn(t, __ldg(sc + t));
+        for (int b4 = t; b4 < vec_n; b4 += T) {
+            const float4 v = __ldg(sc4 + b4);
+            const int b = head_end + b4 * 4;
+            fn(b, v.x);
+            fn(b + 1, v.y);
+            fn(b + 2, v.z);
+            fn(b + 3, v.w);
+        }
+        if (tail_start + t < n) fn(tail_start + t, __ldg(sc + tail_start + t));
+    };
+
+    // Pass 1: 1-pass fixed 16-octave exponent histogram ([0.03125, 2048), skipping bin 0).
+#pragma unroll
+    for (int i = 0; i < BPT; ++i) s.u.hist[i * T + t] = 0;
+    if (t == 0) {
+        s.cutoff = 0;
+        s.boundary = 0;
+        s.keep = 0;
+        s.found = 0;
+        s.gt_n = 0;
+        s.last_b = 0x7fffffff;
+    }
+    __syncthreads();
+    visit([&](int /*b*/, float x) {
+        const int bin = fixed_bin(order_bits(x));
+        if (bin > 0) atomicAdd(&s.u.hist[bin], 1);
+    });
+    __syncthreads();
+
+    const int first_bin = kHistBins - 1 - t * BPT;
+    int loc = 0;
+#pragma unroll
+    for (int i = 0; i < BPT; ++i) loc += s.u.hist[first_bin - i];
+    int total_gt0 = 0;
+    int pre = block_excl_scan<T>(loc, s.sums, total_gt0);
+    if (pre < q.K && pre + loc >= q.K) {
+#pragma unroll
+        for (int i = 0; i < BPT; ++i) {
+            const int bin = first_bin - i;
+            const int c = s.u.hist[bin];
+            if (pre + c >= q.K) {
+                s.cutoff = bin;
+                s.boundary = c;
+                s.keep = q.K - pre;
+                break;
+            }
+            pre += c;
+        }
+    }
+    __syncthreads();
+
+    const int cutoff = s.cutoff, boundary = s.boundary, keep = s.keep;
+    __syncthreads();
+
+    if (cutoff > 0 && cutoff < kHistBins - 1 && boundary <= kBoundaryLimit) {
+        // Pass 2 (final global read): collect all bins > cutoff and the <= 256 boundary entries.
+        visit([&](int b, float x) {
+            const uint32_t o = order_bits(x);
+            const int bin = fixed_bin(o);
+            if (bin > cutoff) {
+                s.sel_id[atomicAdd(&s.gt_n, 1)] = (unsigned) b;
+            } else if (bin == cutoff) {
+                const int slot = atomicAdd(&s.found, 1);
+                s.u.bnd.ord[slot] = o;
+                s.u.bnd.id[slot] = b;
+            }
+        });
+        __syncthreads();
+        if (t < boundary) {
+            const uint32_t v = s.u.bnd.ord[t];
+            const int id = s.u.bnd.id[t];
+            int rank = 0;
+            for (int i = 0; i < boundary; ++i) {
+                const uint32_t ov = s.u.bnd.ord[i];
+                rank += (ov > v) || (ov == v && s.u.bnd.id[i] < id);
+            }
+            if (rank < keep) s.sel_id[q.K - keep + rank] = (unsigned) id;
+            if (rank + 1 == keep) s.last_b = id;
+        }
+        __syncthreads();
+    } else {
+        // Exact fallback: 4-pass 8-bit radix over uint32_t order_bits using aligned float4 loads.
+        uint32_t prefix = 0u;
+        int remaining = q.K;
+#pragma unroll
+        for (int pass = 0; pass < 4; ++pass) {
+            const int sh = 24 - pass * 8;
+            const uint32_t pmask = pass ? (0xffffffffu << (32 - 8 * pass)) : 0u;
+            for (int i = t; i < 4 * 256; i += T) s.u.hist4[i >> 8][i & 255] = 0;
+            __syncthreads();
+            const int copy = wid & 3;
+            visit([&](int /*b*/, float x) {
+                const uint32_t o = order_bits(x);
+                if ((o & pmask) == prefix) atomicAdd(&s.u.hist4[copy][(o >> sh) & 255u], 1);
+            });
+            __syncthreads();
+            int c = 0;
+            if (t < 256) {
+                const int d = 255 - t;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) c += s.u.hist4[k][d];
+            }
+            int dummy = 0;
+            const int prior = block_excl_scan<T>(c, s.sums, dummy);
+            if (t < 256 && prior < remaining && prior + c >= remaining) {
+                s.cutoff = 255 - t;
+                s.keep = remaining - prior;
+            }
+            __syncthreads();
+            prefix |= (uint32_t) s.cutoff << sh;
+            remaining = s.keep;
+            __syncthreads();
+        }
+        const uint32_t thr = prefix;
+        const int budget = remaining;
+        const int gt_target = q.K - budget;
+        if (t == 0) {
+            s.gt_n = 0;
+            s.rem = budget;
+            s.last_b = 0x7fffffff;
+        }
+        __syncthreads();
+        for (int start = 0; start < n; start += T) {
+            const int rem_now = s.rem;
+            const int gt_now = s.gt_n;
+            if (gt_now >= gt_target && rem_now <= 0) break;
+            const int b = start + t;
+            const bool valid = b < n;
+            const uint32_t o = valid ? order_bits(__ldg(sc + b)) : 0u;
+            if (valid && o > thr) s.sel_id[atomicAdd(&s.gt_n, 1)] = (unsigned) b;
+            if (rem_now > 0) {
+                const bool is_eq = valid && o == thr;
+                int chunk_eq = 0;
+                const int eq_rank = block_excl_scan<T>(is_eq ? 1 : 0, s.sums, chunk_eq);
+                if (is_eq && eq_rank < rem_now) {
+                    s.sel_id[gt_target + (budget - rem_now) + eq_rank] = (unsigned) b;
+                    if (eq_rank + 1 == rem_now) s.last_b = b;
+                }
+                if (t == 0 && chunk_eq > 0) s.rem = max(0, rem_now - chunk_eq);
+            }
+            __syncthreads();
+        }
+    }
+
+    if (q.K <= 512)
+        sort_sel_ids<512>(s.sel_id, q.K);
+    else
+        sort_sel_ids<kMaxSelIds>(s.sel_id, q.K);
+    const int last_b = s.last_b;
+    const int drop = RB - q.last_cells;
+    for (int i = t; i < q.K; i += T) {
+        const int b = (int) s.sel_id[i];
+        const int at = i * RB - (b > last_b ? drop : 0);
+        const int nc = (b == last_b) ? q.last_cells : RB;
+#pragma unroll
+        for (int k = 0; k < RB; ++k) {
+            if (k < nc) out[at + k] = b * RB + k;
         }
     }
     const int head = q.width - q.tail_cells;
-    for (int k = tid; k < q.tail_cells; k += PT) out[head + k] = q.n_bid * RB + k;
+    if (t < q.tail_cells) out[head + t] = q.n_bid * RB + t;
 }
-
-// the selection's keys beside the select's own storage: the emit reads the keys
-struct Selection {
-    Storage s;
-    uint64_t sel[KMAX];
-    unsigned long long low;
-};
-
-// one CTA per (query, partition)
-__global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__ scores, const int32_t* __restrict__ steps,
-                                                       int64_t max_blocks, int64_t cap, int parts,
-                                                       uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
-    __shared__ Selection m;
-    __shared__ unsigned bits[PART / 32];   // the emit's bitmap of a query within one partition
-    const int64_t qi = blockIdx.x / parts;
-    const int part = blockIdx.x % parts;
-    const Query q = query_of(steps, qi);
-    int32_t* out = ids + qi * cap;
-    const int tid = threadIdx.x;
-    if (q.n_kv <= q.width) {   // every cell: the identity
-        if (part == 0)
-            for (int j = tid; j < q.n_kv; j += PT) out[j] = j;
-        return;
-    }
-    const int first = part * PART;
-    if (first >= q.n_bid) return;
-    const int count = min(PART, q.n_bid - first);
-    const float* sc = scores + qi * max_blocks + first;
-    uint64_t keys[PITEMS];
-#pragma unroll
-    for (int j = 0; j < PITEMS; ++j) {
-        const int i = j * PT + tid;
-        keys[j] = i < count ? block_key(__ldg(sc + i), first + i) : 0ull;
-    }
-    if (q.n_bid <= PART) {
-        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_cells(m.sel, q, bits, m.low, m.s, out);
-    } else {
-        // a discarded key has K better ones in its own partition: it cannot be among the query's K
-        uint64_t* dst = cand + ((int64_t) qi * parts + part) * KMAX;
-        select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { dst[r] = k; });
-    }
-}
-
-// The K best of up to FAN lists of candidates, for a query of more than one partition. A list is the K best blocks of
-// `stride` consecutive partitions (all of them when it has no more than K), kept in the candidate slots of the first
-// of those partitions; a discarded key has K better ones in its own list, so it cannot be among the query's K.
-//   Last false: one CTA per (query, group of FAN lists); the group's K best replace its first list, which makes the
-//               group a list of stride * FAN partitions. A group of one list is that list already.
-//   Last true:  one CTA per query whose lists are no more than FAN; its K best are the selection. Every key is in
-//               registers by then, so the query's candidate slots hold the emit's bitmap (a partition's blocks take
-//               PART / 8 bytes of its KMAX keys): the kernel's shared memory does not grow with the context.
-template <int Items, bool Last>
-__global__ void __launch_bounds__(PT) merge_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts, int stride,
-                                                   int groups, uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
-    __shared__ Selection m;
-    const int64_t qi = blockIdx.x / groups;
-    const int group = blockIdx.x % groups;
-    const Query q = query_of(steps, qi);
-    if (q.n_kv <= q.width || q.n_bid <= PART) return;   // the partition kernel wrote these
-    const int64_t span = (int64_t) stride * PART;       // blocks a list covers
-    const int qlists = (int) ((q.n_bid + span - 1) / span);
-    const int lists = min(FAN, qlists - group * FAN);
-    if (lists < (Last ? 1 : 2)) return;
-    // every list holds K keys but the query's last, which holds its blocks when they are fewer (the rest of its
-    // slots are stale)
-    const int last_n = group * FAN + lists == qlists ? (int) min((int64_t) q.K, q.n_bid - (qlists - 1) * span) : q.K;
-    const int count = (lists - 1) * q.K + last_n;
-    uint64_t* src = cand + ((int64_t) qi * parts + (int64_t) group * FAN * stride) * KMAX;
-    const int tid = threadIdx.x;
-    uint64_t keys[Items];
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        const int i = j * PT + tid;
-        const int p = i / q.K, r = i % q.K;
-        keys[j] = i < count ? src[(int64_t) p * stride * KMAX + r] : 0ull;
-    }
-    if (Last) {
-        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_cells(m.sel, q, reinterpret_cast<unsigned*>(cand + (int64_t) qi * parts * KMAX), m.low, m.s, ids + qi * cap);
-    } else {
-        select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { src[r] = k; });
-    }
-}
-constexpr int kItemsFew = (7 * KMAX + PT - 1) / PT;      // a last merge of up to 7 lists
-constexpr int kItemsFan = (FAN * KMAX + PT - 1) / PT;
 
 }  // namespace
 
@@ -514,44 +754,23 @@ bool qsa_prompt_stream(const float* pooled, int64_t stride, const float* query, 
     return true;
 }
 
-uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
-    const int64_t parts = (max_blocks + PART - 1) / PART;
-    return parts > 1 ? (uint64_t) nq * (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
-}
+uint64_t qsa_block_topk_part_scratch_bytes(int64_t /*nq*/, int64_t /*max_blocks*/) { return 0; }
 
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                         const QsaShapes& s, int32_t* ids, void* scratch, uint64_t scratch_bytes, void* stream,
+                         const QsaShapes& s, int32_t* ids, void* /*scratch*/, uint64_t /*scratch_bytes*/, void* stream,
                          int64_t active_blocks) {
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    const int64_t parts = (reach + PART - 1) / PART;
-    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_capacity(s) || reach > 0x7fffffff)
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_capacity(s) || reach > 0x7fffffff ||
+        nq > 0x7fffffff)
         return false;
-    // the candidates of as many queries at a time as the scratch holds
-    const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
-    int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
-    if (sub > 0x7fffffff / parts) sub = 0x7fffffff / parts;   // a launch's CTAs
-    if (sub < 1) return false;
     cudaStream_t st = (cudaStream_t) stream;
-    uint64_t* cand = (uint64_t*) scratch;
-    for (int64_t q0 = 0; q0 < nq; q0 += sub) {
-        const int64_t n = nq - q0 < sub ? nq - q0 : sub;
-        const int32_t* st0 = steps + q0 * kStepCount;
-        const float* sc0 = scores + q0 * max_blocks;
-        int32_t* ids0 = ids + q0 * cap;
-        partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts, cand, ids0);
-        if (parts == 1) continue;
-        int64_t stride = 1;   // partitions a list covers
-        for (; parts > stride * FAN; stride *= FAN) {
-            const int64_t groups = (parts + stride * FAN - 1) / (stride * FAN);
-            merge_kernel<kItemsFan, false><<<(unsigned) (n * groups), PT, 0, st>>>(st0, cap, (int) parts, (int) stride,
-                                                                                 (int) groups, cand, nullptr);
-        }
-        if ((parts + stride - 1) / stride <= 7)
-            merge_kernel<kItemsFew, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
-        else
-            merge_kernel<kItemsFan, true><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts, (int) stride, 1, cand, ids0);
-    }
+    if (reach <= 512 * kRegItems)
+        select_single_kernel<512, kRegItems, 2><<<(unsigned) nq, 512, 0, st>>>(scores, steps, max_blocks, cap, ids);
+    else if (reach <= 1024 * kRegItems)
+        select_single_kernel<1024, kRegItems, 1><<<(unsigned) nq, 1024, 0, st>>>(scores, steps, max_blocks, cap, ids);
+    else
+        select_stream_kernel<512, 2><<<(unsigned) nq, 512, 0, st>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_block_topk_part: %s", cudaGetErrorString(e));
