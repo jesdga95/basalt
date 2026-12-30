@@ -539,6 +539,16 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     return svc
 
 
+def warn_without_conversation_cache(replicas: list[Service]) -> None:
+    """Warn once for a model whose engines run more than one conversation at a time with the RAM cache off."""
+    args_list = [sp[1] for r in replicas if (sp := getattr(r.engine, "spawn", None)) is not None]
+    slots = sum(flag_int(args, "--max-running") or 1 for args in args_list)
+    if slots > 1 and all((flag_int(args, "--conversation-cache-mib") or 0) == 0 for args in args_list):
+        print(tagged("warning", "conversation cache is off and more than one conversation runs at a time: "
+                     "displaced conversations may have to be read again; --conversation-cache-mib parks them"),
+              flush=True)
+
+
 def check_models(services: list[Service], pools: dict[Service, list[Service]] | None = None) -> None:
     """Refuse aliases that answer for two entries, and one conversation folder shared by two: each model's chats keep
     their own budget. The model file's name is a request route too (docs/configuration/models.md), not an identity:
@@ -832,6 +842,7 @@ def main() -> int:
             try:
                 configs = replica_configs(cfgs[i])
                 replicas = [build_model(m, cfg, logs, multi or len(configs) > 1, known) for cfg in configs]
+                warn_without_conversation_cache(replicas)
                 s = replicas[0]
                 pool = replicas if len(replicas) > 1 else []
                 check_models([*router.services, s], {**router.pools, s: replicas})

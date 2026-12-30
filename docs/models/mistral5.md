@@ -284,15 +284,15 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 
 - `--max-context N`: default 8,192, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
-  three identify a unique next numeric token. For a table with several changing fields, three completed
-  rows can identify the input columns in the last 4,096 prompt tokens. The mapping must be unique and
-  agree with the start of any unfinished row. With one or two drafts (`--spec 2` or `3`, not in tensor mode) such a
-  copy takes up to 15 tokens. The model verifies every token and keeps only the matching prefix. Sampling and
-  grammars keep the ordinary window.
+  and not loaded. With one slot, greedy lookup can use a longer window when the KV pages are already mapped.
+  On one card or beside a peer it can propose up to 31 tokens from a matching suffix or a repeating sequence in the reply,
+  including cycles and numbers that advance by a constant step. In tensor mode at `--spec 2` or `3`, a greedy request
+  without a grammar or script filter can verify up to 15 repeating-series drafts (ordinary suffix copies keep the
+  one- or two-draft cap); at `--spec 4` tensor mode keeps its existing adaptive caps. On one card, unless
+  `--reproducible` is set, a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when
+  the previous three identify a unique next numeric token, and three completed rows can identify a table's input
+  columns in the last 4,096 prompt tokens (the mapping must be unique and agree with the start of any unfinished
+  row). The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
