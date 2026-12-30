@@ -430,8 +430,8 @@ void test_request_counts_only_cold_tokens_for_preemption() {
     CHECK(h.rt->bs[0].cached && h.rt->bs[2].cached);
 }
 
-void test_host_pressure_stops_parking_and_swapping_on_retry() {
-    // Immediate host pressure on force_yield parks nothing.
+void test_host_pressure_frees_idle_and_skips_active_swap() {
+    // Immediate host pressure on force_yield skips ripe RAM-yield and falls through to pool_park(yield=false).
     {
         Harness h(3);
         h.idle(1);
@@ -439,9 +439,9 @@ void test_host_pressure_stops_parking_and_swapping_on_retry() {
         h.sh->host_pressure_at = 1;
         const basalt::model::Result r = h.rt->pool_back(0, 128, true, true);
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
-        CHECK(h.sh->kv_back_calls == 1 && h.sh->parks == 0);
+        CHECK(h.sh->parks == 2);
     }
-    // Immediate host pressure on normal pool_back parks nothing.
+    // Immediate host pressure on normal pool_back still drops/frees idle conversations.
     {
         Harness h(3);
         h.idle(1);
@@ -449,29 +449,51 @@ void test_host_pressure_stops_parking_and_swapping_on_retry() {
         h.sh->host_pressure_at = 1;
         const basalt::model::Result r = h.rt->pool_back(0, 128, true, false);
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
-        CHECK(h.sh->kv_back_calls == 1 && h.sh->parks == 0);
+        CHECK(h.sh->parks == 2);
     }
-    // Transition from VRAM refusal (call 1) to host pressure (call 2) stops after one park on force_yield.
+    // Transition from VRAM refusal (call 1) to host pressure (call 2) succeeds once an idle drop frees enough RAM.
     {
         Harness h(3);
         h.idle(1);
         h.idle(2);
-        h.sh->parks_needed = 99;
-        h.sh->host_pressure_at = 2;
-        const basalt::model::Result r = h.rt->pool_back(0, 128, true, true);
-        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
-        CHECK(h.sh->kv_back_calls == 2 && h.sh->parks == 1);
-    }
-    // Transition from VRAM refusal (call 1) to host pressure (call 2) stops after one park on normal pool_back.
-    {
-        Harness h(3);
-        h.idle(1);
-        h.idle(2);
-        h.sh->parks_needed = 99;
+        h.sh->parks_needed = 2;
         h.sh->host_pressure_at = 2;
         const basalt::model::Result r = h.rt->pool_back(0, 128, true, false);
         CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
-        CHECK(h.sh->kv_back_calls == 2 && h.sh->parks == 1);
+        CHECK(h.sh->parks == 2);
+    }
+    // pool_admit with host pressure does NOT preempt/swap out a younger active slot.
+    {
+        Harness h(3);
+        h.rt->bs[1].active = true;
+        h.rt->bs[1].p = 100;
+        h.sh->host_pressure_at = 1;
+        const basalt::model::Result r = h.rt->pool_admit(0, 128, 128);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(h.rt->bs[1].active && !h.rt->bs[1].swapped);
+    }
+    // pool_admit with host pressure and nothing running still releases a partial read.
+    {
+        Harness h(3);
+        h.rt->bs[2].partial = true;
+        h.rt->bs[2].ids = {1, 2, 3, 4};
+        h.rt->bs[2].cached = true;
+        h.sh->host_pressure_at = 1;
+        const basalt::model::Result r = h.rt->pool_admit(0, 128, 128);
+        CHECK(r.status == basalt::model::Status::Refused && r.host_pressure);
+        CHECK(!h.rt->bs[2].partial && h.sh->parks >= 1);
+    }
+    // next_batch_window with host pressure does NOT swap out a younger active slot.
+    {
+        Harness h(3);
+        h.rt->bs[0].active = true;
+        h.rt->bs[0].p = 100;
+        h.rt->bs[1].active = true;
+        h.rt->bs[1].p = 50;
+        h.sh->host_pressure_at = 1;
+        h.rt->next_batch_window();
+        CHECK(h.rt->bs[0].active && !h.rt->bs[0].swapped);
+        CHECK(!h.rt->bs[1].swapped);
     }
 }
 
@@ -491,7 +513,7 @@ int main() {
     test_request_backs_before_copy_without_parking_solo_slot_0();
     test_request_backs_after_copy_and_then_may_park_source();
     test_request_counts_only_cold_tokens_for_preemption();
-    test_host_pressure_stops_parking_and_swapping_on_retry();
+    test_host_pressure_frees_idle_and_skips_active_swap();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
     return 0;
