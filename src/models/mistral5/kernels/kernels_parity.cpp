@@ -344,6 +344,20 @@ void test_gdp() {
             cudaFree(d_S3);
             cudaFree(d_o3);
         }
+#if BASALT_CUDA_CC < 90
+        {   // rows off the 16-byte grid take the window's kernel
+            float* d_off = zeros<float>((size_t) R * C + 1);
+            cudaMemcpy(d_off + 1, d_conv, (size_t) R * C * sizeof(float), cudaMemcpyDeviceToDevice);
+            float* d_S4 = dev(S0);
+            float* d_o4 = zeros<float>(oref.size());
+            gdp_scan_prompt(d_off + 1, C, d_abw, LW, d_S4, d_S4, R, s, d_o4, nullptr);
+            expect(host(d_o4, oref.size()) == out && host(d_S4, S.size()) == host(d_S, S.size()),
+                   "gdp_scan_prompt off the 16-byte grid is the window's scan");
+            cudaFree(d_off);
+            cudaFree(d_S4);
+            cudaFree(d_o4);
+        }
+#endif
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
                     rel_err(host(d_S, S.size()), S, 1e-2), rel_err(whole, oref, 1e-2), rel_err(whole_S, S, 1e-2));
         cudaFree(d_abw), cudaFree(d_S2), cudaFree(d_o2);

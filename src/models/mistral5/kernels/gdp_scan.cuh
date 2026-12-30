@@ -183,7 +183,13 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
-constexpr int kScanStages = 8;
+// Below sm_90 (no bulk copies) there is no producer warp: each thread copies its one or two 16-byte pieces of a row
+// kScanStages - 1 rows ahead with cp.async, and one barrier a row covers the row's arrival and the freed slot's last reads.
+#if BASALT_CUDA_CC >= 90
+constexpr int kScanStages = 8, kScanFeedWarps = 1;
+#else
+constexpr int kScanStages = 4, kScanFeedWarps = 0;
+#endif
 constexpr int kScanRec = 16;    // a row's decay, betas and inner products
 constexpr int kScanRowsWarp = 4;
 
@@ -231,8 +237,12 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
 #endif
 }
 
+__device__ __forceinline__ void copy16(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su32(dst)), "l"(src) : "memory");
+}
+
 template <int N, int kScanBlkWarps>
-__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32)
+__global__ void __launch_bounds__((kScanBlkWarps + kScanFeedWarps) * 32)
 gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
                        const float* state, float* state_out, int rows, int heads, float* __restrict__ out) {
     constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;
@@ -240,12 +250,13 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
     constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
     static_assert(1 + N + N * (N - 1) / 2 + N <= kScanRec && RS % 4 == 0, "a row's staging");
     extern __shared__ __align__(16) float stage[];
-    uint64_t* full = reinterpret_cast<uint64_t*>(stage + (size_t) kScanStages * RS);
-    uint64_t* empty = full + kScanStages;
     bk::pdl_wait();
     const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+#if BASALT_CUDA_CC >= 90
+    uint64_t* full = reinterpret_cast<uint64_t*>(stage + (size_t) kScanStages * RS);
+    uint64_t* empty = full + kScanStages;
     if (threadIdx.x == 0) {
         // Each producer announces its own copy. Every consumer lane releases the slot after its last read.
         for (int i = 0; i < kScanStages; ++i) {
@@ -280,6 +291,30 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
         }
         return;
     }
+#else
+    constexpr int kPieces = RS / 4, kThreads = kScanBlkWarps * 32;
+    static_assert(kPieces <= 2 * kThreads);
+    const float* src[2];   // this thread's pieces of row 0, and the floats from a row to the next
+    int64_t step[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int f = 4 * (threadIdx.x + i * kThreads);   // the piece's first float in the staged row
+        step[i] = f >= REC && f < VOFF ? ld_ab : ld;
+        src[i] = f < kGdpK ? conv + (size_t) h * kGdpK + f
+                 : f < REC ? conv + qc + (size_t) h * N * kGdpK + (f - kGdpK)
+                 : f < VOFF ? ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec + (f - REC)
+                            : conv + qc + kc + ((size_t) h * N + (f - VOFF) / kScanBlkRows) * kGdpV + v0 + (f - VOFF) % kScanBlkRows;
+    }
+    const auto feed = [&](int r) {
+        if (r < rows) {
+            float* dst = stage + (size_t) (r % kScanStages) * RS + 4 * threadIdx.x;
+            if (threadIdx.x < kPieces) copy16(dst, src[0] + r * step[0]);
+            if (threadIdx.x + kThreads < kPieces) copy16(dst + 4 * kThreads, src[1] + r * step[1]);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    for (int r = 0; r < kScanStages - 1; ++r) feed(r);
+#endif
     const int vl = wl * kScanRowsWarp + rl, v = v0 + vl;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
@@ -292,7 +327,13 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
     const float qscale = 1.0f / sqrtf((float) kGdpK);
     for (int r = 0; r < rows; ++r) {
         const int sl = r % kScanStages;
+#if BASALT_CUDA_CC >= 90
         mbar_wait(full + sl, (r / kScanStages) & 1);
+#else
+        asm volatile("cp.async.wait_group %0;" ::"n"(kScanStages - 2) : "memory");
+        __syncthreads();
+        feed(r + kScanStages - 1);
+#endif
         const float* row = stage + (size_t) sl * RS;
         // Read the coefficients with the keys so their latency overlaps the state dots.
         float sc[kScanRec];
@@ -342,11 +383,13 @@ gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* 
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
+#if BASALT_CUDA_CC >= 90
         // Order every consumer's shared reads before the producer refills this slot.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
 #endif
         mbar_arrive(empty + sl);
+#endif
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c)
