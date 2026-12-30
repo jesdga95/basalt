@@ -27,7 +27,7 @@ std::string profile_key(const basalt::core::Json& meta) {
 
 std::vector<std::string> shipped_profiles(const std::string& key) {
     if (key != "qwen4exp-48x512") return {};
-    return {key + ".prof"};
+    return {key + ".prof", key + "-mixed.prof"};
 }
 
 std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {

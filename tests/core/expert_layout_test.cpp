@@ -8,10 +8,12 @@
 //   3. v7's sixth column, the up rows' type: a mixed layer's offsets and sizes, a missing column and a mix that
 //      cannot share a layer refused.
 //   4. Tensor mode's halves: a copy leaves the process-wide layout whole, and halving that layout gives the same copy.
+//   5. Flash-Next's shipped profile follows the layout and the number of cards.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "models/qwen4exp/cli/default_profile.hpp"
 
 #include <cstdio>
 #include <fstream>
@@ -37,6 +39,20 @@ std::string read_file(const std::string& path) {
     std::stringstream buf;
     buf << in.rdbuf();
     return buf.str();
+}
+
+// ---- 5. the shipped profile a start picks
+void default_profiles(const std::string& data) {
+    using basalt::models::qwen4exp::cli::default_profile;
+    const ExpertLayout& L = basalt::kernels::cpu::expert_layout();
+    const std::string key = "qwen4exp-48x512";
+    std::string err;
+    check(load(read_file(data + "/coder-iq1_m.txt"), 48, 512, err) && !L.one_blob_size(), "iq1_m: the layers' sizes differ");
+    check(default_profile(key, true, L) == key + "-mixed.prof", "one card, sizes differ: the mixed profile");
+    check(default_profile(key, false, L) == key + ".prof", "several cards: the base profile");
+    check(default_profile("qwen4exp-40x256", true, L) == "qwen4exp-40x256.prof", "another model: its own profile");
+    check(load(read_file(data + "/q2_0.txt"), 48, 512, err) && L.one_blob_size(), "q2_0: one size");
+    check(default_profile(key, true, L) == key + ".prof", "one card, one size: the base profile");
 }
 
 // ---- 1. the real models' layouts
@@ -268,6 +284,7 @@ int main(int argc, char** argv) {
     mixed();
     per_expert();
     halves();
+    default_profiles(argv[1]);
     std::printf(g_fail ? "expert_layout_test: %d FAILED\n" : "expert_layout_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

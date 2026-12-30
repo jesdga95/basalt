@@ -137,6 +137,7 @@ int main(int argc, char** argv) {
         check_split(argv[1], "hy41flash-42x512.prof", 41, 512, 21);
         check_split(argv[1], "deepseek41-40x384.prof", 40, 384, 20);
         check_split(argv[1], "qwen4exp-48x512.prof", 48, 512, 24);
+        check_split(argv[1], "qwen4exp-48x512-mixed.prof", 48, 512, 24);
     }
 
     std::printf(fails == 0 ? "shipped_profiles ok\n" : "shipped_profiles FAILED\n");
