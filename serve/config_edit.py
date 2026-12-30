@@ -351,7 +351,8 @@ class ConfigEditor:
     def __init__(self, path: str | None, cli: list[str], engine_bin: str | None = None, served=lambda: [], cards=list):
         self.path = os.path.abspath(path) if path else None
         self.cli, self.engine_bin, self.served, self.cards = list(cli), engine_bin, served, cards
-        self.lock = threading.Lock()
+        # reentrant: a deletion holds it across its saves and the file unlinks, so no other save lands in between
+        self.lock = threading.RLock()
         self.written: str | None = None                 # the revision this server saved last
 
     @property

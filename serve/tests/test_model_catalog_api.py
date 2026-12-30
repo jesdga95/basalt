@@ -2,6 +2,7 @@
 with a scripted engine (no GPU, no real pack)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import sys
 import tempfile
@@ -112,22 +113,14 @@ class Api(unittest.TestCase):
         self.assertIn("settings are not known", body["error"]["message"])
 
     def test_the_pack_routes_take_only_basalt_file_names(self):
-        shared = self.httpd.router.shared
         other = Path(self.tmp.name) / "beside.json"
         other.write_text("{}", encoding="utf-8")
-        old_dir = getattr(shared, "model_dir", None)
-        shared.model_dir = Path(self.tmp.name)
-        try:
+        with self._model_dir(Path(self.tmp.name)):
             for path in ("/api/model-catalog/config", "/api/model-catalog/delete"):
                 status, body = self._post(path, {"path": str(other)})
                 self.assertEqual(status, 400, body)
                 self.assertIn("a pack's file path", body["error"]["message"])
             self.assertTrue(other.exists(), "a file beside the packs is out of reach")
-        finally:
-            if old_dir is None:
-                shared.__dict__.pop("model_dir", None)
-            else:
-                shared.model_dir = old_dir
 
     def test_the_pack_routes_refuse_a_later_part_of_a_pack(self):
         first = Path(self.tmp.name) / "Parts-Refuse-01.basalt"
@@ -201,21 +194,13 @@ class Api(unittest.TestCase):
                 shared.model_dir = old[2]
 
     def test_the_delete_route_removes_a_pack_on_disk(self):
-        shared = self.httpd.router.shared
         pack = Path(self.tmp.name) / "Orphan-Delete.basalt"
         pack.write_bytes(b"x" * 10)
-        old_dir = getattr(shared, "model_dir", None)
-        shared.model_dir = Path(self.tmp.name)
-        try:
+        with self._model_dir(Path(self.tmp.name)):
             status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
             self.assertEqual(status, 200, body)
             self.assertFalse(pack.exists())
             self.assertNotIn(pack.name, [p["file"] for p in body["local"]])
-        finally:
-            if old_dir is None:
-                shared.__dict__.pop("model_dir", None)
-            else:
-                shared.model_dir = old_dir
 
     def _with_config(self, models, entries=None):
         """A config file holding `models`, and the settings a server started from it has; returns (config path, shared,
@@ -238,6 +223,20 @@ class Api(unittest.TestCase):
             else:
                 setattr(shared, name, value)
 
+    @contextlib.contextmanager
+    def _model_dir(self, folder):
+        """Temporarily set `shared.model_dir` to `folder`, restoring the old value or absence afterwards."""
+        shared = self.httpd.router.shared
+        old = getattr(shared, "model_dir", None)
+        shared.model_dir = folder
+        try:
+            yield shared
+        finally:
+            if old is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old
+
     def test_the_delete_route_removes_the_config_entries_of_a_configured_pack(self):
         keep, pack = Path(self.tmp.name) / "Keep-Delete.basalt", Path(self.tmp.name) / "Named-Delete.basalt"
         keep.write_bytes(b"k" * 10)
@@ -256,24 +255,48 @@ class Api(unittest.TestCase):
         finally:
             self._restore_config(shared, old)
 
+    def test_a_config_save_waits_for_the_pack_deletion_it_would_undo(self):
+        import threading
+        from serve import model_catalog
+        keep, pack = Path(self.tmp.name) / "Txn-Keep.basalt", Path(self.tmp.name) / "Txn-Pack.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"alias": "txn-keep", "model": str(keep)},
+                                                 {"alias": "txn-pack", "model": str(pack)}])
+        shared.config_editor.cli = ["--config", str(config), "--engine-bin", "engine"]   # a real start's file check
+        answer, added = {}, threading.Event()
+
+        def during(path):
+            def add():
+                answer["config"] = self._post("/api/model-catalog/config", {"path": str(pack)})
+                added.set()
+            threading.Thread(target=add, daemon=True).start()
+            answer["blocked"] = not added.wait(0.3)
+            return [path]
+
+        try:
+            with mock.patch.object(model_catalog, "pack_files", side_effect=during):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 200, body)
+            self.assertTrue(added.wait(5), "the config add answers once the deletion is done")
+            self.assertTrue(answer["blocked"], "the config add waits for the deletion, not naming the pack again")
+            self.assertIn(answer["config"][0], (400, 409), answer["config"][1])
+            self.assertEqual(json.loads(config.read_text(encoding="utf-8"))["models"],
+                             [{"alias": "txn-keep", "model": str(keep)}])
+            self.assertFalse(pack.exists())
+        finally:
+            self._restore_config(shared, old)
+
     def test_the_delete_route_removes_every_part_of_a_pack(self):
-        shared = self.httpd.router.shared
         first, second = Path(self.tmp.name) / "Parts-Delete-01.basalt", Path(self.tmp.name) / "Parts-Delete-02.basalt"
         first.write_bytes(b"1" * 10)
         second.write_bytes(b"2" * 10)
-        old_dir = getattr(shared, "model_dir", None)
-        shared.model_dir = Path(self.tmp.name)
-        try:
+        with self._model_dir(Path(self.tmp.name)):
             status, body = self._post("/api/model-catalog/delete", {"path": str(first)})
             self.assertEqual(status, 200, body)
             self.assertFalse(first.exists())
             self.assertFalse(second.exists(), "the pack's other parts go with it")
             self.assertNotIn(first.name, [p["file"] for p in body["local"]])
-        finally:
-            if old_dir is None:
-                shared.__dict__.pop("model_dir", None)
-            else:
-                shared.model_dir = old_dir
 
     def test_each_alias_of_a_pack_keeps_its_own_row_and_loaded_state(self):
         router = self.httpd.router
@@ -322,9 +345,7 @@ class Api(unittest.TestCase):
         first, second = Path(self.tmp.name) / "Parts-Order-01.basalt", Path(self.tmp.name) / "Parts-Order-02.basalt"
         first.write_bytes(b"1" * 10)
         second.write_bytes(b"2" * 10)
-        old_dir = getattr(shared_dir := self.httpd.router.shared, "model_dir", None)
-        shared_dir.model_dir = Path(self.tmp.name)
-        try:
+        with self._model_dir(Path(self.tmp.name)):
             real_unlink = Path.unlink
 
             def fail_on_second(part, *args, **kwargs):
@@ -344,11 +365,6 @@ class Api(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertFalse(first.exists())
             self.assertFalse(second.exists(), "the retry takes the later part and the root")
-        finally:
-            if old_dir is None:
-                shared_dir.__dict__.pop("model_dir", None)
-            else:
-                shared_dir.model_dir = old_dir
 
     def test_a_pack_is_held_for_its_deletion_and_no_turn_can_start_on_it(self):
         from serve import model_catalog
@@ -608,8 +624,6 @@ class Api(unittest.TestCase):
         tail.write_bytes(b"2" * 10)
         config, shared, old = self._with_config([{"alias": "left-keep", "model": str(keep)},
                                                  {"alias": "left-parts", "model": str(root)}])
-        old_dir = getattr(shared, "model_dir", None)
-        shared.model_dir = None             # the pack's folder relies on its own config entry
         real_unlink = Path.unlink
 
         def fail_on_tail(part, *args, **kwargs):
@@ -617,33 +631,30 @@ class Api(unittest.TestCase):
                 raise PermissionError(13, "Permission denied")
             return real_unlink(part, *args, **kwargs)
 
-        try:
-            with mock.patch.object(Path, "unlink", fail_on_tail):
+        with self._model_dir(None):             # the pack's folder relies on its own config entry
+            try:
+                with mock.patch.object(Path, "unlink", fail_on_tail):
+                    status, body = self._post("/api/model-catalog/delete", {"path": str(root)})
+                self.assertEqual(status, 500, body)
+                self.assertTrue(root.exists() and tail.exists())
+                entries = json.loads(config.read_text(encoding="utf-8"))["models"]
+                self.assertEqual([e["alias"] for e in entries], ["left-keep"], "the entry is gone already")
+                with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                    listed = json.loads(r.read())
+                self.assertIn(root.name, [p["file"] for p in listed["local"]],
+                              "the leftover's folder is still scanned after its config entry went")
                 status, body = self._post("/api/model-catalog/delete", {"path": str(root)})
-            self.assertEqual(status, 500, body)
-            self.assertTrue(root.exists() and tail.exists())
-            entries = json.loads(config.read_text(encoding="utf-8"))["models"]
-            self.assertEqual([e["alias"] for e in entries], ["left-keep"], "the entry is gone already")
-            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
-                listed = json.loads(r.read())
-            self.assertIn(root.name, [p["file"] for p in listed["local"]],
-                          "the leftover's folder is still scanned after its config entry went")
-            status, body = self._post("/api/model-catalog/delete", {"path": str(root)})
-            self.assertEqual(status, 200, body)
-            self.assertFalse(root.exists())
-            self.assertFalse(tail.exists())
-            with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
-                listed = json.loads(r.read())
-            self.assertNotIn(root.name, [p["file"] for p in listed["local"]])
-            self.assertNotIn(str(second_dir), getattr(shared, "pack_leftovers", set()),
-                             "the leftover folder is dropped once its pack is gone")
-        finally:
-            shared.__dict__.pop("pack_leftovers", None)
-            self._restore_config(shared, old)
-            if old_dir is None:
-                shared.__dict__.pop("model_dir", None)
-            else:
-                shared.model_dir = old_dir
+                self.assertEqual(status, 200, body)
+                self.assertFalse(root.exists())
+                self.assertFalse(tail.exists())
+                with urllib.request.urlopen(self.base + "/api/model-catalog", timeout=30) as r:
+                    listed = json.loads(r.read())
+                self.assertNotIn(root.name, [p["file"] for p in listed["local"]])
+                self.assertNotIn(str(second_dir), getattr(shared, "pack_leftovers", set()),
+                                 "the leftover folder is dropped once its pack is gone")
+            finally:
+                shared.__dict__.pop("pack_leftovers", None)
+                self._restore_config(shared, old)
 
     def test_the_delete_route_refuses_the_only_model_of_the_config(self):
         pack = Path(self.tmp.name) / "Only-Delete.basalt"
