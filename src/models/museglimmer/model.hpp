@@ -86,13 +86,20 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
 }
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
-// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+// the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
+// second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
     if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
-    return (taps - 1) * kChunk <= pack.geo.n_embd;
+    return (taps - 1) * kCheckpointGrid <= pack.geo.n_embd;
+}
+
+/// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
+/// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
+inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
+    return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval);
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an

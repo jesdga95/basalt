@@ -166,6 +166,18 @@ bool cpu_avxvnni_int8_ok() {
     return ok;
 }
 
+bool cpu_avxneconvert_ok() {
+    static const bool ok = [] {
+        if (!cpu_avx2_ok()) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        if (r[0] < 1) return false;
+        platform::cpuid(7, 1, r);
+        return (r[3] & (1u << 5)) != 0;
+    }();
+    return ok;
+}
+
 bool cpu_avx1_ok() {
     // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
     // From rwkeyes' Strata fork.

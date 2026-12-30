@@ -5,6 +5,7 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -186,10 +187,32 @@ __global__ void h_to_f_kernel(const uint16_t* __restrict__ x, float* __restrict_
         for (int64_t j = i; j < n; ++j) y[j] = __half2float(__ushort_as_half(x[j]));
     }
 }
+// A dense STQ-Trellis prompt product's epilogue (kernels.hpp): one thread per product element, the output's row
+// stride its own (ldy).  The modes are i8_gemm.hpp's: StoreBF16 rounds to nearest even, Add adds with one RN.
+__global__ void stq_store_epilogue_kernel(const float* __restrict__ y, void* dst, int mode, int64_t rows,
+                                          int64_t ldy, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / rows, r = i - t * rows, o = t * ldy + r;
+    const float v = y[i];
+    if (mode == (int) i8::Epilogue::StoreBF16) {
+        reinterpret_cast<uint16_t*>(dst)[o] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+        return;
+    }
+    float* out = static_cast<float*>(dst);
+    out[o] = mode == (int) i8::Epilogue::Add ? __fadd_rn(out[o], v) : v;
+}
 }  // namespace
 void h_to_f(const uint16_t* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     h_to_f_kernel<<<(unsigned) ((n + 8 * 256 - 1) / (8 * 256)), 256, 0, (cudaStream_t) stream>>>(x, y, n);
+}
+void stq_store_epilogue(const float* y, void* dst, i8::Epilogue epi, int64_t rows, int64_t ldy, int64_t M,
+                        void* stream) {
+    if (M <= 0 || rows <= 0) return;
+    const int64_t n = M * rows;
+    stq_store_epilogue_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        y, dst, (int) epi, rows, ldy, n);
 }
 void warm_prompt_kernels() {
 
