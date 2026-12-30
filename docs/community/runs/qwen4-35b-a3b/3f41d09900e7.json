@@ -1,0 +1,38 @@
+{
+  "submitter": "iller7",
+  "date": "2026-12-30",
+  "commit": "09a63c2896",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 525,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.7,
+      "sm_mhz": 2910,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen 7 9700X, 8 cores",
+  "ram_gbps": 63.2,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 35255.8,
+  "prefill_64k_tps": 35529.1,
+  "decode_tps": 1204.3,
+  "decode_conv_tps": 721.5,
+  "decode_struct_tps": 1597.3,
+  "decode_prose_tps": 575.0,
+  "accept_conv_pct": 61.2,
+  "accept_struct_pct": 92.6,
+  "accept_prose_pct": 51.6,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
