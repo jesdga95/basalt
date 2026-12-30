@@ -159,6 +159,20 @@ class SidecarTest(unittest.TestCase):
         S.write_spill(str(pack), str(sp_out), ratio=0.5, extent_bytes=4096)
         S.verify_spill(str(pack), str(sp_out))
 
+    def test_default_extent_size_is_64_mib(self) -> None:
+        exts = S.plan_extents(4 << 30, 0.5)
+        self.assertEqual(len(exts), 32)
+        self.assertTrue(all(length == (64 << 20) for _, length in exts))
+        self.assertEqual(sum(length for _, length in exts), 2 << 30)
+
+        pack = self.tmp / "small.basalt"
+        _make_pack(pack, experts_bytes=16 * 4096)
+        sp_out = self.tmp / "small.basaltxs"
+        self.assertEqual(S.main(["spill", str(pack), "--out", str(sp_out)]), 0)
+        n_ext, cov = S.verify_spill(str(pack), str(sp_out))
+        self.assertEqual(n_ext, 1)
+        self.assertEqual(cov, 8 * 4096)
+
 
 if __name__ == "__main__":
     unittest.main()

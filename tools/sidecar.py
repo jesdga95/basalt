@@ -104,7 +104,7 @@ def find_ple(m: M.ModelFile) -> PleSpec | None:
 def plan_extents(
     section_bytes: int,
     ratio: float,
-    extent_bytes: int = 4 << 20,
+    extent_bytes: int = 64 << 20,
     phase_index: int = 0,
     num_phases: int = 1,
 ) -> list[tuple[int, int]]:
@@ -200,7 +200,7 @@ def write_spill(
     pack: str,
     out_path: str,
     ratio: float = 0.5,
-    extent_bytes: int = 4 << 20,
+    extent_bytes: int = 64 << 20,
     phase_index: int = 0,
     num_phases: int = 1,
 ) -> tuple[int, list[tuple[int, int]]]:
@@ -349,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     p_sp.add_argument("pack")
     p_sp.add_argument("--out", required=True)
     p_sp.add_argument("--ratio", type=float, default=0.5, help="fraction of experts to mirror, in (0, 1] (default 0.5)")
-    p_sp.add_argument("--extent-mib", type=int, default=4, help="extent stride size in MiB (default 4)")
+    p_sp.add_argument("--extent-mib", type=int, default=64, help="extent stride size in MiB (default 64)")
     p_sp.add_argument("--phase", default="0/1", help="staggered phase INDEX/TOTAL across secondary drives (default 0/1)")
     p_sp.add_argument("--no-verify", action="store_true")
 
