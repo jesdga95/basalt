@@ -18,13 +18,14 @@ int v_spans(int64_t cap) { return (int) ((cap + VSPAN - 1) / VSPAN); }
 
 constexpr int NV4_ROWB = (HD / QK4_0) * (int) sizeof(block_q4_0);   // one NVFP4 row: 8 blocks of 18 bytes
 
-// STG tiles' INT8 codes in flight, one fp16 tile (K, then V)
-template <int STG> struct VSmem {
+// STG tiles of INT8 codes in flight. The extra warps in a short window
+// expand V alongside the dot products and the next K alongside the value product.
+template <int STG, bool Dual = false> struct VSmem {
     alignas(16) int8_t kc[STG][VT][HD];
     alignas(16) int8_t vc[STG][VT][HD];
     alignas(16) uint16_t ks[STG][VT][NSC];
     alignas(16) uint16_t vs[STG][VT][NSC];
-    alignas(16) __half tile[VT][VROW];
+    alignas(16) __half tile[Dual ? VT * 2 : VT][VROW];
     int row[VSPAN];                  // pool row of each entry of the span, -1 masked
 };
 __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still allowed in flight
@@ -82,7 +83,8 @@ template <int RP> struct VCombine {
 template <int RP, int NW, int STG, bool SEG>
 __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
     if constexpr (G == 8) {
-        using Sm = VSmem<STG>;
+        constexpr bool dual = RP == 2 && NW > RP * 2;
+        using Sm = VSmem<STG, dual>;
         static_assert(NW >= 2 * RP && sizeof(VCombine<RP>) <= sizeof(Sm) && STG <= 4, "verify_attn: shape");
         extern __shared__ __align__(16) unsigned char smem_raw[];
         Sm& sm = *reinterpret_cast<Sm*>(smem_raw);
@@ -98,7 +100,21 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             first = rw.first;
             len = rw.len;
         }
-        // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
+        // A sibling's query uses its own packet. Its last KV cell is stored beyond
+        // the primary chain, but the attention length stops at the logical depth.
+        int fork_cell = -1;
+        if constexpr (!SEG) {
+            const auto* tail = a.steps + (size_t) (len - 1) * kStepCount;
+            const int cell = __ldg(tail + kStepPos);
+            if (cell >= __ldg(tail + kStepNKv)) {
+                if (z == len - 1) {
+                    fork_cell = cell;
+                    first = z;
+                    len = 1;
+                } else --len;
+            }
+        }
+        // The packet of RP rows runs as one block when every row selects its whole prefix.
         const int leader = first + (z - first) / RP * RP;
         const int pend = min(leader + RP, first + len);
         bool all_prefix = true;
@@ -142,7 +158,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             const int e = e0 + j;
             int r = -1;
             if (e < max_ids) {
-                const int cell = all_prefix ? e : __ldg(ids + e);
+                const int cell = all_prefix ? (fork_cell >= 0 && e == max_ids - 1 ? fork_cell : e) : __ldg(ids + e);
                 const int page = pools.page_table[cell / a.page_size];
                 if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
             }
@@ -166,13 +182,13 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 else *reinterpret_cast<uint2*>(&dsc[c][0]) = make_uint2(0, 0);
             }
         };
-        auto expand = [&](int i, bool key) {
+        auto expand = [&](int i, bool key, int th, int stride) {
             const int8_t(*src)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
             const uint16_t(*sc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
-            for (int j = t; j < VT * (HD / 8); j += NT) {
+            for (int j = th; j < VT * (HD / 8); j += stride) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
                 const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
-                *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
+                *reinterpret_cast<uint4*>(&sm.tile[(dual && !key ? VT : 0) + c][o * 8]) =
                     v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
             }
         };
@@ -191,18 +207,31 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             stage(j, false);
             cp_async_commit();
         }
+        constexpr int consumers = RP * 64;
+        if constexpr (dual) {
+            v_wait(2 * pro - 1);
+            __syncthreads();
+            expand(0, true, t, NT);
+        }
 #pragma unroll 1
         for (int i = 0; i < ntiles; ++i) {
             const int issued = 2 * min(ntiles, STG + i);
-            v_wait(issued - (2 * i + 1));
-            __syncthreads();
-            expand(i, true);
-            __syncthreads();
             const bool more = i + STG < ntiles;
+            if constexpr (dual) {
+                v_wait(issued - (2 * i + 2));
+                __syncthreads();
+            } else {
+                v_wait(issued - (2 * i + 1));
+                __syncthreads();
+                expand(i, true, t, NT);
+                __syncthreads();
+            }
             if (more) {
                 stage(i + STG, true);
                 cp_async_commit();
             }
+            if constexpr (dual)
+                if (t >= consumers) expand(i, false, t - consumers, NT - consumers);
             uint32_t pb[2] = {0u, 0u};
             float al[2] = {1.0f, 1.0f};
             if (live) {
@@ -246,14 +275,21 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                 pb[0] = __byte_perm(__shfl_sync(0xffffffffu, pk0, src), __shfl_sync(0xffffffffu, pk0, src + 4), sel);
                 pb[1] = __byte_perm(__shfl_sync(0xffffffffu, pk1, src), __shfl_sync(0xffffffffu, pk1, src + 4), sel);
             }
-            v_wait(issued + (more ? 1 : 0) - (2 * i + 2));
-            __syncthreads();   // the K tile read, V's codes here
-            expand(i, false);
-            __syncthreads();
+            if constexpr (dual) {
+                if (i + 1 < ntiles) v_wait(issued + (more ? 1 : 0) - (2 * i + 3));
+                __syncthreads();
+            } else {
+                v_wait(issued + (more ? 1 : 0) - (2 * i + 2));
+                __syncthreads();
+                expand(i, false, t, NT);
+                __syncthreads();
+            }
             if (more) {
                 stage(i + STG, false);
                 cp_async_commit();
             }
+            if constexpr (dual)
+                if (i + 1 < ntiles && t >= consumers) expand(i + 1, true, t - consumers, NT - consumers);
             if (live) {
 #pragma unroll
                 for (int n = 0; n < HD / 16; ++n) {
@@ -262,7 +298,7 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
                     acc[n][2] *= al[0];
                     acc[n][3] *= al[1];
                     uint32_t af[4];
-                    ldsm_x4_t(af, &sm.tile[w * 16 + (lane & 7) + (lane >> 4) * 8][n * 16 + ((lane >> 3) & 1) * 8]);
+                    ldsm_x4_t(af, &sm.tile[(dual ? VT : 0) + w * 16 + (lane & 7) + (lane >> 4) * 8][n * 16 + ((lane >> 3) & 1) * 8]);
                     mma_16816(acc[n], af, pb[0], pb[1]);
                 }
             }
@@ -701,11 +737,10 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
     }
 }
 
-// The launch shapes (a row's arithmetic is the same in each): a one-row call takes one row a block with six helper warps
-// and all four tiles of a span staged at once; a wider call two rows a block (one sequence's whole-prefix rows share
-// the tiles), one tile staged ahead.
+// A one-row call stages all four tiles of a span. Short solo windows stage three
+// and use four helper warps. Whole-prefix rows share the tiles in pairs.
 constexpr int VNW_ONE = 8, VSTG_ONE = 4;
-constexpr int VRP_WIDE = 2, VNW_WIDE = 2 * VRP_WIDE, VSTG_WIDE = 1;
+constexpr int VRP_WIDE = 2, VNW_WIDE = 8, VSTG_WIDE = 3;
 template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_rows, cudaStream_t st, void* merge_after) {
     a.n_chunks = v_spans(a.cap);
     const dim3 grid((unsigned) v_spans(a.cap), (unsigned) a.n_kv_heads, (unsigned) n_rows);
@@ -719,9 +754,15 @@ template <bool SEG, bool FP4 = false> void verify_attn_launch(AttnArgs a, int n_
         constexpr size_t bytes = sizeof(VSmem<VSTG_ONE>);
         opt_in_merge<4 + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_ONE), bytes, st, a);
+    } else if (SEG || n_rows > 8) {
+        // Wider grids need the occupancy of one shared expansion tile.
+        constexpr auto k = verify_attn<VRP_WIDE, 4, 1, SEG>;
+        constexpr size_t bytes = sizeof(VSmem<1>);
+        static_assert(bytes <= 48 * 1024);
+        launch_pdl(k, grid, dim3(32 * 4), bytes, st, a);
     } else {
         constexpr auto k = verify_attn<VRP_WIDE, VNW_WIDE, VSTG_WIDE, SEG>;
-        constexpr size_t bytes = sizeof(VSmem<VSTG_WIDE>);
+        constexpr size_t bytes = sizeof(VSmem<VSTG_WIDE, true>);
         opt_in_merge<6 + SEG>(k, bytes);
         launch_pdl(k, grid, dim3(32 * VNW_WIDE), bytes, st, a);
     }
