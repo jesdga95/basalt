@@ -143,8 +143,12 @@ bool all_finite(const std::vector<float>& v) {
 }
 
 float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return INFINITY;
     float m = 0.f;
-    for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return INFINITY;
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
     return m;
 }
 
@@ -213,7 +217,7 @@ int main() {
     if (path.empty()) {
         cleanup();
         std::printf("SKIP: no runnable tiny pack\n");
-        return 0;
+        return 77;
     }
 
     // 1. Plain base model
@@ -394,16 +398,23 @@ int main() {
 
     // 3c. Output-head LoRA exact linearity: delta(2x) == 2 * delta(1x)
     std::vector<float> h1_logits, h2_logits;
-    check(run_seq(ad_m, id_h1, prompt, tok, h1_logits, err) && run_seq(ad_m, id_h2, prompt, tok, h2_logits, err),
-          "head1 and head2 LoRAs run");
+    const bool ok_h = run_seq(ad_m, id_h1, prompt, tok, h1_logits, err) &&
+                      run_seq(ad_m, id_h2, prompt, tok, h2_logits, err) &&
+                      h1_logits.size() == (size_t) V && h2_logits.size() == (size_t) V &&
+                      all_finite(h1_logits) && all_finite(h2_logits);
+    check(ok_h, "head1 and head2 LoRAs run with finite logits");
     float max_lin_err = 0.f, max_h1_delta = 0.f;
-    for (int i = 0; i < V; ++i) {
-        const float d1 = h1_logits[(size_t) i] - base_logits[(size_t) i];
-        const float d2 = h2_logits[(size_t) i] - base_logits[(size_t) i];
-        max_h1_delta = std::max(max_h1_delta, std::fabs(d1));
-        max_lin_err = std::max(max_lin_err, std::fabs(d2 - 2.f * d1));
+    if (ok_h) {
+        for (int i = 0; i < V; ++i) {
+            const float d1 = h1_logits[(size_t) i] - base_logits[(size_t) i];
+            const float d2 = h2_logits[(size_t) i] - base_logits[(size_t) i];
+            max_h1_delta = std::max(max_h1_delta, std::fabs(d1));
+            max_lin_err = std::max(max_lin_err, std::fabs(d2 - 2.f * d1));
+        }
     }
-    check(max_h1_delta > 1e-4f && max_lin_err < 1e-4f, "head LoRA delta scales linearly with scale");
+    check(ok_h && std::isfinite(max_h1_delta) && std::isfinite(max_lin_err) &&
+              max_h1_delta > 1e-4f && max_lin_err < 1e-4f,
+          "head LoRA delta scales linearly with scale");
 
     // 3d. Output projection edits (OutAfter / DownAfter) + control vectors (decode-only add + project)
     std::vector<float> edit_logits, add_logits, proj_logits;
@@ -482,10 +493,10 @@ int main() {
             dr.next_token = &next_id;
             ok_w = ok_w && sw->decode_window(dr).ok() && rtoks[0] >= 0 && rtoks[1] == next_id;
         }
-        const double d_multi = ok_w && run_seq(ad_m, 0, prompt, tok, single_last, we, id_h1)
-                                   ? max_abs_diff(multi_last, single_last)
-                                   : 1e9;
-        check(ok_w && d_multi < 5e-3,
+        const bool ok_m = ok_w && run_seq(ad_m, 0, prompt, tok, single_last, we, id_h1) &&
+                          all_finite(multi_last) && all_finite(single_last);
+        const double d_multi = ok_m ? (double) max_abs_diff(multi_last, single_last) : 1e9;
+        check(ok_m && std::isfinite(d_multi) && d_multi < 5e-3,
               "multi-row (logit_rows=2) head-LoRA decode matches single-row head-LoRA logits");
     }
 

@@ -731,6 +731,7 @@ if(BUILD_TESTING)
   target_link_libraries(glm5next_lora_test PRIVATE model_glm5next model_file ${_gpu_runtime_target} warnings)
   target_compile_definitions(glm5next_lora_test PRIVATE GLM_SRC_DIR="${CMAKE_SOURCE_DIR}")
   basalt_gpu_test(NAME glm5next_lora COMMAND glm5next_lora_test)
+  set_tests_properties(glm5next_lora PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 endif()
 
