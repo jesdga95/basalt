@@ -264,7 +264,9 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
                    plan.cards[0].weights == expected.gpu_weights && plan.host.pinned == expected.host_embedding &&
                    plan.cards[0].kv_per_token == 2 * gcell;
         };
-        check(agrees(full, fit) && agrees(full - 1, tight), "--gpu-plan agrees with both MXFP8 embedding placements");
+        // plan_memory places against the post-placement free, so the pre-start free is kRuntimeBytes higher.
+        check(agrees(full + kRuntimeBytes, fit) && agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan agrees with both MXFP8 embedding placements");
 
         ask.req.kv_host_vmm = ask.req.kv_host_vmm_auto = true;
         const uint64_t free = full;   // the window graphs still need room
@@ -275,12 +277,13 @@ void check_mx8_sizing(const basalt::model::GpuCards& c) {
         };
         check(automatic.map_embd_host && automatic.host_embedding == te_bytes && !fits(all_weights) && fits(automatic.gpu_weights),
               "auto moves the MXFP8 embedding before spilling global KV");
-        check(agrees(full - 1, tight), "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
+        check(agrees(full - 1 + kRuntimeBytes, tight),
+              "--gpu-plan keeps all global KV on the card after mapping the MXFP8 embedding");
 
         if (basalt::core::vmm::host_granularity() > 0) {
             // One byte short of the larger prompt chunk beside the embedding: the embedding leaves for it, and where the pin budget
             // keeps the embedding on the card, the smaller chunk still holds every global layer there.
-            ask.cards[0].free = all_weights - 1 + least_room([&](uint64_t f) {
+            ask.cards[0].free = all_weights - 1 + kRuntimeBytes + least_room([&](uint64_t f) {
                 return device_kv_fits(dev, 0, automatic.workspace, automatic.reserve, automatic.conv, f);
             });
             Pack small = p8;
