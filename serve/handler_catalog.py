@@ -9,6 +9,7 @@ import copy
 import os
 from pathlib import Path
 
+from serve.adapted import base_of
 from serve.security import may_save
 
 CATALOG_ROUTES = {
@@ -245,32 +246,43 @@ def catalog_routes(router, shared):
                 except OSError as e:
                     return 500, f"the config file can't be written: {e.strerror or e}"
 
-        def _pack_served(self, path, entries, base):
-            """(state, runtime name) of a model the server serves now — loaded or loading — whose pack file is path,
-            checked under every name the config and the started models know it by; None when none serves it."""
+        def _hold_pack(self, path, entries, base):
+            """Claim the router models the pack's file is registered under — the config's aliases and the names the
+            started models know it by — for the deletion: (claimed services, None) when none is loaded, loading or
+            busy and none can start loading it while the claims are held, else ([], (409, message))."""
             from serve import model_catalog
-            want = os.path.abspath(str(path))
             names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
             editor = getattr(shared, "config_editor", None)
             if editor is not None and callable(getattr(editor, "served", None)):
                 # the served file may be recorded as a bare name resolved against the process's working directory,
                 # which is no pack's folder: match the file's own name too, so the guard errs toward protecting
+                want = os.path.abspath(str(path))
                 names += [name for name, file in editor.served() or []
                           if file and (os.path.abspath(str(file)) == want or Path(str(file)).name == path.name)
                           and name not in names]
-            rows = {row.get("id"): row for row in router.models() if isinstance(row, dict)}
+            why = {"loaded": "is loaded: unload it first", "loading": "is loading: try again in a moment",
+                   "busy": "has a request running or queued: try again in a moment"}
+            held: list = []
             for name in names:
-                state = ((rows.get(name) or {}).get("status") or {}).get("value")
-                if state in ("loaded", "loading"):
-                    return state, name
-            return None
+                svc = router.service_for(name)
+                if svc is None or base_of(svc) in held:
+                    continue
+                state, alias = router.hold_for_delete(svc)
+                if state is not None:
+                    for mine in held:
+                        router.release_delete(mine)
+                    return [], (409, f"{alias} {why[state]}")
+                held.append(base_of(svc))
+            return held, None
 
         def _catalog_delete(self, req) -> None:
             """POST /api/model-catalog/delete {"path": ABS}: delete a pack on disk, and the --config file's entries that
-            name it (through the config editor, so its comments stay and the start's own checks run). A pack the server
-            serves now is refused: it is unloaded first. The editor proves the entries can go up front; the entries then
-            leave while the pack's file is still there, so a config that drops one of two aliases still names existing
-            files, and the files are unlinked last. A failed unlink leaves a pack with no entry, which a retry deletes."""
+            name it (through the config editor, so its comments stay and the start's own checks run). A model the
+            server holds is refused — hold_for_delete() claims every router model the pack is registered under, so
+            none can be loaded or queued for while the file goes — and the editor proves the entries can go up front;
+            the entries then leave while the pack's file is still there, so a config that drops one of two aliases
+            still names existing files, and the files are unlinked last. A failed unlink leaves a pack with no entry,
+            which a retry deletes."""
             from serve import model_catalog
             from serve.config import read_config
             pack = self._pack_param(req)
@@ -281,36 +293,40 @@ def catalog_routes(router, shared):
                 path = pack                     # an earlier attempt's files are already gone: the entries' removal stays
             if path is None:
                 return self._json(404, {"error": {"message": f"no pack {pack.name} is in the folders this page scans"}})
-            served = self._pack_served(path, entries, base)
-            if served:
-                state, alias = served
-                why = "is loaded: unload it first" if state == "loaded" else "is loading: try again in a moment"
-                return self._json(409, {"error": {"message": f"{alias} {why}"}})
-            refused = self._unname_pack(path, entries, base, commit=False)
-            if refused:
-                status, message = refused
-                return self._json(status, {"error": {"message": message}})
-            had_entries = bool(model_catalog.naming_entries(self._named_entries(entries), base, path))
-            refused = self._unname_pack(path, entries, base)
+            held, refused = self._hold_pack(path, entries, base)
             if refused:
                 status, message = refused
                 return self._json(status, {"error": {"message": message}})
             try:
-                # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the root
-                # in place: the catalog still lists it and a retry finishes the job
-                for part in reversed(model_catalog.pack_files(path)):
-                    part.unlink(missing_ok=True)
-            except OSError as e:
-                tail = " (its config entries are already removed)" if had_entries else ""
-                return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: {e.strerror or e}{tail}"}})
-            editor = getattr(shared, "config_editor", None)
-            if editor is not None and editor.path:
+                refused = self._unname_pack(path, entries, base, commit=False)
+                if refused:
+                    status, message = refused
+                    return self._json(status, {"error": {"message": message}})
+                had_entries = bool(model_catalog.naming_entries(self._named_entries(entries), base, path))
+                refused = self._unname_pack(path, entries, base)
+                if refused:
+                    status, message = refused
+                    return self._json(status, {"error": {"message": message}})
                 try:
-                    shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
-                except (OSError, ValueError):
-                    pass
-            print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
-            self._json(200, self._catalog_body())
+                    # the later parts of a pack in parts go first and its root last, so a failed unlink leaves the
+                    # root in place: the catalog still lists it and a retry finishes the job
+                    for part in reversed(model_catalog.pack_files(path)):
+                        part.unlink(missing_ok=True)
+                except OSError as e:
+                    tail = " (its config entries are already removed)" if had_entries else ""
+                    return self._json(500, {"error": {"message": f"{pack.name} could not be deleted: "
+                                                                 f"{e.strerror or e}{tail}"}})
+                editor = getattr(shared, "config_editor", None)
+                if editor is not None and editor.path:
+                    try:
+                        shared.config_entries = copy.deepcopy(read_config(editor.path)["models"])
+                    except (OSError, ValueError):
+                        pass
+                print(f"[server] {pack.name} deleted from the models page ({path.parent})", flush=True)
+                self._json(200, self._catalog_body())
+            finally:
+                for svc in held:
+                    router.release_delete(svc)
 
         def _catalog_post(self, path: str, req: dict) -> bool:
             """The models page's POST routes; False when no such route exists. Every one of them writes to disk, so

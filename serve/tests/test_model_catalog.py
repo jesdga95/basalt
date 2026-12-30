@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -542,6 +543,77 @@ class Api(unittest.TestCase):
                 shared_dir.__dict__.pop("model_dir", None)
             else:
                 shared_dir.model_dir = old_dir
+
+    def test_a_pack_is_held_for_its_deletion_and_no_turn_can_start_on_it(self):
+        from serve import model_catalog
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        keep, pack = Path(self.tmp.name) / "Hold-Keep.basalt", Path(self.tmp.name) / "Hold-Delete.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"alias": "hold-keep", "model": str(keep)},
+                                                 {"alias": "hold-delete", "model": str(pack)}])
+        old_model, old_dir = front.model, getattr(shared, "model_dir", None)
+        shared.model_dir = Path(self.tmp.name)
+        front.model = "hold-delete"
+        seen = {}
+
+        def during(path):
+            turn = router.join(front)          # a request arriving mid-deletion
+            seen["state"], seen["error"] = turn.state, str(turn.error or "")
+            return [path]
+
+        try:
+            with mock.patch.object(front, "loaded", return_value=False), \
+                    mock.patch.object(model_catalog, "pack_files", side_effect=during):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 200, body)
+            self.assertEqual(seen["state"], "failed", "a turn is refused while the pack is held")
+            self.assertIn("is being deleted", seen["error"])
+            self.assertNotIn(front, router._deleting, "the model is free again after the deletion")
+        finally:
+            front.model = old_model
+            self._restore_config(shared, old)
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
+
+    def test_the_delete_route_refuses_a_loading_or_busy_pack(self):
+        router = self.httpd.router
+        front, shared = router.front, router.shared
+        keep, pack = Path(self.tmp.name) / "Busy-Keep.basalt", Path(self.tmp.name) / "Busy-Delete.basalt"
+        keep.write_bytes(b"k" * 10)
+        pack.write_bytes(b"x" * 10)
+        config, shared, old = self._with_config([{"alias": "busy-keep", "model": str(keep)},
+                                                 {"alias": "busy-delete", "model": str(pack)}])
+        old_model, old_dir = front.model, getattr(shared, "model_dir", None)
+        shared.model_dir = Path(self.tmp.name)
+        front.model = "busy-delete"
+        try:
+            front.loading = True
+            with mock.patch.object(front, "loaded", return_value=False):
+                status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+            self.assertEqual(status, 409, body)
+            self.assertIn("busy-delete is loading: try again in a moment", body["error"]["message"])
+            front.loading = False
+            with mock.patch.object(front, "loaded", return_value=False):
+                router.busy[front] = 1
+                try:
+                    status, body = self._post("/api/model-catalog/delete", {"path": str(pack)})
+                finally:
+                    router.busy[front] = 0
+            self.assertEqual(status, 409, body)
+            self.assertIn("has a request running or queued: try again in a moment", body["error"]["message"])
+            self.assertTrue(pack.exists())
+        finally:
+            front.loading = False
+            front.model = old_model
+            self._restore_config(shared, old)
+            if old_dir is None:
+                shared.__dict__.pop("model_dir", None)
+            else:
+                shared.model_dir = old_dir
 
     def test_the_delete_route_refuses_the_only_model_of_the_config(self):
         pack = Path(self.tmp.name) / "Only-Delete.basalt"
