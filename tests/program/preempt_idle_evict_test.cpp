@@ -39,7 +39,7 @@ struct Shared {
     uint64_t ripe_kv_keep = 0;
     uint64_t ripe_read_want = 0;        // returned by prompt_room_wanted while live_kv > ripe_read_keep
     uint64_t ripe_read_keep = 0;
-    uint64_t refuse_above_kv = 0;       // >0: kv_back refuses while live_kv + grow > limit
+    uint64_t refuse_above_kv = 0;       // >0: kv_back refuses while live_kv + grow > limit, and restore_cells a mount that would pass it
     int64_t short_read_threshold = 256; // prompts <= this never trigger preemptive eviction
     std::vector<uint64_t> slot_kv_bytes;
     uint64_t bytes_per_token = 1024;
@@ -50,6 +50,10 @@ struct Shared {
         uint64_t s = 0;
         for (uint64_t b : slot_kv_bytes) s += b;
         return s;
+    }
+    bool room_for(int slot, uint64_t bytes) const {
+        const uint64_t held = slot_kv_bytes[(size_t) slot];
+        return refuse_above_kv == 0 || bytes <= held || total_kv() - held + bytes <= refuse_above_kv;
     }
 };
 
@@ -137,6 +141,7 @@ struct PreemptSession final : basalt::model::ModelSession {
         return {};
     }
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override {
+        if (!sh->room_for(slot, (uint64_t) positions * sh->bytes_per_token)) return {basalt::model::Status::Refused, "no room"};
         ++mounts;
         if (needs_backing) sh->slot_kv_bytes[slot] = (uint64_t) positions * sh->bytes_per_token;
         if (kv.size() != 1 || kv[0].cells < positions) return {basalt::model::Status::Error, "bad kv"};
@@ -316,6 +321,8 @@ void test_parked_branch_longer_than_prompt() {
         CHECK(std::find(events.begin(), events.end(), valid ? "prefill:3:9999" : "prefill:3:39999") != events.end());
     }
 }
+
+#include "preempt_idle_evict_parked_branch.inc"
 
 void test_short_warm_turn_preserves_grace() {
     Harness h(4);
@@ -909,6 +916,7 @@ void test_decode_window_uses_decode_busy_grace() {
 
 int main() {
     test_parked_branch_longer_than_prompt();
+    test_parked_branch_past_the_pool();
     test_short_warm_turn_preserves_grace();
     test_decode_window_preserves_grace();
     test_cold_prefill_preempts_largest_before_kv_back();
