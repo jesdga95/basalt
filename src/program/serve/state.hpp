@@ -69,6 +69,14 @@ using Clock = std::chrono::steady_clock;
 using ImgKey = basalt::core::ConversationImageKey;
 using ConvCheckpoint = basalt::core::ConversationCheckpoint;
 
+// Keep the admission figures until the slot has finished any deferred prompt rows.
+struct PromptSummary {
+    int64_t tokens, reused, read;
+    double prompt_ms, read_ms;
+    bool cancelled;
+    std::string line(double deferred_ms = 0) const;
+};
+
 uint64_t fnv1a(const void* data, size_t n, uint64_t h = 1469598103934665603ull);
 std::string stage_text();
 void stall_report(std::FILE* f, uint64_t layers_during);
@@ -578,7 +586,7 @@ public:
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,
         // the decode time, drafts and expert lookups of its first window
-        std::string sum_prompt;
+        std::optional<PromptSummary> sum_prompt;
         double sum_ms = 0;
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced

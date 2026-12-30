@@ -6,6 +6,20 @@
 
 namespace basalt::program::serve {
 
+std::string PromptSummary::line(double deferred_ms) const {
+    const double total = prompt_ms + deferred_ms, net = read_ms + deferred_ms;
+    char count[64], text[256];
+    if (cancelled)
+        std::snprintf(count, sizeof count, "%lld of %lld", (long long) read, (long long) (tokens - reused));
+    else
+        std::snprintf(count, sizeof count, "%lld", (long long) read);
+    std::snprintf(text, sizeof text,
+                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
+                  (long long) tokens, (long long) reused, count, total, total > 0 ? 1000.0 * read / total : 0.0,
+                  net, net > 0 ? 1000.0 * read / net : 0.0);
+    return text;
+}
+
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
 // count, so that share is said beside it
 void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded) {
@@ -174,15 +188,7 @@ Flow Request::complete() {
         return Flow::error;
     }
     if (!runtime_.batch_on()) runtime_.stats_peer_slots();
-    if (cancelled)
-        std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
-    else
-        std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
-    char prompt_txt[256];
-    std::snprintf(prompt_txt, sizeof prompt_txt,
-                  "prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), net read in %.0f ms (%.1f tok/s)",
-                  (long long) n, (long long) resume, read_txt, prompt_ms, prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0,
-                  read_ms, read_ms > 0 ? 1000.0 * read_n / read_ms : 0.0);
+    const PromptSummary prompt{n, resume, read_n, prompt_ms, read_ms, cancelled};
     bool in_batch = false;
     if (runtime_.admit_slot >= 0) {   // the slots: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : batch_first ? !cancelled && (int64_t) runtime_.live.size() == p
@@ -240,7 +246,7 @@ Flow Request::complete() {
             first_token_timing.reset();
             if (sl.first_token_timing && !sl.first_token_timing->emitted)
                 sl.first_token_timing->mark(FirstTokenTiming::Setup, sl.t0);
-            sl.sum_prompt = prompt_txt;
+            sl.sum_prompt = prompt;
             sl.sum_ms = decode_ms;
             sl.sum_drafts_accepted = draft_accepted;
             sl.sum_drafts_offered = draft_offered;
@@ -326,7 +332,7 @@ Flow Request::complete() {
         if (first_token_timing && first_token_timing->emitted)
             basalt::log::info("basalt serve", "%s", first_token_timing->line().c_str());
         basalt::log::info("basalt serve", "%s, %lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s",
-                          prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
+                          prompt.line().c_str(), (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
     }

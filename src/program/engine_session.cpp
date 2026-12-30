@@ -199,20 +199,29 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
             if (d.first_token_s < 0) d.first_token_s = secs(t0, Clock::now());
-        } else if (line.rfind("PP ", 0) == 0) {   // PP <read> <total> <ms> <tok/s>: the read's own time, as DONE gives it
+        } else if (line.rfind("PP ", 0) == 0) {   // progress only, a fallback for engines without admission timing
             std::istringstream is(line.substr(3));
             long long read = 0, total = 0;
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
         } else if (line.rfind("DONE ", 0) == 0) {
-            admission = line;   // only a request ending here takes its expert counts from DONE
+            admission = line;
         } else if (line.rfind("BADM 0 ", 0) == 0) {
-            if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
+            // The last PP can precede prompt completion by a whole chunk. DONE covers admission,
+            // including restore and parking. BDONE adds only the tail read in the slot.
+            const auto f = split(admission, ' ');
+            if (f.size() >= 8) {
+                d.prompt_ms = std::atof(f[3].c_str());
+                if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
+                if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
+            } else if (d.prompt_ms <= 0) {
+                d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
+            }
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;
                 d.finish = "length";
-                read_expert_counts(d, split(admission, ' '), 9);
+                read_expert_counts(d, f, 9);
                 d.ok = true;
                 return true;
             }
