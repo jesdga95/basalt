@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -30,7 +31,20 @@ int main() {
         {33, 40, 80, "M=33, N=40, K=80 (one row past the CTA)"},
     };
     int fails = 0;
+    int original = -1, current = -1;
+    if (cudaGetDevice(&original) != cudaSuccess) return 1;
+    if (basalt::core::calibrate_rows_per_sec(n, 1536, 1536) != 0.0 ||
+        cudaGetLastError() != cudaSuccess || cudaGetDevice(&current) != cudaSuccess || current != original) {
+        std::puts("FAIL invalid calibration device left CUDA in a bad state");
+        ++fails;
+    }
     for (int dev = 0; dev < n; ++dev) {
+        const double rows = basalt::core::calibrate_rows_per_sec(dev, 1536, 1536);
+        if (!(rows > 0.0) || !std::isfinite(rows) || rows != basalt::core::calibrate_rows_per_sec(dev, 1536, 1536) ||
+            cudaGetDevice(&current) != cudaSuccess || current != original) {
+            std::printf("FAIL device %d prefill calibration or device restore\n", dev);
+            ++fails;
+        }
         cudaDeviceProp prop{};
         std::string name;
         if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) name = prop.name;

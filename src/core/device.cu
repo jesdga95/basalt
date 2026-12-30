@@ -317,7 +317,9 @@ bool calibrate_gemm_validate(int ordinal, int M, int N, int K, std::string& why)
 }
 
 double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
-    if (n_embd <= 0 || n_ff <= 0 || n_embd % 16 || n_ff % 16) return 0.0;
+    constexpr int max_n = std::numeric_limits<int>::max() - 15; // grid rounds N up to 16
+    if (n_embd <= 0 || n_ff <= 0 || n_embd > max_n || n_ff > max_n / 2 || n_embd % 16 || n_ff % 16)
+        return 0.0;
     struct Key { int ordinal; int64_t n_embd, n_ff; bool operator<(Key const& o) const {
         return std::tie(ordinal, n_embd, n_ff) < std::tie(o.ordinal, o.n_embd, o.n_ff); } };
     static std::mutex cache_mu;
@@ -330,7 +332,7 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
     double result = 0.0;
     int prev_dev = 0;
     if (cudaGetDevice(&prev_dev) != cudaSuccess || cudaSetDevice(ordinal) != cudaSuccess) {
-        cudaSetDevice(prev_dev);
+        (void) cudaGetLastError();
         return 0.0;
     }
     constexpr int M = 2048;
@@ -349,24 +351,29 @@ double calibrate_rows_per_sec(int ordinal, int64_t n_embd, int64_t n_ff) {
         // Zero the operands before timing: uninitialized device memory can hold
         // FP16 denormals/NaNs whose handling differs between cards and would
         // make the measured ratio a property of the garbage, not the card.
-        cudaMemset(A1, 0, (size_t) M * K1 * 2);
-        cudaMemset(W1, 0, (size_t) K1 * N1 * 2);
-        cudaMemset(A2, 0, (size_t) M * K2 * 2);
-        cudaMemset(W2, 0, (size_t) K2 * N2 * 2);
+        bool good = cudaMemset(A1, 0, (size_t) M * K1 * 2) == cudaSuccess &&
+                    cudaMemset(W1, 0, (size_t) K1 * N1 * 2) == cudaSuccess &&
+                    cudaMemset(A2, 0, (size_t) M * K2 * 2) == cudaSuccess &&
+                    cudaMemset(W2, 0, (size_t) K2 * N2 * 2) == cudaSuccess;
         auto run_pair = [&]() {
             calib_gemm_launch(A1, W1, C1, M, N1, K1);
             calib_gemm_launch(A2, W2, C2, M, N2, K2);
         };
-        run_pair(); run_pair();
-        cudaDeviceSynchronize();
-        double times[5];
-        bool good = true;
-        for (int rep = 0; rep < 5 && good; ++rep) {
-            cudaEventRecord(ev0);
+        if (good) {
             run_pair();
-            cudaEventRecord(ev1);
+            run_pair();
+            good = cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+        }
+        double times[5];
+        for (int rep = 0; rep < 5 && good; ++rep) {
+            if (cudaEventRecord(ev0) != cudaSuccess) {
+                good = false;
+                break;
+            }
+            run_pair();
             float ms = 0.f;
-            if (cudaEventSynchronize(ev1) != cudaSuccess ||
+            if (cudaGetLastError() != cudaSuccess || cudaEventRecord(ev1) != cudaSuccess ||
+                cudaEventSynchronize(ev1) != cudaSuccess ||
                 cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) good = false;
             else times[rep] = (double)ms;
         }
@@ -410,16 +417,14 @@ double calibrate_link_bytes(int ordinal) {
         if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
             cudaMalloc(&dev, bytes) == cudaSuccess &&
             cudaEventCreate(&ev0) == cudaSuccess && cudaEventCreate(&ev1) == cudaSuccess) {
-            cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice);
-            cudaDeviceSynchronize();
+            bool good = cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                        cudaDeviceSynchronize() == cudaSuccess;
             double times[5];
-            bool good = true;
             for (int rep = 0; rep < 5 && good; ++rep) {
-                cudaEventRecord(ev0);
-                cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice);
-                cudaEventRecord(ev1);
                 float ms = 0.f;
-                if (cudaEventSynchronize(ev1) != cudaSuccess ||
+                if (cudaEventRecord(ev0) != cudaSuccess ||
+                    cudaMemcpy(dev, host, bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+                    cudaEventRecord(ev1) != cudaSuccess || cudaEventSynchronize(ev1) != cudaSuccess ||
                     cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) good = false;
                 else times[rep] = (double)ms;
             }
