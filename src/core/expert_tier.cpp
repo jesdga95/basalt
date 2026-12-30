@@ -569,6 +569,14 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (core::policy::look_half_life(s_.victim_half_life, homes_, frozen()) > 0) looks_.assign(stamp_.size(), 0);
+    const char* adv = std::getenv("BASALT_ADAPTIVE_TIER");
+    adaptive_tier_ = adv != nullptr && std::strcmp(adv, "1") == 0;
+    if (adaptive_tier_) {
+        freq_.assign(stamp_.size(), 0.0f);
+        promo_eval_step_.assign((size_t) n_layers_, 0);
+        avg_inc_ = 1.0f; hit_ema_ = 0.5f; step_rows_sum_ = 0; step_unique_sum_ = 0;
+        basalt::log::info(s_.area.c_str(), "adaptive expert tier enabled (BASALT_ADAPTIVE_TIER=1)");
+    }
     if (s_.learn_profile) profile_looks_.assign((size_t) n_layers_ * n_expert_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);

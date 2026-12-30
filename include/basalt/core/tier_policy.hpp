@@ -589,6 +589,40 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
 
 /// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
 /// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
+inline int pick_victim_by_freq(const int32_t* idx, const uint64_t* stamp, const float* freq, int n_expert,
+                               const int* busy, int n_busy) {
+    int best = -1;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || freq[e] < freq[best] || (freq[e] == freq[best] && stamp[e] < stamp[best])) best = e;
+    }
+    return best;
+}
+
+template <class CapFn>
+inline int pick_fitting_victim_by_freq(const int32_t* idx, const uint64_t* stamp, const float* freq, int n_expert,
+                                       const int* busy, int n_busy, uint64_t need_bytes, CapFn&& cap_of) {
+    int best = -1;
+    uint64_t best_cap = 0;
+    for (int e = 0; e < n_expert; ++e) {
+        if (idx[e] < 0) continue;
+        const uint64_t cap = cap_of(idx[e]);
+        if (cap < need_bytes) continue;
+        bool skip = false;
+        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
+        if (skip) continue;
+        if (best < 0 || freq[e] < freq[best] ||
+            (freq[e] == freq[best] && (stamp[e] < stamp[best] || (stamp[e] == stamp[best] && cap < best_cap)))) {
+            best = e;
+            best_cap = cap;
+        }
+    }
+    return best;
+}
+
 inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
     int best = -1;
     for (int e = 0; e < n_expert; ++e) {

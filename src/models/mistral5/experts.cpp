@@ -380,6 +380,7 @@ struct TierExperts::Impl {
         const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
         int nu = 0;
+        int uniq_cnt[core::ExpertTier::kMaxK];
         const int32_t* ids = nullptr;
         const size_t stride = log_stride(log_rows);
         const bool ok = learn_layers_ordered(
@@ -390,9 +391,10 @@ struct TierExperts::Impl {
                 for (int i = 0; i < n; ++i) {
                     const int32_t e = ids[i];
                     if (e < 0) continue;
-                    bool seen = false;
-                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
-                    if (!seen) uniq[(size_t) nu++] = e;
+                    int j = 0;
+                    while (j < nu && uniq[(size_t) j] != e) ++j;
+                    if (j == nu) { uniq[(size_t) nu] = e; uniq_cnt[nu] = 1; ++nu; }
+                    else ++uniq_cnt[j];
                 }
                 return nu > 0;
             },
@@ -406,7 +408,7 @@ struct TierExperts::Impl {
             [&](int l, std::string& e) {
                 tier->stamps_of(l, uniq.data(), nu, before.data());
                 core::ExpertTier::Lookup lk;
-                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
+                if (!tier->lookup(l, uniq.data(), nu, lk, e, uniq_cnt)) return false;
                 if (DecodePlan::has(log_copies, l))
                     for (int i = 0; i < nu; ++i) copy_hits += lk.dev[i] == nullptr;
                 if (!copies.held(l)) tier->promote(l, lk);

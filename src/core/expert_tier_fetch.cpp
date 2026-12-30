@@ -18,6 +18,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
     int32_t slot = -1;
     best = ~0ull;
     uint16_t best_looks = 0;
+    float best_freq = std::numeric_limits<float>::infinity();
     uint64_t best_cap = ~0ull;
     bool best_empty = false;
     const int64_t nb = base_slots();
@@ -39,6 +40,25 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
             if (ram_cls && s < nb && o >= 0 && blob_bytes_at(layer, o) > max_out_cap) continue;
             const bool empty = o < 0;
             const uint64_t st = empty ? 0 : stamp_[base + o];
+            if (adaptive_tier_) {
+                if (!empty && st == tick_) continue;
+                const float fr = empty ? -1.0f : freq_[base + o];
+                bool take = false;
+                if (slot < 0) take = true;
+                else if (empty != best_empty) take = empty;
+                else if (empty) take = cap < best_cap;
+                else if (fr != best_freq) take = fr < best_freq;
+                else if (st != best) take = st < best;
+                else take = cap < best_cap;
+                if (take) {
+                    best = st;
+                    best_freq = fr;
+                    best_cap = cap;
+                    best_empty = empty;
+                    slot = (int32_t) s;
+                }
+                continue;
+            }
             if (vram_by_use()) {   // by use: an empty slot first (tightest fit), and an expert this very lookup uses stays
                 if (!empty && st == tick_) continue;
                 const uint16_t lk = empty ? 0 : core::policy::look_score(looks_[base + o], st, tick_, recent_span);
@@ -80,7 +100,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
         (homes_too && (direct_vram_ssd_ || (tiered_ram(layer) ? max_out_cap > 0 : free_place(layer, need_bytes) >= 0))))
         scan(base_lo_[(size_t) layer], live_n(layer), /*same_size=*/homes_.main > 0 && exact_places(layer));
     if (ext_per_layer_) scan(base_slots() + ext_lo(layer), ext_live_n(layer), /*same_size=*/false);
-    if (slot < 0 && vram_by_use()) best = tick_;
+    if (slot < 0 && (vram_by_use() || adaptive_tier_)) best = tick_;
     return slot;
 }
 
@@ -527,7 +547,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     continue;
                 // Scratch fetches stream through temporary VRAM without evicting warm copy slots; pass them to the
                 // delayed promotion path (home or copy slot) before clearing the host source for this window.
-                if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
+                if (!adaptive_tier_ && (spilling || defer_home_promo)) promote_pinned(layer, lk, i);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;
@@ -540,6 +560,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         --cpu_;
         ++fetched_;
     }
+    if (adaptive_tier_ && (spilling || defer_home_promo)) promote_adaptive(layer, lk);
     fetch_scratch_used_ = scratch_off > 0;
     if (started) {
         // Without the event nothing marks the end of these copies: wait for them here (await_fetch() then errors).

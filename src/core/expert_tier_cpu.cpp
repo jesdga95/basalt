@@ -197,10 +197,12 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         int32_t s = (size_t) layer < vacant_ram_.size() ? take(vacant_ram_[(size_t) layer]) : -1;
         if (s < 0 && free.size() > 1) s = take(free);
         if (s >= 0) return s;
-        const int v = looks
-            ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
-                                                       tick_, recent_span, need, cap_of)
-            : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of);
+        const int v = adaptive_tier_
+            ? core::policy::pick_fitting_victim_by_freq(&ram_idx_[base], &used[base], &freq_[base], n_expert_, ids, k, need, cap_of)
+            : (looks
+                ? core::policy::pick_fitting_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k,
+                                                           tick_, recent_span, need, cap_of)
+                : core::policy::pick_fitting_victim(&ram_idx_[base], &used[base], n_expert_, ids, k, need, cap_of));
         return v >= 0 ? std::exchange(ram_idx_[base + v], -1) : take(free);
     };
     read_layer_ = layer;
@@ -225,9 +227,11 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = looks
-                ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
-                : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k);
+            const int v = adaptive_tier_
+                ? core::policy::pick_victim_by_freq(&ram_idx_[base], &used[base], &freq_[base], n_expert_, ids, k)
+                : (looks
+                    ? core::policy::pick_victim_by_use(&ram_idx_[base], &used[base], looks, n_expert_, ids, k, tick_, recent_span)
+                    : core::policy::pick_victim(&ram_idx_[base], &used[base], n_expert_, ids, k));
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;

@@ -70,7 +70,9 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         }
     }
     core::ExpertTier::Lookup lk;
-    if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+    int ucnt[core::ExpertTier::kMaxK];
+    for (int u = 0; u < nu; ++u) ucnt[u] = start[u + 1] - start[u];
+    if (!tier_->lookup(tl, uniq, nu, lk, err, ucnt)) return false;
     const int n_fetched = tier_->fetch_rows(tl, lk, start);
     bool cpu = false, reading = false, on_peer = false;
     for (int i = 0; i < nu; ++i) {

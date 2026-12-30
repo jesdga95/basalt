@@ -195,7 +195,7 @@ public:
     void forget_use();
     /// Land queued copies, stamp and count picks, and start file reads unless visit_reads(). A dropped id
     /// (-1 with route_tail_skip) has no source or stamp and skips fetch, promotion and CPU work.
-    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err, const int* counts = nullptr);
     /// The recency of `n` experts of a layer, for stamp_rows to give back.
     void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
     /// Restore the stamps of seen experts from before lookup, then replay only kept rows of ids in row order.
@@ -468,6 +468,7 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too, bool defer_peer = false);
     void promote_pinned(int layer, const Lookup& lk, int i);
+    void promote_adaptive(int layer, const Lookup& lk);
     void restore_enqueue(bool ranked_too);
     bool restore_deferred(bool ranked_too);
     bool finish_deferred_restore(bool cancel_queued);
@@ -653,6 +654,12 @@ private:
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decayed lookup counts shared by RAM and VRAM
+    bool adaptive_tier_ = false;            ///< BASALT_ADAPTIVE_TIER=1 toggle
+    std::vector<float> freq_;               ///< [layer * n_expert + e] decayed frequency (0.97/step)
+    std::vector<uint8_t> promo_eval_step_;  ///< [layer] 1 once adaptive promotion evaluated this step
+    float avg_inc_ = 1.0f;                  ///< EMA of step window density (tot_rows / n_unique)
+    float hit_ema_ = 0.5f;                  ///< EMA of layer VRAM hit rate
+    int64_t step_rows_sum_ = 0, step_unique_sum_ = 0;
     std::vector<uint64_t> profile_looks_;   ///< cumulative since startup, only when saving profiles
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
