@@ -156,7 +156,7 @@ def settings_checks(argv: list[str]) -> list[Check]:
                 checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
             else:
                 checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                              "or give another with --port N"))
+                                              "or set a free port in --config FILE or with --port N"))
         else:
             checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:

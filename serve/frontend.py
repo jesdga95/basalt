@@ -223,7 +223,7 @@ def _video_item(part: dict) -> dict:
     return item
 
 
-def _parts_of(content):
+def _parts_of(content, *, merge_text=True):
     """The one form of message and tool result content in every API: a string without images or videos, else its list
     of text, image and video items. Documents become their text and page images first."""
     if isinstance(content, dict):
@@ -246,7 +246,7 @@ def _parts_of(content):
             text = part.get("text")
             if text is not None and not isinstance(text, str):
                 raise ValueError("content text must be a string")
-            if items and items[-1]["type"] == "text":
+            if merge_text and items and items[-1]["type"] == "text":
                 items[-1]["text"] += text or ""
             else:
                 items.append({"type": "text", "text": text or ""})
@@ -844,7 +844,8 @@ class ToolsWithDeferred(list):
                 found.append(text)
             if found:
                 out.append({"type": "text", "text": "[" + ", ".join(found) + "]"})
-        return _parts_of(out)
+        # A reference group is its own JSON document, separate from the surrounding tool output.
+        return _parts_of(out, merge_text=False)
 
 
 def anthropic_to_messages(req: dict, think_unasked: bool = True,
