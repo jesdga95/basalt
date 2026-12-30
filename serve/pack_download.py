@@ -336,6 +336,8 @@ class Manager:
         try:
             parts = pick_pack(repo, model_id)
         except DownloadError as e:
+            if self._cancel_started(model_id, Path(target_dir), []):
+                return {"model": model_id, "file": None, "size": None, "state": "cancelled"}
             self._update(model_id, state="failed", error=str(e))
             raise
         folder = Path(target_dir)

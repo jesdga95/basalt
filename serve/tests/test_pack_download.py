@@ -434,6 +434,36 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "cancelled")
             self.assertFalse(part.exists(), "the partial file goes with the cancel")
 
+    def test_a_cancel_during_a_failed_pack_lookup_keeps_the_download_cancelled(self):
+        from unittest import mock
+        mgr, out = Manager(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            entered, release = threading.Event(), threading.Event()
+
+            def failing_pick(repo, model_id, timeout=30.0):
+                entered.set()
+                release.wait(10)
+                raise DownloadError("the pack is not in the repository", 404)
+
+            def start():
+                try:
+                    out["started"] = mgr.start("Cancel-Model", "x/Cancel-Basalt", tmp)
+                except Exception as e:  # noqa: BLE001 - the assertion below reports what the lookup ended in
+                    out["error"] = e
+
+            with mock.patch.object(pack_download, "pick_pack", side_effect=failing_pick):
+                worker = threading.Thread(target=start)
+                worker.start()
+                self.assertTrue(entered.wait(5), "the pack lookup started")
+                self.assertTrue(mgr.cancel("Cancel-Model"), "a lookup can be cancelled")
+                release.set()
+                worker.join(5)
+            self.assertNotIn("error", out, str(out.get("error")))
+            self.assertEqual(out["started"]["state"], "cancelled", "the cancel wins over the lookup failure")
+            rec = mgr.snapshot()["Cancel-Model"]
+            self.assertEqual(rec["state"], "cancelled")
+            self.assertIsNone(rec["error"], "a cancelled download reports no failure")
+
     def test_one_download_at_a_time(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:
