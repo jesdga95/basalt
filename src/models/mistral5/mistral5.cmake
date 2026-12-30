@@ -1,6 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
-  src/models/mistral5/kernels/sdsa.cu src/models/mistral5/kernels/peer_ops.cu
+  src/models/mistral5/kernels/sdsa.cu src/models/mistral5/kernels/peer_ops.cu src/models/mistral5/kernels/peer_relu2.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
   src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
   src/models/mistral5/kernels/gdp_scan_tc.cu)
@@ -23,7 +23,7 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC adapter_bank model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
-  kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+  kernels_cpu prefill_mxfp8 mmq core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp

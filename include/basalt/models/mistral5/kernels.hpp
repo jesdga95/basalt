@@ -78,6 +78,12 @@ void split_peer_ids(const int32_t* ids, const uint8_t* on_peer, int32_t* ids_mai
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// Copy peer-owned expert rows into their original router slots before latent_combine.
 void peer_scatter_active(const float* peer, const int32_t* ids_peer, int pairs, int width, float* ex_rows, void* stream);
+/// Capped squared ReLU h = relu(cap * tanh(u / cap))^2 (in-place allowed), compiled for peer architectures.
+void peer_relu2_cap(const float* in, float* out, int64_t n, float cap, void* stream);
+/// Compact active-slot P2P return: copies only the `bounds_end[0]` live rows of `src` to `peer_rows[(pair_off + dst[i]) * width]`.
+/// `max_pairs` bounds the launch grid (device `bounds_end[0]` bounds actual writes). Compiled for peer architectures.
+void peer_scatter_active_p2p(const float* src, const int32_t* dst, const int32_t* bounds_end, int max_pairs,
+                             int pair_off, int width, float* peer_rows, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);

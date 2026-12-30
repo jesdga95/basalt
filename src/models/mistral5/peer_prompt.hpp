@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::prefill::mmq {
+class Context;
+}
+
 namespace basalt::models::mistral5 {
 
 class PeerPrompt {
@@ -36,7 +40,7 @@ public:
     /// Launches peer-side MoE for MoE layer `l` asynchronously on its peer card.
     /// Returns the masked ids pointer for the main card (negative for peer-owned experts), or `ids`
     /// unchanged when layer `l` has no peer-owned experts.
-    const int32_t* launch(int l, const void* xq_lat, const int32_t* ids, int rows, cudaStream_t main_st);
+    const int32_t* launch(int l, const void* xq_lat, const float* lat, const int32_t* ids, int rows, cudaStream_t main_st);
 
     /// Waits for layer `l` peer rows (if launched) and runs latent_combine.
     void combine(int l, float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
@@ -53,12 +57,14 @@ private:
     static constexpr int kMaxSubRows = 4096;
     static constexpr int kMinSubRows = 512;
     static constexpr int kAsymMaxRows = 1024;
+    static constexpr int kMmqMaxChunkRows = 8192;
     static constexpr int kNoP2pMaxPromptTokens = 24576;
     static constexpr size_t kPeerMargin = 128ull << 20;
 
     struct Card {
         int device = -1;
         bool supported = false;
+        bool mmq_backend = false;
         bool p2p = false;
         int sm_count = 0;
         int sub_rows = 0;
@@ -72,14 +78,20 @@ private:
         int32_t* ids = nullptr;
         ExpertBufs eb;
         float* ex_rows = nullptr;
+        prefill::mmq::Context* mmq_ctx = nullptr;
+        void* mmq_xq_g = nullptr;
+        float* mmq_up = nullptr;
+        int32_t* mmq_ident = nullptr;
     };
 
     void free_read_bufs();
-    uint64_t peer_bytes(int rows, int sub_rows) const;
+    uint64_t peer_bytes(int rows, int sub_rows, bool mmq_backend) const;
+    size_t bounce_out_offset() const;
 
     Mistral5Model& m_;
     int main_sms_ = 0;
     bool eligible_ = false;
+    bool any_mmq_ = false;
     bool all_p2p_ = true;
     bool active_ = false;
     int rows_ = 0;
@@ -89,6 +101,7 @@ private:
     cudaEvent_t inputs_ready_ = nullptr;
     std::vector<Card> cards_;
     std::vector<void*> main_bufs_;
+    void* main_xq_mmq_ = nullptr;
     uint8_t* is_peer_dev_ = nullptr;
     int32_t* ids_local_ = nullptr;
     int32_t* ids_peer_ = nullptr;
