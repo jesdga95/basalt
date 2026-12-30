@@ -32,6 +32,13 @@ class TestCheckpointXing41(unittest.TestCase):
             kv = meta["gguf_kv"]
             self.assertEqual(meta["arch"], "xing41")
             self.assertEqual(kv["general.architecture"], "xing41")
+            self.assertEqual(kv["general.license"], "apache-2.0")
+            self.assertEqual(meta["license"]["spdx"], "Apache-2.0")
+            self.assertIn("Xing4.1-Flash", meta["license"]["upstream"])
+            self.assertIn("modifications", meta["converter"])
+            meta_raw = mf.read("meta").decode("utf-8")
+            for forbidden in ("/home/", "/workspace/", "/tmp/", "local_only"):
+                self.assertNotIn(forbidden, meta_raw)
             self.assertEqual(kv["xing41.block_count"], 6)
             self.assertEqual(kv["xing41.leading_dense_block_count"], 1)
             self.assertEqual(kv["xing41.attention.indexer.types"], [1, 1, 0, 0, 0, 1])

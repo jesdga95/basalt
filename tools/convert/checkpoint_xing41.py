@@ -318,8 +318,7 @@ def model_kv(meta_dir: pathlib.Path, cfg: dict, name: str, expert_format: str) -
     idx_types = resolve_indexer_types(cfg)
 
     kv: dict = {"general.architecture": ARCH, "general.type": "model", "general.name": name}
-    if "license" in card:
-        kv["general.license"] = card["license"]
+    kv["general.license"] = str(card.get("license") or "apache-2.0")
     if "temperature" in gen:
         kv["general.sampling.temp"] = C.f32(gen["temperature"])
     if "top_p" in gen:
@@ -390,14 +389,22 @@ class ShardProvider:
         self.revision = revision
         self.tmp_dir = tmp_dir
         self.delete_after = delete_after
+        self.resolved_revision = revision or ""
         self.meta_dir = local_dir if local_dir is not None else (tmp_dir / "hf_meta")
         if self.hf_repo is not None:
             self.meta_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                from huggingface_hub import HfApi
+                info = HfApi().model_info(self.hf_repo, revision=self.revision)
+                if getattr(info, "sha", None):
+                    self.resolved_revision = str(info.sha)
+            except Exception:
+                pass
             for fname in ("config.json", "model.safetensors.index.json", "tokenizer.json", "tokenizer_config.json"):
-                _fetch_hf_file(self.hf_repo, fname, self.meta_dir, self.revision)
+                _fetch_hf_file(self.hf_repo, fname, self.meta_dir, self.resolved_revision or self.revision)
             for opt in ("generation_config.json", "chat_template.jinja", "README.md"):
                 try:
-                    _fetch_hf_file(self.hf_repo, opt, self.meta_dir, self.revision)
+                    _fetch_hf_file(self.hf_repo, opt, self.meta_dir, self.resolved_revision or self.revision)
                 except Exception:
                     pass
         self.config = json.loads((self.meta_dir / "config.json").read_text(encoding="utf-8"))
@@ -418,7 +425,7 @@ class ShardProvider:
                 raise S.ConvertError(f"missing shard: {p}")
             return p
         assert self.hf_repo is not None
-        return _fetch_hf_file(self.hf_repo, shard_name, self.meta_dir, self.revision)
+        return _fetch_hf_file(self.hf_repo, shard_name, self.meta_dir, self.resolved_revision or self.revision)
 
     def release(self, shard_path: pathlib.Path) -> None:
         if self.delete_after and shard_path.is_file():
@@ -433,6 +440,7 @@ def convert_xing41(
     expert_format: str = "nvfp4",
     dense_format: str = "q8_0",
     name: str | None = None,
+    base_model: str | None = None,
     force: bool = False,
     stream_delete: bool = False,
 ) -> pathlib.Path:
@@ -599,6 +607,7 @@ def convert_xing41(
                     "offset": off,
                 }
 
+            upstream_id = base_model or hf_repo or "XingChen-AGI/Xing4.1-Flash"
             meta = {
                 "format": "basalt",
                 "version": 2,
@@ -606,14 +615,32 @@ def convert_xing41(
                 "arch": ARCH,
                 "converter": {
                     "tool": "tools/convert/checkpoint_xing41.py",
+                    "base_model": upstream_id,
+                    "base_revision": provider.resolved_revision,
                     "expert_format": expert_format,
                     "dense_format": dense_format,
+                    "modifications": (
+                        f"Deterministic BF16 -> {expert_format.upper()} routed experts + "
+                        f"{dense_format.upper()} dense projections; Layer {n_layers} MTP omitted; "
+                        "no calibration, fine-tuning, or retraining."
+                    ),
                 },
                 "gguf_kv": kv,
                 "tensors": tens,
-                "license": {"name": "Apache License 2.0"},
+                "license": {
+                    "name": "Apache License 2.0",
+                    "spdx": "Apache-2.0",
+                    "url": "https://www.apache.org/licenses/LICENSE-2.0",
+                    "upstream": f"https://huggingface.co/{upstream_id}",
+                    "copyright": "Copyright (c) 2026 China Telecom Artificial Intelligence Technology (Beijing) Co., Ltd.",
+                },
             }
-            w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            meta_bytes = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            meta_text = meta_bytes.decode("utf-8")
+            for forbidden in ("/home/", "/workspace/", "/tmp/", "local_only"):
+                if forbidden in meta_text:
+                    raise S.ConvertError(f"pack meta hygiene check failed: found forbidden token {forbidden!r}")
+            w.add_bytes("meta", meta_bytes)
         w.close()
         ok = True
     finally:
@@ -654,6 +681,7 @@ def main() -> int:
     ap.add_argument("--expert-format", choices=("nvfp4", "q8_0"), default="nvfp4")
     ap.add_argument("--dense-format", choices=("q8_0", "bf16", "f32"), default="q8_0")
     ap.add_argument("--name", default=None)
+    ap.add_argument("--base-model", default=None, help="Upstream HF repo ID recorded in pack metadata")
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--stream-delete", action="store_true", help="Delete local shards after packing")
     args = ap.parse_args()
@@ -665,6 +693,7 @@ def main() -> int:
         expert_format=args.expert_format,
         dense_format=args.dense_format,
         name=args.name,
+        base_model=args.base_model,
         force=args.force,
         stream_delete=args.stream_delete,
     )
