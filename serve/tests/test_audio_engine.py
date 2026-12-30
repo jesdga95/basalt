@@ -15,6 +15,7 @@ import numpy as np
 from serve.audio_input import encode_projected
 from serve.engine.audio import Audio, AudioError, SpeechRow, attach_rows, codebook, prefix_beam, project_rows
 from serve.engine.waveform import waveform
+from serve.util.lazy import Lazy
 from serve.util.text import ByteTokenizer
 from tools.tokenizer import Tokenizer
 
@@ -82,7 +83,7 @@ class Projection(unittest.TestCase):
                              b"SVE1" + struct.pack("<4s4iifif", b"SVE2", 3, 17, 2, 0, 17, .75, 23, .25))
 
     def test_lazy_load_and_release_on_errors(self):
-        tok = Tokenizer(["b", "a"], [])
+        tok = Lazy(lambda: Tokenizer(["b", "a"], []))
         audio = Audio("demo.basalt", tok)
         data = wav(bytes(3200))
         scores = np.array([[2., 0., -10., -10.], [-10., -10., 5., -10.], [0., 4., -10., -10.]])
@@ -92,8 +93,10 @@ class Projection(unittest.TestCase):
                 audio.project(data)
             self.assertEqual(exc.exception.status, 429)
             load.assert_not_called()
-            self.assertEqual(audio.project(data), (1, 0))
+            self.assertFalse(tok.built)
             self.assertEqual(audio.transcribe(data), "ab")
+            self.assertTrue(tok.built)
+            self.assertEqual(audio.project(data), (1, 0))
             infer.return_value = np.zeros((1, 2))
             with self.assertRaises(AudioError):
                 audio.project(data)

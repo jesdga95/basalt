@@ -5,6 +5,8 @@ import os
 import threading
 from pathlib import Path
 
+from serve.util.lazy import Lazy
+
 AUDIO_BYTES = 25 * 1024 * 1024
 
 
@@ -99,9 +101,13 @@ class Audio:
         # Short clips use narrow matrix products. Set the default before NumPy initializes OpenBLAS.
         os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
         self.path = Path(path)
-        self.tok = tok
+        self._tok = tok
         self.weights = None
         self.turn = threading.Lock()
+
+    @property
+    def tok(self):
+        return self._tok.get() if isinstance(self._tok, Lazy) else self._tok
 
     def project(self, data: bytes) -> tuple[int, ...]:
         from serve.engine.acoustic import is_glm, logits
@@ -130,7 +136,8 @@ class Audio:
             self.turn.release()
 
     def transcribe(self, data: bytes) -> str:
-        return self.tok.decode(list(self.project(data)))
+        ids = self.project(data)
+        return self.tok.decode(list(ids))
 
 
 def attach_rows(ids, embeddings):
