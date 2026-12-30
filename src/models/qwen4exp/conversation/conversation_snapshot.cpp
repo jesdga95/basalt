@@ -275,7 +275,10 @@ bool staged_paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, v
 // end. Bytes [at, at + n) of the image side against the array's pages (to_dev: the image is the source).
 bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
     if (!n) return true;
-    const bool stageable = pageable_host(image);
+    // Like the other pageable-copy workarounds (ExpertCache::bounce, map_copy_target), stage only on an integrated
+    // GPU: the synchronous pageable copy was only seen to stall there, and on a discrete card staging adds a host
+    // copy to every chunk of every park and restore.
+    const bool stageable = any_integrated_device() && pageable_host(image);
     if (!to_dev && !stageable) map_copy_target(image, n);
     if (stageable) {
         if (StageBuffer* stage = take_stage(page)) {
