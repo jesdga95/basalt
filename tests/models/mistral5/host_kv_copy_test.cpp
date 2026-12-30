@@ -2,11 +2,9 @@
 // threshold and across 16 MiB ConversationBuffer segments, compared against cudaMemcpy reads.
 #include <cuda_runtime.h>
 
-#define private public
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "models/mistral5/session_internal.hpp"
-#undef private
 
 #include "basalt/core/conversation_buffer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -41,7 +39,8 @@ std::vector<uint8_t> read_saved(const core::ConversationKv& kv, size_t bytes) {
 
 }  // namespace
 
-int main() {
+struct HostKvCopyTestAccess {
+static int run() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1 || cudaSetDevice(0) != cudaSuccess) {
         std::printf("SKIP  no CUDA device\n");
@@ -168,3 +167,6 @@ int main() {
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
+};
+
+int main() { return HostKvCopyTestAccess::run(); }
