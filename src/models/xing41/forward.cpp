@@ -140,7 +140,7 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     }
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols) + kQ8Slack;
     if (pack.has_dense_stq) {
-        const int64_t mk = std::max<int64_t>({pack.dense_stq_max_k, pack.dense_stq_max_ff, 128});
+        const int64_t mk = std::max<int64_t>({2 * pack.dense_stq_max_k, pack.dense_stq_max_ff, 128});
         const int64_t mo = std::max<int64_t>({pack.dense_stq_max_out, pack.dense_stq_max_ff, 128});
         bytes += kernels::stq_decode_scratch_bytes(kExpertRows, mk, mo);
     }

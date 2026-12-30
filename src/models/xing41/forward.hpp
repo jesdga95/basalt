@@ -182,6 +182,7 @@ private:
     bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err,
                   bool xq_ready = false);
     bool init_dense_stq_decode(std::string& err);
+    bool ensure_dense_stq_prompt(int chunk, std::string& err);
     bool proj_dense_stq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err);
     bool run_dense_stq_mlp(const DevTensor& wg, const DevTensor& wu, const DevTensor& wd, const float* x, float* y,
                            int T, int ff_dim, int embd_dim, std::string& err);

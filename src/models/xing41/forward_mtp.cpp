@@ -353,8 +353,8 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     const DevTensor* w_shu = sh > 0 ? model_.tensor("mtp.ffn_up_shexp.weight") : nullptr;
     const DevTensor* w_shd = sh > 0 ? model_.tensor("mtp.ffn_down_shexp.weight") : nullptr;
     const bool sh_all_stq = w_shg && w_shu && w_shd && w_shg->dense_stq && w_shu->dense_stq && w_shd->dense_stq;
-    const bool need_mtp_q8 = !model_.mtp_is_stq() || (sh > 0 && !sh_all_stq && w_shg && !w_shg->dense_stq &&
-                                                      w_shg->type != 0 && w_shg->type != 30);
+    auto wants_q8 = [](const DevTensor* w) { return w && !w->dense_stq && w->type != 0 && w->type != 30; };
+    const bool need_mtp_q8 = !model_.mtp_is_stq() || (sh > 0 && !sh_all_stq && (wants_q8(w_shg) || wants_q8(w_shu)));
     if (need_mtp_q8) kernels::native_quantize_q8_1(s_.normed, mtp_x_q8_, E, 1, st);
 
     int32_t uniq[kMaxExpertsPerToken];

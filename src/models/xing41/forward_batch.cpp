@@ -47,12 +47,27 @@ bool XingForward::init_dense_stq_decode(std::string& err) {
     if (stq_dec_base_) return true;
     const Pack& p = model_.pack();
     if (!p.has_dense_stq) return true;
-    const int64_t mk = std::max<int64_t>({p.dense_stq_max_k, p.dense_stq_max_ff, 128});
+    // stq_dense_mlp requires sc.max_k >= 2 * gate.K (dual gate+up activation tiles).
+    const int64_t mk = std::max<int64_t>({2 * p.dense_stq_max_k, p.dense_stq_max_ff, 128});
     const int64_t mo = std::max<int64_t>({p.dense_stq_max_out, p.dense_stq_max_ff, 128});
     const size_t bytes = kernels::stq_decode_scratch_bytes(kExpertRows, mk, mo);
     if (!ck(cudaMalloc(&stq_dec_base_, bytes), "dense STQ decode scratch", err)) return false;
     kernels::stq_decode_scratch_init(stq_dec_scr_, stq_dec_base_, kExpertRows, mk, mo);
     held_bytes_ += bytes;
+    return true;
+}
+
+bool XingForward::ensure_dense_stq_prompt(int chunk, std::string& err) {
+    if (stq_pmt_base_ && stq_pmt_rows_ >= chunk) return true;
+    free_dense_stq_prompt_scratch();
+    const Pack& p = model_.pack();
+    const int64_t me = std::max<int64_t>(p.dense_stq_max_k, 128);
+    const int64_t mf = std::max<int64_t>({p.dense_stq_max_ff, (int64_t) chunk, 128});
+    const size_t bytes = kernels::stq_prompt_scratch_bytes(chunk, me, mf);
+    if (!ck(cudaMalloc(&stq_pmt_base_, bytes), "dense STQ prompt scratch", err)) return false;
+    kernels::stq_prompt_scratch_init(stq_pmt_scr_, stq_pmt_base_, chunk, me, mf);
+    stq_pmt_bytes_ = bytes;
+    stq_pmt_rows_ = chunk;
     return true;
 }
 
@@ -83,18 +98,7 @@ bool XingForward::proj_dense_stq(const DevTensor& w, const float* x, float* y, i
         kernels::stq_dense_gemm(m, x, /*x_bf16=*/false, y, N, T, stq_dec_scr_, st);
         return true;
     }
-    const int chunk = std::min(T, kAttStripe);
-    if (!stq_pmt_base_ || stq_pmt_rows_ < chunk) {
-        free_dense_stq_prompt_scratch();
-        const Pack& p = model_.pack();
-        const int64_t me = std::max<int64_t>({p.dense_stq_max_k, (int64_t) K, 128});
-        const int64_t mf = std::max<int64_t>({p.dense_stq_max_ff, (int64_t) chunk, 128});
-        const size_t bytes = kernels::stq_prompt_scratch_bytes(chunk, me, mf);
-        if (!ck(cudaMalloc(&stq_pmt_base_, bytes), "dense STQ prompt scratch", err)) return false;
-        kernels::stq_prompt_scratch_init(stq_pmt_scr_, stq_pmt_base_, chunk, me, mf);
-        stq_pmt_bytes_ = bytes;
-        stq_pmt_rows_ = chunk;
-    }
+    if (!ensure_dense_stq_prompt(std::min(T, kAttStripe), err)) return false;
     for (int t0 = 0; t0 < T; t0 += stq_pmt_rows_) {
         const int nt = std::min(stq_pmt_rows_, T - t0);
         kernels::stq_prompt_gemm(m, x + (size_t) t0 * (size_t) K, /*x_bf16=*/false, y + (size_t) t0 * (size_t) N, N,
@@ -114,18 +118,7 @@ bool XingForward::run_dense_stq_mlp(const DevTensor& wg, const DevTensor& wu, co
         kernels::stq_dense_mlp(mg, mu, md, x, /*x_bf16=*/false, y, embd_dim, T, stq_dec_scr_, st);
         return true;
     }
-    const int chunk = std::min(T, kAttStripe);
-    if (!stq_pmt_base_ || stq_pmt_rows_ < chunk) {
-        free_dense_stq_prompt_scratch();
-        const Pack& p = model_.pack();
-        const int64_t me = std::max<int64_t>({p.dense_stq_max_k, (int64_t) embd_dim, 128});
-        const int64_t mf = std::max<int64_t>({p.dense_stq_max_ff, (int64_t) ff_dim, (int64_t) chunk, 128});
-        const size_t bytes = kernels::stq_prompt_scratch_bytes(chunk, me, mf);
-        if (!ck(cudaMalloc(&stq_pmt_base_, bytes), "dense STQ prompt scratch", err)) return false;
-        kernels::stq_prompt_scratch_init(stq_pmt_scr_, stq_pmt_base_, chunk, me, mf);
-        stq_pmt_bytes_ = bytes;
-        stq_pmt_rows_ = chunk;
-    }
+    if (!ensure_dense_stq_prompt(std::min(T, kAttStripe), err)) return false;
     for (int t0 = 0; t0 < T; t0 += stq_pmt_rows_) {
         const int nt = std::min(stq_pmt_rows_, T - t0);
         kernels::stq_prompt_mlp(mg, mu, md, x + (size_t) t0 * (size_t) embd_dim, /*x_bf16=*/false,

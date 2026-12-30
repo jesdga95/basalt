@@ -209,8 +209,7 @@ bool PromptMoe::ensure_stq_buffers(int tokens, bool need_peer_acc, std::string& 
         }
         if (cudaHostAlloc(reinterpret_cast<void**>(&stq_v8_plan_h_), sp.v8_plan_words * sizeof(uint32_t),
                           cudaHostAllocDefault) != cudaSuccess) {
-            cudaFree(stq_base_);
-            stq_base_ = nullptr;
+            release_stq_buffers();
             err = "xing41 stq prompt: failed allocating pinned v8 batch plan";
             return false;
         }
@@ -223,8 +222,7 @@ bool PromptMoe::ensure_stq_buffers(int tokens, bool need_peer_acc, std::string& 
     if (cudaMemcpyAsync(stq_ident_, ident.data(), ident.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) !=
             cudaSuccess ||
         cudaStreamSynchronize(stream_) != cudaSuccess) {
-        cudaFree(stq_base_);
-        stq_base_ = nullptr;
+        release_stq_buffers();
         err = "xing41 stq prompt: failed initializing identity map";
         return false;
     }
@@ -499,6 +497,10 @@ bool PromptMoe::routed_stq(int il, int T, const float* x, const int32_t* ids, co
             const size_t off_gui = off_dn + (size_t) ng;
             const size_t off_di = off_gui + (size_t) ng;
             const size_t total_words = off_di + (size_t) ng;
+            if (plan_off + total_words > stq_v8_plan_words_) {
+                err = "xing41 stq prompt: Phase-1 v8 plan buffer overflow";
+                return false;
+            }
             uint32_t* const hp = stq_v8_plan_h_ + plan_off;
             uint32_t* const dp = stq_v8_plan_ + plan_off;
             std::memcpy(hp, ptr.data(), (size_t) ng * sizeof(unsigned long long));
