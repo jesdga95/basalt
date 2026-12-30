@@ -40,7 +40,6 @@ constexpr int prompt_grid(int64_t interval) {
 /// The most rows of a start's prompt chunks, which its buffers and rings are sized for. Tensor mode reads two chunks at a
 /// time, so each card holds two sets of buffers: it stays on the smaller grid.
 inline int chunk_rows(const Geometry& g) { return g.tensor ? kCheckpointGrid : kChunk; }
-inline int prompt_grid(const Geometry& g, int64_t interval) { return g.tensor ? kCheckpointGrid : prompt_grid(interval); }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
@@ -91,13 +90,21 @@ inline bool share_head_window(int rows, int64_t pos, int64_t mirrored, int64_t r
 }
 
 // Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
-// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+// the others in its unused projection matrix, kCheckpointGrid rows of each (prompt_grid below). STQ and MXFP8 use the
+// second sum buffer for layer inputs.
 inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
-    if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (pack.geo.tensor || pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
     if (!draft) return true;
     int taps = 0;
     for (int l : kTapLayers) taps += l >= cut.begin(1);
-    return (taps - 1) * chunk_rows(pack.geo) <= pack.geo.n_embd;
+    return (taps - 1) * kCheckpointGrid <= pack.geo.n_embd;
+}
+
+/// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
+/// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
+/// Tensor mode has buffers for no more (chunk_rows).
+inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
+    return pack.geo.tensor || split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval);
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an

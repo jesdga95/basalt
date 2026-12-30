@@ -645,7 +645,7 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
     if (cudaStreamSynchronize(stream_) != cudaSuccess || !ts.sync()) throw std::runtime_error("a card's stream failed before the prompt");
     const bool two = !r.beside && !r.between;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
-    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
     int rows[2] = {}, done = t0, k = 0;
     for (int t = t0; t < r.n_tokens;) {
         const int64_t at = r.pos + t;

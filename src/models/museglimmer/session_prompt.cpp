@@ -67,7 +67,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     bool staged = false;
     const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);   // the read's stop
     int windows = 0;
-    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
+    const int grid = prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every);
     if (r.n_images > 0) {
         m_.encoder().release();   // the prompt path's buffers back, should a request read rows without images_done
         m_.pair_encoder().release();
@@ -506,7 +506,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     if (ds_) ds_->rewind(pos);   // discard the previous offer but keep live rows before the picture
     std::string err;
     const int E = g_.n_embd;
-    const int grid = prompt_grid(g_, m_.flags().prompt_cache_every);
+    const int grid = std::min(prompt_grid(m_.flags().prompt_cache_every), chunk_rows(g_));
     for (int t0 = 0; t0 < n_rows;) {   // pieces of the canonical grid, as prefill_chunk reads a prompt
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / grid + 1) * grid - at);
