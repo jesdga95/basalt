@@ -533,7 +533,7 @@ public:
         // instead of reading its history again (see `slot_source` in the request path).
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
-        bool no_disk = false;          ///< never write this slot's conversation to the disk tier (monotone until reset)
+        bool no_disk = false;          ///< never write this slot's conversation to the disk tier (until another one starts here)
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         ParkRefusal park_refusal = ParkRefusal::None;

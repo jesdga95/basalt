@@ -1,4 +1,5 @@
-// nodisk=1 stays with a conversation wherever it moves between slots and the RAM tier, and with no other one.
+// nodisk=1 stays with a conversation wherever it moves between slots and the RAM tier, and with no other one: a request
+// that only shares its start with it is written to disk as usual.
 #include "serving_session_fixture.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
@@ -58,7 +59,7 @@ void serving_session_nodisk() {
             check(request(fixture, "BGEN", (int) to, 4, false, handle) == 8192, "a second slot starts at the first one's checkpoint");
             check(rt.conversations->size() == 1, "the shared checkpoint's image stays in RAM");
             check(rt.conversations->take(0).no_disk == no_disk, "a checkpoint's image keeps its slot's nodisk flag");
-            check(rt.bs[to].no_disk == no_disk, "the receiving slot inherits the flag without asking for it");
+            check(!rt.bs[to].no_disk, "a request that starts at another conversation's checkpoint does not take its flag");
             fixture.finish();
         }
     // A read that gives way, in a slot whose last conversation had the opposite flag: a batch admission, then a solo request.
@@ -94,8 +95,41 @@ void serving_session_nodisk() {
         request(fixture, "SGEN", 0, 4, no_disk, handle);
         check(rt.live_no_disk == no_disk && !rt.bs[0].cached, "the solo session holds the conversation itself");
         check(request(fixture, "BGEN", 1, 4, false, handle) == 8192, "the slot starts at the solo session's checkpoint");
-        check(rt.bs[1].no_disk == no_disk, "a branch of the solo session takes that conversation's flag");
+        check(!rt.bs[1].no_disk, "a branch of the solo session does not take that conversation's flag");
         fixture.finish();
+    }
+    // A guest's nodisk conversation and one without it that share a long start: the second one reads only its own part, in
+    // another slot (copied cells or a RAM image) or from the parked guest, and reaches the disk without a token of the guest.
+    for (const int way : {0, 1, 2}) {
+        constexpr int64_t kShared = 8192;
+        Fixture fixture(way == 0, 16 << 20, 2);
+        auto& rt = *fixture.runtime;
+        const std::string shared = dir + "-shared-" + std::to_string(way);
+        check(rt.disk.open(shared, 17, 16 << 20, fixture.error), "the shared start's disk tier opens");
+        std::vector<int32_t> guest(kShared, 37), local(kShared, 37);
+        guest.insert(guest.end(), 2049, 41);
+        local.insert(local.end(), 2049, 43);
+        if (way == 2) {   // the guest is parked in RAM, with the checkpoint at the end of the shared start
+            auto parked = fixture.image({guest.begin(), guest.end() - 1});
+            parked.checkpoints.insert(parked.checkpoints.begin(), fixture.image({guest.begin(), guest.begin() + kShared}).live);
+            parked.no_disk = true;
+            check(rt.conversations->put(std::move(parked)), "the guest's conversation parks");
+        } else {
+            fixture.hold(local);   // a prompt that waits: the guest's read saves the start they share
+            request(fixture, "BGEN", 0, 4, true, fixture.hold(guest));
+            fixture.finish();
+            check(rt.bs[0].no_disk, "the guest's slot has the flag");
+        }
+        check(request(fixture, "BGEN", 1, 4, false, fixture.hold(local)) == kShared, "the local request starts at the shared checkpoint");
+        check(!rt.bs[1].no_disk, "it does not take the guest's flag");
+        fixture.finish();
+        rt.spill_to_disk(/*at_exit=*/true, SIZE_MAX);
+        rt.disk.flush();
+        check(rt.disk.stats().written == 1, "the local conversation reaches the disk and the guest's does not");
+        check(rt.disk.best(local.data(), local.size(), {}, 0).tokens > kShared, "the file holds the local conversation");
+        check(rt.disk.best(guest.data(), guest.size(), {}, 0).tokens <= kShared, "the file holds none of the guest's own tokens");
+        std::error_code gone;
+        std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(shared.c_str())), gone);
     }
     // A nodisk conversation in RAM that a returning image pushes out leaves without a copy on disk.
     for (const bool no_disk : {true, false}) {

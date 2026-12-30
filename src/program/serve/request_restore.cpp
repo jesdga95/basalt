@@ -678,9 +678,12 @@ Flow Request::restore() {
     if (resume == 0) {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
-        runtime_.live_no_disk = false;
     }
-    if (req_no_disk) runtime_.live_no_disk = true;
+    // nodisk stays with a conversation that goes on at its end. A request that starts at a checkpoint is a conversation of
+    // its own: what it takes over is the start of its own prompt, so only its own nodisk=1 keeps it off the disk.
+    const bool branches = resume == 0 || !from_live ||
+        std::any_of(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) { return (int64_t) c.ids.size() == resume; });
+    runtime_.live_no_disk = req_no_disk != 0 || (runtime_.live_no_disk && !branches);
     runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
