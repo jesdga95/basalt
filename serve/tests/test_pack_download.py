@@ -400,6 +400,40 @@ class FakeOrigin(unittest.TestCase):
             self.assertEqual(rec["state"], "cancelled")
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
+    def test_a_cancel_during_the_pack_lookup_wins_over_a_pause(self):
+        from unittest import mock
+        mgr, out = Manager(), {}
+        with tempfile.TemporaryDirectory() as tmp:
+            entered, release = threading.Event(), threading.Event()
+
+            def slow_pick(repo, model_id, timeout=30.0):
+                entered.set()
+                release.wait(10)
+                return [("Cancel-Model.basalt", 10)]
+
+            part = Path(tmp) / "Cancel-Model.basalt.part"
+            part.write_bytes(b"c" * 5)
+
+            def start():
+                try:
+                    out["started"] = mgr.start("Cancel-Model", "x/Cancel-Basalt", tmp)
+                except Exception as e:  # noqa: BLE001 - the assertion below reports what the lookup ended in
+                    out["error"] = e
+
+            with mock.patch.object(pack_download, "pick_pack", side_effect=slow_pick):
+                worker = threading.Thread(target=start)
+                worker.start()
+                self.assertTrue(entered.wait(5), "the pack lookup started")
+                self.assertTrue(mgr.pause("Cancel-Model"), "a lookup can be paused")
+                self.assertTrue(mgr.cancel("Cancel-Model"), "a lookup can be cancelled")
+                release.set()
+                worker.join(5)
+            self.assertNotIn("error", out, str(out.get("error")))
+            self.assertEqual(out["started"]["state"], "cancelled", "the cancel is not dropped behind the pause")
+            rec = mgr.snapshot()["Cancel-Model"]
+            self.assertEqual(rec["state"], "cancelled")
+            self.assertFalse(part.exists(), "the partial file goes with the cancel")
+
     def test_one_download_at_a_time(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:

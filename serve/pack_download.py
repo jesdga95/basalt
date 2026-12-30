@@ -342,6 +342,8 @@ class Manager:
         name = parts[0][0]
         target = folder / name
         total = _parts_total(parts)
+        if self._cancel_started(model_id, folder, parts):
+            return {"model": model_id, "file": name, "size": total, "state": "cancelled"}
         if all((folder / part).is_file() for part, _ in parts):
             for part, _ in parts:
                 _drop_part((folder / part).with_name(part + ".part"))  # the sidecars an interrupted promotion left
@@ -371,6 +373,8 @@ class Manager:
             self._update(model_id, state="failed", error=why)
             raise DownloadError(f"not enough disk space: {why}", 507)
         self._update(model_id, state="downloading", file=name, total=total, done=done, parts=parts)
+        if self._cancel_started(model_id, folder, parts):
+            return {"model": model_id, "file": name, "size": total, "state": "cancelled"}
         if self._is_paused(model_id):
             self._update(model_id, state="paused", speed=0)
             return {"model": model_id, "file": name, "size": total, "state": "paused"}
@@ -388,6 +392,18 @@ class Manager:
         with self.lock:
             rec = self.records.get(model_id)
             return bool(rec is not None and rec.get("paused"))
+
+    def _cancel_started(self, model_id: str, folder: Path, parts: list) -> bool:
+        """True when the download was cancelled while the pack was still being looked up: the record becomes
+        cancelled and its parts go, even when a pause landed in the same window."""
+        with self.lock:
+            rec = self.records.get(model_id)
+            if rec is None or not rec.get("cancel"):
+                return False
+            rec.update(state="cancelled", speed=0, validator=None, parts=parts)
+        for part, _ in parts:
+            _drop_part((folder / part).with_name(part + ".part"))
+        return True
 
     def _unlink_part(self, rec: dict) -> None:
         """Drop the partial bytes of a pack — every part's — and their source sidecars."""
