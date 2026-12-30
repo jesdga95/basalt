@@ -1,0 +1,283 @@
+name: API, tool calling or generation quality
+description: Report client incompatibility, malformed tool calls, incorrect output or vision failures.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![Basalt API, tools & generation quality](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-api.png)
+
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the client or model and the unexpected behavior in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to share a minimal request</summary>
+
+        **Tip** — Use a synthetic prompt and remove authentication headers. Include the endpoint, streaming mode and expected output. For tool calls, include the schema and returned arguments.
+
+        [API reference](https://github.com/jesdga95/basalt/blob/main/docs/api.md)
+
+        **Steps you can copy and adapt**
+
+        ```markdown
+        1. Identify the client and endpoint.
+        2. Send a minimal request using synthetic data.
+        3. Compare the response with the expected output.
+        ```
+
+        </details>
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Problem description](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-problem-description.png)
+  - type: dropdown
+    id: behavior
+    attributes:
+      label: Affected behavior
+      description: Choose the closest match.
+      options:
+        - API compatibility or streaming
+        - Tool calling or structured output
+        - Generation or reasoning quality
+        - Image, audio or video input
+        - Other output problem
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual behavior
+      description: >-
+        Compare the expected and actual output. Mention silent corruption, affected models, the impact
+        on your client and any workaround.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Release tag or commit SHA. For a failed install, give the version you tried.
+    validations:
+      required: true
+  - type: dropdown
+    id: tested-versions
+    attributes:
+      label: Versions tested
+      description: Choose the closest match for this workload. No additional testing is required.
+      options:
+        - Latest release only
+        - Current main only
+        - Both latest release and current main
+        - Older release only
+        - Custom build or fork
+        - Unable to retest
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Reproduction and frequency](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-reproduction-and-frequency.png)
+  - type: dropdown
+    id: frequency
+    attributes:
+      label: Frequency
+      description: How often does this happen?
+      options:
+        - Every time
+        - Often
+        - Occasionally
+        - Once
+        - Unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: regression
+    attributes:
+      label: Regression status
+      description: Has this worked with the same setup before?
+      options:
+        - Previously worked
+        - Never worked
+        - First attempt or unknown
+  - type: input
+    id: history
+    attributes:
+      label: Version comparison
+      description: >-
+        Give the last working and first failing versions if known. Mention any changes to the pack, driver
+        or flags.
+  - type: textarea
+    id: example
+    attributes:
+      label: Minimal example
+      description: >-
+        Share sanitized steps or a synthetic prompt. Include the client endpoint and streaming mode for API
+        calls. If known, say how often it failed (e.g. 4 of 5) and whether it happens with defaults.
+      placeholder: |
+        1. Send a synthetic prompt to …
+        2. Use these settings …
+        3. Observe …
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-system-environment.png)
+
+        **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
+        The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
+        Older NVIDIA GPUs can only host peer experts or run the vision encoder in supported builds.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: GPU configuration
+      description: Choose the mode used for this run.
+      options:
+        - Single discrete GPU
+        - Integrated GPU
+        - Peer
+        - Split
+        - Tensor
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Collect system details or copy a Markdown table</summary>
+
+        If available, run [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy only the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+
+        For multiple GPUs, identify each device by index and role. For integrated GPUs, note shared memory.
+        Alternatively, fill in the rows you know.
+
+        ```markdown
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | CPU architecture (if known) | |
+        | Installation method (if known) | |
+        | Primary GPU and VRAM | |
+        | Peer GPU(s) and VRAM per device | |
+        | Vision sidecar GPU and VRAM | |
+        | GPU mode and device order | |
+        | Shared memory (if applicable) | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit | |
+        ```
+
+        </details>
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software details
+      description: >-
+        Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
+        per device, RAM and driver. If known, add CPU architecture, installation method and CUDA toolkit.
+      placeholder: OS, GPU roles and memory per device, shared memory if applicable, RAM, driver, toolkit
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![04. Model and client](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-04-model-and-client.png)
+  - type: dropdown
+    id: origin
+    attributes:
+      label: Model source
+      description: Where did the pack come from?
+      options:
+        - Official pack
+        - Community pack
+        - Self-converted
+        - Custom or modified
+        - Other or unknown
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and pack
+      description: >-
+        Give the model, quantization and pack link or revision. Mention community or custom conversions,
+        adapters and any drafter.
+  - type: input
+    id: client
+    attributes:
+      label: Client or frontend
+      description: Give the application and version, such as the CLI, Web UI, OpenCode or a custom API client.
+  - type: textarea
+    id: sampling
+    attributes:
+      label: Generation settings
+      description: >-
+        Include temperature, seed, context length, reasoning settings and whether a fresh conversation
+        behaves differently.
+  - type: markdown
+    attributes:
+      value: |
+        ![05. Diagnostics and logs](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-05-diagnostics-and-logs.png)
+  - type: textarea
+    id: config
+    attributes:
+      label: Launch command or configuration
+      description: >-
+        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
+        decoding. Remove secrets.
+      render: text
+  - type: textarea
+    id: payload
+    attributes:
+      label: Request or tool schema
+      description: Paste a minimal JSON example with dummy values. Remove headers, private messages and file contents.
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: >-
+        Paste a short redacted startup summary and the first error with surrounding lines. Attach longer
+        logs below.
+      render: text
+  - type: upload
+    id: attachments
+    attributes:
+      label: Diagnostic files
+      description: Check logs and screenshots for keys, user names, private paths and prompts before uploading.
+    validations:
+      required: false
+      accept: ".log,.txt,.png,.jpg,.zip"
+  - type: markdown
+    attributes:
+      value: |
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-06-final-checks.png)
+  - type: textarea
+    id: related
+    attributes:
+      label: Related issues, pull requests or commits
+      description: Link related reports or possible fixes. Mention any differences or retest results.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true

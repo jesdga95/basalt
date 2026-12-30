@@ -238,11 +238,13 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     float *dq = nullptr, *dg = nullptr, *dscr = nullptr;
     int32_t* dpos = nullptr;
     uint16_t* dact = nullptr;
+    const size_t scr_bytes = mg::attn_scratch_floats(rows, H, HD) * 4;
+    const size_t act_bytes = (size_t) rows * H * HD * 2;
     ck(cudaMalloc(&dq, q.size() * 4));
     ck(cudaMalloc(&dg, gate.size() * 4));
     ck(cudaMalloc(&dpos, (size_t) rows * 4));
-    ck(cudaMalloc(&dscr, mg::attn_scratch_floats(rows, H, HD) * 4));
-    ck(cudaMalloc(&dact, (size_t) rows * H * HD * 2));
+    ck(cudaMalloc(&dscr, scr_bytes));
+    ck(cudaMalloc(&dact, act_bytes));
     ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dpos, cs.pos.data(), (size_t) rows * 4, cudaMemcpyHostToDevice));
@@ -274,12 +276,17 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         a.kv.c[0] = {d_k[0], d_v[0], cs.cap, kv_cs, kv_cs};
     }
 
+    // Poison scratch and output with 0xFF (BF16 -NaN) before each launch so stale or unwritten elements always fail.
+    ck(cudaMemset(dscr, 0xFF, scr_bytes));
+    ck(cudaMemset(dact, 0xFF, act_bytes));
     mg::attn_decode(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     std::vector<uint16_t> got((size_t) rows * H * HD);
     ck(cudaMemcpy(got.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
 
-    // Bitwise reference: run every single row alone with rows = 1 (RG = 1)
+    // Bitwise reference: run every single row alone with rows = 1 (RG = 1) into freshly poisoned buffers.
+    ck(cudaMemset(dscr, 0xFF, scr_bytes));
+    ck(cudaMemset(dact, 0xFF, act_bytes));
     std::vector<uint16_t> solo((size_t) rows * H * HD);
     for (int r = 0; r < rows; ++r) {
         int seg = 0, acc = 0;
@@ -302,8 +309,11 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
 
     const uint64_t out_hash = fnv1a64(got.data(), got.size() * sizeof(uint16_t));
     int bit_diffs = 0;
-    for (size_t i = 0; i < got.size(); ++i)
+    int nonfinite = 0;
+    for (size_t i = 0; i < got.size(); ++i) {
         if (got[i] != solo[i]) ++bit_diffs;
+        if (!std::isfinite(bf16_to_f32(got[i])) || !std::isfinite(bf16_to_f32(solo[i]))) ++nonfinite;
+    }
 
     constexpr double kRelFloor = 1e-2;
     double max_abs = 0.0, max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
@@ -329,19 +339,26 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
         }
     }
     const double rms_rel = cs.check_cpu ? std::sqrt(sum_sq / std::max(ref_sq, 1e-300)) : 0.0;
-    const bool ok = bit_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
+    const bool ok = bit_diffs == 0 && nonfinite == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
     if (cs.check_cpu) {
-        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
-                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, max_abs, rms_rel, max_rel);
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite, max_abs, rms_rel, max_rel);
     } else {
-        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu=skipped\n",
-                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs);
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d nonfinite=%d | cpu=skipped\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, nonfinite);
     }
     if (!ok) ++g_failures;
 
-    cudaFree(dq), cudaFree(dg), cudaFree(dpos), cudaFree(dscr), cudaFree(dact);
-    if (d_tree) cudaFree(d_tree);
-    for (int s = 0; s < nseg; ++s) cudaFree(d_k[(size_t) s]), cudaFree(d_v[(size_t) s]);
+    ck(cudaFree(dq));
+    ck(cudaFree(dg));
+    ck(cudaFree(dpos));
+    ck(cudaFree(dscr));
+    ck(cudaFree(dact));
+    if (d_tree) ck(cudaFree(d_tree));
+    for (int s = 0; s < nseg; ++s) {
+        ck(cudaFree(d_k[(size_t) s]));
+        ck(cudaFree(d_v[(size_t) s]));
+    }
 }
 
 // Build a realistic branching DFlash-2 tree of N <= 16 nodes at w0.
@@ -358,6 +375,62 @@ void fill_tree(CaseSpec& cs, int N, int64_t w0) {
     for (int t = 0; t < N; ++t) cs.pos[(size_t) t] = (int32_t) (w0 + dep[(size_t) t]);
 }
 
+void bench_decode(const char* label, mg::KvType kt, int window, int64_t ctx, int rows) {
+    constexpr int H = 32, KV = 2, HD = mg::kHeadDim;
+    const int64_t cb = mg::kv_cell_bytes(kt, KV, HD);
+    const int64_t cap = window > 0 ? 4128 : (ctx + rows + 64);
+    float *dq = nullptr, *dg = nullptr, *dscr = nullptr;
+    int32_t* dpos = nullptr;
+    uint16_t* dact = nullptr;
+    uint8_t *dk = nullptr, *dv = nullptr;
+    ck(cudaMalloc(&dq, (size_t) rows * H * HD * sizeof(float)));
+    ck(cudaMalloc(&dg, (size_t) rows * H * HD * sizeof(float)));
+    ck(cudaMalloc(&dpos, (size_t) rows * sizeof(int32_t)));
+    ck(cudaMalloc(&dscr, mg::attn_scratch_floats(rows, H, HD) * sizeof(float)));
+    ck(cudaMalloc(&dact, (size_t) rows * H * HD * sizeof(uint16_t)));
+    ck(cudaMalloc(&dk, (size_t) cap * (size_t) cb));
+    ck(cudaMalloc(&dv, (size_t) cap * (size_t) cb));
+    ck(cudaMemset(dq, 0, (size_t) rows * H * HD * sizeof(float)));
+    ck(cudaMemset(dg, 0, (size_t) rows * H * HD * sizeof(float)));
+    ck(cudaMemset(dk, 0, (size_t) cap * (size_t) cb));
+    ck(cudaMemset(dv, 0, (size_t) cap * (size_t) cb));
+    std::vector<int32_t> pos((size_t) rows);
+    for (int r = 0; r < rows; ++r) pos[(size_t) r] = (int32_t) (ctx - rows + r);
+    ck(cudaMemcpy(dpos, pos.data(), (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    mg::Attn a;
+    a.q = dq, a.pos = dpos, a.gate = dg, a.ld_gate = (int64_t) H * HD;
+    a.sh.n_head = H, a.sh.n_kv = KV, a.sh.hd = HD, a.sh.rot = window > 0 ? 64 : 0, a.sh.window = window;
+    a.kv_type = kt;
+    a.max_keys = window > 0 ? window : ctx;
+    a.scratch = dscr, a.act = dact;
+    a.kv.c[0] = {dk, dv, cap, cb, cb};
+    for (int i = 0; i < 10; ++i) mg::attn_decode(a, rows, nullptr);
+    ck(cudaDeviceSynchronize());
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0));
+    ck(cudaEventCreate(&e1));
+    constexpr int kIters = 100;
+    ck(cudaEventRecord(e0));
+    for (int i = 0; i < kIters; ++i) mg::attn_decode(a, rows, nullptr);
+    ck(cudaEventRecord(e1));
+    ck(cudaEventSynchronize(e1));
+    float ms = 0.0f;
+    ck(cudaEventElapsedTime(&ms, e0, e1));
+    const double us = (double) ms * 1000.0 / kIters;
+    const int64_t active_keys = window > 0 ? std::min<int64_t>(ctx, window) : ctx;
+    const double bytes = 2.0 * (double) active_keys * (double) cb + (double) rows * H * HD * (4.0 + 4.0 + 2.0);
+    std::printf("bench %-34s: %7.2f us | %7.1f GB/s\n", label, us, bytes / (us * 1e3));
+    ck(cudaEventDestroy(e0));
+    ck(cudaEventDestroy(e1));
+    ck(cudaFree(dq));
+    ck(cudaFree(dg));
+    ck(cudaFree(dpos));
+    ck(cudaFree(dscr));
+    ck(cudaFree(dact));
+    ck(cudaFree(dk));
+    ck(cudaFree(dv));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -367,8 +440,25 @@ int main(int argc, char** argv) {
         return 77;
     }
     bool fast = false;
+    bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--fast") == 0) fast = true;
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+    }
+    if (do_bench) {
+        for (mg::KvType kt : {mg::KvType::N4, mg::KvType::I8, mg::KvType::F8, mg::KvType::F16}) {
+            const char* kn = mg::kv_name(kt);
+            char lbl[64];
+            std::snprintf(lbl, sizeof lbl, "%s SWA 2K r=1 (RG=1)", kn);
+            bench_decode(lbl, kt, 2048, 3000, 1);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 16K r=1 (RG=1)", kn);
+            bench_decode(lbl, kt, 0, 16384, 1);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=1 (RG=1)", kn);
+            bench_decode(lbl, kt, 0, 65536, 1);
+            std::snprintf(lbl, sizeof lbl, "%s GLB 64K r=16 (RG=8)", kn);
+            bench_decode(lbl, kt, 0, 65536, 16);
+        }
+        return 0;
     }
 
     uint32_t seed = 1000;
@@ -462,6 +552,18 @@ int main(int argc, char** argv) {
         {
             CaseSpec c{"", kt, 2048, 4128, 0, {1, 1, 1, 1, 1, 1, 1, 1}, {10, 500, 2050, 3000, 4127, 77, 1500, 2500}, false, 0, {}, true};
             std::string nm = std::string("batch 8-seg 1r-each SWA (RG=1) ") + kn;
+            c.name = nm.c_str();
+            run_case(c, seed++);
+        }
+        {
+            CaseSpec c{"", kt, 0, 256, 0, {1, 1, 1, 1, 1, 1}, {10, 20, 40, 55, 64, 130}, false, 0, {}, true};
+            std::string nm = std::string("batch 6-seg 1r-each GLB 1..9t (RG=1) ") + kn;
+            c.name = nm.c_str();
+            run_case(c, seed++);
+        }
+        {
+            CaseSpec c{"", kt, 0, 5000, 0, {1}, {4980}, false, 0, {}, true};
+            std::string nm = std::string("solo 1r GLB 5K (RG=1) ") + kn;
             c.name = nm.c_str();
             run_case(c, seed++);
         }

@@ -48,7 +48,7 @@ bool Verifier::WindowRecorder::ple_fork() {
 
 bool Verifier::WindowRecorder::inputs() {
     using namespace basalt::kernels;
-    if (v_.prof_on_ && !v_.batch_rec_) gpu_stamp(v_.prof_, (int) (g.n_layers * kProfPer + 2), cs);
+    stamp(g.n_layers, 2);
     // layer 1's PLE projections read only the host-gated rows: they run on a side branch, forked once no mid chain is
     // left before layer 1's join (ple_fork), so its spin kernel never holds an SM the mid chain needs; in the
     // zero-doorbell graph too, where ar_handoff raises the rows' flag with its own

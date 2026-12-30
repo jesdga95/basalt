@@ -1,0 +1,272 @@
+name: Performance or field report
+description: Share a regression, hardware observation, benchmark comparison or quality measurement.
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ![Basalt Performance & field report](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/header-performance.png)
+
+        [![Documentation](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-docs.png)](https://github.com/jesdga95/basalt#readme) [![Search issues](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-issues.png)](https://github.com/jesdga95/basalt/issues?q=is%3Aissue) [![Releases](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-releases.png)](https://github.com/jesdga95/basalt/releases) [![Discord](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/link-discord.png)](https://discord.gg/HMakYWw9G6)
+
+        Name the model, hardware and main finding in the title. Search for duplicates first.
+
+        > [!WARNING]
+        > Remove secrets and private data. [Report vulnerabilities privately](https://github.com/jesdga95/basalt/security/advisories/new).
+
+        <details>
+        <summary>How to compare two runs</summary>
+
+        **Important** — Keep the pack, device placement, power limit, context and token counts fixed. Note other GPU workloads and separate cold and warm runs. Report repeated measurements when available.
+
+        [Community benchmark guide](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run)
+
+        </details>
+  - type: markdown
+    attributes:
+      value: |
+        ![01. Findings](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-01-findings.png)
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Report type
+      description: >-
+        For a standard leaderboard entry, [submit a community
+        run](https://github.com/jesdga95/basalt/blob/main/docs/community.md#add-your-run).
+      options:
+        - Performance regression
+        - Unexpected performance
+        - Hardware compatibility
+        - Benchmark comparison
+        - Optimization findings
+        - Generation quality measurements
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Finding
+      description: >-
+        Describe the end-to-end impact with measurements or an example. Mention affected models,
+        default or custom settings, run-to-run variation and any workaround.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Basalt version
+      description: Release tag or commit SHA. For a failed install, give the version you tried.
+    validations:
+      required: true
+  - type: dropdown
+    id: tested-versions
+    attributes:
+      label: Versions tested
+      description: Choose the closest match for this workload. No additional testing is required.
+      options:
+        - Latest release only
+        - Current main only
+        - Both latest release and current main
+        - Older release only
+        - Custom build or fork
+        - Unable to retest
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        ![02. Measurement conditions](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-02-measurement-conditions.png)
+  - type: textarea
+    id: method
+    attributes:
+      label: Measurement conditions
+      description: >-
+        Include the command or workload, prompt and output lengths, concurrency, cache state, repeats and
+        other GPU workloads. For comparisons, identify both revisions and any changed settings.
+      placeholder: |
+        - Command or workload …
+        - Prompt and output tokens …
+        - Concurrent requests and cache state …
+        - Repeats and other GPU workloads …
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![03. System environment](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-03-system-environment.png)
+
+        **[Hardware support](https://github.com/jesdga95/basalt/blob/main/CONTRIBUTING.md#scope)**
+        The main GPU must be NVIDIA Blackwell (`sm_120` or integrated Arm64 `sm_121`).
+        Older NVIDIA GPUs can only host peer experts or run the vision encoder in supported builds.
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating system
+      description: Choose the environment running Basalt. Include host details below for containers or VMs.
+      options:
+        - Linux
+        - Windows
+        - WSL2
+        - Container
+        - Virtual machine
+        - Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: arch
+    attributes:
+      label: CPU architecture
+      description: Select the build target if cross-compiling.
+      options:
+        - x86_64
+        - Arm64
+        - Other or unknown
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      description: How did you get Basalt?
+      options:
+        - Release archive
+        - Source build
+        - Container image
+        - Desktop
+        - Other or unknown
+  - type: dropdown
+    id: mode
+    attributes:
+      label: GPU configuration
+      description: Choose the mode used for this run.
+      options:
+        - Single discrete GPU
+        - Integrated GPU
+        - Peer
+        - Split
+        - Tensor
+        - Other or unknown
+  - type: markdown
+    attributes:
+      value: |
+        <details>
+        <summary>Collect system details or copy a Markdown table</summary>
+
+        If available, run [`basalt doctor --json`](https://github.com/jesdga95/basalt/blob/main/docs/configuration/doctor-json.md).
+        Copy only the `gpus`, `ram` and `driver` sections. The full report can contain private paths.
+
+        For multiple GPUs, identify each device by index and role. For integrated GPUs, note shared memory.
+        Alternatively, fill in the rows you know.
+
+        ```markdown
+        | Component | Details |
+        | --- | --- |
+        | OS and version | |
+        | Primary GPU and VRAM | |
+        | Peer GPU(s) and VRAM per device | |
+        | Vision sidecar GPU and VRAM | |
+        | GPU mode and device order | |
+        | Shared memory (if applicable) | |
+        | RAM | |
+        | NVIDIA driver | |
+        | CUDA toolkit | |
+        ```
+
+        </details>
+  - type: textarea
+    id: environment
+    attributes:
+      label: Hardware and software details
+      description: >-
+        Paste only relevant lines or enter details manually. Include OS version, GPUs in device order, VRAM
+        per device, RAM, driver and toolkit if known.
+      placeholder: OS, GPU roles and memory per device, shared memory if applicable, RAM, driver, toolkit
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: |
+        ![04. Model and configuration](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-04-model-and-configuration.png)
+  - type: dropdown
+    id: origin
+    attributes:
+      label: Model source
+      description: Where did the pack come from?
+      options:
+        - Official pack
+        - Community pack
+        - Self-converted
+        - Custom or modified
+        - Other or unknown
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and pack
+      description: >-
+        Give the model, quantization and pack link or revision. Mention community or custom conversions,
+        adapters and any drafter.
+  - type: textarea
+    id: config
+    attributes:
+      label: Launch command or configuration
+      description: >-
+        Paste relevant settings, including GPU mode, device selection, offload, cache and speculative
+        decoding. Remove secrets.
+      render: text
+  - type: markdown
+    attributes:
+      value: |
+        ![05. Results and evidence](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-05-results-and-evidence.png)
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark comparison
+      description: Edit the rows you measured. For a single run use Current. Clear the table if it does not apply.
+      value: |
+        | Metric | Baseline | Current |
+        | --- | --- | --- |
+        | Basalt version | | |
+        | Prefill (tok/s) | | |
+        | Decode (tok/s) | | |
+        | Decode time (ms/window) | | |
+        | Decode passes/s | | |
+        | GPU power limit per card (W) | | |
+        | Expert placement (VRAM / RAM / SSD) | | |
+        | Time to first token (ms) | | |
+        | Peak VRAM (GiB) | | |
+        | Peak RAM (GiB) | | |
+        | Context (tokens) | | |
+        | Draft acceptance (%) | | |
+        | End-to-end elapsed time (s) | | |
+        | Run-to-run variation (range with units) | | |
+        | Cache state (cold / warm) | | |
+        | Runs | | |
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Supporting evidence
+      description: Paste a short excerpt from a sanitized benchmark log or trace.
+      render: text
+  - type: upload
+    id: attachments
+    attributes:
+      label: Diagnostic files
+      description: Check logs and screenshots for keys, user names, private paths and prompts before uploading.
+    validations:
+      required: false
+      accept: ".log,.txt,.png,.jpg,.zip"
+  - type: markdown
+    attributes:
+      value: |
+        ![06. Final checks](https://raw.githubusercontent.com/jesdga95/basalt/main/assets/issue-forms/sections/section-06-final-checks.png)
+  - type: textarea
+    id: related
+    attributes:
+      label: Related issues, pull requests or commits
+      description: Link related reports or possible fixes. Mention any differences or retest results.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched open and closed issues for duplicates.
+          required: true
+        - label: I removed credentials and private information from this report.
+          required: true
