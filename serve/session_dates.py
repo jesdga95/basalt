@@ -10,7 +10,7 @@ import collections
 import hashlib
 import json
 import os
-import tempfile
+from serve.util.atomic_file import create_temp_file
 import threading
 from datetime import date
 from pathlib import Path
@@ -72,7 +72,7 @@ class SessionDates:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}-", suffix=".tmp")
+            fd, tmp = create_temp_file(self.path.parent, prefix=f".{self.path.name}-", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump({key.hex(): value for key, value in self._dates.items()}, f)

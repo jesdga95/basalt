@@ -197,7 +197,7 @@ std::vector<int64_t> tile_unions(const Call& c, std::vector<int32_t>& stamp, int
 Call make_selections(int64_t ctx, int64_t nq, std::mt19937& rng) {
     const k::QsaShapes s = shapes();
     Call c;
-    c.cap = k::qsa_selection_width(ctx, s);
+    c.cap = k::qsa_selection_capacity(s);
     std::vector<int64_t> shared;
     std::vector<int32_t> sel;
     for (int64_t i = 0; i < nq; ++i) {

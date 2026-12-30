@@ -20,7 +20,7 @@ from serve.security import (frame_ancestors, host_allowed, key_matches, may_edit
                             peer_of, remote_reason)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
-from serve.prompt import ContextOverflow
+from serve.prompt import ContextOverflow, replace_surrogates
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.session_dates import session_date_kw
 from serve.startup import RETRY_AFTER_S
@@ -28,7 +28,7 @@ from serve.service_core import QUEUE_BEAT_S
 from serve.service import Service
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
-from serve.handler_chat import ChatRoutes
+from serve.handler_chat import ChatRoutes, json_bytes
 from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
@@ -297,6 +297,26 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 return True
             return False
 
+        def _foreign_stream(self) -> bool:
+            """Refuse cross-site SSE reads before opening the stream."""
+            get_all = getattr(self.headers, "get_all", None)
+            raw_sfs = get_all("Sec-Fetch-Site") if get_all is not None else [self.headers.get("Sec-Fetch-Site")]
+            for value in raw_sfs or ():
+                if value and any(part.strip().lower() == "cross-site" for part in value.split(",")):
+                    self._json(403, {"error": {"type": "forbidden", "message": "cross-site stream refused"}})
+                    return True
+            raw_origins = get_all("Origin") if get_all is not None else [self.headers.get("Origin")]
+            for value in raw_origins or ():
+                origin = (value or "").strip()
+                if not origin:
+                    continue
+                if not origin_allowed(origin, self.headers.get("Host"), shared.host_names,
+                                      shared.trusted_origins) and not self._split_page(origin):
+                    self._json(403, {"error": {"type": "forbidden",
+                                               "message": f"cross-origin stream refused for {origin}"}})
+                    return True
+            return False
+
         def _image_access(self):
             """What this request may name as an image, from its own connection."""
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
@@ -378,12 +398,12 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             path = request_path(self.path)
             err = obj.get("error") if isinstance(obj.get("error"), dict) else {"message": str(obj)}
             if path == "/v1/messages":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "error": err}, ensure_ascii=False).encode() + b"\n\n"
+                data = b"event: error\ndata: " + json_bytes({"type": "error", "error": err}) + b"\n\n"
             elif path == "/v1/responses":
-                data = b"event: error\ndata: " + json.dumps({"type": "error", "code": err.get("code"), "message": err.get("message")},
-                                                            ensure_ascii=False).encode() + b"\n\n"
+                event = {"type": "error", "code": err.get("code"), "message": err.get("message")}
+                data = b"event: error\ndata: " + json_bytes(event) + b"\n\n"
             else:
-                data = b"data: " + json.dumps({"error": err}, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n"
+                data = b"data: " + json_bytes({"error": err}) + b"\n\ndata: [DONE]\n\n"
             self.wfile.write(data)
             self.wfile.flush()
 
@@ -408,8 +428,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.svc.monitor.json(code, obj)
             if self.sse_open:
                 return self._stream_error(obj)
-            # Keep lone surrogates in raw request details as JSON escapes on the UTF-8 wire.
-            body = json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+            body = json_bytes(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self._cors()
@@ -542,10 +561,10 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     self._logs()
             elif path == "/api/logs/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_logs(self, shared.logs)
             elif path == "/api/state/stream":
-                if self._authorized():
+                if self._authorized() and not self._foreign_stream():
                     stream_state(self, self.server.ui_state,
                                  may_edit(self.client_address, self.headers, shared.api_key, shared.host_names))
             elif path in ("/health", "/api/health"):
@@ -833,7 +852,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         text = req.get("prompt")
                         if not isinstance(text, str):
                             raise ValueError("prompt: a string")
-                        self._json(200, {"results": [{"value": len(self.svc.tok.encode(text, parse_special=True))}]})
+                        ids = self.svc.tok.encode(replace_surrogates(text), parse_special=True)
+                        self._json(200, {"results": [{"value": len(ids)}]})
                     elif path == "/v1/messages":
                         self._anthropic(req)
                     elif path == "/v1/messages/count_tokens":

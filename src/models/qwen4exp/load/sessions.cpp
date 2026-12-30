@@ -11,6 +11,7 @@
 #include "split_budget.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -149,6 +150,33 @@ int sessions(Context& context) {
             }
             basalt::log::info("basalt generate", "layer split: CUDA%d holds %.0f MiB of int8 projections", st.dev,
                               (double) bytes / 1048576.0);
+        }
+        // its layers' dense STQ-Trellis projections, on its card, with their own single-token decode scratch
+        if (const DenseStq& stq = *context.dense_stq; !stq.empty()) {
+            const int64_t lb = split_at[i], le = i + 1 < split_at.size() ? split_at[i + 1] : g.n_layers;
+            const uint64_t bytes = stq.bytes(lb, le, false);
+            int64_t stq_in = 0, stq_out = 0;
+            stq.max_dims(lb, le, false, stq_in, stq_out);
+            // as CUDA0's (weights.cpp): two input planes for a dual gate+up call, one for a single matrix;
+            // inner_u holds any call's output rows and the F-wide gate+up pair
+            const int64_t max_k = std::max<int64_t>({2 * std::max<int64_t>(stq_in, g.n_embd), g.n_ff, g.shared_ff});
+            const int64_t max_out = std::max<int64_t>({stq_out, g.n_embd, g.n_ff, g.shared_ff});
+            const size_t sc_bytes = basalt::kernels::stq_decode_scratch_bytes(1, max_k, max_out);
+            if ((bytes > 0 && cudaMalloc(&st.stq, bytes) != cudaSuccess) ||
+                cudaMalloc(&st.stq_base, sc_bytes) != cudaSuccess) {
+                cudaGetLastError();
+                basalt::log::error("basalt generate", "layer split, CUDA%d: no room for %.0f MiB of STQ-Trellis projections",
+                                   st.dev, (double) bytes / 1048576.0);
+                return 1;
+            }
+            basalt::kernels::stq_decode_scratch_init(st.stq_sc, st.stq_base, 1, max_k, max_out);
+            if (!stq.place(*context.model_file, st.wt, (uint8_t*) st.stq, lb, le, false, st.dev, &st.stq_sc,
+                           *context.reads, err)) {
+                basalt::log::error("basalt generate", "layer split, CUDA%d: %s", st.dev, err.c_str());
+                return 1;
+            }
+            basalt::log::info("basalt generate", "layer split: CUDA%d holds %.1f MiB of STQ-Trellis projections (%zu tensors)",
+                              st.dev, (double) bytes / 1048576.0, stq.tensors().size());
         }
         // this stage's fused hyper-connection reads need its device's copies
         if (!basalt::core::Verifier::prepare_hc8(st.wt, g, *context.reads, err)) {

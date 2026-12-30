@@ -337,6 +337,21 @@ void Runtime::shed_if_low() {
     }
     if (drop == shed_drop) return;
     shed_drop = drop;
+    // Reclaim clean file-mapped model pages before evicting parked conversations: returning those pages to the OS
+    // loses no cached state and can lift the guard back to Ok on its own.
+    {
+        const uint64_t pre_view = basalt::platform::available_memory();
+        basalt::platform::ram_guard_reclaim_now();
+        basalt::platform::ram_guard_refresh();
+        const uint64_t post_view = basalt::platform::available_memory();
+        if (post_view > pre_view && post_view - pre_view > (32ull << 20))
+            basalt::log::info("basalt serve", "RAM guard: reclaimed %llu MiB of mapped model view (%llu MiB free now)",
+                              (unsigned long long) ((post_view - pre_view) >> 20),
+                              (unsigned long long) (post_view >> 20));
+        if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok &&
+            !basalt::platform::ram_guard_commit_low())
+            return;
+    }
     if (conversations) {
         const size_t parked = conversations->size();
         const size_t freed = conversations->clear();
@@ -356,9 +371,16 @@ void Runtime::shed_if_low() {
                           pooled >> 20);
     const uint64_t before = basalt::platform::available_memory();
     basalt::platform::release_free_heap();
+    basalt::platform::ram_guard_refresh();
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::store_spilled() {
+    if (!conversations) return;
+    for (auto& sc : conversations->take_spilled())
+        if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter)) disk.put(std::move(sc), disk_queue_cap());
 }
 
 void Runtime::release_park_heap() {

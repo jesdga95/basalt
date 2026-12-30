@@ -431,20 +431,47 @@ void watch_resident_ram(bool resident, uint64_t copy_bytes);
 /// The line the watchdog prints when RAM runs out: `avail` bytes free, `resident` for the resident-copy mode with a
 /// copy of `copy_bytes`, `reserve` the free RAM to keep. A budget flag is named only when it could shrink the copy.
 std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve);
+/// Snapshot of the load watchdog's RAM check decision, including the limiting cgroup's counters when a cgroup binds.
+struct RamLoadCheck {
+    uint64_t available = 0;
+    uint64_t host_available = 0;
+    uint64_t floor = 0;
+    std::string source;
+    std::string group;
+    bool leaf = false;
+    uint64_t cgroup_limit = 0;
+    uint64_t cgroup_current = 0;
+    uint64_t cgroup_file = 0;
+};
+/// Reads the current host/cgroup memory figures into `out` for a load watchdog floor of `floor_bytes`.
+bool ram_load_check_sample(uint64_t floor_bytes, RamLoadCheck& out, const std::string& meminfo = "",
+                           const std::string& self_cgroup = "", const std::string& cgroup_root = "",
+                           const std::string& arcstats = "");
+/// Formats the watchdog's `RAM load check: ...` info line, adding cgroup limit/current/file when a cgroup binds.
+std::string ram_load_check_message(const RamLoadCheck& check, uint64_t reserve_bytes);
 void stop_memory_watchdog();
 
 /// Whether an available-RAM reading of `avail` is below `floor` (a reading of 0, unknown, is not).
 inline bool ram_below_floor(uint64_t avail, uint64_t floor) { return avail > 0 && avail < floor; }
 
-/// Whether the guard gives the mapped view back now.  `avail` is the reading, `after` the reading right after the last
-/// give-back (0 = none yet) and `since_ms` the time since it.  Within `lead` of `floor`, the first give-back is due at
-/// once; later ones need the cooldown over and the reading down by `refill` since `after`, i.e. the view has been
-/// read in again.  A reading that stays low with nothing refilling therefore causes no repeated give-backs.
+/// Whether the guard gives the mapped view back now.  `avail` is the reading, `after` the high-water reading since
+/// the last give-back (0 = none yet) and `since_ms` the time since it.  Within `lead` of `floor`, the first give-back
+/// is due at once; later ones need the cooldown over and the reading down by `refill` since `after`, i.e. the view has
+/// been read in again.  A reading that stays low with nothing refilling therefore causes no repeated give-backs.
 inline bool reclaim_due(uint64_t avail, uint64_t floor, uint64_t lead, uint64_t after, uint64_t since_ms,
                         uint64_t refill = 256ull << 20, uint64_t cooldown_ms = 250) {
-    if (!ram_below_floor(avail, floor + lead)) return false;
+    const uint64_t band = floor > ~uint64_t{0} - lead ? ~uint64_t{0} : floor + lead;
+    if (!ram_below_floor(avail, band)) return false;
     if (after == 0) return true;
-    return since_ms >= cooldown_ms && avail + refill <= after;
+    return since_ms >= cooldown_ms && after >= refill && avail <= after - refill;
+}
+
+/// Updates the post-reclaim high-water mark `after` as available RAM rises. Before the first give-back (`after == 0`)
+/// it stays 0 so the first dip into the lead band reclaims immediately; afterwards it tracks the highest known reading
+/// (both inside and above the lead band) so a transient low reading cannot latch future reclaims off, while edge-of-band
+/// jitter still requires a full `refill` drop and `cooldown_ms` before reclaiming again.
+inline uint64_t reclaim_after_update(uint64_t avail, uint64_t after) {
+    return (after > 0 && avail > after) ? avail : after;
 }
 
 /// The guard's judgement of the RAM while serving. `Low`: below its floor, where the engine sheds what it can spare and
@@ -497,8 +524,9 @@ struct BelowFloorClock {
     }
 };
 
-/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
-/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+/// A polling sample belongs to the running period in which it was started. Pause transitions and synchronous refreshes
+/// are serialized by the judgement lock; polling takes an epoch without holding that lock during OS reads or view
+/// reclamation.
 class RamGuardEpoch {
     std::atomic<uint64_t> epoch_{0};
 
@@ -510,6 +538,8 @@ public:
         const uint64_t epoch = sample();
         if (pause != paused(epoch)) epoch_.store(epoch + 1);
     }
+    /// Rejects any earlier polling sample while preserving the pause bit.
+    void invalidate() { epoch_.store(sample() + 2); }
 };
 
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
@@ -560,6 +590,8 @@ uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// Takes a fresh memory reading and updates the guard's published level immediately when running and unpaused.
+void ram_guard_refresh();
 /// A successful Windows reading is bounded by both free physical RAM and remaining commit.
 /// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
 /// below a single page, so the guard still sees the hard floor and the planner sees a known limit.

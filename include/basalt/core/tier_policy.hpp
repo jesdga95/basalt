@@ -651,4 +651,11 @@ inline uint64_t peer_share_tune_budget(uint64_t free_bytes, uint64_t base_peer, 
     return std::min(acc_budget, std::max(base_peer, grow_budget));
 }
 
+/// True when an explicit --resident-budget-gib was lowered by the free RAM above the floor
+/// and left off-card experts outside RAM (file-backed).
+inline bool resident_budget_limited_by_ram(uint64_t resident_budget, uint64_t avail_room,
+                                           int file_experts, bool diag_ram_given = false) {
+    return resident_budget > 0 && !diag_ram_given && file_experts > 0 && avail_room < resident_budget;
+}
+
 }  // namespace basalt::core::policy
