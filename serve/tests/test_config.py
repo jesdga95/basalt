@@ -291,6 +291,8 @@ class ConfigFile(unittest.TestCase):
                                 {"model": "c.basalt", "max-output-tokens": 64}]})
         settings = model_settings(build_parser(), ["--config", path])
         self.assertEqual([a.max_output_tokens for a, _, _, _ in settings], [512, 0, 64])
+        forced = model_settings(build_parser(), ["--config", path, "--max-output-tokens", "8"])
+        self.assertEqual([a.max_output_tokens for a, _, _, _ in forced], [8, 8, 8])
         for _, _, args, _ in settings:
             self.assertNotIn("--max-output-tokens", args)
 

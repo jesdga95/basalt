@@ -105,6 +105,25 @@ class Completions(RawApi):
         self.assertEqual(body["usage"]["total_tokens"],
                          body["usage"]["prompt_tokens"] + body["usage"]["completion_tokens"])
 
+    def test_raw_limits_are_checked_against_the_room_after_capping(self):
+        from serve.prompt import CTX_SLACK
+        generate = self.engine.reply.generate
+
+        def settle(ids, max_new, *args, **kwargs):
+            ids, max_new = ids.resolve(max_new, self.engine.reply.max_context)
+            yield from generate(ids, max_new, *args, **kwargs)
+
+        self.engine.reply.generate = settle
+        self.svc.max_output_tokens = 3
+        prompt = "A" * (self.engine.reply.max_context - CTX_SLACK - 2)
+        for request in (self.completion, self.kobold):
+            self.svc.fit_max_tokens = False
+            self.assertEqual(request(prompt=prompt)[0], 400)
+            self.svc.fit_max_tokens = True
+            status, body = request(prompt=prompt)
+            self.assertEqual(status, 200, body)
+            self.assertEqual((body.get("choices") or body["results"])[0]["text"], SCRIPT[:2])
+
     def test_model_ceiling_for_raw_text(self):
         self.svc.max_output_tokens = 3
         for args in ({}, {"max_tokens": 999999}):

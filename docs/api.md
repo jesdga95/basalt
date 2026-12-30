@@ -113,7 +113,13 @@ Set `max-output-tokens` in `engine` or on a model entry. The entry overrides the
 Zero (the default) removes the ceiling. With a ceiling of 512, a request that omits the limit or sends
 `0` or `-1` can use up to 512 tokens within the remaining context. A request for 64 still gets at most 64.
 A request for 1,024 is capped at 512 before the context check. If an explicit limit still exceeds
-the room left, the server returns 400 unless `fit-max-tokens` is on.
+the room left, the server returns 400 unless `fit-max-tokens` is on. The error reports the effective
+limit after capping. Responses echoes the request's `max_output_tokens` field. Read the usage for the
+actual output count.
+
+Adapters inherit the engine setting independently of the base model. Set the ceiling under `engine`
+to cover entries without an override. Reasoning and the tokens used to end it count towards the same
+limit as the answer. A small ceiling can leave no room for an answer.
 
 This applies to chat, Messages, Responses, raw completions and Kobold generation. With the ceiling
 disabled, Responses still requires a positive limit if one is supplied. For
