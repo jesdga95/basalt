@@ -68,8 +68,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     // indexer appends of the group's rows in one launch, the same bits
     const bool fp16_batch = v_.batch_rec_ && !st.kv_int8 && !st.kv_k8v5 && st.kv_mode == 0;
     const bool k8v5_batch = v_.batch_rec_ && st.kv_k8v5;
-    const bool fused_pre = (((st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) || k8v5_batch) &&
-                           qsa_dec_fused_supported(s);
+    const bool unrotated = (st.kv_int8 || fp16_batch) && !st.kv_rot && !st.kv_hybrid && !st.kv_q4;
+    const bool fused_pre = (unrotated || k8v5_batch || solo_fp16(st)) && qsa_dec_fused_supported(s);
     // NVFP4 in the same prelude: the rotation and pack live in that launch, so the layer stops paying
     // the per-token norm/rope, two FWHT launches, T appends and T indexer appends. The prelude's append writes the
     // streamed cache's host copy (kp.host) as the per-token append does.

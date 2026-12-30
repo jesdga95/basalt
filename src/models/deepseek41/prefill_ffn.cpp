@@ -308,6 +308,7 @@ bool PrefillFfnImpl::init(std::string& err) {
 void PrefillFfnImpl::detach() {
     core::OnDevice here(device_);
     stop_prefetch();
+    blob_reads_.finish();
     if (stq_reads_.busy()) {
         std::string ignored;
         stq_reads_.wait(ignored);
@@ -367,6 +368,7 @@ bool PrefillFfnImpl::rebind(LayerOps& ops, std::string& err) {
 
 void PrefillFfnImpl::chunk_layers(const std::vector<int>& tokens) {
     core::OnDevice here(device_);
+    blob_reads_.finish();
     if (ids_staged_layer_ >= 0) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
@@ -456,6 +458,10 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     core::OnDevice here(device_);
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
+    struct Leave {   // reads made ahead for this layer do not outlive it, however it ends
+        prefillp::PromptFileReads<core::FileReads>& reads;
+        ~Leave() { reads.finish(); }
+    } const leave{blob_reads_};
     const int K = g_.n_used;
     const ExpertLayer& el = m_.pack().experts[(size_t) il];
     cudaStream_t st = (cudaStream_t) stream;
@@ -577,6 +583,8 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     for (int e = 0; e < g_.n_expert; ++e)
         if (!by[(size_t) e].empty()) used.push_back(e);
     const int tl = il - tier_lo_;
+    // Keep launch order for every miss the attention-time reads did not cover.
+    const bool primed = blob_reads_.finish(il);
     next_routed(il, by);
     // lab: LAB_PROMPT_HEAT: the prompt's hottest file experts go from the card's stage back into RAM, into places of RAM experts that
     // the chunk does not use or whose own copy to the card is queued already (the same stream keeps the order)
@@ -589,18 +597,12 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     if (!lab_skip(il, T, w, staged, by, used, map_h, st, err)) return false;
     // The reads of all the layer's file experts start now, in launch order: the drive works while the launches run.
     // lab: LAB_NEXT's reads have the ring to themselves, and an order that changes below starts them there.
-    files_ = {};
-    struct Drain {   // no read outlives the layer
-        core::FileReads& reads;
-        ~Drain() {
-            std::string ignored;
-            (void) reads.wait(ignored);
-        }
-    } const drain{blob_reads_};
+    LayerFiles files;
     const bool rolling = tier_ && next_ready(el), reorders = (lab_tiles() > 0 && tier_) || (up_layer_ == il && !up_.empty());
     const auto start_layer = [&] {
-        std::copy_if(used.begin(), used.end(), std::back_inserter(files_.experts), [&](int e) { return in_file(tl, e); });
-        return files_.experts.empty() || start_files(tl, err);
+        std::copy_if(used.begin(), used.end(), std::back_inserter(files.experts),
+                     [&](int e) { return !(primed && primed_[e]) && in_file(tl, e); });
+        return files.experts.empty() || start_files(files, tl, err);
     };
     if (!rolling && !reorders && !start_layer()) return false;
     Share share;
@@ -710,6 +712,9 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
                     if (!stage_ok(cudaMemcpyAsync(dst, src.pinned, bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
                     if (zero_copy) down[nd++] = {dst + L.down_off, src.pinned + L.down_off};
                 }
+            } else if (primed && primed_[e]) {
+                ++pc.ahead_used, ++pc.blobs, pc.mb += 1e-6 * (double) L.bytes;
+                if (!stage_ok(cudaMemcpyAsync(dst, primed_[e], L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
             } else {
                 int k = -1;
                 if (rolling) {
@@ -762,7 +767,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         } else {
             for (int q : from_file) {
                 lap = lab::PromptClock::C::now();
-                const uint8_t* const src = take_file(tl, used[b0 + (size_t) q], err);
+                const uint8_t* const src = take_file(files, tl, used[b0 + (size_t) q], err);
                 pc.lap(pc.read, lap);
                 ++pc.blobs, pc.mb += 1e-6 * (double) L.bytes;
                 if (!src || !stage_ok(cudaMemcpyAsync(destination(q), src, L.bytes, cudaMemcpyHostToDevice, copy_), err)) return false;
@@ -856,7 +861,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
         b0 += (size_t) nb;
         pos += rows;
     }
-    if (!files_.experts.empty() && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
+    if ((primed || files.reader) && !stage_ok(cudaEventRecord(ring_free_, copy_), err)) return false;
     // The other card reuses the pinned staging once these copies finish.
     if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1) {
         if (!stage_ok(cudaStreamSynchronize(copy_), err) || !stage_ok(cudaStreamSynchronize(back_), err)) return false;

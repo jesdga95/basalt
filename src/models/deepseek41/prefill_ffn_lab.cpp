@@ -37,6 +37,46 @@ bool PrefillFfnImpl::reads_ahead(int T) const {
     return prompt_skip() <= 0.0 && lab_tiles() < 2 && T <= prefillp::kMaxChunk && (int64_t) T * g_.n_used >= prefillp::kAheadPairs;
 }
 
+// lab: whether one of this branch's own ways is on that uses the file's reader, the ring or the pinned stages before a layer's router
+// has chosen, or that changes afterwards which experts a layer reads and in which order. Main's reads during the attention
+// (prime_iq_files) then stay out for good: a switch holds for the whole process, so neither starts in the middle of the other's work.
+bool PrefillFfnImpl::own_read_ahead() const {
+    static const bool on = std::getenv("LAB_NEXT") != nullptr || lab_tiles() > 0 || early_up_most() > 0 || prompt_votes_most() > 0 ||
+                           prompt_skip() > 0.0 || std::getenv("LAB_PROMPT_START") != nullptr || core::ExpertTier::prompt_heat() > 0.0;
+    return on;
+}
+
+// lab: LAB_CPU_ROW_MS: the processor computes the rows of its experts while the cards work; they come behind the others at `at`.
+bool PrefillFfnImpl::start_many(Share& s, int tl, int T, const float* x, int64_t at, int32_t* map_h) {
+    const int K = g_.n_used;
+    const size_t n = (size_t) g_.n_embd;
+    const PromptHost& host = m_.prompt_host();
+    int64_t i = at;
+    for (const auto& x1 : s.many)
+        for (int32_t p : x1.pairs) map_h[(size_t) p] = s.many_sum ? -1 : (int32_t) i++;
+    s.cpu_thread = std::thread([this, tl, T, K, n, x, &s, &host] {
+        core::OnDevice here(device_);
+        float* const room = host.many((size_t) T, n);
+        auto t = lab::PromptClock::C::now();
+        // the ids came after these rows on the layers' stream: they are whole
+        s.many_ok = cudaMemcpyAsync(room, x, (size_t) T * n * sizeof(float), cudaMemcpyDeviceToHost, ids_st_) == cudaSuccess && cudaStreamSynchronize(ids_st_) == cudaSuccess;
+        lab::PromptClock::lap(s.many_in, t);
+        if (s.many_ok) many_.run(tier_->fmt(tl), s.many, K, room, T, s.many_w.data(), s.many_sum, room, *tier_->pool());
+        lab::PromptClock::lap(s.many_run, t);
+    });
+    return true;
+}
+
+bool PrefillFfnImpl::finish_many(Share& s, void* rows_over, std::string& err) {
+    float* const to = rows_ + (size_t) s.cpu_at * (size_t) g_.n_embd;
+    if (!s.many_ok || cudaMemcpyAsync(to, m_.prompt_host().many(s.many_rows, (size_t) g_.n_embd), s.many_rows * (size_t) g_.n_embd * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) rows_over) != cudaSuccess) {
+        err = "deepseek41: the processor's rows of a prompt did not cross";
+        return false;
+    }
+    if (s.many_sum) s.peer_acc = to;
+    return true;
+}
+
 bool PrefillFfnImpl::votes_there() const {
     bool there = false;
     for (int s = 0; s < 1 << 18 && !there; ++s) {   // a few milliseconds at most
