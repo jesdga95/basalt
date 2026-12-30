@@ -47,7 +47,7 @@ __device__ __forceinline__ void exl3_rows_stage(const RowsArgs& a, unsigned bx, 
     float* om = a.out + (size_t) m * a.cap * a.n_out;
     const int ng = a.grp_idx ? a.bucket_n : *a.n_groups;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nb = a.n_in / kHad;
-    const int b0 = warp * nb / NWARP, b1 = (warp + 1) * nb / NWARP;
+    const int b0 = row_block_start<NWARP>(warp, nb), b1 = row_block_start<NWARP>(warp + 1, nb);
     pdl_launch_dependents();
     bool preloaded = false;
     if constexpr (N > 0) {
