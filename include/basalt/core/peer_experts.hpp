@@ -71,17 +71,17 @@ public:
     void admit(int64_t layer, int64_t expert, int32_t slot) { res_[(size_t) (layer * n_expert_ + expert)] = slot; }
     uint8_t* slot_ptr(int32_t slot) { return cache_.device_slot(slot); }
     /// Queues, in this order, a copy of a slot's blob into `out` and of `in` into the slot (both pinned, portable host
-    /// memory); `read_wait` waits for those queued.
-    void exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
+    /// memory); `read_wait` waits for those queued. Each of these returns a refused submission's error.
+    cudaError_t exchange_slot(int32_t slot, uint8_t* out, const uint8_t* in, uint64_t bytes);
     /// One piece of an exchange, queued on the same stream: bytes [off, off + n) of the slot out to `out + off`, or of
     /// `in + off` into the slot.
-    void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
-    void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    cudaError_t slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
+    cudaError_t slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
     /// The copies queued from now on start after `ev` (an event of any card).
-    void copies_after(cudaEvent_t ev);
+    cudaError_t copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);
-    /// A mark behind the pieces queued so far; `read_until` waits until they landed.
-    int64_t mark_in();
+    /// A mark behind the pieces queued so far (-1 without marks); `read_until` waits until they landed.
+    cudaError_t mark_in(int64_t& mark);
     bool read_until(int64_t mark, std::string& err);
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
     /// later.  `arm` queues a wait for a word in mapped memory and behind it the quantize of the pinned activations `x`
@@ -156,7 +156,8 @@ public:
     /// A prompt-time stage on this card takes slots `first` and up for one prompt: their experts stop being resident,
     /// and `lent` gets each one's residency index and slot.  No swap may be in flight (apply_pending first).
     bool lend(int32_t first, std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
-    /// Queues the copies that put the lent slots' experts back, from the expert source, on the refill stream.
+    /// Puts the lent slots' experts back: those the source holds in RAM are queued on the refill stream, those only the
+    /// file holds are read by a loader and have landed when this returns.
     bool give_back(const std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
     /// Waits for `give_back`'s copies and makes the experts resident again; `lent` is cleared.
     bool give_back_wait(std::vector<std::pair<int32_t, int32_t>>& lent, std::string& err);
@@ -181,8 +182,10 @@ public:
     bool launch(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok, int64_t k, const int32_t* kind,
                 std::string& err, float* out = nullptr);
     /// `launch` for a model that states its own layout: the entries i with kind[i] == 2 of `layer`, whose blobs the layout describes.
+    /// For small windows with direct output, mapped_input lets the quantizer read x in place.
+    /// The caller holds the portable mapped input unchanged through finish.
     bool launch_layout(int64_t layer, const kernels::NativeExpertLayout& L, const float* x, const int32_t* ids, int64_t n_tok,
-                       int64_t k, const int32_t* kind, std::string& err, float* out);
+                       int64_t k, const int32_t* kind, std::string& err, float* out, bool mapped_input = false);
     /// What `launch` adds to its rows after the down product: the layer's column of the table on this card, and each token's adapter
     /// (host; -1: none). Holds until the next call; needs open_adapters. For native formats with the plain SwiGLU.
     struct RowAdapters {
@@ -255,6 +258,7 @@ public:
     double ms_wait = 0;                               ///< cumulative host time in idle() waiting for this peer stream
 
 private:
+    bool map_activations(const float* x, std::string& err);
     int device_ = -1;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;

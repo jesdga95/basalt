@@ -658,8 +658,8 @@ void test_stq_prompt_helpers() {
         cudaFree(dx);
         cudaFree(ddst);
     }
-    // 4. gather_f16_to_f16: bit-exact against the source rows, on the vec8 fast path and the scalar path
-    for (int N : {1536, 1535}) {
+    // 4. gather_f16_to_f16: bit-exact against the source rows, on exact vec8, 1D vec8 fallback, and scalar paths
+    for (int N : {1536, 1544, 1535}) {
         const int T = 17, R = 29;
         std::vector<uint16_t> hx((size_t) T * N);
         for (uint16_t& v : hx) v = __half_as_ushort(__float2half_rn(ud(grng)));
@@ -678,8 +678,10 @@ void test_stq_prompt_helpers() {
             for (int c = 0; c < N; ++c)
                 if (hgot[(size_t) r * N + c] != hx[(size_t) src * N + c]) ++bad;
         }
-        std::printf("%-30s bad %d  %s\n", (N % 8) == 0 ? "gather_f16_to_f16 vec8" : "gather_f16_to_f16 scalar", bad,
-                    bad == 0 ? "ok" : "FAIL");
+        const char* label = (N % 8) != 0 ? "gather_f16_to_f16 scalar"
+                          : ((N >> 3) % 32) == 0 ? "gather_f16_to_f16 vec8 exact"
+                                                 : "gather_f16_to_f16 vec8 1d";
+        std::printf("%-30s bad %d  %s\n", label, bad, bad == 0 ? "ok" : "FAIL");
         failures += (bad != 0);
         cudaFree(dx);
         cudaFree(dtok);

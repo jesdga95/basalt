@@ -245,7 +245,8 @@ struct GroupTables {
 };
 
 // The 16 bytes of tile `tp` that hold a group's codewords of ch0 (v0) and of ch1 (v1), in both 128-bit lanes.  WRAP:
-// group 0 of a rate whose first window starts before the tile (tail-biting), read with the tile's last 4 bytes in front.
+// group 0, whose first window starts before the tile at every rate (tail-biting: step 1 ends at bit n / 8 <= 8, a window
+// is 16 or 18 bits), read with the tile's last 4 bytes in front.
 template<int SH, bool WRAP>
 STQ_FORCEINLINE void load_chunks(const GroupTables& gt, const uint8_t* tp, size_t tile, __m256i& v0, __m256i& v1) {
     if constexpr (WRAP) {
@@ -350,7 +351,7 @@ STQ_FORCEINLINE void group_pairs(const GroupTables& gt, const uint8_t* blk_base,
     }
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                       size_t tile_stride, const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
                                       const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
@@ -365,7 +366,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_pairs<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
+            group_pairs<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa, qb, bsum);
             for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
         }
         for (int gi = 1; gi < 4; ++gi) {
@@ -397,7 +398,7 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
     }
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                             size_t tile_stride, const __m256i (&qa0)[8][NT], const __m256i (&qa1)[8][NT],
                                             const __m256i (&qb0)[8][NT], const __m256i (&qb1)[8][NT],
@@ -412,7 +413,7 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            group_split<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
             for (int t = 0; t < NT; ++t) blk[t][0] = bsum[t];
         }
         for (int g = 1; g < 8; ++g) {
@@ -438,7 +439,7 @@ STQ_FORCEINLINE void accum_band_block_split(const OddTables& tb, const StqPair& 
             const GroupTables gt0 = group_tables(tb, 0);
             __m256 bsum[NT];
             for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
-            group_split<NT, SH, WRAP0>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
+            group_split<NT, SH, true>(gt0, blk_base, tile, tile_stride, v_mult, v_m0, v_m1, qa0, qa1, qb0, qb1, bsum);
             for (int t = 0; t < NT; ++t) blk0[t][0] = bsum[t];
         }
         for (int gi = 1; gi < 4; ++gi) {
@@ -526,13 +527,13 @@ STQ_FORCEINLINE void group16(const GroupTables& gt, const Lane16& c, const uint8
     for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];
 }
 
-template<int NT, int SH, bool WRAP0>
+template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block16(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                         size_t tile_stride, const __m256i (&qe)[8][NT], const __m256i (&qo)[8][NT],
                                         const Exl3Act* const* a, int b, __m256 (&facc)[NT][2]) {
     const Lane16 c = lane16_of(p);
     __m256 blk[NT][8];
-    group16<NT, SH, WRAP0>(group_tables(tb, 0), c, blk_base, tile, tile_stride, qe, qo, blk, 0);
+    group16<NT, SH, true>(group_tables(tb, 0), c, blk_base, tile, tile_stride, qe, qo, blk, 0);
     for (int g = 1; g < 8; ++g)
         group16<NT, SH, false>(group_tables(tb, g), c, blk_base, tile, tile_stride, qe, qo, blk, g);
     for (int t = 0; t < NT; ++t) {
@@ -596,9 +597,9 @@ STQ_FORCEINLINE void prep_block_q_split(const Exl3Act* const* a, int b, __m256i 
 }
 
 // L16: sixteen codewords a register (accum_band_block16), else eight.
-template<int NT, int SH, bool WRAP0, bool L16>
-void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
-                      const OddTables& tb) {
+template<int NT, int SH, bool L16>
+void stq_rows_as(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
+                const OddTables& tb) {
     const StqPair& p = stq_pair_row(n);
     const int it = n_in / 16;
     const size_t tile = (size_t) 2 * n;
@@ -621,19 +622,19 @@ void stq_rows_nt_wrap(int n, const uint8_t* w, int n_in, const Exl3Act* const* a
                 __m256i qe[8][NT], qo[8][NT];
                 prep_block_q16<NT>(a, b, qe, qo);
                 for (int j = 0; j < n_bands; ++j)
-                    accum_band_block16<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                    accum_band_block16<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                       qe, qo, a, b, facc[j]);
             } else if constexpr (NT <= 2) {
                 __m256i qa0[8][NT], qa1[8][NT], qb0[8][NT], qb1[8][NT];
                 prep_block_q_split<NT>(a, b, qa0, qa1, qb0, qb1);
                 for (int j = 0; j < n_bands; ++j)
-                    accum_band_block_split<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                    accum_band_block_split<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                           qa0, qa1, qb0, qb1, a, b, facc[j]);
             } else {
                 __m256i qa[8][NT], qb[8][NT];
                 prep_block_q<NT>(a, b, qa, qb);
                 for (int j = 0; j < n_bands; ++j)
-                    accum_band_block<NT, SH, WRAP0>(tb, p, band_base[j] + blk_off, tile, tile_stride,
+                    accum_band_block<NT, SH>(tb, p, band_base[j] + blk_off, tile, tile_stride,
                                                     qa, qb, a, b, facc[j]);
             }
         }
@@ -650,18 +651,15 @@ template<int NT, int SH>
 void stq_rows_nt(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, float* const* out, int r0, int r1,
                  int window) {
     const OddTables& tb = odd_tables(n, window);
-    const bool wrap0 = (tb.c[0].boff < 0 || (SH == 1 && tb.c[1].boff < 0));
     // Eight codewords a register for W18, whose 18 bits do not fit a 16-bit lane, and for one token, where group_split
     // needs no sum of the decoded halves.
     if constexpr (NT >= 2) {
         if (window == kStqPairWindow) {
-            if (wrap0) stq_rows_nt_wrap<NT, SH, true, true>(n, w, n_in, a, out, r0, r1, tb);
-            else stq_rows_nt_wrap<NT, SH, false, true>(n, w, n_in, a, out, r0, r1, tb);
+            stq_rows_as<NT, SH, true>(n, w, n_in, a, out, r0, r1, tb);
             return;
         }
     }
-    if (wrap0) stq_rows_nt_wrap<NT, SH, true, false>(n, w, n_in, a, out, r0, r1, tb);
-    else stq_rows_nt_wrap<NT, SH, false, false>(n, w, n_in, a, out, r0, r1, tb);
+    stq_rows_as<NT, SH, false>(n, w, n_in, a, out, r0, r1, tb);
 }
 
 template<int SH>

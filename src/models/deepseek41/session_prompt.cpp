@@ -6,7 +6,7 @@
 namespace basalt::models::deepseek41 {
 
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
-    if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    if (!can_resume(r.pos, r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0))) return {model::Status::Error, kSkippedRows};
     sync_rewind(r.pos);
     settle_tier();
     {
@@ -262,7 +262,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                                           const model::PrefillCallbacks& callbacks) {
     if (m_.cluster_requested() && !m_.cluster_wide_prefill())
         return {model::Status::Refused, "deepseek41: expert cluster image prefill requires batched prefill and --spec 0"};
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
+    // No stop is given here: only an unsafe rewind is refused. whole_from_ stays across the picture, also when the read gives
+    // way again before the text after it.
+    if (!can_resume(pos, std::numeric_limits<int64_t>::max())) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
     std::string err;

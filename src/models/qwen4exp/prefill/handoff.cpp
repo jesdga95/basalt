@@ -1,6 +1,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
@@ -22,8 +23,9 @@ int Prefill::Run::Chunk::finish() {
     owner.stats_.tokens += T;
     // the rows leave the chunk in FP32: to the chunk callback, or kept for the next run.  A stage that only hands them on sends
     // the BF16 rows it has: half the bytes over both links, and the same bits (the next card would narrow them again)
-    const bool bf16 = owner.next_ != nullptr && !owner.keep_last_ && !owner.on_chunk;
-    if ((owner.next_ != nullptr || owner.on_chunk) && !bf16) r_widen(m.Rb, T * D, m.cs);
+    const bool need_rows = needs_final_rows();
+    const bool bf16 = owner.next_ != nullptr && !owner.keep_last_ && !(owner.on_chunk && owner.on_chunk_needs_rows);
+    if (need_rows && !bf16) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
     // `keep_here` is a pure split-cutoff predicate evaluated before stream sync (it does not inspect published host KV).
@@ -63,11 +65,34 @@ int Prefill::Run::Chunk::finish() {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
+        if (owner.on_stage_chunk && ss.kv_disk != nullptr && !ss.kv_disk->wait_async_flush(err)) return -1;
         if (m.history_busy && !m.sync_history_copy(err)) return -1;
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
-        if (owner.on_chunk && !owner.on_chunk(m.R, T, p0, err)) return -1;
+        if (owner.on_chunk && !owner.on_chunk(owner.on_chunk_needs_rows ? m.R : nullptr, T, p0, err)) return -1;
     }
     return 0;
+}
+
+bool Prefill::Run::Chunk::finish_grouped_async() {
+    if (!ple_land()) return false;
+    if (issuer.joinable()) {
+        issuer.join();
+        if (!seq.empty() && !wait_issued(seq.size() - 1)) return false;
+        owner.stats_.ms_experts_host += iss_ms;
+        owner.stats_.experts_streamed += iss_streamed;
+        owner.stats_.experts_dma += iss_dma;
+    }
+    return true;
+}
+
+bool Prefill::Run::Chunk::finish_grouped_step(uint16_t* rb_dst) {
+    if (!finish_grouped_async()) return false;
+    if (cudaMemcpyAsync(rb_dst, m.Rb, (size_t) T * D * sizeof(uint16_t), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+        cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = std::string("prefill: saving grouped BF16 residual rows: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return true;
 }
 
 }  // namespace basalt::prefill

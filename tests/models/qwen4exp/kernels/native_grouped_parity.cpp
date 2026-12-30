@@ -19,7 +19,7 @@
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
 // Every grouped call in check() also reruns with native_grouped_set_dependents(false); the plain launch must match
 // the dependent launch bit for bit over the same plan and rows.
-#include "basalt/core/diag.hpp"
+#include "basalt/core/diag_names.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -813,7 +813,7 @@ int main(int argc, char** argv) {
         else if (a == "--exp" && i + 1 < argc) {   // --exp NAME=V
             const std::string kv = argv[++i];
             const size_t eq = kv.find('=');
-            if (eq != std::string::npos) basalt::core::diagnostics().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
+            if (eq != std::string::npos) basalt::core::diagnostic_names().exp[kv.substr(0, eq)] = std::atof(kv.c_str() + eq + 1);
         }
         else if (a == "--gu2") gu2 = true;   // also check the gate/up pair kernel (2560-value rows only)
         else if (a == "--bench-gu") { num(bo.gu); glue_one = true; }

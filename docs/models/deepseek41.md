@@ -32,8 +32,8 @@ python3 tools/convert/convert.py --gguf DeepSeek-V4.1-Flash-1017-UD-Q2_K_XL-0000
 ```
 
 An NVFP4 pack, `DeepSeek-V4.1-Flash-1017-NVFP4` (about 428 GB, made from NVIDIA's NVFP4 checkpoint), loads too: NVFP4
-routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q5_K, Q6_K, MXFP4 or
-MXFP8). It is meant for
+routed experts, the FP8 projections as Q8_0, the MXFP4 Engram table (a UD set's Engram may be IQ4_NL, Q2_0, Q4_K,
+Q5_K, Q6_K, MXFP4 or MXFP8). It is meant for
 machines whose RAM holds most of its experts (about 320 GB or more); with less, most experts are read from the SSD and decode
 is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W + 180 W).
 
@@ -73,9 +73,10 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
 bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
-On one card with every other expert in RAM, the card's homes follow use: in layers with per-expert sizes a home gives way to an
-expert of its own size, which takes one free RAM place per layer for each size found both on the card and in RAM. Without the
-RAM for those, such homes stay fixed and only the copy slots beside them adapt. The engine logs which at the start; no flag.
+On one card or in `--gpu-mode peer` with every other expert in RAM, the main card's homes follow use: in layers with per-expert
+sizes a main-card home gives way to an expert of its own size, which takes one free RAM place per layer for each size found both on
+the main card and in RAM (compact peer-card homes stay fixed). Without the RAM for those, such homes stay fixed and only the copy
+slots beside them adapt. The engine logs which at the start; no flag.
 
 ## Memory
 
@@ -90,8 +91,9 @@ RAM for those, such homes stay fixed and only the copy slots beside them adapt. 
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
   rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
-  is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest, so the RAM tier,
-  the homes and the copies are planned exactly as with `--vision off`. The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
+  is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
+  plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
+  **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its
   pinned pages (`RAM floor X GiB of N GiB free`). The tier reserves the VRAM mapping of its pinned pages on every card
   before it places its slots. In a split each card's tier reads the free RAM less what the tiers
   before it planned, so the two share one machine's RAM: the second sizes itself against what is left, and what still
@@ -103,10 +105,10 @@ RAM for those, such homes stay fixed and only the copy slots beside them adapt. 
   experts load, falling back to a read-only file mapping if anonymous allocation fails.
 - **Slots follow routing:** an expert that keeps missing takes the slot used longest ago, on either card.
 - **Experts in the file:** The pinned RAM tier caches file experts. A decode step starts each file read in a RAM slot that
-  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS or IQ2_S experts,
-  ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split while preserving delayed
-  VRAM promotions. The CPU handles its share and waits for the read before computing each file miss. The final TIER report gives the
-  share of GPU bus copies and the count of experts read into RAM.
+  holds a least recently used expert outside the lookup. On a single card with compact IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S or
+  STQ/EXL3 experts, ready RAM hits can be staged over PCIe through non-evicting fetch scratch under the adaptive PCIe/CPU split
+  while preserving delayed VRAM promotions. The CPU handles its share and waits for the read before computing each file miss.
+  The final TIER report gives the share of GPU bus copies and the count of experts read into RAM.
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
@@ -117,7 +119,9 @@ RAM for those, such homes stay fixed and only the copy slots beside them adapt. 
   take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
   beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
-  The homes keep 1.5 GiB free beside them when the pack carries a projector, with vision on or off, so the plan is the same either way.
+  The homes keep 1.5 GiB free beside them when the pack carries a projector and vision is on — `dynamic` counts as on, since a
+  request's pictures can open the encoder at any time. `--vision off` reclaims that room: the homes keep shrinks by it, so where
+  homes are live an off start plans more homes per layer than a dynamic one, and in copies-only regimes both flags plan alike.
   Packs with a `Q6_K` output head allocate an optional 2-bit verify-head proxy (`q6k_vhead`, about 197 MiB at `5120 x 129280`) only **after** the expert tier attaches and only on a card where every layer's experts are already GPU-resident with spare headroom above the reserve floor, remaining KV growth reserve, and kernel-module reserve (shared in place by DSpark on the head card, or packed on card 0 in `split` mode when card 0 also meets the headroom gate). Tight or partially GPU-resident cards pay 0 bytes and lose 0 expert slots, staying on full exact `native_mmvq`.
 - **Cache precision:** `--kv fp8` (default) stores the caches as the model's reference rounds them, 920 bytes per position;
   `--kv fp16` keeps the unrounded values, 3,200 bytes per position (a 1M context about 3.2 GiB). [precision](../precision/deepseek41.md#where-each-stage-rounds)
@@ -182,16 +186,20 @@ Use `basalt plan-experts` to check the new placement before starting the workers
   if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
   with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
-  small-row rule. Read-ahead and decode use their own schedules.
+  small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
+  decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
-- Experts that neither a card nor the RAM tier holds are read from the file around the OS file cache, as decode reads those it
-  brings into RAM: a prompt goes through them once, and their copies in the cache would only cost CPU time and free RAM. Below
-  the read-ahead threshold a layer's reads all start as soon as its routing is known.
+- The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS
+  file cache when supported. Below the long-chunk read-ahead threshold, supported IQ layers with at least 2,048 rows
+  can start a small batch of reads during attention. They try the previous chunk's first launches in expert ID
+  order, then the startup ranking. If the reader cannot start or the batch fails, routing still proceeds. The
+  engine reads missing experts in launch order. Unused predictions cost a file read but no GPU copy.
 - `--no-prompt-skip` runs every row through every layer, the last one up to its attention (nothing reads its experts' output in a prompt). Without it, rows further than 2,668 positions from the read's end stop
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
-- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
-  tokens were kept.
+- A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. After a long read gives way and its
+  request goes away, a shorter prompt may need to read part or all of the held tokens again. `pp=N/Mc` in
+  the `done` line shows how many tokens were kept.
 
 ## Tool calls
 

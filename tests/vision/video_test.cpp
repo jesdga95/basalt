@@ -8,11 +8,12 @@
 //
 // The reference numbers below come from transformers 5.22.2 with its pyav loader; the clip is tests/data/video/
 // synth.mp4 (96x64, 25 frames at 10 fps).
+#include "basalt/core/progress.hpp"
 #include "basalt/vision/ffmpeg_api.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/vision/video.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -240,7 +241,9 @@ void fixture(const std::string& clip) {
     }
     Video v;
     std::string err;
+    const auto before = basalt::core::progress().beats.load();
     check(read_video(clip, VideoOptions{}, v, err), "the clip decodes" + (err.empty() ? "" : ": " + err));
+    check(basalt::core::progress().beats.load() >= before + 25, "the watchdog sees each source frame before encoding");
     check(v.total == 25 && v.fps == 10.0, "25 frames at 10 fps");
     check(join(v.indices) == "0,6,12,18,24" && v.canvas.w == 96 && v.canvas.h == 64 && v.groups() == 3,
           "5 frames sampled onto a 96x64 canvas, 3 groups");

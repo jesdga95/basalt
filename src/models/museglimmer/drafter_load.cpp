@@ -11,10 +11,6 @@
 #include <cstring>
 
 namespace basalt::models::museglimmer {
-namespace {
-constexpr int kTypeBF16 = 30;
-}  // namespace
-
 float* MuseGlimmerModel::f32_of_bf16(const std::string& name, int64_t n, std::string& err) {
     const TensorRef* t = pack_.find(name);
     if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) n * 2) {

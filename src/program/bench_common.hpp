@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <csignal>
 #include <cstdarg>
@@ -14,14 +13,12 @@
 #include <cstring>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <limits>
 #include <map>
-#include <random>
-#include <sstream>
 #include <string>
 #include <vector>
 
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/dynlib.hpp"
 #include "basalt/platform/file.hpp"
@@ -143,6 +140,7 @@ struct Result {
     int run = 0;
     long long depth = 0;   // prefill: requested depth in tokens
     Done d;
+    std::vector<SlotResult> slots;   // concurrent batch; empty for serial requests
     int sm_mhz = -1, mem_mhz = -1;
     std::vector<GpuClock> gpu_clocks;
     WinStats win;

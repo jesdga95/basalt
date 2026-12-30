@@ -88,7 +88,7 @@ int vision(Context& context) {
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
-            // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
+            // minutes for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
             if (basalt::platform::disk_rotational(o.model, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "

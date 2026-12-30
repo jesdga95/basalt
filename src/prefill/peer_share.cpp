@@ -138,6 +138,10 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         err = "peer share: 2 or 3 launch buffers, 1 to 32 staging buffers";
         return false;
     }
+    if (d.reduce_tokens < 0 || d.reduce_tokens > d.max_tokens || (d.reduce_primary && d.reduce_tokens > 0)) {
+        err = "peer share: invalid preallocated reduction size";
+        return false;
+    }
     auto m = std::make_unique<Impl>();
     m->d = d;
     m->stage_count = d.stage_bufs;
@@ -197,6 +201,11 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
             m->pair_dev = (int32_t*) pv[i++];
             m->w_dev = (float*) pv[i++];
             m->bounds_dev = (int32_t*) pv[i++];
+            if (d.reduce_tokens > 0) {
+                m->d_acc = (float*) pv[i++];
+                m->d_acc_bytes = (size_t) d.reduce_tokens * (size_t) d.n_embd * 4;
+                m->d_acc_fixed = true;
+            }
             m->ctx = std::make_unique<mmq::Context>();
             mmq::iota(m->ident, d.launch_rows, m->s_prod);
             ok = cudaStreamSynchronize(m->s_prod) == cudaSuccess;

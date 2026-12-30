@@ -236,10 +236,17 @@ const BTShare = (function () {
       note(""); setCopied(true);
     } catch (e) { note("topbar.clipboardOff"); }
   }
+  function clearDownload() {
+    blob = null;
+    const a = host.querySelector("#sh-dl");
+    if (a.href.startsWith("blob:")) URL.revokeObjectURL(a.href);
+    a.removeAttribute("href");
+    a.setAttribute("aria-disabled", "true");
+  }
   function close() {
     if (!host) return;
     clearTimeout(timer); clearTimeout(moving); removeEventListener("resize", resize);
-    host.remove(); host = null; blob = null;
+    clearDownload(); host.remove(); host = null;
     document.removeEventListener("keydown", onKey, true);
     if (returnTo && document.contains(returnTo)) returnTo.focus();
   }
@@ -253,7 +260,7 @@ const BTShare = (function () {
     noted = "";
     host.innerHTML = `<div class="shr" role="dialog" aria-modal="true" data-i18n-aria-label="${d.bench ? "topbar.bench" : "topbar.bestSession"}"><button type="button" class="xb" id="sh-close" data-i18n-aria-label="topbar.close">${ICON.close}</button><div class="cv"><canvas id="sh-card" width="1200" height="630"></canvas>`
       + `<div class="bs">${d.again?`<button type="button" class="btn q" id="sh-again" data-i18n="bench.again"></button>`:""}<button type="button" class="btn q" id="sh-style">${ICON.swap}<span data-i18n="topbar.switchStyle"></span></button><button type="button" class="btn" id="sh-copy">${ICON.copy}<span data-i18n="topbar.copyImage"></span></button>`
-      + `<a class="btn q" id="sh-dl" download="basalt-card.png" href="#">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
+      + `<a class="btn q" id="sh-dl" aria-disabled="true" download="basalt-card.png">${ICON.down}<span data-i18n="topbar.download"></span></a></div></div><p class="note" id="sh-note" role="status"></p></div>`;
     BTI18N.apply(host);
     document.body.append(host);
     host.addEventListener("mousedown", e => { if (e.target === host) close(); });
@@ -271,15 +278,16 @@ const BTShare = (function () {
     const card = { bench: d.bench, dec: d.dec, pre: d.pre, model: d.model, gpu: d.gpu, cpu: d.cpu, build: d.build, date: new Date((d.bench && d.bench.at) || Date.now()).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }), markImg };
     const name = "basalt-" + (d.model || "card").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     // the picture to post: 1200 x 630, on a canvas of its own when the one on screen has the screen's own pixels
+    let version = 0;
     const share = pic => {
-      blob = null;
-      const pose = card.pose;
+      clearDownload();
+      const pose = card.pose, exporting = ++version;
       pic.toBlob(b => {
-        if (host !== mine || !b || card.pose !== pose) return;
+        if (host !== mine || !b || version !== exporting) return;
         blob = b;
         const a = host.querySelector("#sh-dl");
-        if (a.href.startsWith("blob:")) URL.revokeObjectURL(a.href);
         a.href = URL.createObjectURL(b);
+        a.removeAttribute("aria-disabled");
         a.download = name + (pose ? "-salty" : "") + ".png";
       }, "image/png");
     };
@@ -300,20 +308,26 @@ const BTShare = (function () {
     };
     const calm = matchMedia("(prefers-reduced-motion: reduce)");
     const move = () => {
-      if (host !== mine) return;
+      if (host !== mine || !card.pose) return;
       const p = POSES[card.pose];
       if (p && !document.hidden && !calm.matches) paint(p.still + Math.floor((performance.now() - since) * p.fps / 1000));
       moving = setTimeout(move, 1000 / (p ? p.fps : 4));
     };
-    let since = 0;
+    let since = 0, decoding = false;
     resize = fitCard; addEventListener("resize", resize);
     fitCard(); draw();
     // Switch style: the serious card and Salty's, a new pose (not the last one) each time Salty comes up
     host.querySelector("#sh-style").onclick = async () => {
+      if (host !== mine || decoding) return;
       clearTimeout(moving);
       if (card.pose) { card.pose = null; draw(); return; }
-      if (!art) { const img = new Image(); img.src = "web/salty-cards.webp"; await img.decode(); art = img; }
-      if (host !== mine) return;
+      if (!art) {
+        decoding = true;
+        const img = new Image(); img.src = "web/salty-cards.webp";
+        try { await img.decode(); } catch (_) { return; } finally { decoding = false; }
+        if (host !== mine) return;
+        art = img;
+      }
       const keys = Object.keys(POSES).filter(key => key !== lastPose);
       card.art = art; card.pose = lastPose = keys[Math.floor(Math.random() * keys.length)];
       draw(); since = performance.now(); move();

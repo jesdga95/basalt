@@ -4,9 +4,9 @@
 
 #include "basalt/kernels/expert_rows.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/throw.hpp"
 
 #include <algorithm>
-#include <stdexcept>
 
 namespace basalt::kernels::adapter {
 namespace {
@@ -123,14 +123,14 @@ void window_experts(const Factors* slots, const RowMap& map, const WindowExperts
     if (h_num == Num::F32 && !paired) go(float{}, SamePos{});
     else if (h_num == Num::F16 && paired) go(__half{}, PairPos{});
     else if (h_num == Num::BF16 && paired) go(__nv_bfloat16{}, PairPos{});
-    else throw std::invalid_argument("adapter: unsupported expert rows");
+    else basalt::throw_invalid("adapter: unsupported expert rows");
     launched("adapter experts of a window");
 }
 
 void chunk_experts(const Factors& f, const ChunkExperts& plan, const void* h, Num h_num, int in, void* down, Num down_num, int out,
                    void* stream) {
     if (plan.n < 1 || plan.rows < 1 || f.rank == 0) return;
-    if (plan.n > ChunkExperts::kMax || (!plan.bounds && plan.n != 1)) throw std::invalid_argument("adapter: a bad expert walk");
+    if (plan.n > ChunkExperts::kMax || (!plan.bounds && plan.n != 1)) basalt::throw_invalid("adapter: a bad expert walk");
     const auto cs = (cudaStream_t) stream;
     const int64_t tiles = (plan.rows + (int64_t) plan.n * kSegmentRows - 1) / ((int64_t) plan.n * kSegmentRows);
     const dim3 grid((unsigned) std::min<int64_t>(tiles, 256), (unsigned) plan.n);
@@ -140,7 +140,7 @@ void chunk_experts(const Factors& f, const ChunkExperts& plan, const void* h, Nu
         launch_pdl(chunk_kernel<H, Y>, grid, kThreads, 0, cs, f, plan, (const H*) h, in, (Y*) down, out);
     };
     if (down_num == Num::BF16 && h_num == Num::BF16) go(__nv_bfloat16{}, __nv_bfloat16{});
-    else if (down_num != Num::F32) throw std::invalid_argument("adapter: unsupported expert rows");
+    else if (down_num != Num::F32) basalt::throw_invalid("adapter: unsupported expert rows");
     else if (h_num == Num::F32) go(float{}, float{});
     else if (h_num == Num::F16) go(__half{}, float{});
     else go(__nv_bfloat16{}, float{});

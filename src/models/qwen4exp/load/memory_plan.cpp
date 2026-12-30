@@ -32,6 +32,7 @@
 #include "late_bytes.hpp"
 #include "dense_i8.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "tensor_budget.hpp"
@@ -136,9 +137,10 @@ int64_t loan_cut(const Options& o, const core::ModelGeometry& g, int64_t want, i
     const serve::CacheTail tail{total, [&sg, n](int64_t pos) { return sg.start_below(pos, n); },
                                 [&sg, n, slots, slot, &blobs](int64_t keep) {
                                     const int64_t kept = sg.kept_after_shrink(keep, n);
+                                    const int64_t past = blobs.empty() ? 0 : (int64_t) core::ExpertCache::kReadPast;   // as slots_within
                                     return kept < 0
                                                ? slots
-                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept, slot));
+                                               : std::min<int64_t>(slots, generate::slots_within_budget(blobs, kept - past, slot));
                                 }};
     return serve::lowest_cut(tail, floor);
 }
@@ -226,7 +228,7 @@ std::vector<model::CardMemory> peer_cards(const model::MemoryAsk& ask, const Opt
 // within each card's free memory past the reserve and the cut's estimates; each card's expert cache, of its own layers'
 // experts, fills what is left, and the elastic KV's tail comes out of its last slots. False with p.reason.
 bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::ModelSources& srcs, const core::ModelGeometry& g,
-                 const core::ModelGeometry* draft, int draft_spec, const DenseI8& i8, uint64_t reserve, uint64_t slot, int64_t want,
+                 const core::ModelGeometry* draft, int draft_spec, const engine_local::LayerSplit::DenseBytes& dense, uint64_t reserve, uint64_t slot, int64_t want,
                  const std::vector<std::pair<int32_t, int32_t>>& profile_order, model::MemoryPlan& p,
                  int64_t& on_gpus_full, uint64_t adapters) {   // (`adapters`: their factors on a card, an even share of the experts')
     using engine_local::LayerSplit;
@@ -257,16 +259,9 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         extra[i] = (uint64_t) (i == 0 ? engine_local::kSplitDrafterMib
                                       : engine_local::kSplitWindowMib + (pair ? engine_local::kSplitPairLaterMib : 0) + (i + 1 == n ? engine_local::kSplitHeadMib : 0)) * kMiB + adapters;
     const int64_t floor = generate::elastic_kv_floor_cells(o, want, true);
-    const core::PackFiles pack = core::PackFiles::from(srcs);
-    const std::vector<std::string> shards = {ask.req.paths.front()};
-    const std::set<std::string> skip;
     LayerSplit split;
     LayerSplit::Open in;
-    in.pack = &pack;
-    in.native_shards = &shards;
-    in.skip = &skip;
     in.g = &g;
-    in.dense_i8 = &i8;
     in.k = K;
     in.max_context = want;
     in.kv_floor = floor;
@@ -276,7 +271,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     };
     split.set_open(in);
     model::SplitKv kv;
-    const model::SplitSpec spec = split.bytes(o.gpus, kv);
+    const model::SplitSpec spec = split.bytes(o.gpus, kv, dense);
     if (spec.layer.size() != (size_t) g.n_layers) {
         p.reason = "qwen4exp: the dense weights by layer cannot be read from the pack";
         return false;
@@ -354,6 +349,8 @@ struct PlanPack {
     core::FileRange hc_fp8;
     uint64_t arena = 0, native = 0;
     DenseI8 i8;
+    DenseStq stq;
+    engine_local::LayerSplit::DenseBytes split_dense;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
     bool dflash2 = false;   // the block drafter runs (run_engine; the default --spec is 8)
@@ -453,10 +450,22 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         !core::NativeDense::plan_bytes(shards, true, 0, -1, k.native, err))
         return refuse(err);
     if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
+    if (!k.stq.open(meta.get("dense_stq"), k.names, err)) return refuse(err);
+    g.dense_stq = !k.stq.empty();
+    if (g.dense_stq) k.stq.prompt_bounds(0, g.n_layers, true, g.dense_stq_max_in, g.dense_stq_max_out, g.dense_stq_max_ff);
+    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, &k.stq, nullptr))
+        return refuse("the dense weights by layer cannot be read from the pack");
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;
     const core::Json* es = et ? et->get("shape") : nullptr;
     if (!es || es->items.size() != 2) return refuse("token_embd.weight has no shape");
     k.n_vocab = (int64_t) es->items[1].u64();
+    // Startup checks an explicit vocabulary even when speculation is off.
+    if (!o.draft_vocab.empty()) {
+        std::string vocab_error = k.n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+        if (vocab_error.empty() && !core::draft_list_read(o.draft_vocab, k.n_vocab, k.srcs.mtp_draft_vocab, vocab_error))
+            vocab_error = vocab_error.empty() ? "cannot be read" : vocab_error;
+        if (!vocab_error.empty()) return refuse("--draft-vocab " + o.draft_vocab + ": " + vocab_error);
+    }
     if (!core::NativeHead::plan_form({path}, k.mf, k.head_form, err)) return refuse(err);
     const uint64_t head = k.head_form.bytes();
     const int sessions = std::max(o.batch, 1);
@@ -478,6 +487,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
     if (o.gpus.mode == program::GpuMode::Tensor) {
+        if (!k.stq.empty()) return refuse("gpu-mode tensor does not support meta.dense_stq packs yet");
         const auto* head_i8 = meta.get("head_i8");
         if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
             !head_i8 || !head_i8->get("scales_offset") || k.mf.range("head_i8").empty() || k.n_vocab <= 0)
@@ -636,6 +646,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += adapters.dense + (split ? 0 : adapters.experts);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
+    c.weights += core::cuda_malloc_bytes(k.stq.bytes(0, g.n_layers, true));
     c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(k.hc_fp8.bytes)
                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
@@ -716,6 +727,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
+    // the start's DMTP drafter (engine_run's pick) runs the MTP beside its block: no fold
+    const bool whole_stack = o.gpus.mode == program::GpuMode::One || o.gpus.mode == program::GpuMode::Peer;
+    const bool dmtp_on = !k.srcs.dmtp.empty() && o.gpus.mode != program::GpuMode::Split &&
+                         (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
+    la.gdn_fold = core::Verifier::fold_rule(g, o.serve, o.batch, o.gpus.mode == program::GpuMode::One, slot_windows, mtp_on && !dmtp_on, o.vision, spec);
     la.checkpoint_layers = o.serve && o.prompt_cache > 0 ? g.n_layers : 0;
     la.draft_bind = k.draft_bind;
     la.peer_prompt = peer_prompt.main;
@@ -772,7 +788,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     int64_t on_gpus_full = 0;
     if (split) {
-        if (!split_cards(ask, o, srcs, g, active_draft, spec, k.i8, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
+        if (!split_cards(ask, o, srcs, g, active_draft, spec, k.split_dense, c.reserve, slot, want, k.profile_pairs, p, on_gpus_full,
                          adapters.dense + adapters.experts / n_cards))
             return;
     } else {

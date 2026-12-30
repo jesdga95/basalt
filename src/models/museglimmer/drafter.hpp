@@ -4,8 +4,8 @@
 // Its context: the residual after each of the model's layers 1, 13, 25, 37 and 49 (the taps), per row, projected by that
 // layer's block of the feature projection as the layer ends (fc.J, NVFP4) and summed, then normed (hidden_norm) and, per
 // drafter layer, keyed (k, k_norm, RoPE) and valued (v) into the session's ring of that layer at the row's position. Every
-// row a window or a prompt chunk reads is committed: a rejected draft's row sits at a position the next block writes
-// before it attends.
+// row a window reads is committed (a rejected draft's row sits at a position the next block writes before it attends),
+// and every prompt chunk but those no block can reach (draft_reaches, note_skip).
 // A draft: one block of `block` rows at positions pos .. pos + block - 1, the anchor (the token at pos) then the mask
 // token, each the model's NVFP4 embedding row without the model's embedding norm (the drafter was trained on the plain
 // rows); the five layers (spec/dflash2_block.hpp: the shared passes, the products here on the window gemm, NVFP4 as
@@ -270,9 +270,23 @@ inline void note_rewind(DraftState& ds, int64_t pos) {
     else ds.rewind(pos);
 }
 
-/// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
+// Whether a block can reach rows pos .. pos + n - 1 of a read that goes on to `stop` before anything drafts: a block
+// reads the window below its anchor, so rows a ring's cells or more below the stop are out of every block's reach, and
+// the rows read after them take their cells.
+inline bool draft_reaches(const DraftState& ds, int64_t pos, int n, int64_t stop) { return pos + n + ds.cells > stop; }
+
+// What the rings hold once rows pos .. pos + n - 1 have passed uncommitted: nothing below the row after them.
+inline void note_skip(DraftState& ds, int64_t pos, int n) { ds.from = ds.end = pos + n; }
+
+/// The floats of a block pass's attention scratch over B rows.
+inline int64_t draft_attn_floats(const DraftGeometry& d, int64_t B) {
+    return (int64_t) kernels::gqa_decode_scratch_floats(draft_ring_cells(d), (int) B, d.n_head, d.hd);
+}
+
+/// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it). The
+/// blocks' attention takes `battn` when the caller has draft_attn_floats free for it.
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a, float* battn = nullptr) {
     const DraftGeometry& d = g.draft;
     // The taps consume R target rows. A pass through the drafter takes B rows, one block for a lone session.
     const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
@@ -286,7 +300,7 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
     s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);
-    s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
+    s.battn = battn ? battn : f(draft_attn_floats(d, B));
     s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.sel = f(B * d.rank);

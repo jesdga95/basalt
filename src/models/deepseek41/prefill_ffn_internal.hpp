@@ -24,12 +24,14 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/prefill/moe_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
 #include "models/deepseek41/layer_ops.hpp"
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/prefill_reads.hpp"
 #include "models/deepseek41/stq_peer_prefill.hpp"
 #include "basalt/core/expert_tier.hpp"
 
@@ -40,9 +42,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -51,7 +55,7 @@ namespace basalt::models::deepseek41 {
 namespace prefill_ffn_detail {
 
 using prefillp::kStageExperts;
-constexpr int kSharedRows = 1024;   // tokens per shared-expert sub-chunk
+using prefillp::kSharedRows;
 constexpr int kCpuRows = 8;         // a RAM expert with this few rows in a short chunk may stay on the CPU
 constexpr int kNvfp4 = 40;          // ggml's NVFP4: its blob ends in the FP32 scale tail
 constexpr int kStqChunkRows = 2048; // row sub-chunk for STQ/EXL3 FP16 GEMM (fits inside xq1_/xq2_/gu_)
@@ -201,6 +205,11 @@ private:
     cudaError_t stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    bool iq_layer(const ExpertLayer& el) const;
+    int iq_vram_slice_tokens(int T) const;
+    bool all_vram_iq(int il, int T) const;
+    bool chunk_all_vram_iq(int T) const;
+    basalt::prefill::iq::Geom iq_geom(int il, const ExpertLayer& el, const kernels::NativeExpertLayout& L) const;
     bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
@@ -283,6 +292,12 @@ private:
     uint16_t* x_f16_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *rows_ = nullptr;
+    size_t gu_bytes_ = 0;
+    bool has_iq_ = false;
+    void* iq_scr_ = nullptr;
+    int32_t* iq_src_ = nullptr;
+    const void** iq_blobs_d_ = nullptr;
+    const void** iq_blobs_h_[2] = {nullptr, nullptr};
     int32_t* map_ = nullptr;                 // [pair] the row of the layer's rows that holds it
     int32_t *h_ids_ = nullptr, *h_tok_[2] = {nullptr, nullptr}, *h_map_[2] = {nullptr, nullptr}, *h_bnd_[2] = {nullptr, nullptr};
     cudaEvent_t cpu_hrows_done_ev_ = nullptr;
@@ -304,21 +319,33 @@ private:
     // from it, independently of the two device stages consumed by the kernels.
     core::FileReads stq_reads_;
     // The other packs' experts that neither a card nor the RAM tier holds.
-    core::FileReads blob_reads_;
+    prefillp::PromptFileReads<core::FileReads> blob_reads_;
     bool read_blobs(const std::vector<core::FileReads::Blob>& blobs, std::string& err);
-    // The file's experts one layer of a short chunk routes to, read into the pinned ring in the order its launches take them.
+    // Demand reads follow launch order. Drain them before the layer releases the ring, even on an early return.
     struct LayerFiles {
         std::vector<int> experts;
+        core::FileReads* reader = nullptr;    // borrowed from blob_reads_ for this layer's demand reads
+        uint8_t* data = nullptr;
+        size_t stride = 0;
         size_t first = 0, end = 0, next = 0;   // the ones being read, and the next one a launch takes
+
+        LayerFiles() = default;
+        LayerFiles(const LayerFiles&) = delete;
+        LayerFiles& operator=(const LayerFiles&) = delete;
+        ~LayerFiles() {
+            if (!reader) return;
+            std::string ignored;
+            (void) reader->wait(ignored);
+        }
     };
-    LayerFiles files_;
-    uint8_t* file_at_ = nullptr;                           // the first ring place
     std::vector<core::FileReads::ReadState> file_ready_;   // [ring place]
-    cudaEvent_t ring_free_ = nullptr;                      // the last copy out of the ring
+    cudaEvent_t ring_free_ = nullptr;                      // last copy out of the ring or the IQ read-ahead stage
     bool in_file(int tl, int e) const;
     prefillp::FileSpan file_place(int tl, int e) const;
-    bool start_files(int tl, std::string& err);
-    const uint8_t* take_file(int tl, int e, std::string& err);
+    bool prime_iq_files(int il, int rows, std::string& err);
+    bool wait_file_copies(std::string& err);
+    bool start_files(LayerFiles& files, int tl, std::string& err);
+    const uint8_t* take_file(LayerFiles& files, int tl, int e, std::string& err);
     size_t file_stride_ = 0;
     cudaEvent_t file_free_[prefillp::kFileBanks] = {};
     std::vector<const uint8_t*> primed_;

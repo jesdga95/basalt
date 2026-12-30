@@ -20,10 +20,10 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "basalt/throw.hpp"
 
 #include <cuda_runtime.h>
 
-#include <stdexcept>
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -90,7 +90,7 @@ __global__ void engram_kernel(const float* __restrict__ kv, const float* __restr
 
 void engram_apply(const float* kv, const float* gate_w, const float* keep, int n_tokens, const EngramArgs& a,
                   float* x, void* stream) {
-    if (a.n_embd % 4) throw std::invalid_argument("deepseek41 engram_apply: n_embd");
+    if (a.n_embd % 4) basalt::throw_invalid("deepseek41 engram_apply: n_embd");
     engram_kernel<<<n_tokens * kHcMult, kThreads, 0, (cudaStream_t) stream>>>(kv, gate_w, keep, a.n_embd,
                                                                                a.rms_eps, x);
     if (!stream) cudaStreamSynchronize(nullptr);

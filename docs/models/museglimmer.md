@@ -13,6 +13,9 @@ tower's included, and `convert.py --verify` checks that ([model file](../model-f
 
 ### STQ packs
 
+On one card you can [use a separate LoRA trained on another quantization](../configuration/adapters.md#using-a-lora-with-another-quantization)
+of the same Muse Glimmer checkpoint.
+
 Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
 allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
 section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and
@@ -29,7 +32,7 @@ including `--spec 16`, `--max-running` continuous batching, and `--vision dynami
 | `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
 
 Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
-vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, falling back to pageable RAM if pinning fails, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
 at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
 
 ```sh
@@ -68,12 +71,15 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 4,096 positions, ending on a 4,096-token grid (a piece that ends within its chunk's
+- **Prompt:** chunks of up to 4,096 positions (or 2,048, below), ending on a grid of that size (a piece that ends within its chunk's
   first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
-  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  part ends within a chunk's first 16 rows. Two cards that overlap the chunks of an NVFP4 pack (`--gpu-mode split`) use
+  chunks and a grid of 2,048. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
   rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
   projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
   fp16 tensor cores. The chunk does not run the head.
+- **Chunk of a `--kv-resident auto` start:** 4,096 positions, or 2,048 where only the smaller chunk's buffers and rings
+  leave room for every global layer in VRAM. The start log says when it takes the smaller one.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -92,7 +98,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 ## Memory
 
 Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
-6,144 positions (the window and a chunk, 234 MiB with fp16 keys and values), and the 13 global layers grow with
+6,144 positions (the window and a chunk, 4,128 with the smaller one, 234 MiB with fp16 keys and values), and the 13 global layers grow with
 `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -155,6 +161,7 @@ single card and on a two-card split when both cards have room for the wider wind
 An STQ pack on one card checks up to 32 rows of either.
 These copies stay within the KV pages a regular 16-row block would need on each card. On a split, a partial series
 leaves the choice between a repeated passage and the neural drafts to the usual policy.
+Where a repeated passage and the neural drafts differ, the drafts keep a window while their last one was accepted to its end.
 When a whole series window matches and the series fills
 another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
 grammars keep the regular window.
@@ -162,8 +169,9 @@ grammars keep the regular window.
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
-second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
-stream in two layers at a time. The text model reads a picture's rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
+second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card). The tower's weights stay in page-locked RAM (or 4 KiB-aligned pageable RAM if CUDA refuses pinning) and
+stream in two layers at a time, once for as many pictures or frame pairs as fit the largest picture's room; each gets the rows it
+gets alone. The text model reads their rows inside the text's chunks. The encoder reuses the idle prompt buffers in place when the picture or frame pair fits.
 For a larger picture the prompt buffers go back to the driver while the encoder uses their space and the room kept free
 beside the caches. The tower holds no weights in VRAM between requests. What staging its kernels leaves on the
 card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
@@ -171,14 +179,20 @@ are sized and cut as Meta's processor does (cells of 56 pixels); a video is samp
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
 
+The main card normally reads the pictures. With a single session split across two cards, two consecutive
+pictures that each need a separate pass can run at the same time, one per card. Both cards read the same
+weights from host RAM. If either card lacks room, the main card takes both passes. Pictures that fit in
+one pass stay together. Video keeps its usual grouping on the main card.
+
 ## Several cards
 
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
-cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
-room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
-`--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
-`--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
-with fp16 cells), or two 16 GB cards for the pack.
+cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share`, one slot (or three or more
+cards) fills the main card first so a model that nearly fits one card keeps its decode speed there; two cards with
+`--max-running` above 1 balance layers by free VRAM across both cards and overlap two decode microbatches across the cards when
+drafted or past half a batch window. `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise
+those of one card, at every `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one
+card (1,048,576 positions with fp16 cells), or two 16 GB cards for the pack.
 
 For one slot on two cards with NVFP4 weights and device-resident INT8 KV, a long linear verification window can
 split each global layer's attention between both cards. Each card computes one of the two KV groups. The first
@@ -202,10 +216,16 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
 request's tools, read as the parser reads it, or from a message that opens with `<atem`. So a tag cannot break off into `<|message|>` or
 lose its colon, a value's closing tag included, a framing token cannot stand in a parameter's value, and a message to a tool cannot end
-without its call. With tools offered every message names its recipient, as in training: the model may leave it out, and then tends to
-make up a tool's result in place of the call. The schema of a `json_schema` response format is stated in the system message, as the template
+without its call. With tools offered every message begins with its recipient, as in training: the model may leave it out, and then tends to
+make up a tool's result in place of the call, or writes the call's arguments as its answer. A reply ends only after it has begun a message to
+the user or a tool, and not in an open header, where the model stops now and then after announcing a call. Fine-tunes need this most: in 256
+tasks with a tool an abliterated one broke the form in 135 replies and ended 44 with neither an answer nor a call, and in none with the
+grammar; the release pack keeps the form by itself. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The first `</atem:parameter>` ends a string value. Stray text before the next parameter or invoke close leaves the call
+incomplete. A streaming client may already have seen part of the arguments. Wait for a complete call before running the tool.
 
 With tools offered, a call drafted after prose in a `to=self` message stays plain text. To keep tags from repeating after
 `</atem:function_calls>`, the guard rules out `<` as the next nonblank character. The message can still end, and the
@@ -219,9 +239,12 @@ the date of its first render for that session and writes the pinned date on ever
 and its cached KV survive midnight. A request with no session identity uses the server's date on each render. An
 explicit `"chat_template_kwargs": {"current_date": "2026-01-02"}` wins over the pin and becomes the pin for later
 requests without one; an omitted or null date uses the pinned or current date. A supplied date must be a calendar
-date in `YYYY-MM-DD` form. Pins are held in memory only (at most 1024 sessions): a restart or an eviction costs one
-re-read, and separate server processes may pin different dates around midnight. A request that never gets an
-answer pins nothing: a refusal, or an engine that died before it answered. `/apply-template` and
+date in `YYYY-MM-DD` form. The server persists pins in its session-date store when available (at most
+1024 sessions): a restart reloads them, while an eviction costs one re-read. The store is intended for
+one writer; concurrent server processes sharing it are not coordinated and may overwrite pins. Without
+a configured store, or if writing the store fails, new changes remain in memory only. A request that never
+gets an answer pins nothing: a refusal, or an engine that
+died before it answered. `/apply-template` and
 `/v1/messages/count_tokens` show the pinned date when the session has one but never create a pin. If the
 conversation crosses midnight, include the new date in a later message when the answer depends on it.
 

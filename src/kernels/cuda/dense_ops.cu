@@ -119,27 +119,38 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
     check("bf16_rows_dot");
 }
 
-void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+namespace {
+template <typename W>
+void f32_rows_dot_impl(const float* x, const W* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
     // The larger tiles use grid.y for the token axis, with at most 65,535 blocks.
     if (K % 32 == 0 && T <= 128LL * 65535 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
-            f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
+            f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6, W>
                 <<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 31) / 32)), 64, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else if (T < 3072) {
             // Adjacent blocks cover different outputs for the same activation rows.
-            f32_rows_dot_cpasync_kernel<64, 64, 16, 3, 16, 8, 3, true>
+            f32_rows_dot_cpasync_kernel<64, 64, 16, 3, 16, 8, 3, W, true>
                 <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else {
-            f32_rows_dot_cpasync_kernel<128, 64, 16, 3, 16, 16, 2, true>
+            f32_rows_dot_cpasync_kernel<128, 64, 16, 3, 16, 16, 2, W, true>
                 <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 127) / 128)), 256, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         }
     } else {
-        f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
-                              (cudaStream_t) stream>>>(x, w, y, T, N, K);
+        f32_rows_dot_kernel<W><<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,
+                                 (cudaStream_t) stream>>>(x, w, y, T, N, K);
     }
     check("f32_rows_dot");
+}
+}  // namespace
+
+void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+    f32_rows_dot_impl(x, w, y, T, N, K, stream);
+}
+
+void f32_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
+    f32_rows_dot_impl(x, w, y, T, N, K, stream);
 }
 
 void gdn_gating_proj(const float* x, const uint16_t* w_ab, const float* dt, const float* ssm_a, float* gate, float* beta,

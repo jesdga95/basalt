@@ -2,9 +2,10 @@
 // pure backoff schedule, direct wait_idle checks, low idle wakeup rate, zero wakeups while parked, wake/ring/stop.
 #include "basalt/core/doorbell_nap.hpp"
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <thread>

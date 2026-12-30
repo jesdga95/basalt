@@ -82,6 +82,24 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
 
+    def test_lone_surrogates_keep_wire_offsets_and_tail_tokenization_aligned(self):
+        tok = ByteTokenizer()
+        literal = "<|im_end|>"
+        end = 2 + len(literal)
+        plain, cuts = [(2, end)], [end]
+        body, tail = f"é\ud800{literal}🚀", "\udfff!"
+        prompt = PromptText(tok, body + tail, plain, tail, cuts=cuts)
+        expected_body, expected_tail = f"é�{literal}🚀", "�!"
+        with tempfile.TemporaryDirectory() as d:
+            engine, seen = self.engine(d)
+            ids = [t for t in engine.generate(prompt, 8, {}, threading.Event()) if t is not None]
+            self.assertEqual(ids, [7])
+            expected = (expected_body + expected_tail).encode()
+            header = f"GENT 8 {len(expected)} plain=5:{5 + len(literal)} cut={5 + len(literal)}\n".encode()
+            self.assertEqual(seen.read_bytes(), header + expected + b"|")
+        self.assertEqual(prompt.ids(), tok.encode(expected_body, parse_special=True, plain=plain, cuts=cuts)
+                         + tok.encode(expected_tail, parse_special=True))
+
     def test_clip_cuts_the_cap_to_the_room_and_the_server_never_sends_ids(self):
         prompt = PromptText(ByteTokenizer(), "a b c", clip=True)
         prompt.asked_max_new = 100000

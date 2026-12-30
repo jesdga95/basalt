@@ -20,6 +20,16 @@ from serve.util.text import ByteTokenizer  # noqa: E402
 TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 
+def deep_array(levels: int) -> str:
+    """A JSON array nested `levels` deep: the text a client that double-encodes a request field sends."""
+    return "[" * levels + "]" * levels
+
+
+def deep_object(levels: int) -> str:
+    """A JSON object nested `levels` deep."""
+    return '{"a": ' * levels + "1" + "}" * levels
+
+
 class EnumDecodingParity(unittest.TestCase):
     """_text_kinds and _decode_param match C++ schema_tools.cpp for string and mixed/nullable enums."""
 
@@ -134,6 +144,22 @@ class MalformedInputValidation(unittest.TestCase):
             with self.subTest(req=req), self.assertRaises(ValueError):
                 anthropic_to_messages(req)
 
+    def test_anthropic_tool_result_error(self):
+        def result(**fields):
+            block = {"type": "tool_result", "tool_use_id": "call", **fields}
+            messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            return messages[0]["content"]
+
+        self.assertEqual(result(is_error=True), "[tool error]")
+        self.assertEqual(result(is_error=True, content="timeout"), "[tool error]\ntimeout")
+        parts = [{"type": "text", "text": s} for s in ("first", "second")]
+        self.assertEqual(result(is_error=True, content=parts).parts, ("[tool error]\n", "first", "second"))
+        self.assertEqual(result(is_error=False, content=parts).parts, result(content=parts).parts)
+        self.assertEqual(result(content="timeout"), "timeout")
+        for value in (0, 1, None, "false", "true", [], {}):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "is_error"):
+                result(is_error=value)
+
     def test_non_dict_tool_properties_raise_validation_error(self):
         from serve.api.responses import ResponsesError, request_tools
         for bad in (["a"], "foo", True):
@@ -228,6 +254,9 @@ class MalformedInputValidation(unittest.TestCase):
                 ("/v1/responses", {"model": "basalt", "input": "hi",
                                    "tools": [{"type": "function", "name": "f",
                                               "parameters": {"type": "object", "properties": True}}]}),
+                ("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                          "tools": deep_array(10000)}),
+                ("/v1/chat/completions", {"model": "basalt", "messages": deep_array(10000)}),
             ]
             for path, body in cases:
                 with self.subTest(path=path, body=body):
@@ -240,6 +269,74 @@ class MalformedInputValidation(unittest.TestCase):
                         self.assertEqual(r.status, 400, raw)
                     finally:
                         c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_a_very_deep_grammar_schema_string_is_a_400(self):
+        # a grammar_schema string the JSON decoder itself overflows on, and one that parses but nests past the
+        # depth bound, are both a 400 rather than a dropped connection (--gbnf-grammar on)
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, TEMPLATE, gbnf_grammar=True)
+        httpd = serve(svc, port=0)
+        try:
+            for schema, expected in ((deep_array(10000), "grammar_schema"),
+                                     (deep_object(150), "nests more than 100 levels deep")):
+                with self.subTest(expected=expected):
+                    c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                    try:
+                        c.request("POST", "/v1/chat/completions",
+                                  body=json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                                   "grammar_schema": schema}).encode(),
+                                  headers={"Content-Type": "application/json"})
+                        r = c.getresponse()
+                        raw = r.read().decode()
+                        self.assertEqual(r.status, 400, raw)
+                        error = json.loads(raw)["error"]
+                        self.assertEqual(error["type"], "invalid_request_error")
+                        self.assertIn(expected, error["message"])
+                    finally:
+                        c.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_a_very_deep_tool_call_arguments_string_is_history(self):
+        # a call whose arguments nest absurdly deep is history like any other unparsable call: the string goes to
+        # the template as written, and the request is answered, not dropped. Both a string the JSON decoder itself
+        # overflows on (~10000 deep) and one that decodes but nests past the bound (~3000 deep: the template's
+        # tojson would recurse to death on the parsed value) stay the string.
+        deeps = (deep_array(10000), deep_array(3000), deep_object(3000))
+        for deep in deeps:
+            msgs, _, _ = openai_to_messages({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
+            ]})
+            self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": deep})
+
+        tok = ByteTokenizer()
+        # the deep strings are thousands of tokens: a context that leaves room to answer them
+        svc = Service(MockEngine(tok, "ok", max_context=65536), tok, TEMPLATE)
+        httpd = serve(svc, port=0)
+        try:
+            for deep in deeps:
+                c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+                try:
+                    history = [
+                        {"role": "user", "content": "write it"},
+                        {"role": "assistant", "content": "", "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "write", "arguments": deep}}]},
+                        {"role": "tool", "tool_call_id": "c1", "content": "arguments are not valid JSON"},
+                    ]
+                    c.request("POST", "/v1/chat/completions",
+                              body=json.dumps({"model": "basalt", "messages": history}).encode(),
+                              headers={"Content-Type": "application/json"})
+                    r = c.getresponse()
+                    raw = r.read().decode()
+                    self.assertEqual(r.status, 200, raw)
+                finally:
+                    c.close()
         finally:
             httpd.shutdown()
             httpd.server_close()

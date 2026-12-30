@@ -1,5 +1,6 @@
 // src/program/serve/request_finish.cpp - request complete operations.
 #include "err_line.hpp"
+#include "basalt/log_text.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 

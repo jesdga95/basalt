@@ -74,8 +74,12 @@ int split_plan(Context& context) {
         std::vector<uint64_t> i8_l;
         uint64_t i8_sh = 0;   // (CUDA0's alone)
         context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
+        std::vector<uint64_t> stq_l;
+        uint64_t stq_sh = 0;
+        context.dense_stq->bytes_by_layer(g.n_layers, stq_l, stq_sh);
         uint64_t widest = pool_sh + nat_sh;
-        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
+        for (int64_t l = 2; ok && l < g.n_layers; ++l)
+            widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l] + stq_l[(size_t) l];
         const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
         const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -173,11 +177,12 @@ int prompt_split(Context& context) {
         const int64_t n_tok = b0 - a0;
         // two chunks or more, the draft layer's window within the last two the main card hands on (their final rows
         // come back for it in the hand-off buffers)
-        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), true, o.prefill_auto_fit);
+        const auto head_policy = o.prefill_auto_fit ? serve_loans::PromptHead::LongOnly : serve_loans::PromptHead::None;
+        const auto [chunk, head] = serve_loans::one_card_chunks(n_tok, read_cap(), head_policy);
         if (n_tok <= std::max(chunk, head)) return sp0;   // one chunk: read on the main card
         // the stages read chunks of at most what their lent slots hold
         const auto [schunk, shead] = split_chunk_cap > 0 && split_chunk_cap < chunk
-                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, true, o.prefill_auto_fit)
+                                         ? serve_loans::one_card_chunks(n_tok, split_chunk_cap, head_policy)
                                          : std::make_pair(chunk, head);
         char why[160];
         // the routed-only chunks of a CUDA0 read have the tier card compute its experts' rows: those stay on CUDA0
@@ -286,7 +291,9 @@ int prompt_split(Context& context) {
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
                 st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
-                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                st.stq_bytes = context.dense_stq->bytes(st.lo, st.hi, false);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + st.stq_bytes +
+                                 basalt::core::NativeDense::slab_bytes(native) +
                                  (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
@@ -335,12 +342,17 @@ int prompt_split(Context& context) {
         if (ok && !context.dense_i8->empty())
             ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
                                          nullptr, images[j], err);
+        // its dense STQ-Trellis projections after the int8 block (the prompt reads them; a prompt stage decodes nothing)
+        if (ok && !context.dense_stq->empty())
+            ok = context.dense_stq->place(*context.model_file, st.wt, w_at + st.arena_bytes + st.i8_bytes, st.lo, st.hi,
+                                          false, st.dev, nullptr, images[j], err);
         if (ok) {
-            const uint64_t at = st.arena_bytes + st.i8_bytes;
+            const uint64_t at = st.arena_bytes + st.i8_bytes + st.stq_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
             // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
             const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8, &images[j]);
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + at, st.image_bytes - at - fp8,
+                               &images[j], basalt::core::NativeDense::LoadRole::Optional);
             basalt::core::NativeDense::set_layer_range(-1, -1);
             if (ok && fp8 > 0) {
                 uint8_t* const fp8_at = (uint8_t*) (((uintptr_t) (w_at + st.image_bytes - fp8) + 255) & ~(uintptr_t) 255);

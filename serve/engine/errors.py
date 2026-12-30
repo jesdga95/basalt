@@ -30,8 +30,8 @@ class EngineDied(RuntimeError):
 
 
 class EngineStartError(EngineDied):
-    """The engine ended before READY; the message is its error lines, else its last log line. `shown`: the server
-    printed it."""
+    """The engine ended before READY. Report this start's errors, last log line or exit status, in that order.
+    `shown`: the server printed it."""
 
     def __init__(self, message: str, log: str | None = None):
         super().__init__(message)

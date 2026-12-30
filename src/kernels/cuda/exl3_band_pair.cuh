@@ -6,7 +6,7 @@
 // block-uniform bucket window per group.
 #pragma once
 
-#include "exl3_rows.cuh"
+#include "exl3_pair_rows.cuh"
 
 #include "basalt/kernels/pdl.hpp"
 
@@ -111,11 +111,10 @@ template<int N, int W = 16>
 struct FastPairLaneWin {
     static constexpr int TW = N >> 1;
     static constexpr int kind = LaneWin<0, N, W>::kind;
-    // W18 keeps the certified fast paths: N=64 reads two words (one LDS + a warp shuffle, second window is
-    // w[0]); N=48 (Sushi OPT1) keeps both windows in one adjacent word pair {hiB-1, hiB}, two loads and no third
-    // word or 64-bit shift, with window A a direct shift on lanes hiA == hiB - 1; other W18 rates read two or three
-    // words (hi1 - hi0 in {0, 1}) with pure 32-bit funnels. W16 keeps the original four-word path bit-identically.
-    static constexpr bool kOpt = W == 18;
+    // Both W16 and W18 use the 1/2/3-LDS bit-window extractors: N=64 reads one word + one warp shuffle (second
+    // window is w[0]); N=48 (Sushi OPT1) keeps both windows in one adjacent word pair {hiB-1, hiB} with window A a
+    // direct right shift on lanes hiA == hiB - 1; other KIND=2 rates read three words (hi1 - hi0 in {0, 1}).
+    static constexpr bool kOpt = (W == 16 || W == 18);
     static constexpr bool kPair64 = kOpt && N == 64;
     static constexpr bool kPair48 = kOpt && N == 48;
     static constexpr int NW = kind == 1 ? 2 : (kPair64 || kPair48) ? 2 : kOpt ? 3 : 4;

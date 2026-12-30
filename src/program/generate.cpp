@@ -9,6 +9,7 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/platform/system.hpp"
 #include "generate/run.hpp"
 #include "basalt/core/expert_telemetry.hpp"
 #include "basalt/protocol.hpp"
@@ -44,6 +45,7 @@ private:
 }
 
 int main(int argc, char** argv) {
+    basalt::platform::ensure_thread_stack_covers_tls();   // before the first thread starts
     // closed inside a window: the GPU's waits for the host end first, or the card would wait on for a process that is gone
     basalt::platform::on_console_end([] { basalt::core::release_gpu_waits(nullptr); });
     bool serve=false,cluster=false;

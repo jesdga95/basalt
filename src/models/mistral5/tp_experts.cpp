@@ -191,11 +191,7 @@ void TpExpertStore::ring_r0(int l, int rows, const float* x, const int32_t* ids,
     moe_ring(ids, rows, p.k, ring_tab_r0(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, st0);
 }
 
-void TpExpertStore::log_ids_r0(int l, int rows, const int32_t* ids, cudaStream_t side0) {
-    Impl& p = *impl_;
-    const cudaError_t ce = cudaMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t), cudaMemcpyDeviceToDevice, side0);
-    if (ce != cudaSuccess) p.fail(std::string("choice log copy: ") + cudaGetErrorString(ce));
-}
+int32_t* TpExpertStore::choices_r0(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
 void TpExpertStore::mark_done(int rank, int l, cudaStream_t side) {
     Impl& p = *impl_;
@@ -321,8 +317,8 @@ bool TpExpertStore::reclaim(TpWorker& worker, std::string& err, bool restore) {
         const bool hm = p.mtp_cache[r].valid() && p.mtp_cache[r].segmented();
         const bool hc = p.cache[r].valid() && p.cache[r].segmented();
         if (!hm && !hc) return;
-        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_bytes() : 0;
-        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_bytes() : 0;
+        const int64_t mm = hm ? p.mtp_cache[r].mapped_bytes() : 0, fm = hm ? p.mtp_cache[r].full_mapped_bytes() : 0;
+        const int64_t mc = hc ? p.cache[r].mapped_bytes() : 0, fc = hc ? p.cache[r].full_mapped_bytes() : 0;
         const int64_t lent = (fm - mm) + (fc - mc);
         if (lent <= 0) { p.shrunk[r] = false; return; }
         int64_t room = fr[r] > p.floor_bytes ? (int64_t) (fr[r] - p.floor_bytes) : 0;
@@ -383,8 +379,8 @@ uint64_t TpExpertStore::closed_wanted(uint64_t free0, uint64_t free1) const {
     uint64_t need = 0;
     for (int r = 0; r < 2; ++r) {
         int64_t gap = 0;
-        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_bytes() - p.cache[r].mapped_bytes();
-        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_bytes() - p.mtp_cache[r].mapped_bytes();
+        if (p.cache[r].valid() && p.cache[r].segmented()) gap += p.cache[r].full_mapped_bytes() - p.cache[r].mapped_bytes();
+        if (p.mtp_cache[r].valid() && p.mtp_cache[r].segmented()) gap += p.mtp_cache[r].full_mapped_bytes() - p.mtp_cache[r].mapped_bytes();
         if (gap > 0 && (uint64_t) gap + p.floor_bytes > fr[r])
             need = std::max(need, (uint64_t) gap + p.floor_bytes - fr[r]);
     }

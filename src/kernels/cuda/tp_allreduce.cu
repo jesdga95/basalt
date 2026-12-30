@@ -6,12 +6,12 @@
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
+#include "basalt/platform/clock.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -209,7 +209,7 @@ bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*fi
                 const uint32_t* h_abort) {
     (bar.r[rank].*field).store(ep, std::memory_order_release);
     while ((bar.r[1 - rank].*field).load(std::memory_order_acquire) < ep) {
-        if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
+        if (h_abort && std::atomic_ref<const uint32_t>(*h_abort).load(std::memory_order_acquire)) return false;
         std::this_thread::yield();
     }
     return true;
@@ -365,6 +365,10 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
     return true;
 }
 
+static size_t word_bytes(const TpSync& s) {
+    return (size_t) TpSync::kSlots * (size_t) (s.max_f32_elems / 4) * sizeof(uint64_t);
+}
+
 const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "host memory"; }
 
 // The pair's buffers.  Both links: the abort and timeout words in mapped host memory, each rank's counters
@@ -373,7 +377,7 @@ const char* tp_link_name(TpLink link) { return link == TpLink::P2P ? "P2P" : "ho
 // VRAM, the peer writing through peer access; with host memory in one mapped pinned region both cards address.
 // dev0 == dev1 puts both ranks on one card (the parity test runs the P2P layout that way on a pair without peer access).
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32, bool packed) {
+                   std::string& err, bool sliced_f32, bool packed, bool words) {
     pair[0] = TpSync{};
     pair[1] = TpSync{};
     if (max_f32_elems < 0 || (max_f32_elems & 3) != 0) {
@@ -399,9 +403,9 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
                                         sizeof(uint64_t)) : 0;
     // [abort][timeout][sig0][sig1][hsig0][hsig1] 256 B each; with host memory then inbox 0, inbox 1, rank 0's top-k,
     // sliced areas 0, 1, gathered areas 0, 1 (BF16, or FP32 with `sliced_f32`)
-    const size_t words = 6 * 256;
+    const size_t flag_bytes = 6 * 256;
     const size_t total =
-        words + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
+        flag_bytes + (host ? 2 * f32_bytes + topk_bytes + 2 * sl_bytes + 2 * ag_bytes + 2 * ag_f32_bytes : 0);
     uint8_t* h = nullptr;
     {
         const basalt::core::OnDevice on(dev0);
@@ -412,8 +416,8 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         }
     }
     std::memset(h, 0, total);
-    uint8_t* const f32_h[2] = {h + words, h + words + f32_bytes};
-    uint8_t* const topk_h = h + words + 2 * f32_bytes;
+    uint8_t* const f32_h[2] = {h + flag_bytes, h + flag_bytes + f32_bytes};
+    uint8_t* const topk_h = h + flag_bytes + 2 * f32_bytes;
     uint8_t* const sl_h[2] = {topk_h + topk_bytes, topk_h + topk_bytes + sl_bytes};
     uint8_t* const ag_h[2] = {sl_h[1] + sl_bytes, sl_h[1] + sl_bytes + ag_bytes};
     uint8_t* const ag32_h[2] = {ag_h[1] + ag_bytes, ag_h[1] + ag_bytes + ag_f32_bytes};
@@ -467,6 +471,9 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
                  cudaMemset(s.head_sig, 0, sizeof(uint64_t)) == cudaSuccess;
             if (ok && max_f32_elems > 0)
                 ok = cudaMalloc(&s.my_recv_f32, f32_bytes) == cudaSuccess && cudaMemset(s.my_recv_f32, 0, f32_bytes) == cudaSuccess;
+            if (ok && words && max_f32_elems > 0)
+                ok = cudaMalloc(&s.my_words, word_bytes(s)) == cudaSuccess &&
+                     cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;   // kWordEmpty
             if (ok && prompt) {
                 ok = cudaMalloc(&s.my_recv_sl, sl_bytes) == cudaSuccess;
                 if (ok && ag_bytes > 0) ok = cudaMalloc(&s.my_recv_ag, ag_bytes) == cudaSuccess;
@@ -538,6 +545,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
         pair[r].peer_dev = devs[1 - r];
         pair[r].peer_sig = pair[1 - r].my_sig;
         pair[r].peer_recv_f32 = pair[1 - r].my_recv_f32;
+        pair[r].peer_words = pair[1 - r].my_words;
         pair[r].peer_recv_sl = pair[1 - r].my_recv_sl;
         pair[r].peer_recv_ag = pair[1 - r].my_recv_ag;
         pair[r].peer_recv_ag_f32 = pair[1 - r].my_recv_ag_f32;
@@ -555,8 +563,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
 
 void tp_sync_free(TpSync pair[2]) {
     uint8_t* h = pair[0].h_region ? pair[0].h_region : pair[1].h_region;
-    if (h) *reinterpret_cast<volatile uint32_t*>(h) = 1u;   // abort: no kernel spins past this
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (h) std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(h)).store(1u, std::memory_order_release);
     TpDmaBarrier* bar = static_cast<TpDmaBarrier*>(pair[0].dma_bar ? pair[0].dma_bar : pair[1].dma_bar);
     for (int r = 0; r < 2; ++r) {
         if (pair[r].dev >= 0) {
@@ -575,6 +582,7 @@ void tp_sync_free(TpSync pair[2]) {
                 if (pair[r].my_sig) cudaFree(pair[r].my_sig);
                 if (pair[r].head_sig) cudaFree(pair[r].head_sig);
                 if (pair[r].my_recv_f32) cudaFree(pair[r].my_recv_f32);
+                if (pair[r].my_words) cudaFree(pair[r].my_words);
                 if (pair[r].my_recv_sl) cudaFree(pair[r].my_recv_sl);
                 if (pair[r].my_recv_ag_f32) cudaFree(pair[r].my_recv_ag_f32);   // my_recv_ag aliases it
                 else if (pair[r].my_recv_ag) cudaFree(pair[r].my_recv_ag);
@@ -597,15 +605,12 @@ void tp_sync_free(TpSync pair[2]) {
 }
 
 void tp_sync_abort(const TpSync& sync) {
-    if (sync.h_abort != nullptr) {
-        *reinterpret_cast<volatile uint32_t*>(sync.h_abort) = 1u;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
+    if (sync.h_abort) std::atomic_ref<uint32_t>(*sync.h_abort).store(1u, std::memory_order_release);
 }
 
 bool tp_sync_timed_out(const TpSync& sync) {
-    return (sync.h_timeout != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_timeout) != 0u) ||
-           (sync.h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_abort) != 0u);
+    return (sync.h_timeout && std::atomic_ref<uint32_t>(*sync.h_timeout).load(std::memory_order_acquire)) ||
+           (sync.h_abort && std::atomic_ref<uint32_t>(*sync.h_abort).load(std::memory_order_acquire));
 }
 
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
@@ -665,6 +670,7 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
                                        sizeof(uint64_t) : 0);
         zero(s.my_sig, sizeof(uint64_t));
         zero(s.head_sig, sizeof(uint64_t));
+        if (s.my_words != nullptr) ok = ok && cudaMemset(s.my_words, 0xff, word_bytes(s)) == cudaSuccess;
         ok = ok && cudaDeviceSynchronize() == cudaSuccess;
         s.sl_epoch = 0;
     }
@@ -679,10 +685,8 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
         err = std::string("the link's counters could not be reset: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_timeout) = 0u;
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_abort) = 0u;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t>(*pair[0].h_timeout).store(0u, std::memory_order_release);
+    std::atomic_ref<uint32_t>(*pair[0].h_abort).store(0u, std::memory_order_release);
     return true;
 }
 

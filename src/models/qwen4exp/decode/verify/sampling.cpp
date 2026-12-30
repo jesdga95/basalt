@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <exception>
@@ -170,6 +171,7 @@ bool Verifier::resample_row(int t, int64_t pos0, const uint32_t* allow_mask, siz
         sp.counter = (uint64_t) pos0 + (uint64_t) t;
         if (hist_d_ != nullptr) { hist = hist_d_ + (size_t) t * (size_t) hist_len_; hist_n = (int) hist_len_; }
     }
+    sp.counter = core::redraw_counter(sp.counter, allow_mask != nullptr, bias != nullptr);
     sp.allow_mask = allow_mask != nullptr ? row_mask_device_ : nullptr;
     sp.n_drawn = 0;
     sp.drafts = nullptr;

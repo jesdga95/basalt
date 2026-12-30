@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 
 using namespace dstest;
 using namespace basalt::models::deepseek41;

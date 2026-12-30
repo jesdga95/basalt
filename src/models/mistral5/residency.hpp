@@ -146,4 +146,11 @@ inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bo
     key.push_back(all_on_card ? 1u : 0u);
 }
 
+/// Whether VRAM expert placement is automatic (eligible to borrow the unbacked KV tail past kDefaultContext
+/// and enable single-card decode copies). `--resident-budget-gib` caps only the host RAM tier and leaves
+/// automatic VRAM placement enabled.
+inline bool automatic_vram_placement(int expert_cache, bool diag_tier_frozen, int diag_tier_vram, int diag_tier_ram) {
+    return expert_cache <= 0 && !diag_tier_frozen && diag_tier_vram < 0 && diag_tier_ram < 0;
+}
+
 }  // namespace basalt::models::mistral5

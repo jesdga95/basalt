@@ -2,6 +2,8 @@
 #include "schema_convert_internal.hpp"
 #include "basalt/log.hpp"
 
+#include <sstream>
+
 namespace basalt::program::grammar {
 
 std::string SchemaConverter::Impl::class_hex_escape(uint32_t cp) {

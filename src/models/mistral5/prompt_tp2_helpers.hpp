@@ -29,8 +29,6 @@ namespace bk = basalt::kernels;
 namespace mx = basalt::prefill::mxfp8;
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
-constexpr int kTypeMxfp4 = 39;
-constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 64 * kMiB;
 constexpr int kTpMaxChunk = 16384;
 
@@ -354,6 +352,8 @@ inline void mlp_pf(const Mistral5Model& mod, TpRankPf& p, const Mx8& up, const M
 inline void gemm_xb_pf(TpRankPf& p, const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y,
                        bool accumulate, cudaStream_t st, const uint16_t* a_bf16 = nullptr) {
     const cublasHandle_t h = (cublasHandle_t) p.blas;
+    // the workspace after the stream: cublasSetStream resets a handle to the default pool, which this model's start
+    // shrinks (ModelAdapter::blas_own_workspaces)
     cublasSetStream(h, st);
     cublasSetWorkspace(h, p.blas_ws, kBlasWorkspace);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;

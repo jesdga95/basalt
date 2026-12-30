@@ -1,6 +1,7 @@
 // src/models/ernie55/session_state.cpp - ERNIE-5.5-Flash session: running state, cached cells, the KV floor and ceiling, position growth and trims, expert counts and memory limits.
 #include "models/ernie55/session_internal.hpp"
 #include "basalt/core/cell_copy.hpp"
+#include "basalt/core/checkpoint_transfer.hpp"
 
 namespace basalt::models::ernie55 {
 
@@ -157,6 +158,7 @@ model::Result ErnieSession::save_cells(std::vector<core::ConversationKv>& kv, in
     const size_t hca_r = hca_row_bytes(), dsa_r = dsa_row_bytes(), idx_r = idx_row_bytes();
     const auto down = [](const uint8_t* dev, core::ConversationBuffer& to) {
         return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+            basalt::core::map_copy_target(p, n);
             return basalt::core::device_copy(p, dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
         });
     };
@@ -303,8 +305,20 @@ double ErnieSession::card_dsa_cell_bytes(int c) const {
 double ErnieSession::card_spare_bytes(int c) const {
     const core::ExpertTier* tier = m_.shared_tier(c).tier.get();
     if (!tier) return 0.0;
-    return (double) free_on_device(m_.card_device(c)) - (double) tier->free_floor() +
-           (double) tier->slots() * (double) stride_ - (double) prompt_floor_bytes();
+    const int dev = m_.card_device(c);
+    uint64_t tier_bytes = 0;
+    bool found = false;
+    const auto cs = tier->slots_by_card();
+    for (const core::ExpertTier::CardSlots& s : cs) {
+        if (s.device == dev) {
+            tier_bytes = s.bytes;
+            found = true;
+            break;
+        }
+    }
+    if (!found) tier_bytes = !cs.empty() ? cs.front().bytes : (uint64_t) tier->slots() * (uint64_t) stride_;
+    return (double) free_on_device(dev) - (double) tier->free_floor() +
+           (double) tier_bytes - (double) prompt_floor_bytes();
 }
 
 int64_t ErnieSession::kv_ceiling() {

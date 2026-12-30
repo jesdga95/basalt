@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <random>
 #include <vector>
 
 namespace {
@@ -206,6 +207,167 @@ void test_peer_exclusive_and_cpu_share() {
           "positive cpu_share must lower main RAM streaming cost and take no more peer experts");
 }
 
+void test_peer_reduce_fixed_assignment() {
+    // 1) Fixed-assignment invariant across all chunk sizes: take, none_s, and all_s always match raw, and best_s <= raw.
+    const PeerRates r35 = analytical_peer_rates(27.9e9, 4.0e11, 1.8e12, 26.3e9, 3.2e11, 1.0e12, true, true, 2048, 512, 1'769'488);
+    for (int64_t T : {512, 1024, 2048, 4096, 6118}) {
+        std::vector<PeerCand> c_raw, c_opt;
+        for (int i = 0; i < 100; ++i) {
+            c_raw.push_back({i, 32, 1'769'488});
+            c_opt.push_back({i, 32, 1'769'488});
+        }
+        const uint64_t act = (uint64_t) T * 2304ull;
+        const PeerDecision dr = balance_peer_layer(r35, T >= 1024, false, T * 8, 128, 128 * 64, 0, 8192, act, c_raw, 0.0, 0);
+        const PeerDecision do_ = balance_peer_layer(r35, T >= 1024, false, T * 8, 128, 128 * 64, 0, 8192, act, c_opt, 0.0, T);
+        check(do_.take == dr.take, "fixed-assignment reduction must keep raw take across chunk sizes");
+        check(do_.none_s == dr.none_s && do_.all_s == dr.all_s, "none_s and all_s must match raw");
+        check(do_.best_s <= dr.best_s, "fixed-assignment reduction must never exceed raw best_s");
+        check(do_.reduce == (do_.best_s < dr.best_s), "reduce must be true iff best_s strictly beats raw");
+    }
+
+    // 2) No-RAM 20/80 layer where unconstrained joint optimization would drop take (spilling peer experts onto main)
+    //    to lower cost: fixed-assignment must preserve raw take and stay raw because reduction at raw_take is slower.
+    {
+        std::vector<PeerCand> c_raw, c_opt;
+        for (int i = 0; i < 213; ++i) {
+            const int rows = (i < 160) ? (20 + (i % 55)) : (90 + (i - 160) * 4);
+            c_raw.push_back({i, rows, 1'769'488});
+            c_opt.push_back({i, rows, 1'769'488});
+        }
+        const uint64_t act = 2048ull * 2304ull;
+        const PeerDecision dr = balance_peer_layer(r35, true, false, 16384, 43, 43 * 128, 0, 8192, act, c_raw, 0.0, 0);
+        const PeerDecision do_ = balance_peer_layer(r35, true, false, 16384, 43, 43 * 128, 0, 8192, act, c_opt, 0.0, 2048);
+        check(dr.take > 150 && dr.take < 213, "no-RAM 20/80 scenario must pick a partial raw prefix");
+        check(do_.take == dr.take && !do_.reduce && do_.best_s == dr.best_s,
+              "no-RAM 20/80 peer-compute-bound optimum must stay raw at raw_take");
+    }
+
+    // 3) Unconstrained reduction would pick a smaller k < raw_take, yet reduction at fixed raw_take STILL beats raw
+    //    (guards against a broken post-hoc `red_take == raw_take` check).
+    const PeerRates rfn = analytical_peer_rates(27.9e9, 4.0e11, 1.8e12, 26.3e9, 3.2e11, 1.0e12, true, true, 2560, 640, 2'764'816);
+    {
+        std::vector<PeerCand> c_raw, c_opt;
+        for (int i = 0; i < 160; ++i) {
+            const int rows = 50 + (i / 4) * 3;
+            c_raw.push_back({i, rows, 2'764'816});
+            c_opt.push_back({i, rows, 2'764'816});
+        }
+        const uint64_t act = 4096ull * 2880ull;
+        const uint64_t ram_b = 180'000'000;
+        const PeerDecision dr = balance_peer_layer(rfn, true, false, 40960, 120, 120 * 128, ram_b, 10240, act, c_raw, 0.0, 0);
+        const PeerDecision do_ = balance_peer_layer(rfn, true, false, 40960, 120, 120 * 128, ram_b, 10240, act, c_opt, 0.0, 4096);
+        check(dr.take > 0 && do_.take == dr.take && do_.reduce && do_.best_s < dr.best_s,
+              "fixed-assignment reduction must win at raw_take even when an unconstrained sweep would shift k");
+    }
+
+    // 4) Heavy-peer RAM-spill case (`41 -> 60` regime): raw stops at 41 because the remaining 19 experts exceed the
+    //    blob/return break-even; fixed-assignment stays at 41 and reduces iff reduction beats raw at 41.
+    {
+        const PeerRates r5060 = analytical_peer_rates(27.9e9, 4.0e11, 1.8e12, 26.3e9, 9.0e10, 4.48e11, true, false, 2048, 512, 1'769'488);
+        std::vector<PeerCand> c_raw, c_opt;
+        for (int i = 0; i < 60; ++i) {
+            const int rows = i < 41 ? 160 : 240;
+            c_raw.push_back({i, rows, 1'769'488});
+            c_opt.push_back({i, rows, 1'769'488});
+        }
+        const uint64_t act = 6000ull * 2304ull;
+        const uint64_t ram_b = 145ull * 1'769'488ull;
+        const PeerDecision dr = balance_peer_layer(r5060, true, false, 48000, 51, 51 * 256, ram_b, 8192, act, c_raw, 0.0, 0);
+        const PeerDecision do_ = balance_peer_layer(r5060, true, false, 48000, 51, 51 * 256, ram_b, 8192, act, c_opt, 0.0, 6000);
+        check(dr.take == 41, "raw optimum in 41/19 break-even scenario must stop at take == 41");
+        check(do_.take == 41 && do_.reduce && do_.best_s < dr.best_s,
+              "fixed-assignment must stay at take == 41 and enable reduction when profitable there");
+
+        // Same experts with smaller T=2048 vs slower peer compute so raw still takes 41, reduction at 41 is slower.
+        PeerRates r_slow = r5060;
+        r_slow.peer_mmq_b *= 6.0;
+        std::vector<PeerCand> c2_raw = c_raw, c2_opt = c_raw;
+        const PeerDecision dr2 = balance_peer_layer(r_slow, true, false, 48000, 51, 51 * 256, ram_b, 8192, act, c2_raw, 0.0, 0);
+        const PeerDecision do2 = balance_peer_layer(r_slow, true, false, 48000, 51, 51 * 256, ram_b, 8192, act, c2_opt, 0.0, 6000);
+        check(do2.take == dr2.take && !do2.reduce && do2.best_s == dr2.best_s,
+              "when serialized reduced return is slower at raw_take, fixed-assignment must stay raw");
+    }
+
+    // 5) Eligibility boundary (peer_rows == T stays raw; (T, 2*T) can win), strict tie stays raw, MMQ/exclusive/capped.
+    {
+        std::vector<PeerCand> eq_cands{{0, 256, 2'764'816}, {1, 256, 2'764'816}};
+        const PeerDecision d_eq = balance_peer_layer(rfn, false, false, 4096, 100, 1000, 150'000'000, 10240,
+                                                     512ull * 2880ull, eq_cands, 0.0, 512);
+        check(!d_eq.reduce, "peer_rows == T must never activate reduction");
+    }
+    {
+        std::vector<PeerCand> mid_raw, mid_red;
+        for (int i = 0; i < 100; ++i) {
+            mid_raw.push_back({i, 70, 2'764'816});
+            mid_red.push_back({i, 70, 2'764'816});
+        }
+        const uint64_t act = 4096ull * 2880ull;
+        const PeerDecision d_raw = balance_peer_layer(rfn, true, false, 40960, 180, 180 * 128, 160'000'000, 10240,
+                                                      act, mid_raw, 0.0, 0);
+        const PeerDecision d_red = balance_peer_layer(rfn, true, false, 40960, 180, 180 * 128, 160'000'000, 10240,
+                                                      act, mid_red, 0.0, 4096);
+        check(d_red.take == d_raw.take && d_red.reduce && d_red.best_s < d_raw.best_s,
+              "reduction at fixed raw_take must win in (T, 2*T) when main PCIe is saturated");
+    }
+    {
+        PeerRates r_tie = rfn;
+        r_tie.link0 = 1e12;
+        r_tie.link1 = 1e12;
+        std::vector<PeerCand> tie_raw, tie_red;
+        for (int i = 0; i < 20; ++i) {
+            tie_raw.push_back({i, 50, 1'000'000});
+            tie_red.push_back({i, 50, 1'000'000});
+        }
+        const PeerDecision d_tie_raw = balance_peer_layer(r_tie, false, false, 10000, 50, 5050, 0, 10240, 0, tie_raw, 0.0, 0);
+        const PeerDecision d_tie_red = balance_peer_layer(r_tie, false, false, 10000, 50, 5050, 0, 10240, 0, tie_red, 0.0, 512);
+        check(d_tie_raw.take == 20 && d_tie_red.take == 20 && d_tie_red.best_s == d_tie_raw.best_s && !d_tie_red.reduce,
+              "exact equal raw and reduced costs at k=20 must stay raw");
+    }
+
+    // 6) Randomized sweep across FP4/MMQ, normal/exclusive, cpu_share, cap_rows, and skew: verify strict invariants.
+    std::mt19937 rng(4790u);
+    int rand_reduced = 0, rand_raw = 0;
+    for (int iter = 0; iter < 200; ++iter) {
+        const bool fp4 = (iter & 1) != 0;
+        const bool excl = (iter & 2) != 0;
+        const double cpu_sh = (iter & 4) != 0 ? 0.6 : 0.0;
+        const int64_t T = (iter % 4 == 0) ? 512 : ((iter % 4 == 1) ? 1024 : ((iter % 4 == 2) ? 2048 : 4096));
+        const int n_cands = 10 + (int) (rng() % 180u);
+        const uint64_t blob = fp4 ? 1'769'488ull : 3'342'336ull;
+        const PeerRates r = (iter % 3 == 0) ? r35 : rfn;
+        std::vector<PeerCand> c_raw, c_opt;
+        c_raw.reserve((size_t) n_cands);
+        int64_t sum_rows = 0;
+        for (int i = 0; i < n_cands; ++i) {
+            const int rows = 1 + (int) (rng() % (uint32_t) std::max<int64_t>(4, T / 16));
+            c_raw.push_back({(int32_t) (n_cands - i), rows, blob});
+            sum_rows += rows;
+        }
+        c_opt = c_raw;
+        const int64_t cap = (iter % 7 == 0) ? std::max<int64_t>(1, sum_rows / 2) : (T * 10);
+        const int64_t n_main = 20 + (int64_t) (rng() % 140u);
+        const int64_t main_r = n_main * (fp4 ? 64 : 24);
+        const uint64_t ram_b = (uint64_t) (rng() % 160u) * blob;
+        const uint64_t act = (uint64_t) T * 2304ull;
+        const PeerDecision dr = balance_peer_layer(r, fp4, excl, cap, n_main, main_r, ram_b, 8192, act, c_raw, cpu_sh, 0);
+        const PeerDecision do_ = balance_peer_layer(r, fp4, excl, cap, n_main, main_r, ram_b, 8192, act, c_opt, cpu_sh, T);
+        check(do_.take == dr.take, "random: fixed-assignment must match raw take");
+        check(do_.none_s == dr.none_s && do_.all_s == dr.all_s, "random: none_s and all_s must match raw");
+        check(do_.best_s <= dr.best_s, "random: best_s must not exceed raw best_s");
+        check(do_.reduce == (do_.best_s < dr.best_s), "random: reduce flag must match strict cost improvement");
+        if (do_.reduce) {
+            int64_t taken_rows = 0;
+            for (int i = 0; i < do_.take; ++i) taken_rows += c_opt[(size_t) i].rows;
+            check(taken_rows > T, "random: reduced prefix must have peer_rows > T");
+            ++rand_reduced;
+        } else {
+            check(do_.best_s == dr.best_s, "random: non-reduced best_s must equal raw best_s");
+            ++rand_raw;
+        }
+    }
+    check(rand_reduced > 10 && rand_raw > 10, "random sweep must exercise both reduced and raw decisions");
+}
+
 }  // namespace
 
 int main() {
@@ -218,6 +380,7 @@ int main() {
     test_cap_rows_and_determinism();
     test_non_fp4_main_mmq_path();
     test_peer_exclusive_and_cpu_share();
+    test_peer_reduce_fixed_assignment();
     if (g_fail > 0) {
         std::fprintf(stderr, "prefill_peer_balance_test: %d failure(s)\n", g_fail);
         return 1;
