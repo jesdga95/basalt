@@ -15,7 +15,8 @@ from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bia
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
 from serve.frontend import anthropic_to_messages
-from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
+from serve.api.openai import (checked_n, checked_return_progress, checked_stream_options, next_prompt_progress,
+                              openai_chunks, openai_collect)
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
@@ -110,16 +111,35 @@ class ChatRoutes:
         except (GpuBusy, EngineStarting, EngineStuck, EngineDied) as e:
             return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
         cancel = self._client_cancel()
+        want_progress = checked_return_progress(req)
 
         def events():
             yield from asm.start()
             done = None
+            reading = want_progress
+            progress_sent = None
+
+            def progress_event(final=False):
+                nonlocal progress_sent
+                p = next_prompt_progress(self.svc, ids, progress_sent, final=final)
+                if p is None:
+                    return None
+                progress_sent = p
+                e = asm.in_progress()
+                e["prompt_progress"] = p
+                return e
+
             with closing(self.svc.run(ids, thinking, tools, max_new, req, cancel, force=force,
                                       session=session, live=self.live,
                                       pin_session=self._pin_session(), on_taken=commit)) as inference:
                 for kind, x in inference:
+                    if reading and kind != "ping":
+                        reading = False
+                        e = progress_event(final=True)
+                        if e is not None:
+                            yield e
                     if kind == "ping":
-                        yield None
+                        yield progress_event() if reading else None
                     elif kind == "event":
                         yield from asm.feed(x)
                     elif kind == "logprobs":
@@ -260,6 +280,10 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), str(e).split(":")[0]) from None
         req[LOGPROBS_KEY] = responses_api.requested_logprobs(req)
+        try:
+            checked_return_progress(req)
+        except ValueError as e:
+            raise ResponsesError(str(e), "return_progress") from None
         try:
             stop_strings(req)
         except ValueError as e:

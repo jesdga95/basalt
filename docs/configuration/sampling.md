@@ -73,12 +73,13 @@ keep a separate conversation for each level.
 
 ## Prompt progress
 
-A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
+A streamed Chat Completions or `/v1/responses` request with `return_progress: true` (llama.cpp's field) gets `prompt_progress`
 while the prompt is read: `{total, cache, processed, time_ms}`. `total` is the prompt's tokens, `cache` the ones taken from the
 conversation cache, `processed` the ones read so far including the cache, and `time_ms` the milliseconds spent reading. The overall
-progress is `processed / total`, the timed progress `(processed - cache) / (total - cache)`. As in llama.cpp, such a chunk has the
-delta `{"role": "assistant", "content": null}`; the last one has `processed` equal to `total`. Without the field, or when it is
-`false`, the stream is unchanged; a value that is not a boolean is a 400.
+progress is `processed / total`, the timed progress `(processed - cache) / (total - cache)`. On Chat Completions, as in llama.cpp,
+each progress chunk has the delta `{"role": "assistant", "content": null}`; on `/v1/responses`, it arrives on `response.in_progress`
+events. In both, the last one has `processed` equal to `total`. Without the field, or when it is `false`, the stream is unchanged;
+a value that is not a boolean is a 400.
 
 ## Logprobs
 

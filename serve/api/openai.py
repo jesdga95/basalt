@@ -24,6 +24,16 @@ def checked_return_progress(req: dict) -> bool:
     return bool(value) and bool(req.get("stream"))
 
 
+def next_prompt_progress(svc: Service, ids, sent: dict | None, *, final: bool = False) -> dict | None:
+    """Next `prompt_progress` payload to emit, or None when it says nothing new (`final`: processed == total)."""
+    p = svc.prompt_progress(None if ids is None else len(ids))
+    if p is None or (final and p["processed"] == p["total"] and sent == p):
+        return None
+    if final:
+        p = {**p, "processed": p["total"]}
+    return None if p == sent else p
+
+
 def checked_n(req: dict) -> None:
     """`n`: this server answers one choice per request (the engine generates one sequence), so anything but 1 is a
     400 before streaming rather than a silently shorter reply."""
@@ -85,12 +95,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         """llama.cpp's way: a chunk with an empty assistant delta that carries `prompt_progress`; None when it says
         nothing new.  `final`: the read is over, so processed is the whole prompt."""
         nonlocal sent
-        p = svc.prompt_progress(None if ids is None else len(ids))
-        if p is None or (final and p["processed"] == p["total"] and sent == p):
-            return None
-        if final:
-            p = {**p, "processed": p["total"]}
-        if p == sent:
+        p = next_prompt_progress(svc, ids, sent, final=final)
+        if p is None:
             return None
         sent = p
         c = chunk({"role": "assistant", "content": None})

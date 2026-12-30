@@ -1,4 +1,4 @@
-"""llama.cpp's `prompt_progress` on streamed chat completions, opt-in with `return_progress: true`."""
+"""llama.cpp's `prompt_progress` on streamed chat completions and `/v1/responses`, opt-in with `return_progress: true`."""
 from __future__ import annotations
 
 import json
@@ -80,6 +80,14 @@ class Served(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=30) as r:
             return r.read()
 
+    def post_responses(self, body):
+        body = {"model": "basalt", "max_output_tokens": 20, "stream": True,
+                "input": "hello " * 12, **body}
+        req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.read()
+
 
 class PromptProgress(Served):
     def test_flag_on_sends_progress_chunks_then_the_answer(self):
@@ -140,12 +148,80 @@ class PromptProgress(Served):
             self.assertEqual(cm.exception.code, 400)
             self.assertIn("return_progress", cm.exception.read().decode())
 
+    def test_responses_flag_on_sends_progress_events_then_the_answer(self):
+        events = sse(self.post_responses({"return_progress": True}))
+        prog = [e for e in events if "prompt_progress" in e]
+        self.assertGreaterEqual(len(prog), 2)
+        total = len(self.engine.last_prompt)
+        self.assertEqual([e["sequence_number"] for e in events], list(range(len(events))))
+        for e in prog:
+            self.assertEqual(e["type"], "response.in_progress")
+            self.assertEqual(e["response"]["status"], "in_progress")
+            self.assertEqual(set(e["prompt_progress"]), {"total", "cache", "processed", "time_ms"})
+            self.assertEqual(e["prompt_progress"]["total"], total)
+            self.assertEqual(e["prompt_progress"]["cache"], ReadingEngine.CACHE)
+        processed = [e["prompt_progress"]["processed"] for e in prog]
+        self.assertEqual(processed, sorted(set(processed)))
+        self.assertEqual(processed[0], ReadingEngine.CACHE + ReadingEngine.STEP)
+        self.assertEqual(processed[-1], total)
+        self.assertEqual(prog[-1]["prompt_progress"]["time_ms"], 5 * total)
+        first_item = next(i for i, e in enumerate(events) if e["type"] == "response.output_item.added")
+        self.assertTrue(all(events.index(e) < first_item for e in prog))
+        text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
+        self.assertEqual(text, "ok")
+
+    def test_responses_flag_off_is_the_stream_it_always_was(self):
+        def shape(raw):
+            return re.sub(rb'"(id|item_id|created_at|completed_at)": ?("[^"]*"|\d+)', rb'"\1":0', raw)
+        plain = shape(self.post_responses({}))
+        self.assertEqual(shape(self.post_responses({"return_progress": False})), plain)
+        self.assertNotIn(b"prompt_progress", plain)
+
+    def test_responses_an_engine_without_figures_sends_none(self):
+        class Quiet(MockEngine):
+            pass
+        tok = ByteTokenizer()
+        svc = Service(Quiet(tok, "ok", max_context=CTX), tok,
+                      ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/responses",
+                                         data=json.dumps({"model": "basalt", "stream": True, "max_output_tokens": 5,
+                                                          "return_progress": True, "input": "hi"}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                self.assertNotIn(b"prompt_progress", r.read())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_responses_not_streamed_has_no_progress(self):
+        raw = self.post_responses({"return_progress": True, "stream": False})
+        self.assertNotIn(b"prompt_progress", raw)
+        body = json.loads(raw)
+        self.assertEqual(body["status"], "completed")
+
+    def test_responses_a_non_boolean_is_a_400(self):
+        for bad in ("yes", 1, [True]):
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self.post_responses({"return_progress": bad})
+            self.assertEqual(cm.exception.code, 400)
+            err = json.loads(cm.exception.read())["error"]
+            self.assertEqual(err["type"], "invalid_request_error")
+            self.assertEqual(err["param"], "return_progress")
+
 
 class FullyCached(Served):
     engine_args = {"cache": 60, "lines": False}
 
     def test_a_prompt_read_from_the_cache_ends_with_one_whole_chunk(self):
         prog = [c["prompt_progress"] for c in sse(self.post({"return_progress": True})) if "prompt_progress" in c]
+        total = len(self.engine.last_prompt)
+        self.assertEqual(prog, [{"total": total, "cache": min(60, total), "processed": total, "time_ms": 0}])
+
+    def test_responses_prompt_read_from_the_cache_ends_with_one_whole_event(self):
+        prog = [e["prompt_progress"] for e in sse(self.post_responses({"return_progress": True}))
+                if "prompt_progress" in e]
         total = len(self.engine.last_prompt)
         self.assertEqual(prog, [{"total": total, "cache": min(60, total), "processed": total, "time_ms": 0}])
 
@@ -159,6 +235,24 @@ class Parallel(Served):
         def run(i, words):
             raw = self.post({"return_progress": True, "messages": [{"role": "user", "content": "w " * words}]})
             out[i] = [c["prompt_progress"] for c in sse(raw) if "prompt_progress" in c]
+        ts = [threading.Thread(target=run, args=(i, w)) for i, w in enumerate((15, 40))]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(len(out), 2)
+        totals = sorted(p[-1]["total"] for p in out.values())
+        self.assertLess(totals[0], totals[1])
+        for p in out.values():
+            self.assertEqual({q["total"] for q in p}, {p[-1]["total"]})
+            self.assertEqual(p[-1]["processed"], p[-1]["total"])
+
+    def test_responses_each_request_reports_its_own_prompt(self):
+        out: dict[int, list] = {}
+
+        def run(i, words):
+            raw = self.post_responses({"return_progress": True, "input": "w " * words})
+            out[i] = [e["prompt_progress"] for e in sse(raw) if "prompt_progress" in e]
         ts = [threading.Thread(target=run, args=(i, w)) for i, w in enumerate((15, 40))]
         for t in ts:
             t.start()
