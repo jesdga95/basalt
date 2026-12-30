@@ -425,6 +425,8 @@ class Router(RouterQueue, RouterStatus):
                         return "awake"
                 return "not loaded"
             svcs = list(self.slept or self.active or [self.front])
+            if wake and gpu is not None and any(svc in self.pools for svc in svcs):
+                raise ValueError("GPU migration is not supported for replica pools")
             self._sleep_control = True
             self._unloading = svcs[-1]
         replicas = [r for svc in svcs for r in self.replicas_for(svc)]
@@ -498,11 +500,11 @@ class Router(RouterQueue, RouterStatus):
             replicas = [r for r in self.replicas_for(svc) if r.loaded()] if svc in self.active else []
             if not replicas:                            # a parked model wakes through a load, which swaps it in
                 return "not loaded"
+            if gpu is not None and svc in self.pools:
+                raise ValueError("GPU migration is not supported for replica pools")
             self._unloading = svc                       # its new requests wait, and no swap starts
         want = "awake" if wake else "asleep"
         try:
-            if gpu is not None and len(replicas) != 1:
-                raise ValueError("GPU migration requires exactly one loaded engine")
             results = [r.wake(**({"gpu": gpu} if gpu is not None else {})) if wake else r.sleep() for r in replicas]
             return next((r for r in results if r != want), want)
         finally:
