@@ -120,6 +120,7 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/kernels/cuda/elementwise.cu
     src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
     src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
+    src/models/xing41/kernels/ops.cu       # gather_f16 / swiglu_interleaved_f16: Xing4.1's peer prompt share
     PROPERTIES COMPILE_OPTIONS "${BASALT_PEER_ARCH_FLAGS}")
 endif()
 
