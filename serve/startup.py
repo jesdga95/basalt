@@ -56,6 +56,7 @@ class Slot:
     max_context: int = 0
     adapted: list[str] = field(default_factory=list)    # the names of the adapter entries on this model
     views: list = field(default_factory=list)           # their services (serve/adapted.py), once this one is ready
+    pack_path: str = ""                                 # its pack's full startup path, when the start knows it
 
     @property
     def name(self) -> str:
@@ -65,9 +66,11 @@ class Slot:
 
 class Registry:
     def __init__(self, entries: list[tuple]):
-        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries]]) of each configured
-        model, in order."""
-        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0, adapted=list(e[3]) if len(e) > 3 else [])
+        """`entries`: (alias or None, model file name[, configured max_context[, names of its adapter entries[, the pack's
+        full startup path]]]) of each configured model, in order."""
+        self.slots = [Slot(e[0] or None, e[1], max_context=int(e[2]) if len(e) > 2 else 0,
+                           adapted=list(e[3]) if len(e) > 3 else [],
+                           pack_path=str(e[4]) if len(e) > 4 and e[4] else "")
                       for e in entries]
         self.by_id: dict[str, Slot] = {}
         for slot in self.slots:

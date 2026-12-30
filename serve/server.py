@@ -508,9 +508,11 @@ def main() -> int:
                                f"url-hosts={','.join(a.image_url_host) or '-'} "
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m.alias, Path(m.model).name if m.model else "basalt",
-                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters])
+                          configured_max_context(cli_engine, file_engine), [e.alias for e, _ in m.adapters],
+                          os.path.abspath(m.model) if m.model else "")
                          for m, _, file_engine, cli_engine in settings])
-    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
+    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin,
+                                        lambda: [(s.name, s.file, s.pack_path) for s in registry.slots],
                                         cards=list if a.mock_engine else machine_cards)
     shared.config_text = ConfigText(shared.config_editor)
     from serve.engine import modelfile

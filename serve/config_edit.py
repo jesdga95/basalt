@@ -292,9 +292,22 @@ def entry_name(entry: dict) -> str:
     return str(entry.get("alias") or re.split(r"[/\\]", str(entry.get("model", "")))[-1])
 
 
-def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> str | int:
+def served_matches(entry, path) -> bool:
+    """Whether a served metadata entry — (name, file name[, full pack path]) — names the pack at `path`. The server
+    records the pack's full startup path; metadata without one (a bare name resolved against the working directory)
+    falls back to the file's own name, so the guard errs toward protecting that case."""
+    full = str(entry[2]) if len(entry) > 2 and entry[2] else ""
+    if full and os.path.isabs(full):
+        return os.path.abspath(full) == os.path.abspath(str(path))
+    file = str(entry[1]) if len(entry) > 1 and entry[1] else ""
+    return bool(file) and Path(file).name == Path(str(path)).name
+
+
+def find_target(target, models: list[dict], served: list[tuple], base=None) -> str | int:
     """The block a proposal names: "engine", "server", NEW, or a model entry's index, by its alias, its file, the name the
-    server lists it under (`served`: (name, file name) of each entry at start) or its place, models[N]."""
+    server lists it under (`served`: (name, file name[, full pack path]) of each entry at start) or its place,
+    models[N]. A full served path is compared with the entry's path, relative to `base`; without one, the file name
+    is compared with the entry's file name."""
     if target in (*BLOCKS, NEW):
         return target
     if not isinstance(target, str) or not target.strip():
@@ -303,10 +316,32 @@ def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> st
     place = re.fullmatch(r"models\[(\d{1,4})\]", want)
     if place and int(place[1]) < len(models):
         return int(place[1])
-    base = [re.split(r"[/\\]", str(m.get("model", "")))[-1] for m in models]
-    listed = [n if len(served) == len(models) and f == b else None for (n, f), b in zip(served, base)] or [None] * len(models)
-    for names in ([m.get("alias") for m in models], [m.get("model") for m in models], listed, base,
-                  [b.rsplit(".", 1)[0] for b in base]):
+    file_names = [re.split(r"[/\\]", str(m.get("model", "")))[-1] for m in models]
+
+    def model_path(model) -> Path | None:
+        given = str(model.get("model") or "")
+        if not given:
+            return None
+        path = Path(os.path.expanduser(given))
+        return path if path.is_absolute() else Path(base or ".") / path
+
+    def is_this_model(entry, model) -> bool:
+        path = model_path(model)
+        return path is not None and served_matches(entry, path)
+
+    # A recorded full path maps a served name to its own model wherever it sits; a bare (name, file) record and
+    # repeated files keep the old aligned-position mapping, where the server's order is the file's order.
+    listed = [None] * len(models)
+    for i, model in enumerate(models):
+        path = model_path(model)
+        if path is not None and len(served) == len(models) and served_matches(served[i], path):
+            listed[i] = served[i][0]
+            continue
+        matches = [entry[0] for entry in served if len(entry) > 2 and entry[2] and is_this_model(entry, model)]
+        if len(matches) == 1:
+            listed[i] = matches[0]
+    for names in ([m.get("alias") for m in models], [m.get("model") for m in models], listed, file_names,
+                  [b.rsplit(".", 1)[0] for b in file_names]):
         found = [i for i, n in enumerate(names) if isinstance(n, str) and n.lower() == want.lower()]
         if len(found) == 1:
             return found[0]
@@ -346,7 +381,8 @@ def _entry_lines(entry: dict) -> str:
 
 class ConfigEditor:
     """The config file of a running server. `cli` is the command line it was started with; `served` gives the names of
-    its models and `cards` the machine's cards (telemetry.machine_cards; none: not known). Without a file a proposal is words for the command line."""
+    its models and, where known, their packs' full startup paths; `cards` the machine's cards (telemetry.machine_cards;
+    none: not known). Without a file a proposal is words for the command line."""
 
     def __init__(self, path: str | None, cli: list[str], engine_bin: str | None = None, served=lambda: [], cards=list):
         self.path = os.path.abspath(path) if path else None
@@ -457,7 +493,7 @@ class ConfigEditor:
         models = raw["models"]
         if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
             raise ValueError("the config file's models is not a list of entries")
-        at = find_target(target, models, self.served())
+        at = find_target(target, models, self.served(), config_dir(self.path))
         block = "entry" if isinstance(at, int) or at == NEW else at
         old = {} if at == NEW else models[at] if isinstance(at, int) else raw.get(at, {})
         if not isinstance(old, dict):

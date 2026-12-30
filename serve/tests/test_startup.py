@@ -301,6 +301,11 @@ class RegistryRules(unittest.TestCase):
         self.assertEqual(r.wait("nope", 0.05)[0], "unknown")
         self.assertEqual(r.wait("B", 0.05)[0], "ready")
 
+    def test_a_slot_keeps_the_packs_full_startup_path(self):
+        r = Registry([("A", "a.basalt", 0, [], "/packs/a.basalt"), ("B", "b.basalt", 0, [])])
+        self.assertEqual((r.slots[0].file, r.slots[0].pack_path), ("a.basalt", "/packs/a.basalt"))
+        self.assertEqual(r.slots[1].pack_path, "")
+
     def test_router_waits_raise_the_api_errors(self):
         r = Registry([("A", "a")])
         router = Router([], shared=Shared(None), registry=r)

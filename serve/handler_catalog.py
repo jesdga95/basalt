@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from serve.adapted import base_of
+from serve.config_edit import served_matches
 from serve.security import may_save
 
 CATALOG_ROUTES = {
@@ -291,12 +292,11 @@ def catalog_routes(router, shared):
             names = model_catalog.pack_aliases(self._named_entries(entries), base, path)
             editor = getattr(shared, "config_editor", None)
             if editor is not None and callable(getattr(editor, "served", None)):
-                # the served file may be recorded as a bare name resolved against the process's working directory,
-                # which is no pack's folder: match the file's own name too, so the guard errs toward protecting
-                want = os.path.abspath(str(path))
-                names += [name for name, file in editor.served() or []
-                          if file and (os.path.abspath(str(file)) == want or Path(str(file)).name == path.name)
-                          and name not in names]
+                # the metadata records a pack's full startup path; only an entry without one (a bare name resolved
+                # against the working directory) falls back to the file's own name — see config_edit.served_matches
+                for entry in editor.served() or []:
+                    if entry[0] not in names and served_matches(entry, path):
+                        names.append(entry[0])
             why = {"loaded": "is loaded: unload it first", "loading": "is loading: try again in a moment",
                    "busy": "has a request running or queued: try again in a moment"}
             held: list = []
