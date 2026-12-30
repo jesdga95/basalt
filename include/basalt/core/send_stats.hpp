@@ -43,7 +43,11 @@
 // failing call site (exec_abort), counted dropped there.  A window is one
 // decode window on one host thread.  When tensor-parallel peers share that thread, each peer owns its event pair and
 // resolves its own exec sample, but window_end runs once for the pair, so the window counters count logical
-// windows, not peers.
+// windows, not peers.  A layer-split window runs its stages sequentially on one host thread: each stage resolves its
+// own exec sample, but only the stage reaching the final layer calls window_end, so the counters count logical
+// windows, not stages.  The pipelined batch path is the exception - it runs a split window's two stages on the
+// serving thread and the stage-1 thread, so their per-thread staging cannot be merged; there the window still counts
+// once (on the stage-1 thread) and the serving thread's staged samples are not committed.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -222,11 +226,14 @@ inline void feed_layer(int64_t feed_ns) {
 /// Begin event-timing the window's GPU execution on the owner's stream.  Records event A just before the window
 /// graph is launched.  Creates the owner's event pair lazily on first use, on the device current at this call
 /// (the call sites run under OnDevice).  `st` is the owner's per-instance event state.  Also starts the window's
-/// feed/exec/expert staging: any samples left by a previous window that failed before its close are discarded here.
-/// Call sites gate it on enabled().
-inline void exec_begin(ExecEvents& st, cudaStream_t s) {
+/// feed/exec/expert staging when `reset_staging` is set: samples left by a previous window that failed before its
+/// close are discarded here.  A layer-split window runs its stages sequentially on one host thread; only its FIRST
+/// stage (the one starting at layer 0) resets, so the stages' samples accumulate into the one window the LAST stage
+/// closes - later stages pass `reset_staging = false` to keep what the earlier stages staged.  Call sites gate it
+/// on enabled().
+inline void exec_begin(ExecEvents& st, cudaStream_t s, bool reset_staging = true) {
     using namespace detail;
-    reset_window_staging();
+    if (reset_staging) reset_window_staging();
     // a previous window's measurement was left open - never resolved and never aborted: count it dropped, then
     // start fresh.  This is the safety net - the call sites invalidate their measurements at every early exit -
     // so a measurement the call site aborted (a failed drain or early exit) is already inactive and this never
