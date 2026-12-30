@@ -138,10 +138,7 @@ bool PromptPath::start_routed(std::string& err) {
     return false;
 }
 
-int PromptPath::stage_of(int off) const {
-    if (!routed_) return off;
-    return routed_stage_.any() ? (routed_stage_.need(off) + 1) / 2 : std::min(off, kRoutedStage);
-}
+int PromptPath::stage_of(int off) const { return routed_ ? (routed_stage_.need(off) + 1) / 2 : off; }
 
 // The experts each layer of a read of `rows` rows gets ahead, none for 0. Only from page-locked memory: a copy from other memory would hold
 // the host.
@@ -221,6 +218,7 @@ bool PromptPath::routed_pays(int rows) {
         job_ms_ = (double) m_.pack().experts[0].blob_bytes * ms / (double) pool->multi_bytes;
     }
     std::vector<uint8_t> off((size_t) g.n_expert);
+    routed_stage_.own.assign((size_t) g.n_moe, 0);
     double split = 0, copies = 0;
     for (int l = 0; l < g.n_moe; ++l) {
         int n = 0;
@@ -229,8 +227,8 @@ bool PromptPath::routed_pays(int rows) {
             if ((off[(size_t) e] = tier->locate(l, e).dev == nullptr)) ++n, locked = tier->pinned_blob(l, e) != nullptr;
         const double copy_ms = copy_ms_.of(locked);
         const int early = link_free() ? std::min(n, choices_.ahead(l, rows, pass_copy_ms_)) : 0;
-        const RoutedSplit s = choices_.expect(l, off.data(), rows, early ? RoutedStage::kOwn : 2 * std::min(n, kRoutedStage), bk::cpu::MAXT, copy_ms,
-                                              job_ms_, early);
+        const RoutedSplit s = choices_.expect(l, off.data(), rows, std::min(n, RoutedStage::kOwn), bk::cpu::MAXT, copy_ms, job_ms_, early);
+        routed_stage_.own[(size_t) l] = RoutedStage::own_for(s.copies);
         split += routed_layer_ms(s, copy_ms, job_ms_);
         copies += pass_layer_ms(n, pass_staged_, locked ? pass_copy_ms_ : 0, copy_ms);
     }
@@ -367,8 +365,10 @@ void PromptPath::experts_routed(int l, const float* lat, const int32_t* ids, int
         if (cnt_[(size_t) e] > 0) order_.push_back(e);
     std::stable_sort(order_.begin(), order_.end(), [&](int a, int b) { return cnt_[(size_t) a] > cnt_[(size_t) b]; });
     const bool locked = order_.empty() || tier->pinned_blob(l, order_[0]) != nullptr;   // the driver page-locks whole layers
+    // what the link did not bring in time, which now comes beside the pool
+    const double late = came ? std::max(0., (double) ahead_.size() - free_ms / pass_copy_ms_) : 0;
     const RoutedSplit split = routed_split(order_, cnt_, routed_stage_.own_room(l, came ? (int) ahead_.size() : 0), bk::cpu::MAXT, copy_ms_.of(locked),
-                                           job_ms_);
+                                           job_ms_, late * copy_ms_.of(locked));
     const int copies = split.copies, left = split.pool_rows;
     held_.clear();
     std::copy(up_h_.begin() + (size_t) l * NE, up_h_.begin() + (size_t) (l + 1) * NE, tab_h_);

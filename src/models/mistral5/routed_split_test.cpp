@@ -58,6 +58,10 @@ int main() {
         check(s.copies == (int) order.size() || (s.copies + 1) * copy_ms > s.pool_units, "one more copy would end after the pool");
     }
     check(routed_split({}, rows, 8, 8, 1.0, 1.0).copies == 0, "no expert off the card");
+    // a link that still brings what it was given ahead starts later, and the pool gets as much more
+    const RoutedSplit on_time = routed_split(order, rows, 8, 8, 0.5, 1.0), held_up = routed_split(order, rows, 8, 8, 0.5, 1.0, 2.0);
+    check(held_up.copies < on_time.copies && 2.0 + (held_up.copies + 1) * 0.5 > held_up.pool_units, "a link that starts late copies less in");
+    check(routed_split(order, rows, 8, 8, 0.5, 1.0, 100.0).copies == 0, "one that starts after the pool is done nothing");
 
     // the expected split follows the choices seen: even before the first read, then the busy experts' rows
     constexpr int NE = 512, K = 10, JOB = 8;
@@ -124,7 +128,10 @@ int main() {
     for (int round = 0; round < 2000; ++round) {
         const int off = 1 + next_int(NE), layers = 1 + next_int(6);
         RoutedStage stage;
-        for (int l = 0; l < layers; ++l) stage.ahead.push_back(std::min(off, next_int(RoutedStage::kAhead + 1)));
+        for (int l = 0; l < layers; ++l) {
+            stage.own.push_back(RoutedStage::own_for(next_int(NE)));
+            stage.ahead.push_back(std::min(off, next_int(RoutedStage::kAhead + 1)));
+        }
         stage.ahead.push_back(0);
         stage.slots = stage.need(off);
         exact = exact && stage.slots <= 2 * off;
@@ -134,7 +141,7 @@ int main() {
         if (round % 2) stage.slots = std::max(1, stage.slots - next_int(stage.slots)), stage.fit(off);   // a staging opened for a shorter read
         for (int l = 0; l < layers; ++l) {
             const int got = stage.ahead[(size_t) l], own = stage.own_room(l, got);
-            enough = enough && (round % 2 || own >= std::min(off - got, RoutedStage::kOwn));
+            enough = enough && (round % 2 || own >= std::min(off - got, stage.own[(size_t) l]));
             std::vector<int> used((size_t) stage.slots, 0);
             const auto take = [&](int at) {
                 if (at < 0 || at >= stage.slots) inside = false;
@@ -147,7 +154,8 @@ int main() {
     }
     check(apart, "no slot is written while a layer still reads it");
     check(inside, "every slot is inside the staging");
-    check(enough, "a layer has room for every expert left to copy in, or for kOwn of them");
+    check(enough, "a layer has room for every expert left to copy in, or for as many as it is expected to");
+    check(RoutedStage::own_for(0) > 0 && RoutedStage::own_for(40) > 40 && RoutedStage::own_for(NE) == RoutedStage::kOwn, "a little more than expected, at most kOwn");
     check(exact, "never more than two layers' experts, and a plan that fits stays as it is");
 
     // a layer of a card with a slow link and most experts off it, and of one with a fast link and fewer off it

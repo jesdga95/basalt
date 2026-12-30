@@ -174,7 +174,6 @@ public:
     // split so that the link and the pool end together. The staging holds what one layer copies in and the tier keeps its
     // copies. A read goes this way when the measured link, pool and card say it takes less than copying all of them in
     // (routed_split.hpp), so a fast link keeps it to short reads or to none.
-    static constexpr int kRoutedStage = 128;    // the experts a staging half holds then: a layer copies in up to two halves
     /// Whether a read of `rows` rows pays as a routed one.
     bool routed_pays(int rows);
     /// Before a read: its pieces are judged by what is measured and off the card now.

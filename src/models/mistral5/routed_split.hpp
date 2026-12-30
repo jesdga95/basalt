@@ -47,24 +47,28 @@ inline bool routed_room_opens(uint64_t ram, uint64_t taken, const RoutedRoom& r)
 
 /// The staging of a routed read, in experts. While a layer's rows read the experts that came ahead of its choices and those it copied in
 /// itself, the next layer's ahead arrive. So odd layers get theirs at one end and even layers at the other, and a layer's own copies lie
-/// between the two.
+/// between the two. Every slot takes a copy's place on the card, so it holds what the layers are expected to need.
 struct RoutedStage {
-    static constexpr int kOwn = 160, kAhead = 200;   ///< the most a layer copies in itself then, and the most it gets ahead
+    static constexpr int kOwn = 256, kAhead = 200;   ///< the most a layer copies in itself, and the most it gets ahead of its choices
+    std::vector<int> own;                            ///< [layers] room for what each layer copies in itself
     std::vector<int> ahead;                          ///< [layers + 1] the experts each layer gets ahead, none after the last
     int slots = 0;                                   ///< the open staging's
 
+    /// Room for a layer that is expected to copy `n` in itself: a quarter more, as its rows' choices are not those expected.
+    static int own_for(int n) { return std::min(kOwn, n + n / 4 + 8); }
+
     bool any() const { return std::any_of(ahead.begin(), ahead.end(), [](int n) { return n > 0; }); }
 
-    /// The slots it takes when a layer has at most `off` experts off the card: room for as many of its own as can be left to copy in.
+    /// The slots it takes when a layer has at most `off` experts off the card.
     int need(int off) const {
-        int most = 0, before = 0;
-        for (int n : ahead) most = std::max(most, std::min(off, kOwn + before) + n), before = n;
+        int most = std::min(off, ahead[0]);
+        for (size_t l = 0; l < own.size(); ++l) most = std::max(most, std::min(off, own[l] + ahead[l]) + ahead[l + 1]);
         return most;
     }
     /// Fewer ahead where the open staging has fewer slots than that.
     void fit(int off) {
-        int before = 0;
-        for (int& n : ahead) before = n = std::clamp(slots - std::min(off, kOwn + before), 0, n);
+        ahead[0] = std::min(ahead[0], slots);
+        for (size_t l = 0; l < own.size(); ++l) ahead[l + 1] = std::clamp(slots - std::min(off, own[l] + ahead[l]), 0, ahead[l + 1]);
     }
 
     /// The room for layer `l`'s own copies when `got` of its experts came ahead, and the slots of either kind's k-th.
@@ -97,12 +101,13 @@ inline double routed_turn_units(size_t jobs, int rows, int job_rows) { return 0.
 
 /// `order`: the off-card experts a layer's rows chose, the most rows first; `rows[e]`: the rows of expert e. Experts are copied in from
 /// the front, at most `room`, until one more copy (`copy_ms` each) would end after the pool's work on the others (`job_ms` a full job).
+/// The link starts on them after `wait_ms`: it still brings what it was given ahead.
 inline RoutedSplit routed_split(const std::vector<int>& order, const std::vector<int>& rows, int room, int job_rows, double copy_ms,
-                                double job_ms) {
+                                double job_ms, double wait_ms = 0) {
     RoutedSplit s;
     for (int e : order) s.pool_rows += rows[(size_t) e], s.pool_units += routed_units(rows[(size_t) e], job_rows);
     room = std::min(room, (int) order.size());
-    while (s.copies < room && (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
+    while (s.copies < room && wait_ms + (s.copies + 1) * copy_ms <= s.pool_units * job_ms) {
         const int n = rows[(size_t) order[(size_t) s.copies++]];
         s.pool_rows -= n, s.pool_units -= routed_units(n, job_rows);
     }
