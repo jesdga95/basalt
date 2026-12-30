@@ -1,6 +1,8 @@
 #include "native_expert_parity.hpp"
 #include "basalt/kernels/cpu/mxfp4_neon.hpp"
 
+#include <random>
+
 namespace native_expert_parity_test {
 
 // The Q8_0 token embedding at the model's geometry (2560 x 248,320) in mapped host memory with its first

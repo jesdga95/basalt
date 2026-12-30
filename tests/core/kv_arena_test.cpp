@@ -6,12 +6,12 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/platform/clock.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <numeric>
 #include <string>

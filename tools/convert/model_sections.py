@@ -126,6 +126,31 @@ def check_split(files) -> None:
     if "general.architecture" not in meta0:
         raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
                            "carries the metadata")
+    # An architecture-owned tensor may be supplied as a separate companion.
+    # Validate the backbone in its own split frame before accepting the table.
+    body = files[:-1]
+    companion = files[-1]
+    last = companion.metadata
+    c = meta0.get("split.count")
+    if c == n - 1 and last.get("split.count") == n and last.get("split.no") == n - 1:
+        arch = for_architecture(meta0["general.architecture"])
+        owned = set(arch.own_sections)
+        names = [t.name for t in companion.tensors]
+        if (not names or not set(names) <= owned or len(set(names)) != len(names)
+                or last.get("general.architecture", meta0["general.architecture"]) != meta0["general.architecture"]
+                or any(t.name in owned for g in body for t in g.tensors)):
+            raise ConvertError(f"{companion.path.name} is not an architecture-owned table companion")
+        if (any(g.metadata.get("split.count") != c or g.metadata.get("split.no") != i
+                for i, g in enumerate(body))):
+            raise ConvertError("inconsistent backbone split.count / split.no")
+        check_split(body)
+        body_total = meta0.get("split.tensors.count")
+        if body_total is not None and body_total != sum(len(g.tensors) for g in body):
+            raise ConvertError("inconsistent backbone split.tensors.count")
+        total = last.get("split.tensors.count")
+        if total is not None and total != sum(len(g.tensors) for g in files):
+            raise ConvertError(f"{companion.path.name}: inconsistent companion split.tensors.count")
+        return
     total = meta0.get("split.tensors.count")
     for i, g in enumerate(files):
         md = g.metadata
@@ -183,6 +208,12 @@ class SourceModel:
             for t in g.tensors:
                 if EXPERT_ANY_RE.match(t.name) and not EXPERT_RE.match(t.name):
                     raise ConvertError(f"{p.name}: unsupported expert tensor {t.name}")
+                # Some writers pad every GGUF shape to four axes. A pruned model can still have one expert:
+                # keep its axis on both the router matrix and the stacked expert weights.
+                if len(t.shape) == 4:
+                    rank = 3 if t.name.endswith("_exps.weight") else 2 if t.name.endswith(".ffn_gate_inp.weight") else 1
+                    while len(t.shape) > rank and t.shape[-1] == 1:
+                        t.shape.pop()
                 n = self.size_of(t.name, t)
                 if n is not None and g.data_start + t.offset + n > size and t.name in described:
                     self.short.add(t.name)

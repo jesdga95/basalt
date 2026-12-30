@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstring>
 #include <vector>
+#if defined(BASALT_ARCH_X86)
+#include <immintrin.h>
+#endif
 
 namespace basalt::core::verify_detail {
 

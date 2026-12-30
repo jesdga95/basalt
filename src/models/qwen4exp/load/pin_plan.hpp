@@ -2,6 +2,7 @@
 // The host bytes a server page-locks after the expert cache is sized.  Locked host memory takes device memory for its
 // mapping, so the cache's estimate charges these bytes at the rate a probe measures.
 
+#include "basalt/core/conversation_pool.hpp"
 #include "basalt/core/exact_slots.hpp"
 #include "basalt/program/conv_cache.hpp"
 
@@ -39,14 +40,28 @@ inline CheckpointBlocks checkpoint_blocks(uint64_t checkpoint_bytes, const std::
     return b;
 }
 
-/// The checkpoint blocks a serve start locks beyond the load's: it counts the `held` bytes the load reserved in
-/// checkpoints of its own size (`serve_bytes`, a running state with its head) and locks the rest of its pool and the
-/// save's block at that size.  The most it maps: the RAM it finds may hold fewer.
-inline uint64_t checkpoint_topup(uint64_t held, uint64_t serve_bytes, uint64_t limit, int64_t prompt_cache, int64_t slots) {
+/// How many whole checkpoints of `serve_bytes` fit in `keep` reserved blocks of each size in `parts`
+/// (matching `CheckpointPool::reserved_states`).
+inline uint64_t checkpoint_states_held(const std::vector<uint64_t>& parts, size_t keep, uint64_t serve_bytes) {
+    if (serve_bytes == 0 || keep == 0) return 0;
+    uint64_t have = 0;
+    for (uint64_t p : parts) {
+        if (p < basalt::core::CheckpointPool::kMinBytes) continue;
+        have += (uint64_t) basalt::core::CheckpointPool::states_in_piece((size_t) p, (size_t) serve_bytes) *
+                (uint64_t) keep;
+    }
+    return have;
+}
+
+/// The checkpoint blocks a serve start locks beyond the load's: it counts the whole checkpoints of `serve_bytes` that
+/// fit inside the load's reserved blocks (`keep` blocks of each size in `parts`) and locks the rest of its pool and
+/// the save's block at `serve_bytes`.  The most it maps: the RAM it finds may hold fewer.
+inline uint64_t checkpoint_topup(const std::vector<uint64_t>& parts, size_t keep, uint64_t serve_bytes, uint64_t limit,
+                                 int64_t prompt_cache, int64_t slots) {
     if (serve_bytes == 0) return 0;
     const size_t pool = basalt::program::conv_cache::pool_checkpoints(limit, serve_bytes, prompt_cache, slots);
     if (pool < 2) return 0;
-    const uint64_t have = held / serve_bytes;
+    const uint64_t have = checkpoint_states_held(parts, keep, serve_bytes);
     return pool + 1 > have ? (pool + 1 - have) * serve_bytes : 0;
 }
 
@@ -73,12 +88,16 @@ struct PinFacts {
     int64_t loan_slot_cap = -1;    // upper bound on automatic prompt-loan slots (< 0: unbounded)
 };
 
+/// A pinned arena also holds spare places beyond the expert copy.
+inline uint64_t resident_arena_budget(uint64_t budget, uint64_t room, bool pin) {
+    return pin ? std::min(budget, room) : budget;
+}
+
 /// The load's RAM copy target, before whole experts and swap places are packed.
 /// An explicit page-locked copy is limited to the room available now, just like an automatic copy.
 inline uint64_t resident_copy_target(uint64_t complement, uint64_t budget, uint64_t automatic, uint64_t room, bool pin) {
     if (!budget) return std::min({automatic, complement, room});
-    const uint64_t requested = std::min(budget, complement);
-    return pin ? std::min(requested, room) : requested;
+    return std::min(complement, resident_arena_budget(budget, room, pin));
 }
 
 struct PinBytes {
@@ -174,6 +193,12 @@ inline bool auto_ple_in_ram(const AutoPleInputs& in) {
         !fits(*in.commit_available, in.table_bytes, in.expert_bytes, in.ram_reserve, in.margin_bytes))
         return false;
     return true;
+}
+
+/// Whether startup checks if file-backed experts overflow VRAM + RAM to the SSD. Tensor mode requires both ranks to
+/// hold every expert half in VRAM (aborting startup otherwise), so routed experts never spill to the SSD.
+inline bool check_file_tier_ssd_warning(uint64_t model_bytes, bool mmap_experts, bool tp_active) {
+    return model_bytes > 0 && mmap_experts && !tp_active;
 }
 
 }  // namespace basalt::models::qwen4exp::generate

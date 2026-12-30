@@ -137,9 +137,9 @@ double DraftPolicy::mtp_tokens(int t) const {
     return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
 }
 
-DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled) const {
+DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool sampled, bool parts) const {
     const int t = std::clamp(t_mtp, 1, max_t_);
-    if (lookup_k <= 0) {
+    if (lookup_k <= 0 || (!sampled && parts && held_)) {
         Pick p;
         p.t = t;
         return p;
@@ -147,10 +147,19 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match, bool s
     return lookup_over(t, mtp_tokens(t) / cost_ms(t), lookup_k, match, sampled);
 }
 
-DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled) const {
+DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int lookup_k, int match, bool sampled, bool causal) const {
     Pick p;
-    p.t = window(chance, n);
+    p.t = window(chance, n, causal);
     if (lookup_k <= 0) return p;
+    if (causal) {
+        // Decide whether the lookup overrides neural drafts using only chance[0] (never later drafts).
+        const int t_cmp = (n >= 1 && max_t_ >= 2 &&
+                           neural_rate(2, 1.0 + chance_rate(chance[0])) > neural_rate(1, 1.0))
+                              ? 2
+                              : 1;
+        const Pick lk = lookup_over(t_cmp, drafter_tokens(chance, t_cmp) / cost_ms(t_cmp), lookup_k, match, sampled);
+        return lk.lookup ? lk : p;
+    }
     return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match, sampled);
 }
 
@@ -200,10 +209,25 @@ double DraftPolicy::neural_rate(int t, double expected) const {
     return stabilize_width_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
 }
 
-int DraftPolicy::window(const float* chance, int n) const {
+int DraftPolicy::window(const float* chance, int n, bool causal) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     double e = 1.0, all = 1.0, best = neural_rate(1, 1.0);
     int best_t = 1;
+    if (causal) {
+        for (int t = 2; t <= most; ++t) {
+            all *= chance_rate(chance[t - 2]);
+            e += all;
+            const double r = neural_rate(t, e);
+            if (r > best) {
+                best = r;
+                best_t = t;
+            } else {
+                if (unmeasured(t) && all >= kProbeChance) best_t = t;
+                break;
+            }
+        }
+        return best_t;
+    }
     for (int t = 2; t <= most; ++t) {
         all *= chance_rate(chance[t - 2]);
         e += all;
@@ -216,6 +240,28 @@ int DraftPolicy::window(const float* chance, int n) const {
         double joint = 1.0;
         for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
         if (joint >= kProbeChance) ++best_t;
+    }
+    return best_t;
+}
+
+int DraftPolicy::window_with_tail(const float* chance, int n_neural, int n_total) const {
+    const int nn = std::clamp(n_neural, 0, std::max(0, n_total));
+    const int t_neural = window(chance, nn, /*causal=*/true);
+    const int most_neural = std::clamp(nn + 1, 1, max_t_);
+    if (t_neural < most_neural || n_total <= nn) return t_neural;
+    const int most = std::clamp(n_total + 1, 1, max_t_);
+    double e = 1.0, all = 1.0;
+    for (int t = 2; t <= most_neural; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+    }
+    double best = neural_rate(most_neural, e);
+    int best_t = most_neural;
+    for (int t = most_neural + 1; t <= most; ++t) {
+        all *= chance_rate(chance[t - 2]);
+        e += all;
+        const double r = neural_rate(t, e);
+        if (r > best) { best = r; best_t = t; }
     }
     return best_t;
 }
@@ -289,6 +335,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         n.bad[b] = kDecay * n.bad[b] + (accepted < t - 1 ? 1.0 : 0.0);
     } else {
         const double got = accepted + 1.0;
+        held_ = t > 1 && accepted == t - 1;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }

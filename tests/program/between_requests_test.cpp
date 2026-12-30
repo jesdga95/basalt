@@ -25,6 +25,8 @@ struct FakeSession final : basalt::model::ModelSession {
 
 struct TestRuntime final : Runtime {
     FakeSession sess{};
+    bool saw_stop = false;
+    bool stop_during_request = false;
     bool activate_on_request = false;
     bool finish_on_window = false;
 
@@ -42,6 +44,8 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return true; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override {
+        if (stop_during_request) stop_request();
+        saw_stop = stop_req.load();
         if (activate_on_request && !bs.empty()) bs[0].active = true;
         return Flow::next;
     }
@@ -101,10 +105,58 @@ void test_between_requests_dispatch() {
     CHECK(rt.sess.between_calls == 2);
 }
 
+void test_stop_dispatch() {
+    basalt::program::CommonOptions opts{};
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    rt.bs.resize(1);
+
+    rt.stop_request();                                   // idle, stale
+    rt.in_lines = {"GEN 1 1,2", "BYIELD", "GENI 1 file 3"};
+    rt.stop_request();
+    rt.stop_request();                                   // only the newest generation
+    CHECK(!rt.stop_req.load());
+    CHECK(rt.dispatch() == Flow::next && !rt.saw_stop);
+    CHECK(rt.dispatch() == Flow::next);
+    CHECK(rt.dispatch() == Flow::next && rt.saw_stop);
+    CHECK(!rt.stop_req.load());
+
+    rt.in_lines.push_back("BGEN 42 1 3");                 // refused before run_request
+    rt.stop_request();
+    CHECK(rt.dispatch() == Flow::next && !rt.stop_req.load());
+    rt.in_lines.push_back("GEN 1 @8");                    // rewritten framed prompt
+    CHECK(rt.dispatch() == Flow::next && !rt.saw_stop);
+    rt.stop_during_request = true;
+    rt.in_lines.push_back("GEN 1 2");
+    CHECK(rt.dispatch() == Flow::next && rt.saw_stop);
+    CHECK(!rt.stop_req.load());
+
+    rt.stop_during_request = false;
+    for (int i = 0; i < 2; ++i) {
+        rt.in_lines.push_back("GEN 1 2");
+        rt.stop_request();
+    }
+    for (int i = 0; i < 2; ++i) {
+        rt.saw_stop = false;
+        CHECK(rt.dispatch() == Flow::next && rt.saw_stop);
+        CHECK(!rt.stop_req.load());
+    }
+
+    rt.stdin_lost.store(true);
+    rt.in_lines.push_back("GEN 1 2");
+    rt.saw_stop = false;
+    CHECK(rt.dispatch() == Flow::next && rt.saw_stop);
+    CHECK(rt.stop_req.load());                            // EOF outlives the request
+}
+
 }  // namespace
 
 int main() {
     test_between_requests_dispatch();
+    test_stop_dispatch();
     if (g_fail) return 1;
     std::printf("between_requests_test: ok\n");
     return 0;

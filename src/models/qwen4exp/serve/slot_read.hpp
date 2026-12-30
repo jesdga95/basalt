@@ -63,4 +63,16 @@ bool prompt_draft_kv_write(Prefill& sp, Drafter& mtp, int owner, int64_t first_n
     });
 }
 
+// Whether a single-card between-rounds prompt read keeps its borrowed expert-cache tail across
+// intervening decode rounds instead of refilling and re-evicting those slots on every chunk.
+// Every lent expert must have a RAM copy so decode windows never read a lent expert from disk.
+constexpr bool keep_between_loan(bool reproducible, bool diag_fixed_experts, int adapt_swaps, bool turns,
+                                 bool has_stages, bool has_peer, bool has_xpeers, bool tp_active, bool no_pool,
+                                 bool loan_cpu_misses, size_t n_parts, bool has_lent, bool has_own,
+                                 bool lent_in_ram) {
+    return !reproducible && !diag_fixed_experts && adapt_swaps > 0 && !turns && !has_stages && !has_peer &&
+           !has_xpeers && !tp_active && !no_pool && loan_cpu_misses && n_parts == 1 && has_lent && !has_own &&
+           lent_in_ram;
+}
+
 }  // namespace basalt::models::qwen4exp::serve

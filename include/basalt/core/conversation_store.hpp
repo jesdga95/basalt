@@ -33,6 +33,7 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -108,6 +109,10 @@ public:
     void each_live(uint64_t adapter, const std::function<void(const std::vector<int32_t>&,
                                                               const std::vector<ConversationImageKey>&)>& f) const;
 
+    /// Indexed checkpoint prefixes shorter than the live end. The tokens and pictures are borrowed for the callback.
+    void each_checkpoint(uint64_t adapter, const std::function<void(std::span<const int32_t>,
+                                                                    const std::vector<ConversationImageKey>&)>& f) const;
+
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
     uint64_t load_bytes(const Match& m, bool kv = true) const;
@@ -125,6 +130,8 @@ public:
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
+    /// Bytes the loads have read from files so far, counted as they land: whether a load on another thread moves.
+    uint64_t landed() const { return landed_.load(std::memory_order_relaxed); }
 
     /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
     /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
@@ -220,7 +227,7 @@ private:
     /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
     void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    Entry& place_locked(std::unique_ptr<Entry> e);
+    void stamp_entry_locked(Entry& e);
     void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged, bool background, const std::function<void()>& progress);
@@ -267,7 +274,7 @@ private:
     std::timed_mutex write_mu_;               ///< held while a conversation's files are written
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
-    std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
+    std::map<std::string, int> reading_;      ///< files a load or a ConversationKvRead is reading: removed once it is done
     std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
@@ -277,6 +284,7 @@ private:
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;
     Stats stats_;
+    std::atomic<uint64_t> landed_{0};
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;

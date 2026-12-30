@@ -39,6 +39,29 @@ int main() {
         CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 1) == kFloor);
     }
 
+    // Shrinkable extension slots beside homes are also released by PromptPath::begin before allocating,
+    // so they count toward prompt_room (combined with decode copies) without ever cutting into free_floor().
+    {
+        constexpr int64_t kExt = 2048ll << 20;
+        CHECK(kv_ensure_shrinkable_ext(false, false, kExt) == (uint64_t) kExt);
+        CHECK(kv_ensure_shrinkable_ext(false, false, 0) == 0);
+        CHECK(kv_ensure_shrinkable_ext(false, false, -1) == 0);
+        CHECK(kv_ensure_shrinkable_ext(true, false, kExt) == 0);
+        CHECK(kv_ensure_shrinkable_ext(false, true, kExt) == 0);
+        CHECK(kv_ensure_shrinkable_ext(true, true, kExt) == 0);
+
+        KvEnsureState st;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 0, (uint64_t) kExt) == kFloor + kPrompt - (uint64_t) kExt);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kPrompt / 2, (uint64_t) kExt) ==
+              kFloor + kPrompt - kPrompt / 2 - (uint64_t) kExt);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, kPrompt / 2, kPrompt) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 0, kPrompt + 1) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, ~uint64_t(0), ~uint64_t(0)) == kFloor);
+        CHECK(kv_ensure_keep_free(kFloor, 0, st, 0, (uint64_t) kExt) == kFloor);
+        st.keep_prompt = false;
+        CHECK(kv_ensure_keep_free(kFloor, kPrompt, st, 0, (uint64_t) kExt) == kFloor);
+    }
+
     // Homes on card with no borrowable copies left: try shrink once to keep prompt_room, then drop prompt_room down to
     // free_floor() instead of refusing, and refuse only if free_floor() itself cannot be met.
     {

@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/dec_moe_tile.cuh - the peer window's experts on tensor cores: the A16 tile kernels of kernels/cuda/expert_tile.cuh
 // as work items of the persistent grid, the same products the main card's tiles run (an entry's bits are its own at any
-// window size, tile shape or company). Only the tile TUs include it (dec_moe_peer_t_*.cu: the a-variant architecture).
+// window size, tile shape or company). Only the tile TU includes it (dec_moe_peer_tile.cu: the a-variant architecture).
 #pragma once
 #include "../../../kernels/cuda/expert_tile.cuh"
 
@@ -44,7 +44,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
     constexpr int kGu = 2 * 512 / DmTileGu::ROWS, kDn = 2048 / DmTileDn::ROWS;
     for (int it = b; it < nt * kGu; it += nb) {
         const int tile = it / kGu, rb = it - tile * kGu;
-        xt::gate_up_item<xt::kNvfp4, 2048, DmTileGu, false>(P, L, xh, h, tsmem, tile, rb);
+        xt::gate_up_item<xt::kNvfp4, 2048, DmTileGu>(P, L, xh, h, tsmem, tile, rb, false);
         __threadfence();
         __syncthreads();   // the item's rows are out, and its shared memory is free
         if (tid == 0) atomicAdd(done + tile, 1u);
@@ -56,8 +56,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
         if (tile != waited) {
             if (tid == 0) {
                 if (watch == nullptr) {
-                    while (*(volatile unsigned int*) (done + tile) < (unsigned int) kGu) __nanosleep(20);
-                    __threadfence();
+                    dm_wait_count(done + tile, kGu);
                 } else if (!dm_wait_ge(*watch, &sm, done + tile, (unsigned int) kGu, 1u, tile, true)) {
                     sm.stop = 1;   // the window is aborted: its rows are not needed
                 }
@@ -66,7 +65,7 @@ __device__ void dm_tile_experts(std::true_type, DmShared& sm, const uint16_t* xh
             if (sm.stop) return;
             waited = tile;
         }
-        xt::down_item<xt::kNvfp4, 512, DmTileDn, DmTileNoFinish, false>(P, L, h, out, none, false, tsmem, tile, rb);
+        xt::down_item<xt::kNvfp4, 512, DmTileDn, DmTileNoFinish>(P, L, h, out, none, false, tsmem, tile, rb, false);
         __syncthreads();
     }
 }

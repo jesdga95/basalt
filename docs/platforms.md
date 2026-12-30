@@ -65,13 +65,24 @@ reads the archive's `data/bench`.
 
 ## Container image
 
-`Dockerfile` builds the engine, the server and the server's venv into one image on a CUDA 13 base: the release archive's tree,
-with the venv and FFmpeg runtime libraries already installed. Building it needs no GPU.
+Build from a clean checkout with Docker. The image includes the engine, server, Python environment, cuBLAS and FFmpeg
+runtime libraries. Building needs no GPU. To run it, install the NVIDIA container runtime and a compatible host driver.
+The default target is sm_120 on x86-64 and sm_121 on Arm64.
 
 ```sh
 docker build -t basalt .
+mkdir -p appdata/basalt models
+```
+
+To build only two [architectures](building.md#building-only-some-models), for example, add `--build-arg 'BASALT_MODELS=qwen4exp;deepseek41'`
+before the final dot. The default `all` skips deprecated architectures.
+
+Put the pack in `models/` and the [configuration](../README.md#load-qwen4) in `appdata/basalt/basalt_config.json`.
+Use `/models/` paths in the file and give UID 1000 write access to `appdata/basalt` before starting.
+
+```sh
 docker run --rm --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=all \
-    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models" -p 8080:8080 basalt
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -p 127.0.0.1:8080:8080 basalt
 ```
 
 `/data` holds `basalt_config.json` (v2; `tools/migrations/config_v1_to_v2.py` converts an older file) and takes the server's
@@ -79,7 +90,8 @@ folder per model under `~/.cache/basalt`, where `HOME` points: its engine log an
 tier. A pack is read where it lies, so the packs go on `/models` and the config names them by their mount path
 (`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
-The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
+In `-p 127.0.0.1:8080:8080`, the first port is local to the host and the second must match `server.port` (default 8080).
+GPU indices refer to the cards visible inside the container.
 
 The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
 image runs with a read-only root. `/data` has to be writable by uid 1000 in the container, a folder Docker created or an older
@@ -88,7 +100,10 @@ range's start plus 1000 on the host (`grep dockremap /etc/subuid`), so chown to 
 run the chown in the container:
 `docker run --rm --user 0 --entrypoint chown -v "$PWD/appdata/basalt:/data" basalt -R 1000:1000 /data`. With Podman,
 `--userns=keep-id:uid=1000,gid=1000` instead keeps a folder its user owns writable.
-A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
+
+### Hardened deployment
+
+This example uses one GPU, a read-only root and an API key file. It drops all capabilities and limits the process count.
 
 ```sh
 docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
@@ -98,8 +113,8 @@ docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
 ```
 
 The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
-create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
-core: raise it on a machine with very many cores.
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool scales with core/thread
+count: raise it on a machine with very many cores.
 
 Benchmark and quality numbers describe native runs, not the container.
 
@@ -155,7 +170,8 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
   Host VMM mappings and their pin budget stay scoped to the model's cards, not an extra card visible for an offloaded
   encoder or drafter.
   For host VMM mapped to one adapter, Basalt leaves 2% of the DXGI non-local budget (at least 1 GiB) plus 512 MiB
-  for delayed usage updates. The local VRAM limit can still leave some layers pageable.
+  for delayed usage updates. Once the tier is in, the buffers of Mistral 5's routed reads may use those 512 MiB, never the
+  rest of the reserve. The local VRAM limit can still leave some layers pageable.
   Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was

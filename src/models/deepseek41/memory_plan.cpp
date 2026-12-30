@@ -6,6 +6,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/model/pack_json.hpp"
+#include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/models/vram_reserve.hpp"
@@ -77,7 +78,16 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     c.reserve = (uint64_t) reserve.mib << 20;
     // load(): every dense tensor to the card, one allocation each; the token embedding and the Engram table stay in the file
-    for (const auto& [name, t] : m.pack_.tensors) c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t));
+    const int rfd = m.pack_.gguf_path.empty() ? -1 : platform::open_fd_utf8(m.pack_.gguf_path);
+    for (const auto& [name, t] : m.pack_.tensors) {
+        bool exact_bf16 = false;
+        if (rfd >= 0 && t.type == 0 && is_router_weight(name)) {
+            std::string ignored;
+            (void) f32_range_is_bf16(rfd, t.offset, t.bytes, exact_bf16, ignored);
+        }
+        c.weights += core::cuda_malloc_bytes(tensor_dev_bytes(name, t, exact_bf16));
+    }
+    if (rfd >= 0) platform::close_fd(rfd);
     c.weights += adapters.dense;
     p.host.ple_mode = m.pack_.engram.present ? (req.ple_io.empty() ? "direct" : req.ple_io) : "";
     if (m.pack_.engram.present)
@@ -107,8 +117,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // scratch comes later, within the tier's reserve)
     c.workspace = m.session_bytes();
     if (req.draft && !m.pack_.dspark.empty()) {
-        uint64_t dsp = 0;
-        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err)) c.weights += dsp;
+        uint64_t dsp = 0, dsp_host = 0;
+        if (dspark_weight_bytes(m.pack_, req.draft_experts, req.profile_dir, dsp, err, &dsp_host)) {
+            c.weights += dsp;
+            p.host.pinned += dsp_host;
+        }
     }
     // ExpertTier::open on what is left, with the tier's spec and reserve
     const core::ExpertTierSpec spec = m.tier_spec(0);
@@ -157,7 +170,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     const uint64_t phys = platform::total_physical_memory();
     t.host_total = hm.capacity(phys).shared_room(true);
-    t.host_buffers = p.host.ple;
+    t.host_buffers = p.host.ple + p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;

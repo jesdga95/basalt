@@ -6,8 +6,6 @@
 // The host reads the word after each window, fails that window and runs no further one.
 #pragma once
 
-#include <string>
-
 namespace basalt::kernels {
 
 /// who timed out (the code's bits 56..62)
@@ -24,8 +22,6 @@ void wait_abort_init();
 unsigned long long* wait_abort_device_word();
 /// 0 while every bounded wait has finished in time; else a timed-out wait's code.
 unsigned long long wait_abort_code();
-/// "<who>: kind K, line L, block B" for a code.
-std::string wait_abort_text(unsigned long long code);
 /// Set the word (unless a wait already did): every bounded wait falls through once it has waited kWaitPollNs.
 void wait_abort_release();
 /// Tests only: clear the word.

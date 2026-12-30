@@ -19,7 +19,8 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
-#include <chrono>
+#include "basalt/platform/clock.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>

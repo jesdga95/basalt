@@ -136,6 +136,15 @@ int main() {
     // the pool's headroom for the batch windows' graphs: only beside slots that run batch kernels
     check(pool_graph_headroom(true, true) == kGraphHeadroom && pool_graph_headroom(false, true) == 0 && pool_graph_headroom(true, false) == 0,
           "the graph headroom stands beside batch slots alone");
+    // single-slot trim keeps the startup elastic floor on slot 0 while multi-slot pools release idle slots to 0
+    check(trim_keep_cells(0, 0, 0, 32768, 64, 16384) == 32768 &&
+              trim_keep_cells(1, 0, 0, 4096, 64, 4096) == 4096 &&
+              trim_keep_cells(1, 0, 200, 4096, 280, 4096) == 4096 &&
+              trim_keep_cells(1, 0, 40000, 4096, 40080, 4096) == 40080 &&
+              trim_keep_cells(2, 0, 0, 4096, 64, 4096) == 0 &&
+              trim_keep_cells(2, 1, 0, 4096, 64, 4096) == 0 &&
+              trim_keep_cells(2, 0, 200, 4096, 280, 4096) == 280,
+          "trim_keep_cells retains startup floor on lone slot 0 and releases multi-slot idle slots to 0");
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

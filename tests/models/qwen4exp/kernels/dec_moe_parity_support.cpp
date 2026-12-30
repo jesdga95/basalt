@@ -147,7 +147,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
     float* ref1 = dmal<float>((size_t) K::kDmCap * H);
     Groups G;
     G.upload();
-    const int pblocks = K::dec_moe_peer_blocks(L.gu_type == 42);
+    const int pblocks = K::dec_moe_peer_blocks();
     ck(cudaSetDevice(0), "dev0");
     ck(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking), "stream");
     uint8_t* blob0 = dmal<uint8_t>((size_t) NX0 * L.bytes);
@@ -183,7 +183,7 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
         pa.n_expert = (int) NE; pa.k = (int) KK; pa.n_embd = (int) H; pa.n_ff = (int) FF; pa.steps = steps;
         pa.scratch = pscr; pa.arrive = parr; pa.diag_m = h_diag;
         if (warm) { pa.rq = d_rq; pa.rs = d_rs; }
-        if (!K::dec_moe_peer_launch(pa, pblocks, s1, L.gu_type == 42)) std::exit(2);
+        if (!K::dec_moe_peer_launch(pa, pblocks, s1)) std::exit(2);
         ck(cudaSetDevice(0), "dev0");
     };
     auto stream_wait = [&](int dev, cudaStream_t s, double sec) {

@@ -230,7 +230,8 @@ bool Session::attention_step(int l, int64_t pos0, int R, int step, std::string& 
         mul_sigmoid_q8_planes(gate_, vout_, R, H * g_.v_dim, mmq_xq_, stream_);
         q8::gemm(static_cast<const int8_t*>(wout->ptr), q8_sc_get(wout, H * g_.v_dim, E),
                  E, H * g_.v_dim, mmq_xq_, R, attn_raw_, E, q8::Epilogue::Store, stream_);
-    } else {
+    } else if (!(win(R) && !diag(l) && wout->q8_planes && !wout->q8_planes_total &&
+                 try_output_q8(wout->ptr, gate_, vout_, q8_, attn_raw_, R, H * g_.v_dim, E, stream_))) {
         mul_sigmoid(gate_, vout_, R * H * g_.v_dim, stream_);
         if (diag(l)) dump("attn_gated-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
         gemm(wout, vout_, attn_raw_, H * g_.v_dim, E, R);

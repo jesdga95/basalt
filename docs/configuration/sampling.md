@@ -32,6 +32,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 
 Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `reasoning_effort`,
 `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
+An earlier assistant message's thinking is read from `reasoning_content`, or from `reasoning` when that is absent.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
 system role, preserve reasoning, reasoning effort levels, reasoning effort rejected), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt, and
@@ -40,6 +41,11 @@ budget at the level it names (up to 2048 low, up to 8192 medium, else high; Deep
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
 cap, `reasoning_budget_tokens` wins over `thinking_budget_tokens`, then `reasoning_budget`, then `thinking.budget_tokens`.
+
+For Mistral 5, setting `chat_template_kwargs.preserve_reasoning` to `false` on `/v1/chat/completions` or
+`/apply-template` drops earlier assistant reasoning, including reasoning from calls followed by tool results. A trailing
+assistant reply in the prompt keeps its reasoning.
+
 `chat_template_kwargs.terse` (Qwen4) appends the Qwen Sharp terse block to the last leading client system message (or
 its own system turn after the effort/tools turn when none leads); off by default, `true` asks for it. The server's
 `terse` option (config `"terse": true`, `--terse`) makes it the default for requests that set no `terse` switch.

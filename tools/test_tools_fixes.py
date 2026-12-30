@@ -252,6 +252,19 @@ class TestServeSoak(unittest.TestCase):
 
 
 class TestBatchIdentity(unittest.TestCase):
+    def test_ram_count_is_not_inferred_from_rounded_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "engine.log"
+            placement = ("experts live in VRAM 23.2 GiB (37%), peer GPU 0.0 GiB (0%), "
+                         "RAM 40.1 GiB (63%), file (SSD) 0.0 GiB (0%)")
+            log.write_text(placement)
+            self.assertIsNone(bi.ram_experts(log))
+            for line, count in (("experts: 15576 of 24576 in RAM", 15576),
+                                ("experts: 0 of 24576 in RAM", 0),
+                                ("expert homes of 64 per layer: GPU 37 RAM 27", 27)):
+                log.write_text(placement + ", " + line)
+                self.assertEqual(bi.ram_experts(log), count)
+
     def test_failed_slot_cannot_match_a_successful_reference(self):
         # Both streams emit exactly the reference IDs. Only the final record distinguishes the failure.
         for terminal in ("BDONE 1 2 room 1.0", "BDONE 1 2 cancel 1.0", "BDONE 1 2 error 1.0",
@@ -262,6 +275,12 @@ class TestBatchIdentity(unittest.TestCase):
                                            "BDONE 0 2 length 1.0", terminal]
                 with self.assertRaisesRegex(RuntimeError, "BDONE 1"):
                     bi.run_slots(engine, [(0, "1"), (1, "2")], 2)
+
+    def test_multiline_fixture_keeps_the_body_and_suffix(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "struct.ids"
+            path.write_bytes(b"1, 2\r\n3,4,5,\r\n6\r\n")
+            self.assertEqual(bi.fixture_ids(path.parent, "struct"), "1,2,3,4,5,6")
 
     def test_cli_returns_engine_failure_and_closes_worker(self):
         engine = mock.Mock()
@@ -519,6 +538,19 @@ class TestPdlRoots(unittest.TestCase):
                 tracer = pdl.Tracer(ins)
                 for reg in ("R8", "R9"):
                     self.assertEqual(tracer.before(7, reg), {"p+0", "p+8", "p+16", "p+20"})
+
+
+class TestPdlPlainPath(unittest.TestCase):
+    def test_a_load_on_the_path_without_a_wait_is_told_apart(self):
+        ins = [
+            (0x0, "LDG.E.CONSTANT R0, desc[UR4][R2.64]"),
+            (0x10, "@P0 BRA 0x40"),
+            (0x20, "ACQBULK"),
+            (0x30, "BRA 0x50"),
+            (0x40, "LDG.E.CONSTANT R1, desc[UR4][R4.64]"),
+            (0x50, "EXIT"),
+        ]
+        self.assertEqual(pdl.pre_wait_loads(ins), [(0, True), (4, False)])
 
 
 class TestCheckIsaIsolation(unittest.TestCase):

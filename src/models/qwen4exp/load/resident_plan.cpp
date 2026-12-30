@@ -181,18 +181,9 @@ int resident_plan(Context& context) {
                     ok = basalt::core::host_plan((size_t) chunk_max * (size_t) (g.hc * g.n_embd) * sizeof(float));
         }
         if (ok && o.serve && o.prompt_cache > 0) {
-            uint64_t bytes = 0;   // a checkpoint: every stage's part
+            uint64_t bytes = 0;   // a checkpoint: the whole running state (every stage / TP rank plus head)
             std::vector<uint64_t> parts;
-            checkpoint_parts(g, ss, stages, bytes, parts);
-            if (context.tp != nullptr && context.tp->active) {
-                bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
-                basalt::core::ConversationStateSizes z;
-                std::string ze;
-                const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
-                parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
-                                    ? (uint64_t) z.gdn
-                                    : 0);
-            }
+            checkpoint_parts(g, ss, stages, context.tp != nullptr && context.tp->active ? &context.tp->ss : nullptr, bytes, parts);
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
                                                           o.prompt_cache, 0);
             if (cb.pool == 0)
@@ -264,9 +255,11 @@ int resident_plan(Context& context) {
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
         in.p_cores = topo.p_cores;
+        in.p_threads = topo.p_threads;
         in.e_cores = topo.e_cores;
         in.cpus = topo.cpus;
         in.hybrid = topo.is_hybrid;
+        in.guest_topology = topo.guest_topology;
         in.cpu_quota = cpu::cgroup_cpu_quota();
         const uint64_t lent_bytes =
             (lend_from >= 0

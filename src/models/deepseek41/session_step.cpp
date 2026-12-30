@@ -186,10 +186,10 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
         const kernels::PdlScope pdl_off(false);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
-        ops_->stage_rows(T, normed_, row_st_);
+        if (!ops_->stage_rows(T, normed_, row_st_, err_)) return false;
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
     }
-    router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
+    route_tokens(m_, il, normed_, wf(il, "exp_probs_b.bias"), T, ra, rlogits_, ids_, rw_, st);
     if (lossy_ && lossy_->route_tail_skip() > 0)
         kernels::route_tail_skip(ids_, rw_, ra.held, T * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                  lossy_->route_counts(), st);
@@ -198,10 +198,14 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
     DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
     ops_->stage_ids(T, ids_, st);
+    // it needs no routing: it runs while the host finds the routed experts' places; coef_f is only read by the tail
+    if (fused_) {
+        const bool ok = T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_)
+                               : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+        if (!ok) return false;
+    }
     DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
-    // it needs no routing: it runs while the host finds the routed experts' places
-    if (!fused_) return true;
-    return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+    return true;
 }
 
 // Shared expert and its sum with the routed result (unless the head and the experts' call already did both), expansion into
@@ -297,7 +301,6 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
     } end_on_first{*this};
     set_card(0);
     void* st = stream_;
-    if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return fail(kSkippedRows);
     if (T > 1 && !dump_dir_.empty()) return fail("deepseek41: a decode window cannot run with tensor dumps");
     if (pos > 0 && (int64_t) hist_.size() < pos)
         return fail("positions must be consecutive from 0 (the session keeps one sequence)");
@@ -481,6 +484,7 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                 return true;
             };
             if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
+            ops_->set_staged_act(normed_);
             const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
                                           : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
             ops_->set_routed_overlap(nullptr, nullptr);

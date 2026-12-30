@@ -103,6 +103,12 @@ and fp16's 12,246; struct decode is 789 tok/s against 811 and 830.
 
 `gpu-mode peer` and `gpu-mode split` give the tokens of one card, greedy, at 65,536 context on conversation, struct, prose and a
 16,672-token prompt (`tools/gpu_identity.py` against `--gpu 0`): the second card runs the main card's kernels on the same rows.
+With `--kv nvfp4` a cell is 1,152 B in its own layout (512 bytes of K's E2M1 codes, 512 of V's and a 64-byte
+E4M3 scale block each), and the prompt split hands cells back in that layout. On a 5090 and 5060 Ti,
+`qwen35_prompt_split_test` matched the single-card state byte for byte and all 24 greedy tokens after a
+29,999-token read, including a restart after 8,192 tokens, with drafting on and off. At 32,768 context,
+`tools/gpu_identity.py` matched all 943 tokens against one card in each of `peer` and `split` with NVFP4 KV
+and `--spec 16` (300 each for conversation, struct and prose and 43 after the long prompt).
 
 ## Context past 262,144
 

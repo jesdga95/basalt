@@ -408,7 +408,7 @@ class RestartWindow(unittest.TestCase):
                     self.assertFalse(fail.exists(), "the failing start never ran")
                     warnings = [x for x in out.getvalue().splitlines() if "did not start" in x]
                     self.assertEqual(warnings, ["[server] warning: the engine did not start (try 1 of 3): the engine exited "
-                                                "before it was ready; retrying in 0 s"])
+                                                "(code 1) before it was ready; retrying in 0 s"])
                     self.assertTrue(eng.alive())
                     self.assertEqual(eng.max_context, 4096)
                     self.assertFalse(eng.starting)
@@ -433,8 +433,9 @@ class RestartWindow(unittest.TestCase):
                     refuse.touch()                        # every start from here refuses its settings
                     eng.proc.kill()
                     eng.proc.wait(10)
-                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError):
+                    with mock.patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(EngineStartError) as cm:
                         eng.restart(tries=3)
+                    self.assertEqual(str(cm.exception), "the engine exited (code 78) before it was ready")
                     self.assertEqual(starts.read_text(), "xx", "the refused start was retried")   # the first start and one more
                     self.assertNotIn("did not start", out.getvalue())
                     self.assertFalse(eng.alive())

@@ -1,8 +1,9 @@
 // include/basalt/core/profile_learning.hpp - learning an expert order between requests.
 #pragma once
 
+#include "basalt/platform/clock.hpp"
+
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>

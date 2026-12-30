@@ -1,5 +1,6 @@
 // src/kernels/cuda/wait_abort.cu - see include/basalt/kernels/wait_abort.hpp.
 #include "basalt/kernels/wait_abort.hpp"
+#include "basalt/kernels/wait_abort_text.hpp"
 #include "basalt/log.hpp"
 
 #include <cuda_runtime.h>

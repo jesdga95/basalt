@@ -73,6 +73,9 @@ public:
     bool pooled_slots(const program::CommonOptions&) const override { return true; }
     // a prompt reads alone or between the slots' windows: its path lends the expert tier the windows read
     bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // the prompt paths' handles (prompt.cpp, prompt_tp2_helpers.hpp) and the image encoder's set their workspace after
+    // their stream
+    bool blas_own_workspaces() const override { return true; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
     bool kv_resident_host() const override { return true; }

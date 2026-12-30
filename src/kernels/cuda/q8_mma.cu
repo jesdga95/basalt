@@ -4,8 +4,10 @@
 // q8_schedule.cuh (Q8A16MmaSchedule) and the tile tables of src/ops/linear/split/q8/shapes/n6144_k2048.cu,
 // src/ops/linear/swiglu/q8/shapes/n12288_k2048.cu and src/ops/dynamic_grouped_conv/add/add.cpp. The output here is FP32
 // rows [token][row] in place of BF16, and the gate/up pair runs as two products.
-#include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_async.cuh"
+#include "basalt/kernels/q8_mma.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,12 +20,12 @@ namespace basalt::kernels::q8mma {
 namespace {
 
 __device__ __forceinline__ int swizzle_xor_64(int row, int col) { return col ^ ((row & 7) << 3); }
-__device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ unsigned smem_addr(const void* p) { return ptx::smem_u32(p); }
 __device__ __forceinline__ void cp_async_cg(void* dst, const void* src, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+__device__ __forceinline__ void cp_commit() { ptx::cp_async_commit(); }
+__device__ __forceinline__ void cp_wait_all() { ptx::cp_async_wait<0>(); }
 __device__ __forceinline__ void ldmatrix_x4(unsigned& a, unsigned& b, unsigned& c, unsigned& d, unsigned addr) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
@@ -266,13 +268,7 @@ struct Args {
 
 template <class Cfg>
 void launch(const Args& a) {
-    static std::atomic<bool> attr[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(q8_a16_mma_kernel<Cfg>, cudaFuncAttributeMaxDynamicSharedMemorySize, Cfg::kSharedBytes);
-        attr[dev].store(true, std::memory_order_release);
-    }
+    (void) cuda_launch::ensure_dynamic_smem<q8_a16_mma_kernel<Cfg>>(Cfg::kSharedBytes);
     Segs sg{};
     int tiles = 0;
     for (int i = 0; i < a.nseg; ++i) {
@@ -531,13 +527,7 @@ void launch_sliced(const Args& a) {
     }
     sg.n = a.nseg;
     constexpr int smem = (int) sizeof(SlicedStorage<S>);
-    static std::atomic<bool> attr[64];
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev >= 0 && dev < 64 && !attr[dev].load(std::memory_order_acquire)) {
-        cudaFuncSetAttribute(q8_sliced_kernel<S, SharedScales>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        attr[dev].store(true, std::memory_order_release);
-    }
+    (void) cuda_launch::ensure_dynamic_smem<q8_sliced_kernel<S, SharedScales>>(smem);
     const dim3 grid((unsigned) tiles, (unsigned) ((a.n + Cap - 1) / Cap));
     launch_pdl(q8_sliced_kernel<S, SharedScales>, grid, dim3(S::kThreads), (size_t) smem, a.s,
                reinterpret_cast<const __nv_bfloat16*>(a.x), sg, a.k, a.n);

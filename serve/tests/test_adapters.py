@@ -133,6 +133,12 @@ class Requests(unittest.TestCase):
         self.assertEqual(ProcessEngine.sampling_keys(sampling | {ADAPTER_KEY: "Qwen4%20pi"}), " adapter=Qwen4%20pi temperature=0.9")
         self.assertEqual(self.svc.sampling_defaults, {"temperature": 0.9})
 
+    def test_the_adapter_name_wins_over_its_base_file(self):
+        self.engine.model_path = "/packs/Qwen4 pi"
+        status, reply = self.chat("Qwen4 pi")
+        self.assertEqual((status, reply["model"]), (200, "Qwen4 pi"))
+        self.assertEqual(self.engine.requests[-1][1][ADAPTER_KEY], "Qwen4%20pi")
+
     def test_raw_completions_take_the_name_too(self):
         self.assertEqual(self.ask("POST", "/v1/completions", {"model": "Qwen4 pi", "prompt": "hi", "max_tokens": 4})[0], 200)
         self.assertEqual(self.engine.requests[-1][1][ADAPTER_KEY], "Qwen4%20pi")

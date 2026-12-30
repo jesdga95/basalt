@@ -39,15 +39,18 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_linear_kernel(GdnCommitLay
                           a.qkv + (size_t) l * a.h_stride, a.C, n, c * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         return;
     }
-    CommitPre<Tile> item;
+    CommitPre item;
+    __shared__ CommitSmem<Tile> smem;
     for (int row = 0; row < n; row += Tile) {
         const int count = min(n - row, Tile);
         GdnCommitLayers tile = a;
         tile.h += (size_t) row * a.C;
         tile.gate += (size_t) row * a.h_v;
         tile.beta += (size_t) row * a.h_v;
-        commit_pre_load(tile, per_layer, count, i, item, row == 0);
-        commit_pre_run(tile, per_layer, count, i, item, row + count == n);
+        commit_pre_load(tile, per_layer, count, i, item, smem, 0, row == 0);
+        __syncthreads();
+        commit_pre_run(tile, per_layer, count, i, item, smem, 0, row + count == n);
+        __syncthreads();   // all warps have consumed the tile before reusing its inputs
     }
 }
 
