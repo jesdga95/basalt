@@ -185,7 +185,8 @@ void ExpertTier::begin_token(int n_tokens) {
         for (uint16_t& u : looks_) u >>= 1;
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
-    claim_cap_ = (adaptive_tier_ || s_.claims_per_row <= 0) ? (int) kMaxPending : s_.claims_per_row * std::max(n_tokens, 1);
+    const int row_cap = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    claim_cap_ = adaptive_tier_ ? std::max((int) kMaxPending, row_cap) : row_cap;
     peer_gate_.next_window();
     if (adaptive_tier_) {
         if (step_unique_sum_ > 0) {
