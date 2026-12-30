@@ -54,5 +54,18 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    {
+        const std::vector<uint8_t> all_gpu = {0, 1, 1, 0, 0, 1};
+        CHECK(tp_all_main_on_card(all_gpu, 2, 3));
+        std::vector<uint8_t> one_cpu = all_gpu;
+        one_cpu[4] = 2;
+        CHECK(!tp_all_main_on_card(one_cpu, 2, 3));
+        // An off-card MTP drafter expert past the main layers does not disqualify prompt residency.
+        std::vector<uint8_t> mtp_cpu = all_gpu;
+        mtp_cpu.insert(mtp_cpu.end(), {2, 2, 2});
+        CHECK(tp_all_main_on_card(mtp_cpu, 2, 3));
+        CHECK(!tp_all_main_on_card(all_gpu, 3, 3));
+        CHECK(!tp_all_main_on_card({}, 0, 3));
+    }
     std::puts("tensor expert limits OK");
 }
