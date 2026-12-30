@@ -54,7 +54,7 @@ struct PromptPath::Carve {
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
                         size_t min_stage_bytes, bool split) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) g.chunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // Device KV expands in slices that fit the two idle projection outputs.
@@ -167,8 +167,8 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) m_->geo().chunk * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) m_->geo().chunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -328,12 +328,12 @@ void PromptPath::check_stage(cudaError_t status, cudaStream_t st, const char* op
 const int32_t* PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
     check_stage(cudaEventSynchronize(staged_), st, "reuse wait", true);
     if (tokens) std::copy_n(tokens, rows, io_h_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    for (int i = 0; i < rows; ++i) io_h_[m_->geo().chunk + i] = (int32_t) (pos0 + i);
     const size_t bytes = (size_t) rows * sizeof(*io_h_);
     if (tokens) check_stage(cudaMemcpyAsync(io_, io_h_, bytes, cudaMemcpyHostToDevice, st), st, "token copy");
-    check_stage(cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
+    check_stage(cudaMemcpyAsync(io_ + m_->geo().chunk, io_h_ + m_->geo().chunk, bytes, cudaMemcpyHostToDevice, st), st, "position copy");
     check_stage(cudaEventRecord(staged_, st), st, "completion record");
-    return io_ + kChunk;
+    return io_ + m_->geo().chunk;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
@@ -399,8 +399,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
     if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
         // Keep qp_ exclusively as STQ scratch (non-overlapping with qg_+att_ and mlp_)
         const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-        const int64_t room = (int64_t) kChunk * (3 * qd + 2 * kd);
-        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) kChunk, room / (2 * F)});
+        const int64_t room = (int64_t) m_->geo().chunk * (3 * qd + 2 * kd);
+        const int slice = (int) std::min<int64_t>({(int64_t) 512, (int64_t) m_->geo().chunk, room / (2 * F)});
         float *gate = qg_, *up = qg_ + (size_t) slice * F;
         StqPromptScratch lsc = stq_;
         lsc.hi_down = lsc.hi_in;
@@ -422,8 +422,8 @@ void PromptPath::adapted_mlp(int l, int rows, int adapter, cudaStream_t st) {
         }
         return;
     }
-    const int64_t room = (int64_t) kChunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
-    const int slice = (int) std::min<int64_t>(kChunk, room / (2 * F));
+    const int64_t room = (int64_t) m_->geo().chunk * (4 * (int64_t) g.n_head * g.hd + 2 * (int64_t) g.n_kv * g.hd);
+    const int slice = (int) std::min<int64_t>(m_->geo().chunk, room / (2 * F));
     float *gate = qp_, *up = qp_ + (size_t) slice * F;
     for (int t0 = 0; t0 < rows; t0 += slice) {
         const int n = std::min(slice, rows - t0);
@@ -618,7 +618,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (stage == SplitStage::Slabs || (!m.cut().split() && !stage_host && !s.window)) {
                 // The packed down input is idle until the feed-forward step.
                 a.stage_state = mx8 ? mxh_ : a4d_;
-                a.stage_state_bytes = mx8 ? mx::act_bytes(kChunk, F) : fp4d::act_bytes(kChunk, F);
+                a.stage_state_bytes = mx8 ? mx::act_bytes(m_->geo().chunk, F) : fp4d::act_bytes(m_->geo().chunk, F);
             }
         }
         attn_prompt(a, rows, st);
