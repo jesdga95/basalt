@@ -4,6 +4,7 @@ stream:false answers the whole session as one JSON object, and the refusals are 
 import json
 import socket
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -17,6 +18,8 @@ from serve.handler import serve
 from serve.prompt import CTX_SLACK, PromptText
 from serve.protocol import InputStream
 from serve.service import Service
+from serve.tests.test_serve_tls import strict_client, write_pair
+from serve.tls import load_tls_context
 from serve.util.text import IM_END, ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -355,8 +358,10 @@ class StreamSession(unittest.TestCase):
         self.addCleanup(setattr, handler_cls, "_watch_client", orig_watch)
         return server_errors, feed_threads, watch_threads, request_done
 
-    def _upload_socket(self, length: int, chunked: bool):
+    def _upload_socket(self, length: int, chunked: bool, client_ctx=None):
         sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        if client_ctx is not None:
+            sock = client_ctx.wrap_socket(sock, server_hostname="127.0.0.1")
         framing = "Transfer-Encoding: chunked" if chunked else f"Content-Length: {length}"
         head = (f"POST /v1/completions/stream HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
                 f"Content-Type: application/x-ndjson\r\n{framing}\r\n\r\n")
@@ -628,6 +633,68 @@ class StreamSession(unittest.TestCase):
         while not h.rfile.closed and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(h.rfile.closed)
+
+    def test_a_tls_upload_queues_then_streams_past_the_watchers_probe(self):
+        """Over HTTPS: a chunk that queues while the watcher is live and one uploaded mid-session must
+        both reach the engine - the watcher's probe of unread bytes must not consume them."""
+        d = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        cert_path, key_path = write_pair(d)
+        self.httpd.tls_context = load_tls_context(cert_path, key_path).context
+        router = self.httpd.router
+        router.max_queue = 1              # a generation turn waits for a slot: the held one queues the request
+        held = router.join(self.svc, generation=True)
+        probed, entered, release = threading.Event(), threading.Event(), threading.Event()
+        orig_gone, orig_push = handler_body._client_gone, handler_body.BodyInputStream.push
+
+        def noted_gone(sock, *args, **kwargs):
+            try:
+                return orig_gone(sock, *args, **kwargs)
+            finally:
+                probed.set()
+
+        def gated_push(stream, item):
+            orig_push(stream, item)
+            entered.set()
+            if not release.wait(5):
+                raise RuntimeError("the test never released the input push")
+
+        try:
+            with mock.patch.object(handler_body, "_client_gone", noted_gone), \
+                    mock.patch.object(handler_body.BodyInputStream, "push", gated_push):
+                with self._upload_socket(len(ndjson(REQUEST)), True, strict_client(cert_path)) as sock:
+                    self._upload_part(sock, ndjson(REQUEST), True)
+                    with router.cv:
+                        self.assertTrue(router.cv.wait_for(lambda: bool(router.queue), timeout=5),
+                                        "the request never queued behind the held turn")
+                    self._upload_part(sock, ndjson({"prompt": "A"}), True)
+                    self.assertTrue(probed.wait(5), "the watcher never probed the queued chunk")
+                    probed.clear()
+                    router.leave(held)
+                    self.assertTrue(entered.wait(5), "the session never took the queued chunk")
+                    self._upload_part(sock, ndjson({"prompt": "B"}), True)
+                    sock.sendall(b"0\r\n\r\n")
+                    self.assertTrue(probed.wait(5), "the watcher never probed the trailing chunk")
+                    release.set()
+                    data = b""
+                    while b"data: [DONE]" not in data:
+                        piece = sock.recv(65536)
+                        if not piece:
+                            break
+                        data += piece
+                blob, _, rest = data.partition(b"\r\n\r\n")
+                status = int(blob.split(b" ")[1])
+                evs, _, done = self.events(rest)
+                self.assertEqual(status, 200)
+                self.assertEqual("".join(e["text"] for e in evs if "text" in e), "onetwo")
+                self.assertEqual([e["chunk"] for e in evs if "chunk" in e and "done" in e], [0, 1])
+                self.assertTrue(done, "the session never ended with [DONE]")
+                sessions = [e["done"] for e in evs if "done" in e and "chunk" not in e]
+                self.assertEqual([s["chunks"] for s in sessions], [2])
+                self.assertEqual([list(r[0]) for r in self.engine.requests],
+                                 [list(self.tok.encode("A")), list(self.tok.encode("AoneB"))])
+        finally:
+            release.set()
+            router.leave(held)
 
 
 if __name__ == "__main__":

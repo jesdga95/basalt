@@ -144,13 +144,24 @@ class _ServerSSLSocket(ssl.SSLSocket):
             if not _wait_socket(self, want, deadline):
                 raise TimeoutError("timed out")
 
-    def peer_closed(self) -> bool:
+    def peer_closed(self, body_reading: bool = False) -> bool:
         """True when unread TLS bytes on an already-read HTTP/1.0 connection decode to close_notify or a TLS error.
-        Trailing bytes are drained, within a bound, so a close_notify queued behind them is seen in this call."""
+        Trailing bytes are drained, within a bound, so a close_notify queued behind them is seen in this call. With
+        `body_reading` the probe consumes nothing: plaintext still pending in the decoder is the reader's body and
+        alive behind a FIN; only an empty raw peek with nothing pending is the end."""
         try:
             with self._nonblocking() as (sslobj, _):
                 if sslobj is None:
                     return True
+                if body_reading:
+                    # A FIN behind plaintext the reader has not taken is the reader's end, not a cancellation:
+                    # pending() counts the decoder's buffer only, and nothing is consumed.
+                    if sslobj.pending() > 0:
+                        return False
+                    try:
+                        return socket.socket.recv(self, 1, socket.MSG_PEEK) == b""
+                    except BlockingIOError:
+                        return False
                 drained = 0
                 while drained < _PEER_DRAIN_BYTES:
                     chunk = sslobj.read(65536)

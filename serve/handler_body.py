@@ -16,15 +16,32 @@ from serve.engine.process import WakeEvent
 from serve.protocol import InputStream, StreamCancelled, StreamClosed
 
 
-def _client_gone(sock) -> bool:
-    # A TLS socket answers a TCP end and a close_notify through peer_closed, under its lock: a raw descriptor peek
-    # could stall for the socket's timeout once OpenSSL already holds the pending record.
+def _client_gone(sock, body_reading: bool = False, rfile=None) -> bool:
+    # A TLS socket answers a TCP end and a close_notify through peer_closed, under its lock. A body still being
+    # read is answered by that probe alone: a FIN behind its pending bytes is the reader's end, not a cancellation.
     if hasattr(sock, "peer_closed"):
-        return sock.peer_closed() or _peer_end_behind(sock)
-    # A plain socket peeks the descriptor without consuming: nothing there at all is a hang-up.
-    flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
-    peeked = socket.socket.recv(sock, 1, flags) if isinstance(sock, socket.socket) else sock.recv(1, flags)
-    return peeked == b"" or _peer_end_behind(sock)
+        if body_reading:
+            gone = sock.peer_closed(body_reading=True)
+        else:
+            gone = sock.peer_closed() or _peer_end_behind(sock)
+    else:
+        # A plain socket peeks the descriptor without consuming: nothing there at all is a hang-up.
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_DONTWAIT", 0)
+        peeked = socket.socket.recv(sock, 1, flags) if isinstance(sock, socket.socket) else sock.recv(1, flags)
+        gone = peeked == b"" or _peer_end_behind(sock)
+    if not gone or not body_reading or rfile is None:
+        return gone
+    # rfile's buffer can still hold body bytes the socket no longer has: they are the reader's to deliver, so a raw
+    # EOF behind them defers. The peek stays in memory — readinto answers 0 under the watcher's flag, so an empty
+    # buffer never reaches the socket, the lock or a wait.
+    raw = getattr(rfile, "raw", None)
+    if not isinstance(raw, _Deadline) or rfile.closed:
+        return gone
+    raw._peeking = True
+    try:
+        return not rfile.peek(1)
+    finally:
+        raw._peeking = False
 
 
 def _peer_end_behind(sock) -> bool:
@@ -205,6 +222,7 @@ class _Deadline(io.RawIOBase):
     def __init__(self, raw, sock, deadline: float | None):
         self.raw, self.sock, self.deadline = raw, sock, deadline
         self._stop = None
+        self._peeking = False
 
     def set_stop(self, stop_event: threading.Event | None, stop_r=None, read_lock: threading.Lock | None = None) -> None:
         self._stop = None if stop_event is None else (stop_event, stop_r, read_lock)
@@ -289,6 +307,9 @@ class _Deadline(io.RawIOBase):
         raise TimeoutError("timed out")
 
     def readinto(self, buffer) -> int:
+        # Under the watcher's peek flag an empty buffer is the end: answer 0, never a socket read, a lock or a wait.
+        if self._peeking:
+            return 0
         stop = self._stop
         if stop is not None:
             stop_event, stop_r, read_lock = stop
@@ -339,6 +360,7 @@ def body_reading(shared):
         _feed_state = None
         _watch_thread = None
         _sock_read_lock = None
+        _body_reading = False
 
         def _read_lock(self) -> threading.Lock:
             lock = self._sock_read_lock
@@ -627,6 +649,7 @@ def body_reading(shared):
             bytes in - and a last line without its newline is yielded too; a trailing carriage return is
             dropped. The first line read marks the body: a drain after this point has nothing left to read."""
             self._body_read = True
+            self._body_reading = True                    # a body read is in flight: the watcher consumes nothing
             limit = shared.max_payload if limit is None else min(limit, shared.max_payload)
             seen = 0                                   # bytes read so far, the framing's size checks count on it
 
@@ -698,6 +721,7 @@ def body_reading(shared):
                     yield line[:-1] if line.endswith(b"\r") else line
                     start = end + 1
                 carry.extend(piece[start:])
+            self._body_reading = False                   # the body's socket bytes are all read; the carry is memory
             if carry:
                 line = bytes(carry)
                 carry.clear()
@@ -714,12 +738,13 @@ def body_reading(shared):
             return self.cancel
 
         def _watch_client(self, cancel: threading.Event) -> None:
-            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF (the
-            request is fully read, so data is not a hang-up). Uses a selector and socketpair to wake on done/cancel
+            """Cancel the request when its client hangs up: a readable socket with nothing to read is EOF, and a
+            body still being read owns the pending bytes. Uses a selector and socketpair to wake on done/cancel
             without polling, and backs off while unread bytes remain in the receive buffer."""
             done = self.watch_done = WakeEvent()
             sock = self.connection
             read_lock = self._read_lock()
+            rfile = getattr(self, "rfile", None)
 
             def watch():
                 if done.is_set() or cancel.is_set():
@@ -757,15 +782,16 @@ def body_reading(shared):
                                         return
                                     if not any(key.fileobj is sock for key, _ in recheck):
                                         continue
-                                    gone = _client_gone(sock)
+                                    gone = _client_gone(sock, body_reading=self._body_reading, rfile=rfile)
                             except BlockingIOError:
                                 continue
                             if gone:
                                 if not done.is_set():
                                     cancel.set()
                                 return
-                            # Unread bytes sit in the receive buffer (trailing data or pipelined request):
-                            # keep watching wake_r while backing off so level-triggered readiness cannot busy-spin.
+                            # Unread bytes sit in the receive buffer (a body still streaming, trailing data or a
+                            # pipelined request): keep watching wake_r while backing off so level-triggered
+                            # readiness cannot busy-spin.
                             sel.unregister(sock)
                             if sel.select(timeout=_UNREAD_BACKOFF_S):
                                 return
@@ -805,7 +831,7 @@ def body_reading(shared):
                             with selectors.DefaultSelector() as probe:
                                 probe.register(sock, selectors.EVENT_READ)
                                 readable = bool(probe.select(timeout=0))
-                            gone = readable and _client_gone(sock)
+                            gone = readable and _client_gone(sock, body_reading=self._body_reading, rfile=rfile)
                     except BlockingIOError:
                         gone = False
                     except (ConnectionError, TimeoutError):
