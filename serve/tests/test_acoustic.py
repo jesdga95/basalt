@@ -104,6 +104,13 @@ class Acoustic(unittest.TestCase):
         ref = (z - z.mean(axis=1, dtype=float, keepdims=True)) / np.sqrt(z.var(axis=1, dtype=float, keepdims=True) + 1e-5)
         np.testing.assert_allclose(_norm(z, w, "n"), ref * w["n.weight"] + w["n.bias"], atol=3e-4, rtol=0)
 
+    def test_activation_tiles_match_one_pass(self):
+        from serve.engine.acoustic_ops import _gelu_block
+
+        x = np.random.default_rng(616).standard_normal((401, 317), dtype=np.float32)
+        for values in (x, x.T, x.ravel()[:32768], x.ravel()[:32769]):
+            np.testing.assert_array_equal(_gelu(values).view("u4"), _gelu_block(values).view("u4"))
+
     def test_stride_and_channel_order(self):
         rng = np.random.default_rng(37)
         x = rng.standard_normal((2, 3, 5, 6), dtype=np.float32)

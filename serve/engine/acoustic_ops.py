@@ -49,12 +49,24 @@ def _norm(x, tensors, prefix):
     return centered * _float(tensors[prefix + ".weight"]) + _float(tensors[prefix + ".bias"])
 
 
-def _gelu(x):
+def _gelu_block(x):
     # GELU(x) = max(0, x) - |x| Phi(-|x|); Abramowitz & Stegun 26.2.17.
     a = np.abs(x)
     t = 1 / (1 + .2316419 * a)
     p = ((((1.330274429 * t - 1.821255978) * t + 1.781477937) * t - .356563782) * t + .319381530) * t
     return np.maximum(0, x) - a * np.exp(-.5 * np.square(a)) * .3989422804 * p
+
+
+def _gelu(x):
+    # Keep the polynomial's intermediates local, especially for convolution outputs.
+    block = 32768
+    if x.size <= block or not x.flags.c_contiguous:
+        return _gelu_block(x)
+    values = x.reshape(-1)
+    out = np.empty_like(values)
+    for start in range(0, len(values), block):
+        out[start:start + block] = _gelu_block(values[start:start + block])
+    return out.reshape(x.shape)
 
 
 def _conv(x, weight, bias):
