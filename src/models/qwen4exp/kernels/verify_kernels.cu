@@ -4,6 +4,7 @@
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/kernels/host_wait.cuh"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -424,8 +425,8 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip,
                                     unsigned long long* abort) {
     if (*skip == value) return;
-    host_wait([&] { return *flag >= value; }, abort, 2u);
-    __threadfence_system();
+    host_wait([&] { return doorbell_load_relaxed(flag) >= value; }, abort, 2u);
+    fence_acquire_system();
 }
 // One block: its threads agree on whether the wait before gave up, so a plan is copied whole or is all zeros.
 __global__ void copy_plan_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n, const uint32_t* skip,

@@ -79,7 +79,8 @@ PromptPath::~PromptPath() {
     free_all();
     close_files();
     routed_close();
-    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], kv_src_ready_, kv_copied_})
+    for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
+                          kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -901,7 +902,12 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
             x.ready = true;
         }
     }
+    // One layer's copies are timed for routed_pays(), past the first two, whose copies share a batch. The wait for its half is over by then.
+    const int timed = l == m_.geo().n_moe / 2 && l > 1 && pass_link_ev_[1] && n_cards == 0 && !file_on_ && batch_dst_.size() == ram_[(size_t) l].size()
+                          ? (int) batch_dst_.size() : 0;
+    const bool begun = timed > 0 && cudaEventRecord(pass_link_ev_[0], copy_) == cudaSuccess;
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
+    if (begun) pass_link_timed_ = cudaEventRecord(pass_link_ev_[1], copy_) == cudaSuccess ? timed : 0;
     for (size_t card = 0; card < n_cards; ++card) {
         if (!on_card[card]) continue;
         if (direct_of(card)) {   // one hop: the second card's memory into the staging, on the main card's copy stream

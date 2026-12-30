@@ -4,6 +4,14 @@
 
 namespace basalt::dense {
 
+// A checkpoint holds the main card's recurrent state, the drafter's state, then the later cards' recurrent state: over another
+// cut the same number of bytes is another order. One card's is named too: a file without words may be a split's from before there
+// were any. Without a drafter every cut gives the same order. The two drafters' states are not each other's either.
+bool Session::disk_identity_extra(std::string& out) const {
+    if (m_.o.drafter != Drafter::None) out = (m_.o.drafter == Drafter::Mtp ? "mtp after " : "block after ") + std::to_string(m_.n_gdn);
+    return true;
+}
+
 Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
     if (save) {
         if (pos < 0 || pos > cells_valid_) return fail(m_.o.arch + ": checkpoint past valid KV cells");
