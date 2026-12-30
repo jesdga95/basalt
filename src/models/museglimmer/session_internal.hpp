@@ -251,7 +251,7 @@ public:
 
     // ---- conversations: the global layers' cells by position (save_cells / restore_cells), the window rings by checkpoint
     // (running_state). A checkpoint at `pos` holds a ring's cells of the window's positions before `pos`, the only ones a
-    // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
+    // row at `pos` or later reads; the ring holds them while the session has not run more than a chunk past `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
     bool disk_identity_extra(std::string& out) const override;
@@ -279,9 +279,11 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
-    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every); }
+    int prefill_window_rows() const override { return m_.cut().split() ? 0 : prompt_grid(m_.flags().prompt_cache_every, g_.chunk); }
     int64_t prompt_checkpoint_rows() const override { return m_.cut().split() ? 0 : m_.flags().prompt_cache_every; }
-    int64_t text_turn_cut(int64_t pos) const override { return prompt_turn_cut(pos, m_.flags().prompt_cache_every); }
+    int64_t text_turn_cut(int64_t pos) const override {
+        return prompt_turn_cut(pos, prompt_grid(m_.pack(), m_.cut(), m_.flags().prompt_cache_every));
+    }
     int prefill_beside_rows() const override { return 1; }
     bool prefill_pictures_as_text() const override { return !m_.cut().split(); }   // a split reads a picture as one block
     // an STQ chunk's layers compute long for their tokens while the windows wait on memory: small steps overlap the two
@@ -289,8 +291,8 @@ public:
     uint64_t adapter_id(const std::string& name, bool& known) const override { return adapter::id_of(m_.adapters(), name, known); }
     bool adapter_decode_only(uint64_t id) const override { return adapter::decode_only_of(m_.adapters(), id); }
     void set_adapter(uint64_t id) override { adapter_ = m_.adapters() ? m_.adapters()->by_id(id) : adapter::Bank::kBase; }
-    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
-    int64_t checkpoint_lag_rows() const override { return kChunk; }
+    // the rings hold a checkpoint's cells while the session runs no more than a chunk past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return g_.chunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

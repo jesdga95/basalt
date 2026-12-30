@@ -461,6 +461,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v, bool kv_only) {
         if (rows > m.sel_batch) {
             sel_win = std::min<int64_t>(rows, 4096);
             sel_stride = cols;
+        } else if (!tp_check && cols < sel_stride) {
+            sel_stride = cols;
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {

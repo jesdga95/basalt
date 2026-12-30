@@ -102,7 +102,8 @@ bool PrefillFfnImpl::init(std::string& err) {
     namespace mmq = basalt::prefill::mmq;
     namespace iq = basalt::prefill::iq;
     all_stq_ = !m_.pack().experts.empty();
-    for (const ExpertLayer& e : m_.pack().experts) {
+    for (size_t il = 0; il < m_.pack().experts.size(); ++il) {
+        const ExpertLayer& e = m_.pack().experts[il];
         if (layer_is_exl3(e)) {
             has_stq_ = true;
             continue;
@@ -111,10 +112,7 @@ bool PrefillFfnImpl::init(std::string& err) {
         if (prefillp::iq_prefill_allowed(m_.cards(), false, e.has_per_expert()) &&
             iq::supported(e.gu_type, e.d_type, g_.n_embd, g_.n_ff_exp, g_.n_expert))
             has_iq_ = true;
-        if (!mmq::fits(e.gu_type, 2 * g_.n_ff_exp) || !mmq::fits(e.d_type, g_.n_embd)) {
-            err = "deepseek41: the prompt MMQ path does not cover an expert format of this pack";
-            return false;
-        }
+        if (!validate_mmq_expert_layer(e, (int) il, g_.n_ff_exp, g_.n_embd, mmq::fits, err)) return false;
     }
     // the host buffers were allocated with the tier, before it took the free RAM
     tier_tried_ = true;

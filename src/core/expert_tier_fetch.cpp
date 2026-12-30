@@ -86,7 +86,7 @@ int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint6
 
 int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too, bool whole,
                           bool later, uint64_t recent_span) {
-    if (tier_failed_) return -1;
+    if (tier_failed_ || ram_in_flight(layer, e)) return -1;
     const bool need_stage = !cuda_pinned(layer);
     if (claims_ >= claim_cap_ || free_events_.empty() || (need_stage && free_stage_.empty())) {
         ++dropped_;
@@ -415,12 +415,13 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     // all of them on the GPU), then misses that earn a permanent VRAM slot; on mixed-rate v8 layers where CPU compute
     // time is nearly bitrate-independent while PCIe transfer scales linearly with blob size, prefer sending smaller
     // cold scratch misses over PCIe and leaving larger cold blobs for the CPU.
-    // On single-card non-spilling tiers whose main-card homes can swap to RAM, streaming fetch_scratch misses into the
-    // delayed promotion path lets hot fetched misses compete for cold main-card homes instead of thrashing warm ext_
-    // copies or being skipped by promote() once lk.fetched is set.
+    // On non-spilling tiers whose main-card homes can swap to RAM, streaming fetch_scratch misses into the
+    // delayed promotion path lets hot fetched misses compete for cold main-card (and compact peer) homes instead of
+    // thrashing warm ext_ copies or being skipped by promote() once lk.fetched is set.
     const bool defer_home_promo =
-        !spilling && use_scratch && !warm && peers_.empty() && homes_.main > 0 && cuda_pinned(layer) &&
-        (tiered_ram(layer) || !exact_places(layer) || home_swaps_);
+        !spilling && use_scratch && !warm && homes_.main > 0 && cuda_pinned(layer) &&
+        (peers_.empty() ? (tiered_ram(layer) || !exact_places(layer) || home_swaps_)
+                        : (exact_places(layer) && home_swaps_));
     int order[kMaxK];
     int n_ord = 0;
     bool ord_earns[kMaxK] = {};
@@ -481,11 +482,29 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
             }
             lk.peer[i] = pc->fetch(lk.experts[i], lk.host[i], e_bytes);
             if (!lk.peer[i]) continue;
+            if (spilling || defer_home_promo) promote_pinned(layer, lk, i);
             --far;
             ++far_started;
         } else {
             int32_t slot = -1;
-            if (admit) {
+            bool direct_ext = false;
+            if (defer_home_promo && lk.again[i] && ext_per_layer_ > 0 && !ram_in_flight(layer, lk.experts[i])) {
+                // If this repeat miss earned an ext_ copy slot on the faster main card (not a base home),
+                // write directly into that ext_ slot on fetch_stream_ in ONE H2D transfer instead of copying
+                // through fetch_scratch_ and repeating the H2D on copy_stream_.
+                uint64_t best = ~0ull;
+                const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best, e_bytes);
+                if (vs >= base_slots() && best != tick_) {
+                    const size_t base = (size_t) layer * n_expert_;
+                    const int32_t vo = owner_[(size_t) vs];
+                    const uint16_t lv = (vo >= 0 && vram_by_use()) ? looks_[base + vo] : 0;
+                    if (!(s_.admit_margin > 0 && vram_by_use() && (int) looks_[base + lk.experts[i]] < (int) lv + s_.admit_margin)) {
+                        slot = claim(layer, lk.experts[i], lk.host[i], fetch_stream_, /*homes_too=*/false, /*whole=*/true, /*later=*/false);
+                        direct_ext = slot >= 0;
+                    }
+                }
+            }
+            if (!direct_ext && admit) {
                 // With one card and read-ahead these copies are also the way new experts enter the cache.
                 // Give a burst of hits in the last eight windows a short lead over stale counts.
                 const uint64_t recent_span = warm && !pc ? core::policy::recent_look_span(n_layers_) : 0;

@@ -426,6 +426,7 @@ private:
         uint64_t in_bytes, out_bytes, out_off = 0, in_off = 0;
         int64_t in_mark = -1;   ///< the second card's mark behind its last piece
         int card = 0;           ///< the second card the slot is on
+        bool upgrade_hint = false; ///< when true, seed last_miss_[out] on landing so main card admits it immediately
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -577,12 +578,19 @@ private:
     int64_t fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const;
     /// Extension slots per layer that fit the card's current free memory, bounded by `cap`.
     int64_t fit_ext_slots(int64_t cap, bool live_fit = false) const;
-    /// Least-used idle peer slot in `layer` (global slot index, or -1 if every slot is in use this tick).
-    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks) const;
+    /// Least-used idle peer slot in `layer` (global slot index, or -1 if every fitting slot is busy or in use this tick).
+    /// When `exact_size` is true, restricts victims to peer slots whose exact capacity and resident blob equal `need_bytes`.
+    int32_t oldest_peer_slot(int layer, uint64_t& best_stamp, uint16_t& best_looks,
+                             uint64_t need_bytes = 0, bool exact_size = false) const;
+    bool peer_slot_busy(int layer, int card, int32_t local_slot) const;
+    bool peer_layer_busy(int layer) const;
     /// Moves (layer, e) into the second card when peer promotion beats the main card by age, bandwidth, and load.
     bool move_to_peer(int layer, int e, const uint8_t* src);
     /// Background swap of one hot expert across main and peer when `layer` has sustained load skew.
     void rebalance_peer(int layer, const int32_t* ids, int k);
+    /// When a slower peer is overloaded, stage one super-hot peer expert back to RAM (swapping in a warm
+    /// same-size RAM expert) so the faster main card immediately admits it on its next lookup.
+    void upgrade_peer_to_main(int layer, const int32_t* ids, int k);
     /// Memory bandwidth (GB/s) of the main card and the peer owning `layer` (0 when unknown).
     void peer_bandwidths(int layer, double& main_gbps, double& peer_gbps) const;
 
@@ -659,6 +667,8 @@ private:
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
     std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<uint64_t> peer_slot_bytes_; ///< [second card slot] exact byte capacity when compact peer slots are active
+    core::policy::PeerMoveGate peer_gate_;  ///< starvation-free round-robin gate for capped compact peer moves
     std::vector<float> ema_main_;           ///< [layer] smoothed main-card hits per window (non-empty with peers)
     std::vector<float> ema_peer_;           ///< [layer] smoothed peer-card hits per window (non-empty with peers)
     std::vector<uint32_t> ema_obs_;         ///< [layer] lookup observations since start / prompt reset
@@ -847,7 +857,7 @@ private:
     float* zero_row_ = nullptr;
 
     core::ExpertMapTally map_;              ///< the expert map's cells, counted from the first expert_pairs()
-    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
+    int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, promoted_home_ = 0, promoted_peer_ = 0, upgraded_peer_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 
 // (inline: the models that do not link the tier's other code call it too)

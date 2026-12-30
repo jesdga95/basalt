@@ -172,7 +172,8 @@ modes it runs.
   if the active worker count changes), so the first eligible prompt incurs no calibration latency. It considers experts
   with fewer rows first, copies only distinct input tokens and charges for each returned output row. Peer or split
   configurations, packs containing any STQ/EXL3 layer, single-worker pools and `--reproducible` keep the fixed
-  small-row rule. Read-ahead and decode use their own schedules.
+  small-row rule. Outside `--reproducible`, that rule skips experts already being copied to the card. Read-ahead and
+  decode use their own schedules.
 - Short prompts and chunk tails under 48 tokens run through batched decode windows beside the hot VRAM expert tier without
   lending it (`lends=0`), avoiding tier eviction and refill overhead on short multi-turn or agentic follow-ups.
 - The engine reads experts that neither a card nor the RAM tier holds from the pack file. On Linux it bypasses the OS

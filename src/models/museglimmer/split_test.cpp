@@ -17,6 +17,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <random>
 #include <vector>
@@ -33,6 +34,8 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 void check_split_pipeline(void (*check)(bool, const char*));
+void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvType kv, int64_t ctx, uint64_t gran, int rows);
+uint64_t least_room(const std::function<bool(uint64_t)>& fits);
 
 namespace {
 #include "split_quant_sizing.inc"
@@ -462,12 +465,14 @@ int main() {
     cut.devices = {0, 1};
     cut.n_layers = 4;
     check(cut.split() && cut.card_of(2) == 0 && cut.card_of(3) == 1 && cut.end(0) == 3 && cut.end(1) == 4, "card_of and the ranges");
-    check(prompt_grid(0) == 4096 && prompt_grid(8192) == 4096, "full chunks without a mid-chunk checkpoint");
-    check(prompt_grid(2048) == 2048 && prompt_grid(6144) == 2048, "each checkpoint ends a chunk");
-    check(prompt_turn_cut(4096, 0) == 4096 && prompt_turn_cut(4097, 0) == 4096 &&
-              prompt_turn_cut(4112, 0) == 4096 && prompt_turn_cut(4113, 0) == 4113,
+    check(prompt_grid(0, kChunk) == 4096 && prompt_grid(8192, kChunk) == 4096, "full chunks without a mid-chunk checkpoint");
+    check(prompt_grid(2048, kChunk) == 2048 && prompt_grid(6144, kChunk) == 2048, "each checkpoint ends a chunk");
+    check(prompt_turn_cut(4096, kChunk) == 4096 && prompt_turn_cut(4097, kChunk) == 4096 &&
+              prompt_turn_cut(4112, kChunk) == 4096 && prompt_turn_cut(4113, kChunk) == 4113,
           "a forced turn cut avoids a decode-sized piece, not the first longer piece");
-    check(prompt_turn_cut(2057, 2048) == 2048 && prompt_turn_cut(2057, 0) == 2057 && prompt_turn_cut(9, 0) == 0,
+    check(prompt_turn_cut(2057, prompt_grid(2048, kChunk)) == 2048 &&
+              prompt_turn_cut(2057, prompt_grid(0, kSmallChunk)) == 2048 &&
+              prompt_turn_cut(2057, prompt_grid(0, kChunk)) == 2057 && prompt_turn_cut(9, kChunk) == 0,
           "a turn cut uses the active prompt grid and can leave no reusable prefix");
     CardCut one;
     one.n_layers = 4;
@@ -617,6 +622,8 @@ int main() {
         check(fits(s_dev, 0, shared_edge), "many slots share one pool and one attach margin");
         const uint64_t full_edge = shared_edge + (uint64_t) (sessions - 1) * (dev_c + kSessionGraphs);
         check(fits(s_dev, -1, full_edge) && !fits(s_dev, -1, full_edge - 1), "auto spills when --kv-pool full does not fit in VRAM");
+
+        check_prompt_chunk(check, mp, kv, ctx, gran, rows);
 
         // Once it spills, a lone slot keeps the layers that fit past the margin and puts only the rest in host memory.
         const auto lone_kept = [&](uint64_t free_bytes, uint64_t spare) {
