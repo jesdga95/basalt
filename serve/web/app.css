@@ -41,13 +41,13 @@
 :root[data-theme="light"] {
   --shadow: rgba(25, 38, 52, .22);
   color-scheme: light;
-  --basalt-950: #F6F7F9; --basalt-900: #FFF; --basalt-800: #EDF0F3; --basalt-700: #DFE5EA; --basalt-500: #596675; --basalt-300: #485562;
-  --ground-rgb: 246, 247, 249; --inset: #EDF0F3; --field: #FFF;
-  --line: #CBD2DA; --line-soft: #DFE4E9;
-  --fg: #18212B; --fg-2: #394858; --fg-3: #52606D;
-  --accent: #A6390C; --accent-line: rgba(166, 57, 12, .52);
+  --basalt-950: #D9DCDF; --basalt-900: #E6E8EA; --basalt-800: #D1D5D9; --basalt-700: #C4CBD1; --basalt-500: #465360; --basalt-300: #384654;
+  --ground-rgb: 217, 220, 223; --inset: #CFD4D8; --field: #EBEDEF;
+  --line: #ABB3BA; --line-soft: #BFC6CC;
+  --fg: #161E26; --fg-2: #303D49; --fg-3: #404D59;
+  --accent: #8D300A; --accent-line: rgba(141, 48, 10, .52);
   --ember: #B54010; --ember-hot: #934008; --ember-deep: #8B300A;
-  --olivine: #466419; --sulfur: #805800; --garnet: #B02544; --glass: #285D8F;
+  --olivine: #354E11; --sulfur: #694500; --garnet: #951B38; --glass: #214F79;
   --t-vram: #354454; --t-peer: #6949AC; --t-bus: #206375; --t-cpu: #596675;
 }
 
