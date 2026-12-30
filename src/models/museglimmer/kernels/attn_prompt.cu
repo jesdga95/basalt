@@ -437,18 +437,18 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                     s[n][0] += x.x, s[n][1] += x.y, s[n][2] += y.x, s[n][3] += y.y;
                 }
             }
-            return;
+        } else {
+#pragma unroll
+            for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+                for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
+                    unsigned b0, b1, b2, b3;
+                    ldsm4(b0, b1, b2, b3,
+                          Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
+                    mma(s[2 * kb], qf[ks], b0, b1);
+                    mma(s[2 * kb + 1], qf[ks], b2, b3);
+                }
         }
-#pragma unroll
-        for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-            for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
-                unsigned b0, b1, b2, b3;
-                ldsm4(b0, b1, b2, b3,
-                      Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
-                mma(s[2 * kb], qf[ks], b0, b1);
-                mma(s[2 * kb + 1], qf[ks], b2, b3);
-            }
     };
     const auto values = [&](int kb, const unsigned (&pa)[4], const __half* Vt) {
 #pragma unroll
@@ -541,14 +541,14 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
                 pa[kb][3] = h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1]);
             }
             tile_values(pa, Vt, gain);
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb) {
-            const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
-                                    h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
-            if constexpr (kPipe) result->weights[kb][lane] = make_uint4(pa[0], pa[1], pa[2], pa[3]);
-            else values(kb, pa, Vt);
+            for (int kb = 0; kb < kKeys / 16; ++kb) {
+                const unsigned pa[4] = {h2(p[0][2 * kb][0], p[0][2 * kb][1]), h2(p[1][2 * kb][0], p[1][2 * kb][1]),
+                                        h2(p[0][2 * kb + 1][0], p[0][2 * kb + 1][1]), h2(p[1][2 * kb + 1][0], p[1][2 * kb + 1][1])};
+                if constexpr (kPipe) result->weights[kb][lane] = make_uint4(pa[0], pa[1], pa[2], pa[3]);
+                else values(kb, pa, Vt);
+            }
         }
     };
     if constexpr (kPipe) {
