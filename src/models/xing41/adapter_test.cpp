@@ -85,7 +85,7 @@ int main() {
     const auto rf = a->reply_form();
     check(rf.think_open == "<think>" && rf.think_close == "</think>", "reply_form uses <think>/<\\/think>");
     const auto gm = a->gpu_modes();
-    check(gm.peer == 2 && gm.split == 0 && gm.tensor == 0 && gm.peer_ada, "gpu_modes: 1 main + 1 peer");
+    check(gm.peer == 6 && gm.split == 0 && gm.tensor == 0 && gm.peer_ada, "gpu_modes: 1 main + up to 5 peers");
 
     test_grammar(*a);
 

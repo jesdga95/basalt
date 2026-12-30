@@ -35,7 +35,7 @@ public:
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", kArch}; }
 
-    program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
+    program::GpuModes gpu_modes() const override { return {6, 0, 0, true}; }
 
     PreTokenizer pretokenizer() const override { return {kArch, program::tokenizer::pretok_glm4, false}; }
 

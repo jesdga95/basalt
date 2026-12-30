@@ -20,8 +20,8 @@ class XingModel;
 class XingSession;
 struct DevTensor;
 
-inline constexpr int kMaxPrefillChunk = 256;
-inline constexpr int kShortPrefillChunk = 64;
+inline constexpr int kMaxPrefillChunk = 512;
+inline constexpr int kShortPrefillChunk = 128;
 inline constexpr int kIdxScoreRows = 16;
 
 /// Fixed device bytes held by XingForward outside a per-window scratch allocation.
@@ -105,6 +105,7 @@ private:
     bool attention(int layer, const float* normed, int T, int64_t max_pos, std::string& err);
     bool mlp(int layer, const float* normed, int T, std::string& err);
     bool shared_experts(int layer, const float* normed, int T, std::string& err);
+    bool swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err);
 
     XingSession& session_;
     const XingModel& model_;

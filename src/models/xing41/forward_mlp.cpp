@@ -8,6 +8,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/model.hpp"
 #include "models/xing41/prompt_moe.hpp"
@@ -38,6 +39,23 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
 
 }  // namespace
 
+bool XingForward::swiglu_down(const DevTensor* w_d, int T, int ff_dim, float* out, std::string& err) {
+    const int E = geo_.n_embd;
+    cudaStream_t st = session_.stream();
+    if (T > 8 && mmq_ && w_d && prefill::mmq::supported(w_d->type) && prefill::mmq::fits(w_d->type, E) &&
+        (ff_dim % 4) == 0) {
+        if (!grow_mmq(T, err)) return false;
+        prefill::mmq::swiglu_clamped_quantize(s_.ff_g, s_.ff_u, mmq_xq_, w_d->type, T, ff_dim, /*limit=*/0.0f, st,
+                                              /*tails=*/nullptr, /*exact_exp=*/true);
+        mmq_xq_type_ = w_d->type;
+        mmq_xq_k_ = ff_dim;
+        mmq_xq_t_ = T;
+        return proj(w_d, s_.ff_h, out, T, E, ff_dim, err, /*q8_ready=*/true);
+    }
+    swiglu_f32(s_.ff_g, s_.ff_u, (int64_t) T * ff_dim, s_.ff_h, st);
+    return proj(w_d, s_.ff_h, out, T, E, ff_dim, err);
+}
+
 bool XingForward::shared_experts(int layer, const float* normed, int T, std::string& err) {
     const int sh = geo_.n_shared * geo_.n_ff_exp;
     if (sh <= 0) return true;
@@ -47,8 +65,7 @@ bool XingForward::shared_experts(int layer, const float* normed, int T, std::str
     if (!proj(w_g, normed, s_.ff_g, T, sh, E, err, /*q8_ready=*/true)) return false;
     if (!proj(model_.tensor(layer, "ffn_up_shexp.weight"), normed, s_.ff_u, T, sh, E, err, /*q8_ready=*/true))
         return false;
-    swiglu_f32(s_.ff_g, s_.ff_u, (int64_t) T * sh, s_.ff_h, session_.stream());
-    return proj(model_.tensor(layer, "ffn_down_shexp.weight"), s_.ff_h, s_.sh_out, T, E, sh, err);
+    return swiglu_down(model_.tensor(layer, "ffn_down_shexp.weight"), T, sh, s_.sh_out, err);
 }
 
 bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
@@ -62,8 +79,7 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         if (!proj(w_g, normed, s_.ff_g, T, geo_.n_ff, E, err, /*q8_ready=*/true)) return false;
         if (!proj(model_.tensor(layer, "ffn_up.weight"), normed, s_.ff_u, T, geo_.n_ff, E, err, /*q8_ready=*/true))
             return false;
-        swiglu_f32(s_.ff_g, s_.ff_u, (int64_t) T * geo_.n_ff, s_.ff_h, st);
-        return proj(model_.tensor(layer, "ffn_down.weight"), s_.ff_h, s_.ffn_out, T, E, geo_.n_ff, err);
+        return swiglu_down(model_.tensor(layer, "ffn_down.weight"), T, geo_.n_ff, s_.ffn_out, err);
     }
 
     // MoE layers (n_dense..n_layers-1).

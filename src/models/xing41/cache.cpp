@@ -63,15 +63,9 @@ void XingCaches::free() {
 }
 
 void XingCaches::reset(void* stream) {
-    cudaStream_t st = static_cast<cudaStream_t>(stream);
-    const size_t kv_bytes = (size_t) layout_.kv_layer_bytes(context_);
-    const size_t idx_bytes = (size_t) layout_.idx_layer_bytes(context_);
-    for (uint8_t* p : kv_) {
-        if (p) cudaMemsetAsync(p, 0, kv_bytes, st);
-    }
-    for (uint8_t* p : idx_k_) {
-        if (p) cudaMemsetAsync(p, 0, idx_bytes, st);
-    }
+    // MLA KV and IndexShare K caches are strictly causal: every cell [0..pos] is overwritten in full
+    // before any attention or indexer kernel reads it, so zeroing gigabytes of VRAM on pos == 0 is unnecessary.
+    (void) stream;
 }
 
 }  // namespace basalt::models::xing41
