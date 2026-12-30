@@ -143,10 +143,12 @@ model::SplitSpec XingModel::split_spec(const model::GpuCards& c) const {
 
     split_room_.clear();
     uint64_t room_total = 0;
+    const uint64_t vres_bytes = (uint64_t) std::max(req_.vram_reserve_mib, kScratchReserveMib) << 20;
     for (const model::GpuCards::Card& card : c.cards) {
         const core::OnDevice here(card.device);
         size_t free_b = 0, total_b = 0;
-        const uint64_t r = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+        const uint64_t raw = core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? (uint64_t) free_b : 0;
+        const uint64_t r = raw > vres_bytes ? raw - vres_bytes : 0;
         split_room_.push_back(r);
         room_total += r;
     }
@@ -345,7 +347,18 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.peer_reserve_mib = req_.peer_reserve_mib;
     s.peer_reserves_mib = req_.peer_reserves_mib;
     s.expert_cache = req_.expert_cache;
-    s.resident_budget = req_.resident_budget;
+    if (split() && req_.resident_budget > 0) {
+        uint64_t mine_b = 0, total_b = 0;
+        for (int l = 0; l < g.n_layers && l < (int) pack_.experts.size(); ++l) {
+            const uint64_t b = pack_.experts[(size_t) l].blob_bytes;
+            total_b += b;
+            if (l >= l_lo && l < l_hi) mine_b += b;
+        }
+        s.resident_budget = total_b > 0 ? (uint64_t) ((double) req_.resident_budget * ((double) mine_b / (double) total_b))
+                                        : req_.resident_budget;
+    } else {
+        s.resident_budget = req_.resident_budget;
+    }
     if (!split()) {
         s.pool_workers = req_.pool_workers;
     } else {
