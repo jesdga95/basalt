@@ -409,8 +409,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
     boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
     banks_ = boundary_ >= 0 ? 1 : 2;
-    uint64_t own = work_bytes(rows_) + kMargin;
-    const auto savings = [&] { return layout_savings(rows_); };
+    // The placement holds the unshared layout's bytes, and a pass puts more chunks' streams into what sharing leaves of them (or a layer's
+    // K/V from the host). A routed read is one chunk: it borrows what its buffers take, and the experts in the rest stay on the card.
+    const auto lean = [&] { return routed_ && !m_.kv_host_vmm(); };
+    const auto savings = [&] { return lean() ? 0 : layout_savings(rows_); };
+    const auto own_bytes = [&] { return work_bytes(rows_) - (lean() ? layout_savings(rows_) : 0) + kMargin; };
     // An external loan unmaps whole segments. Only the ordinary scratch loan can retain displaced copies.
     const int staged_layers = boundary_ >= 0 ? 0 : (tier->peers().empty() ? 4 : 2);
     const bool direct_staging = boundary_ < 0 && std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
@@ -419,6 +422,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
     off_most_ = most;
     plan_ahead(routed_ ? rows : 0);
+    uint64_t own = own_bytes();
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
@@ -483,7 +487,12 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? stage_of(NE) : 0)) {
+            // This loan stays mapped: a launch finds its scratch beside it, in what is free while decoding too, not in a margin within. A routed
+            // read borrows next to none, so as many experts more stay on the card. But it borrows all its buffers take, whatever is free beside
+            // the loan: each of them lies in one piece, and the widest may fit neither there nor in a loan that counted on it.
+            const uint64_t unused = lean() ? kMargin - kLoanMargin : 0, beside = lean() ? avail : 0;
+            if (tier->lend_ext(own - unused + beside + loan_extra, NL, slot, routed_ ? stage_of(NE) : 0)) {
+                own -= unused;
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -506,6 +515,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 }
                 ext_lent = false;
                 ext_guard.active = false;
+                own = own_bytes();
             }
             tier->shrink();
             tier->settle(/*drain_restore=*/false);
@@ -542,6 +552,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!lent && routed_) {   // no room even for this: without experts ahead, and then the read takes the way of a longer one
             routed_ = routed_stage_.any();
             plan_ahead(0);
+            own = own_bytes();
             round = -1;
             continue;
         }
@@ -554,7 +565,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            own = own_bytes();
             // Retry the shared expert pass at the new width. Its extra streams shrank too.
             extra = rows_ * extra_per_row;
             round = -1;

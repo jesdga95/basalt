@@ -72,6 +72,7 @@ public:
     static constexpr int kMinChunk = 512;
     static constexpr uint64_t kStageRoom = 32ull << 20;   // beside the staging's own bytes: its zeroed page and the allocation's granule
     static constexpr uint64_t kMargin = 256ull << 20;     // beside the path's own bytes: the products' launch scratch
+    static constexpr uint64_t kLoanMargin = 64ull << 20;  // the same within a loan that stays mapped: the optional scan strip, no launch's
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
