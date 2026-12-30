@@ -106,5 +106,6 @@ function heatAt(t) {
   return `rgb(${a[1].map((c, k) => Math.round(c + (b[1][k] - c) * f)).join(",")})`;
 }
 const heatTop = (best, v) => Math.max(400, Math.ceil((Math.max(best || 0, v || 0) * 1.1) / 100) * 100);
-return { $, clamp, num, fmt, p2, clock, gib, esc, html, text, title, kt, lim, tick, API, storeGet, storeSet, tail, stats, busyStats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop };
+const still = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+return { $, clamp, num, fmt, p2, clock, gib, esc, html, text, title, kt, lim, tick, API, storeGet, storeSet, tail, stats, busyStats, nice, lines, poly, area, baseLine, spark, miniChart, hoverChart, big, dur, cached, usd, heatAt, heatTop, still };
 })();
