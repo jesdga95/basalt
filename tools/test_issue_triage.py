@@ -162,8 +162,8 @@ def test_classify_issues_reconciles_omissions_and_scrubs_secrets(capsys):
     md = it.render_markdown("jesdga95/basalt", "recent", results, "2026-12-29T18:00:00Z", total_batches, failed_batches)
     assert "0 missing, 0 duplicate" in md
     assert "`1` of `1` LLM batches failed" in md
-    assert "#1 `[keep-open]`" in md
-    assert "#42" in md
+    assert "[#1](https://github.com/jesdga95/basalt/issues/1) `[keep-open]`" in md
+    assert "[#42](https://github.com/jesdga95/basalt/pull/42)" in md
 
 
 def test_safe_cell_clips_on_word_boundary_with_ellipsis():
@@ -259,3 +259,30 @@ def test_classify_issues_applies_deterministic_guards_and_forwards_pr_refs():
     # PR titles and merged PR refs reached the model prompt
     assert "deepseek41: interleave staging" in seen_payloads[0]
     assert "serve: drop refused idle" in seen_payloads[0]
+
+
+def test_render_markdown_links_issues_prs_and_collapses_large_sections():
+    rows = [
+        {"number": 500, "title": "P1 bug", "labels": [], "assignees": [], "open_prs": [600], "merged_prs": [550],
+         "priority": "P1", "disposition": "review-pr", "area": "serve", "test_note": "local GPU", "reason": "Open PR."},
+        {"number": 501, "title": "Answered", "labels": [], "assignees": [], "open_prs": [], "merged_prs": [551],
+         "priority": "none", "disposition": "close-answered", "area": "docs", "test_note": "n/a", "reason": "Done."},
+        {"number": 502, "title": "Field report", "labels": ["keep-open"], "assignees": [], "open_prs": [],
+         "merged_prs": [], "priority": "none", "disposition": "parked", "area": "bench", "test_note": "n/a",
+         "reason": "Field report."},
+    ] + [
+        {"number": 1000 + i, "title": f"Backlog {i}", "labels": [], "assignees": [], "open_prs": [], "merged_prs": [],
+         "priority": "P2", "disposition": "investigate", "area": "qwen4exp", "test_note": "local GPU",
+         "reason": "Backlog item."}
+        for i in range(25)
+    ]
+    md = it.render_markdown("jesdga95/basalt", "full", rows, "2026-12-30T00:00:00Z")
+    assert "## P1 — Confirmed High Priority (1)" in md
+    assert "[#500](https://github.com/jesdga95/basalt/issues/500)" in md
+    assert "[#600](https://github.com/jesdga95/basalt/pull/600), [#550](https://github.com/jesdga95/basalt/pull/550) (merged)" in md
+    assert "<details open>\n<summary><strong>Close Candidates (1)</strong></summary>" in md
+    assert "<details open>\n<summary><strong>Parked / Field Reports (1)</strong></summary>" in md
+    assert "<details>\n<summary><strong>P2 — Normal Backlog (25)</strong></summary>" in md
+    # Invalid repo name falls back to plain #numbers without broken links
+    plain = it.render_markdown("bad repo/name", "recent", rows[:1], "2026-12-30T00:00:00Z")
+    assert "https://github.com/" not in plain and "| #500 |" in plain

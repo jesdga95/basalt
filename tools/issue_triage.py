@@ -81,6 +81,7 @@ EFFORT = "low"
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
 WWW_RE = re.compile(r"www\.", re.IGNORECASE)
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 SYSTEM = (
     "You pre-triage open GitHub issues for Basalt (a CUDA inference engine for NVIDIA Blackwell sm_120/sm_121 on "
@@ -493,6 +494,20 @@ def classify_issues(
     return results, total_batches, failed_batches
 
 
+def _format_issue_link(repo: str, number: int, linkable: bool) -> str:
+    return f"[#{number}](https://github.com/{repo}/issues/{number})" if linkable else f"#{number}"
+
+
+def _format_pr_links(repo: str, open_prs: list[int], merged_prs: list[int], linkable: bool) -> str:
+    parts: list[str] = []
+    for p in open_prs[:3]:
+        parts.append(f"[#{p}](https://github.com/{repo}/pull/{p})" if linkable else f"#{p}")
+    for p in merged_prs[: max(0, 3 - len(parts))]:
+        ref = f"[#{p}](https://github.com/{repo}/pull/{p})" if linkable else f"#{p}"
+        parts.append(f"{ref} (merged)")
+    return ", ".join(parts) or "—"
+
+
 def render_markdown(
     repo: str,
     mode: str,
@@ -501,9 +516,14 @@ def render_markdown(
     total_batches: int = 0,
     failed_batches: int = 0,
 ) -> str:
+    linkable = bool(REPO_RE.match(repo))
     counts = {p: 0 for p in PRIORITIES}
+    disp_counts = {d: 0 for d in DISPOSITIONS}
     for r in results:
         counts[r["priority"]] += 1
+        if r["disposition"] in disp_counts:
+            disp_counts[r["disposition"]] += 1
+    close_total = sum(disp_counts[d] for d in CLOSE_DISPOSITIONS)
     lines = [
         f"# Basalt Issue Pre-Triage ({mode}, read-only)",
         "",
@@ -512,6 +532,12 @@ def render_markdown(
             f"**Issues classified:** `{len(results)}` (0 missing, 0 duplicate) · **GitHub mutations:** `0`"
         ),
         "- **Distribution:** " + " · ".join(f"`{p}`: {counts[p]}" for p in PRIORITIES),
+        (
+            f"- **Dispositions:** `investigate`: {disp_counts['investigate']} · "
+            f"`review-pr`: {disp_counts['review-pr']} · `re-test`: {disp_counts['re-test']} · "
+            f"`needs-info`: {disp_counts['needs-info']} · `close-*`: {close_total} · "
+            f"`parked`: {disp_counts['parked']}"
+        ),
     ]
     if failed_batches > 0:
         lines.append(
@@ -520,30 +546,71 @@ def render_markdown(
         )
     lines.append("")
 
-    groups = [
-        ("P0 / P0? — Critical Blockers", ("P0", "P0?")),
-        ("P1 / P1? — High Priority", ("P1", "P1?")),
-        ("P2 — Normal Backlog", ("P2",)),
-        ("No Active Priority — Close / Park Candidates", ("none",)),
+    sections = [
+        (
+            "P0 / P0? — Critical Blockers",
+            [r for r in results if r["priority"] in ("P0", "P0?")],
+            lambda r: (PRIORITY_ORDER[r["priority"]], -r["number"]),
+            False,
+        ),
+        (
+            "P1 — Confirmed High Priority",
+            [r for r in results if r["priority"] == "P1"],
+            lambda r: (-r["number"],),
+            False,
+        ),
+        (
+            "P1? — Unconfirmed High Priority",
+            [r for r in results if r["priority"] == "P1?"],
+            lambda r: (r["disposition"], -r["number"]),
+            True,
+        ),
+        (
+            "P2 — Normal Backlog",
+            [r for r in results if r["priority"] == "P2"],
+            lambda r: (r["disposition"], -r["number"]),
+            True,
+        ),
+        (
+            "Close Candidates",
+            [r for r in results if r["priority"] == "none" and r["disposition"] in CLOSE_DISPOSITIONS],
+            lambda r: (r["disposition"], -r["number"]),
+            True,
+        ),
+        (
+            "Parked / Field Reports",
+            [r for r in results if r["priority"] == "none" and r["disposition"] not in CLOSE_DISPOSITIONS],
+            lambda r: (r["disposition"], -r["number"]),
+            True,
+        ),
     ]
-    for heading, prios in groups:
-        sub = [r for r in results if r["priority"] in prios]
-        sub.sort(key=lambda r: (PRIORITY_ORDER[r["priority"]], -r["number"]))
+    for heading, sub, sort_key, collapsible in sections:
         if not sub:
             continue
-        lines.append(f"## {heading} ({len(sub)})")
-        lines.append("")
-        lines.append("| Issue | Prio | Disposition | Area / Test Note | Open PRs | Summary |")
+        sub.sort(key=sort_key)
+        if collapsible:
+            open_attr = " open" if len(sub) <= 20 else ""
+            lines.append(f"<details{open_attr}>")
+            lines.append(f"<summary><strong>{heading} ({len(sub)})</strong></summary>")
+            lines.append("")
+        else:
+            lines.append(f"## {heading} ({len(sub)})")
+            lines.append("")
+        lines.append("| Issue | Prio | Disposition | Area / Test Note | PRs | Summary |")
         lines.append("|---|---|---|---|---|---|")
         for r in sub:
-            prs = ", ".join(f"#{p}" for p in r["open_prs"][:3]) or "—"
+            issue_ref = _format_issue_link(repo, r["number"], linkable)
+            prs = _format_pr_links(repo, r.get("open_prs") or [], r.get("merged_prs") or [], linkable)
             meta = " · ".join(x for x in (r["area"], r["test_note"]) if x) or "—"
             hold = " `[keep-open]`" if "keep-open" in r["labels"] else ""
             ass = f" (`@{r['assignees'][0]}`)" if r["assignees"] else ""
             lines.append(
-                f"| #{r['number']}{hold}{ass} | `{r['priority']}` | `{r['disposition']}` | {meta} | {prs} | {r['reason']} |"
+                f"| {issue_ref}{hold}{ass} | `{r['priority']}` | `{r['disposition']}` | {meta} | {prs} | {r['reason']} |"
             )
         lines.append("")
+        if collapsible:
+            lines.append("</details>")
+            lines.append("")
 
     lines.append("<sub>Automated read-only pre-triage suggestion; maintainers decide all labels, comments, and closures.</sub>")
     return "\n".join(lines) + "\n"
@@ -629,7 +696,9 @@ def self_test() -> int:
         total_batches=2,
         failed_batches=1,
     )
-    assert "#1234 `[keep-open]`" in md and "#5251" in md and "0 missing, 0 duplicate" in md and "1` of `2`" in md
+    assert "[#1234](https://github.com/jesdga95/basalt/issues/1234) `[keep-open]`" in md
+    assert "[#5251](https://github.com/jesdga95/basalt/pull/5251)" in md
+    assert "0 missing, 0 duplicate" in md and "1` of `2`" in md
     print("issue_triage.py self-test: PASS")
     return 0
 
