@@ -3,6 +3,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
@@ -662,12 +663,12 @@ int Session::own_window(const float* chance, int n) const {
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
-    // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
-    // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
-    constexpr float kBlockKeep = 0.7f;
+    // Keeping extra drafts saves rounds, but each extra verification row can fetch more experts from disk.
+    const bool file_flash = BASALT_CUDA_CC == 89 && e_.df_on && shape_is_flash() && e_.o.batch == 1 &&
+                            e_.tier_spill.experts > 0;
+    const float block_keep = file_flash ? 1.0f : 0.7f;
     const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? block_keep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
