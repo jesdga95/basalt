@@ -214,7 +214,7 @@ bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+    if (s.idx_block != R || cap < qsa_selection_capacity(s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         core::end_engine(1);
     }
@@ -353,7 +353,7 @@ bool launch_cluster_size(const float* scores, const int32_t* steps, int64_t nq, 
 bool topk_cluster_launch(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int cluster_size, bool one_wave_only) {
     if (nq <= 0) return true;
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s) || nq > 65535 || max_blocks <= 0) return false;
+    if (s.idx_block != R || cap < qsa_selection_capacity(s) || nq > 65535 || max_blocks <= 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     const ClusterCaps cc = cluster_caps_for_device(dev);
@@ -385,7 +385,7 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+    if (s.idx_block != R || cap < qsa_selection_capacity(s)) {
         basalt::log::error("basalt", "qsa_block_topk: unsupported geometry or cap");
         core::end_engine(1);
     }

@@ -164,6 +164,12 @@ public:
         return total_rows > n_slots || total_rows > batch_rows() / 2;
     }
     static constexpr int kFullWindowSlots = 3;
+    int packed_draft_rows(int slots) const override {
+        if ((slots != 3 && slots != 4) || m_.cut().split() || m_.adapters() || m_.pack().mx8 || m_.pack().has_stq ||
+            m_.kv_type() != KvType::N4 || max_window() != kRows || m_.flags().spec != kRows ||
+            g_.draft.block != kRows || batch_rows() < 4 * kRows) return 0;
+        return 2 * kRows / slots;
+    }
 
 protected:
     // the hooks of the shared driver (model/batch_driver.hpp)
@@ -357,6 +363,7 @@ private:
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
                       bool staged = false, int next = 0, bool next_taps = false);
     bool split_sync() const;
+    void drain_split_prompt_error(const char* reason) const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold
     model::Result draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count);

@@ -200,6 +200,11 @@ class PreTokenizer(unittest.TestCase):
         tokens, merges, types = synthetic(CORPUS)
         return T.Tokenizer(tokens, merges, types, pre=pre)
 
+    def test_deepseek_names_split_as_joyai(self):
+        for pre in ("deepseek3", "deepseek-v3"):
+            self.assertEqual(self.make(pre)._split("ALPHA-7942"), self.make("joyai-llm")._split("ALPHA-7942"), pre)
+            self.assertEqual(self.make(pre)._split("41"), ["41"], pre)
+
     def test_glm4_split(self):
         tk = self.make("glm4")
         self.assertTrue(tk.ignore_merges)                                     # llama.cpp gives CHATGLM4 ignore_merges

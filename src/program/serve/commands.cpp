@@ -209,7 +209,10 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         // asleep, the GPU is not the engine's to call (sleep_order.hpp): the idle work below, all of which reads it,
         // waits for the WAKE
-        if (!asleep) kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        if (!asleep) {
+            const BusyScope busy_scope("idle KV ceiling");
+            kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        }
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits

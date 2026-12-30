@@ -350,6 +350,28 @@ void serving_session_edges() {
     }
     const std::string dir = basalt::platform::temp_dir() + "/basalt-serving-state-" +
                             std::to_string(basalt::platform::process_id());
+    const std::string spill_dir = dir + "-spill";
+    {
+        size_t bytes = 0;
+        { Fixture sized(false); bytes = sized.image(prefix).bytes(); }
+        Fixture fixture(false, bytes * 3 / 2, 2);   // room for one image beside the few cells of the other tier's figures
+        auto& rt = *fixture.runtime;
+        check(rt.disk.open(spill_dir, 17, 16 << 20, fixture.error), "the spill test's disk tier opens");
+        rt.conversations->set_spill(true);
+        check(rt.conversations->put(fixture.image(prefix)), "the borrowed image parks");
+        // another conversation takes the borrowed image's room while the restore runs, so its return pushes that one out
+        fixture.sessions[0]->on_restore = [&] {
+            check(rt.conversations->put(fixture.image(std::vector<int32_t>(8192, 23))), "a second image parks meanwhile");
+        };
+        check(fixture.admit(0, fixture.hold(prompt)) == 8192, "the receiver restores the borrowed image");
+        fixture.sessions[0]->on_restore = {};
+        check(rt.conversations->take_spilled().empty(), "no conversation waits unseen between the two tiers");
+        rt.disk.flush();
+        check(rt.disk.stats().written == 1, "the conversation pushed out by a returning image reaches the disk");
+        fixture.finish();
+    }
+    std::error_code gone;
+    std::filesystem::remove_all(std::filesystem::path(reinterpret_cast<const char8_t*>(spill_dir.c_str())), gone);
     {
         Fixture fixture(false, 0);
         auto& store = fixture.runtime->disk;
@@ -417,6 +439,35 @@ void serving_session_edges() {
                   !basalt::model::beside_unpaced().load() && !basalt::model::batch_capture_held().load(),
               "mid-chunk drain leaves all shared pacing atomics cleanly reset");
         fixture.finish();
+    }
+    {
+        // Short prompts that arrive together are read whole whichever slot the first one takes: slot 0's request draws its
+        // first token before it joins the batch, the other slots' first tokens come from their first window.
+        const auto beside_reads = [](const std::vector<int>& order, int64_t burst_rows, int windows_after_first) {
+            Fixture fixture(false, 0, 6);
+            for (auto* s : fixture.sessions) {
+                s->window_rows_ = 8192;
+                s->between_min_rows_ = 1024;
+                s->burst_rows_ = burst_rows;
+            }
+            for (size_t i = 0; i < order.size(); ++i) {
+                const std::vector<int32_t> ids(9110, 20 + (int32_t) i);
+                check(fixture.admit(order[i], fixture.hold(ids), false, 64) == 0, "each prompt of the burst is read from its start");
+                for (int w = 0; i == 0 && w < windows_after_first; ++w)
+                    check(fixture.runtime->next_batch_window(), "the first reply goes on before the others arrive");
+            }
+            int calls = 0;
+            for (auto* s : fixture.sessions) calls += s->beside_calls.load();
+            for (int round = 0; fixture.runtime->batch_running() && round < 100; ++round)
+                check(fixture.runtime->next_batch_window(), "the replies of the burst go on");
+            check(!fixture.runtime->batch_running(), "every reply of the burst ends");
+            return calls;
+        };
+        for (const std::vector<int>& order : {std::vector<int>{0, 1, 2, 3, 4, 5}, {1, 2, 0, 3, 4, 5}, {1, 2, 3, 4, 5, 0}}) {
+            check(beside_reads(order, 16384, 0) == 0, "a burst is read whole whichever slot comes first");
+            check(beside_reads(order, 0, 0) > 0, "without burst rows the later prompts are read beside the first replies");
+            check(beside_reads(order, 16384, 1) > 0, "a reply past its first window is not held for later prompts");
+        }
     }
     for (const int slot : {0, 1}) {
         // A read that gave way with rows left short of its stop: its own request goes on from it, also past a cut another
