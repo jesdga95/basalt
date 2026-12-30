@@ -567,6 +567,46 @@ class FakeOrigin(unittest.TestCase):
             self.assertFalse(part.exists(), "the cancel cleaned the part up")
             self.assertIn("error", out, "after the cleanup the retry runs and reports its lookup failure")
 
+    def test_a_cancel_cleans_up_even_when_the_part_cannot_be_removed(self):
+        from unittest import mock
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(pack_download, "_drop_part", side_effect=OSError("read-only")):
+                mgr.start("Slow-Model", "x/Slow-Basalt", tmp)
+                wait_state(mgr, "Slow-Model", ("downloading",))
+                self.assertTrue(mgr.cancel("Slow-Model"))
+                rec = wait_state(mgr, "Slow-Model", ("cancelled", "failed"))
+                self.assertEqual(rec["state"], "cancelled", "a failed cleanup does not leave the record downloading")
+                self.assertIsNone(rec["error"])
+
+    def test_cancelling_a_paused_download_survives_a_failed_cleanup(self):
+        from unittest import mock
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "Paused-Model.basalt.part"
+            part.write_bytes(b"p")
+            mgr.records["Paused-Model"] = {"state": "paused", "file": "Paused-Model.basalt", "done": 1, "total": 2,
+                                           "speed": 0, "error": None, "dir": tmp,
+                                           "parts": [("Paused-Model.basalt", 2)], "validator": '"x"'}
+            with mock.patch.object(pack_download, "_drop_part", side_effect=OSError("read-only")):
+                self.assertTrue(mgr.cancel("Paused-Model"))
+            self.assertEqual(mgr.snapshot()["Paused-Model"]["state"], "cancelled")
+            self.assertTrue(part.exists(), "the failed cleanup leaves the bytes behind")
+
+    def test_a_cancel_during_lookup_survives_a_failed_cleanup(self):
+        from unittest import mock
+        mgr = Manager()
+        with tempfile.TemporaryDirectory() as tmp:
+            part = self._seed_part(tmp, "Clean-Model.basalt", "x/Clean-Basalt", b"p" * 5)
+            mgr.records["Clean-Model"] = {"state": "resolving", "file": None, "done": 0, "total": None,
+                                          "speed": 0, "error": None, "repo": "x/Clean-Basalt", "dir": tmp,
+                                          "paused": False, "cancel": True, "validator": None,
+                                          "parts": [("Clean-Model.basalt", 10)]}
+            with mock.patch.object(pack_download, "_drop_part", side_effect=OSError("read-only")):
+                self.assertTrue(mgr._cancel_started("Clean-Model", Path(tmp), []))
+            self.assertEqual(mgr.snapshot()["Clean-Model"]["state"], "cancelled")
+            self.assertTrue(part.exists())
+
     def test_one_download_at_a_time(self):
         mgr = Manager()
         with tempfile.TemporaryDirectory() as tmp:

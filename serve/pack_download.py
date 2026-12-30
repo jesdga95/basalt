@@ -253,6 +253,14 @@ def _drop_part(part: Path) -> None:
     _drop_meta(part)
 
 
+def _discard(part: Path) -> None:
+    """Drop a part's bytes without letting a cleanup failure hide the download's outcome."""
+    try:
+        _drop_part(part)
+    except OSError:
+        pass
+
+
 def _part_state(part: Path, source: str) -> tuple[int, str | None]:
     """(bytes, validator) of a part that belongs to source and may be continued; (0, None) otherwise."""
     try:
@@ -350,7 +358,7 @@ class Manager:
             return {"model": model_id, "file": name, "size": total, "state": "cancelled"}
         if all((folder / part).is_file() for part, _ in parts):
             for part, _ in parts:
-                _drop_part((folder / part).with_name(part + ".part"))  # the sidecars an interrupted promotion left
+                _discard((folder / part).with_name(part + ".part"))  # the sidecars an interrupted promotion left
             here = total or target.stat().st_size
             self._update(model_id, state="done", file=name, done=here, total=here, speed=0, parts=parts)
             raise DownloadError(f"{name} is already here", 409)
@@ -362,7 +370,7 @@ class Manager:
             partial = (folder / part).with_name(part + ".part")
             offset, validator = _part_state(partial, _source_url(repo, part))
             if validator is None or (isinstance(size, int) and size > 0 and offset > size):
-                _drop_part(partial)  # without the validator that produced them, partial bytes cannot be continued
+                _discard(partial)  # without the validator that produced them, partial bytes cannot be continued
                 offset = 0
             done += offset
         try:
@@ -407,7 +415,7 @@ class Manager:
             parts = parts or rec.get("parts") or []
             rec.update(state="cancelled", speed=0, validator=None, parts=parts)
             for part, _ in parts:
-                _drop_part((folder / part).with_name(part + ".part"))
+                _discard((folder / part).with_name(part + ".part"))
         return True
 
     def _unlink_part(self, rec: dict) -> None:
@@ -415,7 +423,7 @@ class Manager:
         if not rec.get("dir"):
             return
         for part, _ in rec.get("parts") or []:
-            _drop_part(Path(rec["dir"], part + ".part"))
+            _discard(Path(rec["dir"], part + ".part"))
 
     def _check_stop(self, model_id: str) -> None:
         with self.lock:
@@ -437,7 +445,7 @@ class Manager:
                 if target.is_file():
                     # a part already in place (promoted before a stop): nothing to fetch, and a .part or sidecar an
                     # interrupted promotion left beside it belongs to nobody
-                    _drop_part(target.with_name(target.name + ".part"))
+                    _discard(target.with_name(target.name + ".part"))
                     done += size or target.stat().st_size
                     continue
                 done += self._fetch_part(model_id, repo, name, target, size, done, total, len(parts) == 1)
@@ -464,7 +472,7 @@ class Manager:
             self._update(model_id, state="paused", speed=0)
         except _Cancelled:
             for name, _ in parts:
-                _drop_part((folder / name).with_name(name + ".part"))
+                _discard((folder / name).with_name(name + ".part"))
             self._update(model_id, state="cancelled", speed=0, validator=None)
         except Exception as e:  # noqa: BLE001 - any failure is the page's to show; the parts stay for a resume
             self._update(model_id, state="failed", speed=0, error=str(e))
@@ -479,10 +487,10 @@ class Manager:
         self._check_stop(model_id)
         offset, validator = _part_state(part, url)
         if validator is None:
-            _drop_part(part)  # a part with no recorded source validator is not safe to continue
+            _discard(part)  # a part with no recorded source validator is not safe to continue
             offset = 0
         elif isinstance(size, int) and size > 0 and offset > size:
-            _drop_part(part)
+            _discard(part)
             offset = 0
             validator = None
         self._update(model_id, done=base + offset, validator=validator)
@@ -503,7 +511,7 @@ class Manager:
                 if same and (complete == offset if complete is not None else isinstance(size, int) and size == offset):
                     # the validator is unchanged and the range starts at the part's end: the part is whole
                     return offset
-                _drop_part(part)
+                _discard(part)
                 offset = 0
                 validator = None
                 part_total = size or 0
@@ -515,7 +523,7 @@ class Manager:
                 if first != offset or _response_validator(response.headers) != validator:
                     # the origin answered another range or another representation: start the part over
                     response.close()
-                    _drop_part(part)
+                    _discard(part)
                     offset = 0
                     validator = None
                     part_total = size or 0
@@ -530,7 +538,7 @@ class Manager:
                     # If-Range did not match (or the origin ignored Range): these are not the part bytes' body
                     self._update(model_id, done=base, validator=None)
                 offset = 0
-                _drop_part(part)
+                _discard(part)
                 part_total = int(response.headers.get("Content-Length") or 0) or part_total or (size or 0)
                 validator = _response_validator(response.headers)
                 if validator:
