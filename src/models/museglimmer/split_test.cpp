@@ -480,6 +480,8 @@ int main() {
     cut.first[1] = 1;
     check(!split_ahead(pack, cut, true) && split_ahead(pack, cut, false), "without projection room only plain reads overlap");
     check(prompt_grid(pack, cut, 0) == 2048 && prompt_grid(pack, cut, 8192) == 2048, "chunks that overlap on two cards are half as long");
+    check(prompt_grid(pack, cut, 0, true) == 4096 && prompt_grid(pack, cut, 2048, true) == 2048,
+          "an adapted split does not overlap and keeps the full grid");
     cut.first[1] = 26;
     check(split_ahead(pack, cut, true), "two later taps fit");
     cut.first[1] = 50;

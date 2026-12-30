@@ -98,8 +98,8 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
 
 /// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
 /// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
-inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
-    return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval);
+inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval, bool adapted = false) {
+    return !adapted && split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval);
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
