@@ -24,8 +24,10 @@ struct BusyScope {
 
 /// Puts the watchdog's stage back on the way out: a step that marks its own parts (a batch window between two prompt
 /// chunks) leaves the caller's stage as it found it.  Only over a mark of the step's own (`prefix`): a worker that
-/// set a newer stage meanwhile keeps it.  `mine` = the stage at entry is the calling thread's own; a worker's (a
-/// window in flight on the second card) would be stale by the exit, so `done` is left in its place.
+/// set a newer stage meanwhile keeps it, unless its mark lands between the check and the restore (the stage is one
+/// record for all threads and has no lock: the worker's next mark puts that right).  `mine` = the stage at entry is
+/// the calling thread's own; a worker's (a window in flight on the second card) would be stale by the exit, so
+/// `done` is left in its place.
 struct StageScope {
     const char* where;
     int64_t detail, chunk, since_ms;
