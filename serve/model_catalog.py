@@ -49,7 +49,8 @@ def _path(entry: dict, base) -> Path | None:
     value = str(entry.get("model") or "")
     if not value:
         return None
-    path = Path(value)
+    # the config loader expands a leading ~ against the user's home: the catalog must name the same file
+    path = Path(os.path.expanduser(value))
     return path if path.is_absolute() else Path(base or ".") / path
 
 
