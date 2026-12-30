@@ -5,7 +5,7 @@ static int host_kv_tail_set(int key) {
     return (int) ((((uint32_t) key * 2654435761u) >> 20) & (uint32_t) (kKvTailSets - 1));
 }
 
-void test_tail_cache_4way(cudaStream_t st) {
+void test_tail_cache_4way(cudaStream_t st, int heads) {
     static_assert(kKvTailSets == 4096 && kKvTailWays == 4 && kKvTailSlots == 16384);
     static_assert(kKvTailTagInts == kKvTailSlots + kKvTailSets);
     static_assert(kv_tail_data_bytes(KvFmt::Fp8) == ((16384ull * 528ull + 255ull) & ~255ull));
@@ -16,7 +16,8 @@ void test_tail_cache_4way(cudaStream_t st) {
                       (kv_tail_data_bytes(KvFmt::Bf16) + kv_tail_tag_bytes()));
     static_assert((int32_t) ((1 << 20) - 1) >= 0 && (int32_t) ((1 << 20) + kKvTailSets - 1) >= 0);
 
-    constexpr int kHeads = 16, kTop = 64;
+    const int kHeads = heads;
+    constexpr int kTop = 64;
     const float scale = 1.0f / std::sqrt((float) kSdsaHeadDim);
     const int64_t ld_q = (int64_t) kHeads * kSdsaHeadDim;
 

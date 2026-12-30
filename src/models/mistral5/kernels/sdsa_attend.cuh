@@ -186,9 +186,25 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     auto key_at = [&](int32_t t_base, int kk) -> int32_t {
         return use_sel ? __ldg(sel_r + t_base + kk) : t_base + kk;
     };
+    // The eight-head decode block shares each key across 16 lanes and the scale load. Resolve it once
+    // before staging Q, keeping the tag probes out of the register-heavy MMA loop.
+    constexpr bool share_rows = !WHOLE_ROW && MAX_H == 8;
+    __shared__ const uint8_t* resolved[share_rows ? kAttnChunk : 1];
+    if constexpr (share_rows) {
+        if (tid < k1 - k0) {
+            const int key = key_at(k0, tid);
+            const uint8_t* hit = tail_row_ptr(tail, key, kv_row_bytes(F));
+            resolved[tid] = key < 0 ? nullptr : (hit ? hit : cache + (size_t) key * rb);
+        }
+        __syncthreads();
+    }
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
         if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+        if constexpr (share_rows) {
+            const uint8_t* p = resolved[t_base - k0 + tid];
+            return p ? load_f4_checked(p + 2 * kSdsaHeadDim, aligned16) : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
         const int32_t key = key_at(t_base, tid);
         const uint8_t* rp = tail.tags ? tail_row_ptr(tail, key, kv_row_bytes(F)) : nullptr;
         return load_f4_checked((rp ? rp : cache + (size_t) key * rb) + 2 * kSdsaHeadDim, rp ? true : aligned16);
@@ -217,17 +233,20 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         sm.l[tid] = 0.f;
     }
 
-    auto resolve_row = [&](int32_t k) -> ResolvedRow {
+    auto resolve_row = [&](int32_t base, int kk, int count) -> ResolvedRow {
+        if (kk >= count) return {};
+        if constexpr (share_rows) return {resolved[base - k0 + kk], aligned16};
+        const int k = key_at(base, kk);
         if (k < 0) return {};
-        if (tail.tags) {
+        if (!share_rows && tail.tags) {
             if (const uint8_t* hit = tail_row_ptr(tail, k, kv_row_bytes(F))) return {hit, true};
         }
         return {cache + (size_t) k * rb, aligned16};
     };
 
     int nt = min(kAttnKeys, k1 - k0);
-    ResolvedRow rr0 = resolve_row(kk0 < nt ? key_at(k0, kk0) : -1);
-    ResolvedRow rr1 = resolve_row(kk1 < nt ? key_at(k0, kk1) : -1);
+    ResolvedRow rr0 = resolve_row(k0, kk0, nt);
+    ResolvedRow rr1 = resolve_row(k0, kk1, nt);
     RawTile<F> rk = load_raw_part<F>(rr0, rr1, 0, e_off);
     float4 sc_reg = load_scales(k0, nt);
 
@@ -310,8 +329,8 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         const bool has_next = t_next < k1;
         if (has_next) {
             nt = min(kAttnKeys, k1 - t_next);
-            rr0 = resolve_row(kk0 < nt ? key_at(t_next, kk0) : -1);
-            rr1 = resolve_row(kk1 < nt ? key_at(t_next, kk1) : -1);
+            rr0 = resolve_row(t_next, kk0, nt);
+            rr1 = resolve_row(t_next, kk1, nt);
             rk = load_raw_part<F>(rr0, rr1, 0, e_off);
             sc_reg = load_scales(t_next, nt);
         }

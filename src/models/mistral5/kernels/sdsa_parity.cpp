@@ -726,7 +726,8 @@ int main(int argc, char** argv) {
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench);
         test_idx_selection(st, do_bench);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
-        test_attend_tiny_weights(st); test_tail_cache_4way(st);
+        test_attend_tiny_weights(st);
+        for (int heads : {8, 16}) test_tail_cache_4way(st, heads);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
