@@ -79,7 +79,7 @@ void PeerShare::Impl::free_extra_stage() {
 
 int64_t PeerShare::Impl::fit_launch_rows(int n_tokens, bool want_reduce) const {
     const int64_t want = target_launch_rows(d, n_tokens);
-    if (!d.reduce_primary || n_tokens <= 0) return want;
+    if (!launch_rows_needs_mem_query(d, n_tokens)) return want;
     const size_t acc_need = want_reduce ? malloc_bytes_or_zero((size_t) n_tokens * (size_t) d.n_embd * 4) : 0;
     const size_t act_need =
         malloc_bytes_or_zero((size_t) n_tokens * (mmq::q8_bytes(1, d.n_embd) - mmq::q8_bytes(0, d.n_embd)));
@@ -202,7 +202,7 @@ bool PeerShare::Impl::ensure_reduce(size_t need) {
 }
 
 void PeerShare::Impl::ensure_extra_stage(int prepared_n) {
-    if (!d.reduce_primary || d.group_bytes == 0) return;
+    if (!allow_extra_stage(d, p2p_m2p)) return;
     const int rpb = ram_per_buf(d);
     const int want_max = std::min(kMaxStageBufs, std::max(d.stage_bufs, (kMaxDynamicStageExperts + rpb - 1) / rpb));
     if (stage_count >= want_max) return;
@@ -376,7 +376,7 @@ bool PeerShare::can_reduce(int n_tokens) const {
 int PeerShare::stage_capacity(int n_tokens) const {
     if (!m_) return 0;
     const int rpb = ram_per_buf(m_->d);
-    if (n_tokens <= 0 || !m_->d.reduce_primary || m_->d.group_bytes == 0) return m_->active_stage_bufs() * rpb;
+    if (n_tokens <= 0 || !allow_extra_stage(m_->d, m_->p2p_m2p)) return m_->active_stage_bufs() * rpb;
     const int want_max = std::min(kMaxStageBufs, std::max(m_->d.stage_bufs, (kMaxDynamicStageExperts + rpb - 1) / rpb));
     const core::OnDevice od(m_->peer);
     size_t free_b = 0, total_b = 0;

@@ -553,13 +553,14 @@ int main() {
                             }
                         }
                         const bool reserve_kept = free_warm >= dr.peer_reserve_bytes && free_after >= dr.peer_reserve_bytes;
-                        std::printf("peer share delayed-worker growth + reserve (worker=%d, cap %d->%d [est0=%d], "
+                        const bool cap_ok = dyn_race.p2p_active() ? (cap_after > 8 && cap_after < 36) : (cap_after == 8);
+                        std::printf("peer share delayed-worker growth + reserve (p2p=%d, worker=%d, cap %d->%d [est0=%d], "
                                     "free_warm=%.0f free_after=%.0f MiB >= res=%.0f MiB [%d]): max rel %.3g\n",
-                                    (int) saw_worker, cap_before, cap_after, cap_est_before,
+                                    (int) dyn_race.p2p_active(), (int) saw_worker, cap_before, cap_after, cap_est_before,
                                     (double) free_warm / 1048576.0, (double) free_after / 1048576.0,
                                     (double) dr.peer_reserve_bytes / 1048576.0, (int) reserve_kept, r_rel);
                         if (!saw_worker || !red_w.active || !red_r.active || cap_before != 8 || cap_est_before != 8 ||
-                            cap_after <= 8 || cap_after >= 36 || !reserve_kept || r_rel > 2e-3)
+                            !cap_ok || !reserve_kept || r_rel > 2e-3)
                             ++fail;
                     }
                 }
@@ -658,6 +659,9 @@ int main() {
                     }
                     const bool lo_ok = free_lo_rg >= dg.peer_reserve_bytes;
                     const bool hi_ok = free_hi_rg >= dg.peer_reserve_bytes;
+                    const bool caps_ok = dyn_rg.p2p_active()
+                        ? (cap_lo_rg > base_cap && cap_hi_rg >= base_cap && cap_hi_rg <= cap_hi_max && cap_hi_rg < cap_lo_rg)
+                        : (cap_lo_rg == base_cap && cap_hi_rg == base_cap);
                     std::printf("peer share prepared regrowth [%s] (p2p=%d, cap %d->%d <= max=%d, free0=%.0f open=%.0f "
                                 "lo=%.0f [%d] hi=%.0f >= res=%.0f MiB [%d], active=%d/%d): max rel %.3g\n",
                                 tag, (int) dyn_rg.p2p_active(), cap_lo_rg, cap_hi_rg, cap_hi_max,
@@ -665,8 +669,7 @@ int main() {
                                 (double) free_lo_rg / 1048576.0, (int) lo_ok, (double) free_hi_rg / 1048576.0,
                                 (double) dg.peer_reserve_bytes / 1048576.0, (int) hi_ok, (int) red_s.active,
                                 (int) red_b.active, rg_rel);
-                    if (!red_s.active || !red_b.active || cap_lo_rg <= base_cap || cap_hi_rg < base_cap ||
-                        cap_hi_rg > cap_hi_max || cap_hi_rg >= cap_lo_rg || !lo_ok || !hi_ok || rg_rel > 2e-3)
+                    if (!red_s.active || !red_b.active || !caps_ok || !lo_ok || !hi_ok || rg_rel > 2e-3)
                         ++fail;
                 };
                 run_prepared_regrow("p2p");

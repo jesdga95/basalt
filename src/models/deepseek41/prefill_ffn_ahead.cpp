@@ -103,9 +103,7 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     return true;
 }
 
-// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `stage_capacity()` RAM
-// experts lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM
-// experts interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
+// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead` (see prefillp::order_peer_experts).
 std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     std::vector<int> ram, home;
     for (int e = g_.n_expert - 1; e >= 0; --e) {
@@ -115,25 +113,13 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     }
     const prefill::PeerShare* sh = active_share(tl);
     const size_t pre_stage = sh && sh->stage_capacity() > 0 ? (size_t) sh->stage_capacity() : 12u;
-    std::vector<int> out;
-    out.reserve(ram.size() + home.size());
-    const size_t lead = std::min(ram.size(), pre_stage);
-    for (size_t i = 0; i < lead; ++i) out.push_back(ram[i]);
-    const size_t rem_ram = ram.size() - lead;
-    const size_t nh = home.size();
-    if (rem_ram == 0) {
-        out.insert(out.end(), home.begin(), home.end());
-    } else if (nh == 0) {
-        out.insert(out.end(), ram.begin() + (ptrdiff_t) lead, ram.end());
-    } else {
-        size_t ri = 0, hi = 0;
-        while (ri < rem_ram || hi < nh) {
-            // Emit whichever list is further behind its proportional share.
-            if (hi == nh || (ri < rem_ram && (ri + 1) * nh <= (hi + 1) * rem_ram)) out.push_back(ram[lead + ri++]);
-            else out.push_back(home[hi++]);
-        }
-    }
-    return out;
+    const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_)];
+    const int launch_experts = sh ? sh->dims().launch_experts : 16;
+    const int stage_experts = sh ? sh->dims().stage_experts : 0;
+    const int ram_per = (stage_experts > 0 && stage_experts < launch_experts) ? stage_experts : launch_experts;
+    const bool zc = sh && el.gu_type != GGML_TYPE_NVFP4 && el.d_type != GGML_TYPE_NVFP4 && direct_weights(el, g_) &&
+                    launch_experts <= prefill::mmq::kGatherGroupMax;
+    return prefillp::order_peer_experts(ram, home, pre_stage, zc, launch_experts, ram_per);
 }
 
 // The second card's experts of layer `il` in a long chunk start their staging before its routing.

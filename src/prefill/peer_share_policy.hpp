@@ -42,6 +42,20 @@ inline int64_t target_launch_rows(const PeerShare::Dims& d, int n_tokens) {
     return d.launch_rows;
 }
 
+// Whether fit_launch_rows needs a live peer cudaMemGetInfo query: when target_launch_rows <= 1024 all three
+// pick_launch_rows step candidates collapse to want, so querying free VRAM cannot change the decision.
+inline bool launch_rows_needs_mem_query(const PeerShare::Dims& d, int n_tokens) {
+    return d.reduce_primary && n_tokens > 0 && target_launch_rows(d, n_tokens) > 1024;
+}
+
+// Whether dynamic extra staging beyond d.stage_bufs is beneficial: on P2P links activations travel via peer D2D on
+// s_main, so extra host-to-device staging on s_stage hides RAM transfers behind pre-route attention. Without P2P,
+// activations and weights share the peer's host-to-device copy engine with s_stage, so deep dynamic pre-staging
+// queues RAM blobs ahead of activations and stalls peer compute.
+inline bool allow_extra_stage(const PeerShare::Dims& d, bool p2p_m2p) {
+    return d.reduce_primary && p2p_m2p && d.group_bytes > 0;
+}
+
 // Choose launch scratch row capacity without dropping peer_reserve_bytes just to fit optional peer reduction.
 // Never upsizes past target_launch_rows(d, n_tokens), and falls back to min(want, 1024) when under extreme pressure.
 template <class ScratchFn>

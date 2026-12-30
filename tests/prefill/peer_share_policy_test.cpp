@@ -107,6 +107,28 @@ int main() {
     check(pick_launch_rows(d_huge, 16384, true, acc, act, act + 32 * kMiB + mock_scratch(1024), mock_scratch) == 1024,
           "huge peer_reserve_bytes does not overflow and picks 1024");
 
+    // 9. launch_rows_needs_mem_query skips peer cudaMemGetInfo whenever target_launch_rows <= 1024 (all 3
+    //    pick_launch_rows steps collapse to want) or reduce_primary is off.
+    check(launch_rows_needs_mem_query(d, 16384), "4096-row target needs peer VRAM query");
+    check(launch_rows_needs_mem_query(d, 8192), "2048-row target needs peer VRAM query");
+    check(!launch_rows_needs_mem_query(d, 2048), "1024-row target skips peer VRAM query");
+    check(!launch_rows_needs_mem_query(d, 0), "zero tokens skips peer VRAM query");
+    check(!launch_rows_needs_mem_query(d_small, 16384), "launch_rows <= 1024 skips peer VRAM query");
+    check(!launch_rows_needs_mem_query(d_off, 16384), "reduce_primary=false skips peer VRAM query");
+    for (size_t pool : {size_t{0}, acc + act + keep + mock_scratch(4096)}) {
+        check(pick_launch_rows(d, 2048, true, acc, act, pool, mock_scratch) == target_launch_rows(d, 2048),
+              "when target_launch_rows <= 1024, pick_launch_rows is independent of free VRAM");
+    }
+
+    // 10. Dynamic extra staging requires P2P so non-P2P links never queue extra H2D stage copies ahead of d_act.
+    PeerShare::Dims d_stage = d;
+    d_stage.group_bytes = 16 * kMiB;
+    check(allow_extra_stage(d_stage, true), "P2P with reduce_primary allows dynamic extra staging");
+    check(!allow_extra_stage(d_stage, false), "non-P2P disables dynamic extra staging");
+    check(!allow_extra_stage(d_off, true), "reduce_primary=false disables dynamic extra staging");
+    d_stage.group_bytes = 0;
+    check(!allow_extra_stage(d_stage, true), "zero group_bytes disables dynamic extra staging");
+
     std::printf("peer_share_policy_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
