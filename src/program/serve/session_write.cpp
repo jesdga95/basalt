@@ -4,6 +4,7 @@
 #include "park_checkpoints.hpp"
 #include "park_mount.hpp"
 #include "session_runtime.hpp"
+#include "basalt/platform/working_set.hpp"
 
 #include <cstdint>
 #include <vector>
@@ -45,6 +46,9 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
     image.live.ids = ids;
     image.live.imgs = imgs;
     state_refused = false;
+#if defined(_WIN32)
+    const basalt::platform::WorkingSetCopy copying;
+#endif
     basalt::model::Result r = save_running_now(image.live.state_a, positions);
     if (!r.ok()) state_refused = true;   // a model that keeps no running state, or none at this position
     if (r.ok()) {

@@ -677,7 +677,16 @@ void reclaim_view_now() {
         base = g_reclaim_base;
         bytes = g_reclaim_bytes;
     }
+    // VirtualUnlock competes with page faults in a capture. Give the copy a bounded
+    // head start once per sweep, outside the view lock so withdrawal still proceeds.
+    bool waited = false;
     for (uint64_t off = 0; base != nullptr && off < bytes; off += kReclaimChunk) {
+        if (!waited && WorkingSetCopy::active()) {
+            waited = true;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(32);
+            while (WorkingSetCopy::active() && std::chrono::steady_clock::now() < until)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         std::lock_guard<std::mutex> lock(g_reclaim_mu);
         if (g_reclaim_base != base) return;
         (void) drop_mapped_view(base, bytes, off, std::min(kReclaimChunk, bytes - off));

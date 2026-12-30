@@ -6,9 +6,24 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace basalt::platform {
+
+/// A device copy into fresh host pages can stall behind a sweep of the mapped view.
+/// Tell the reclaimer when it can let those page faults through between chunks.
+class WorkingSetCopy {
+public:
+    WorkingSetCopy() { copies_.fetch_add(1, std::memory_order_relaxed); }
+    ~WorkingSetCopy() { copies_.fetch_sub(1, std::memory_order_relaxed); }
+    WorkingSetCopy(const WorkingSetCopy&) = delete;
+    WorkingSetCopy& operator=(const WorkingSetCopy&) = delete;
+    static bool active() { return copies_.load(std::memory_order_relaxed) != 0; }
+
+private:
+    inline static std::atomic<unsigned> copies_{0};
+};
 
 class WorkingSetLedger {
 public:

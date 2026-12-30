@@ -82,6 +82,18 @@ int guard_reclaim_cases() {
     report("read, before the guard has it", before, !measured || before > 0.9);
 
     ram_guard_reclaim_view(base, bytes);
+#if defined(_WIN32)
+    {
+        const WorkingSetCopy copy;
+        { const WorkingSetCopy nested; }
+        report("an outer capture survives a nested copy", -1.0, WorkingSetCopy::active());
+        ram_guard_reclaim_now();
+        const double share = resident();
+        report("a long capture still lets the guard reclaim", share, share < 0.1);
+    }
+    report("the last capture releases its priority", -1.0, !WorkingSetCopy::active());
+    touch();
+#endif
     double given = before;
     for (int i = 0; i < 60; ++i) {
         start_ram_guard(near_floor());
