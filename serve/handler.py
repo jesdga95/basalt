@@ -277,7 +277,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.rfile.raw.deadline = time.monotonic() + HTTP_HEAD_S
 
         def _foreign_stream(self) -> bool:
-            """Refuse cross-site SSE reads before opening the stream."""
+            """Refuse cross-site SSE and WebSocket connections before opening the stream."""
             get_all = getattr(self.headers, "get_all", None)
             raw_sfs = get_all("Sec-Fetch-Site") if get_all is not None else [self.headers.get("Sec-Fetch-Site")]
             for value in raw_sfs or ():
@@ -464,6 +464,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             if not _serves(path, surface):
                 self._drain_body()
                 return self._json(404, {"error": {"message": "not found"}})
+            if path == "/v1/realtime" and self.headers.get("Upgrade", "").lower() == "websocket":
+                return self._microphone()
             if path.startswith("/fonts/"):
                 name = path[len("/fonts/"):]
                 asset = web_files.load(web_files.WEB / "fonts" / name) if "/" not in name and "\\" not in name and name.endswith(".woff2") else None

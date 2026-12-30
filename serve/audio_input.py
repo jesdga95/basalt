@@ -263,13 +263,16 @@ def upload(body, headers):
             fields["timestamp_granularities"] != ["segment"] or fmt != "verbose_json"):
         raise AudioError(400, "only segment timestamps with response_format=verbose_json are supported")
     # Language hints are advisory: the acoustic model detects the language automatically.
-    language = fields.get("language", "")
-    if not isinstance(language, str) or len(language) > 63 or (
-            language not in ("", "auto") and not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language)):
-        raise AudioError(400, "invalid transcription language")
+    check_language(fields.get("language", ""))
     if fields.get("chunking_strategy", "auto") != "auto":
         raise AudioError(400, "only chunking_strategy=auto is supported")
     temperature = fields.get("temperature", 0)
     if isinstance(temperature, bool) or temperature != 0:
         raise AudioError(400, "only temperature=0 is supported")
     return model, data, fmt, stream
+
+
+def check_language(language):
+    if not isinstance(language, str) or len(language) > 63 or (
+            language not in ("", "auto") and not re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", language)):
+        raise AudioError(400, "invalid transcription language")

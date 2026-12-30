@@ -47,6 +47,22 @@ def upload_routes(router, shared):
         def _has_audio(self):
             return any(getattr(svc, "audio", None) is not None for svc in router.services)
 
+        def _microphone(self):
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+            if not self._authorized() or self._foreign_stream():
+                return
+            if not self._has_audio():
+                return self._unsupported("/v1/realtime")
+            try:
+                from serve.realtime import microphone
+            except ModuleNotFoundError as exc:
+                if exc.name != "websockets":
+                    raise
+                return self._json(503, {"error": {"message": "run uv sync to install WebSocket support"}})
+
+            return microphone(self, router, shared.max_payload)
+
         def _transcriptions(self):
             if not self._has_audio():
                 self._drain_body()

@@ -152,9 +152,12 @@ class Audio:
     def _text(self, labels):
         return self.tok.decode([t for i in labels if i < len(self.rows) for t in self.rows[i]])
 
-    def _recognize(self, samples, left, right, start, end, timed):
+    def _best(self, samples, left=0, right=0):
         scores = self._scores(samples, left, right)
-        labels = next(iter(prefix_beam(scores, len(self.rows))))
+        return scores, next(iter(prefix_beam(scores, len(self.rows))))
+
+    def _recognize(self, samples, left, right, start, end, timed):
+        scores, labels = self._best(samples, left, right)
         if timed:
             from serve.engine.acoustic import is_glm
             from serve.engine.audio_timing import timed_text
@@ -165,8 +168,20 @@ class Audio:
         from serve.engine.waveform import waveform
 
         with self._turn(data):
-            scores = self._scores(waveform(data))
-            return self._text(next(iter(prefix_beam(scores, len(self.rows)))))
+            return self._text(self._best(waveform(data))[1])
+
+    def transcribe_pcm(self, data: bytes) -> str:
+        """One already bounded microphone turn, mono signed little-endian PCM at 16 kHz."""
+        import numpy as np
+        from serve.engine.waveform import MAX_SECONDS, RATE
+
+        if len(data) % 2 or len(data) > 2 * RATE * MAX_SECONDS:
+            raise AudioError(400, "invalid PCM turn length")
+        with self._turn(data):
+            samples = np.frombuffer(data, "<i2").astype("f4") / 32768
+            if len(samples) < RATE // 10:
+                samples = np.pad(samples, (0, RATE // 10 - len(samples)))
+            return self._text(self._best(samples)[1])
 
     def segments(self, data: bytes, check, *, timed=False):
         """Yield elapsed seconds and final spans. Close this iterator on disconnect."""

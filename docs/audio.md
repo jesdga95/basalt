@@ -128,7 +128,7 @@ Each completed nonempty window emits a `transcript.text.delta` SSE event with `d
 The final `transcript.text.done` carries the entire `text`. Treat an error event or a
 disconnect before `done` as an incomplete transcript. A short clip can produce just one
 delta. The upload completes before processing starts; this is file streaming, separate
-from a live microphone protocol.
+from [live microphone streaming](configuration/dictation.md) with automatic or manual turn boundaries.
 
 - For **Voxtype** remote dictation, use the server root, the actual served model name,
   WAV and automatic language. Leave translation, initial prompts and vocabulary prompts off.

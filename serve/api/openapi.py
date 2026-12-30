@@ -447,6 +447,14 @@ def _paths() -> dict:
 
     return {
         "/v1/audio/transcriptions": transcriptions(),
+        "/v1/realtime": {"get": {
+            "tags": ["Audio"], "operationId": "realtimeTranscription", "summary": "WebSocket microphone transcription",
+            "description": "Upgrade to WebSocket. Send session.update, input_audio_buffer.append with base64 mono "
+                           "PCM16 LE at 16 kHz, then input_audio_buffer.commit. "
+                           "See docs/configuration/dictation.md for the event contract.",
+            "parameters": [{"in": "query", "name": "model", "schema": {"type": "string"}}],
+            "responses": {"101": {"description": "Switching protocols to WebSocket"},
+                          "400": _err(), "401": _err(), "403": _err(), "501": _err(), "503": _err()}}},
         "/v1/chat/completions": {"post": post(
             "Chat", "createChatCompletion", "one answer, streamed or not", "ChatRequest",
             {"parameters": [image_session_parameter],

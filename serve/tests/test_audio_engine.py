@@ -103,6 +103,21 @@ class Projection(unittest.TestCase):
             self.assertFalse(audio.turn.locked())
             load.assert_called_once_with(Path("demo.basalt"))
 
+    def test_microphone_uses_the_same_pcm_and_decoder_as_a_wav(self):
+        audio = Audio("demo.basalt", Tokenizer(["b", "a"], []))
+        pcm = struct.pack("<hhh", -32768, 0, 32767) * 800
+        scores = np.array([[2., 0., -10., -10.], [-10., -10., 5., -10.], [0., 4., -10., -10.]])
+        with mock.patch("tools.audio_pack.load_audio", return_value=({}, ["a", "b"])), \
+                mock.patch("serve.engine.acoustic.logits", return_value=scores) as infer:
+            self.assertEqual(audio.transcribe_pcm(pcm), audio.transcribe(wav(pcm)))
+            np.testing.assert_array_equal(infer.call_args_list[0].args[0], infer.call_args_list[1].args[0])
+            audio.transcribe_pcm(pcm[:2])
+            np.testing.assert_array_equal(infer.call_args.args[0], [-1.] + [0.] * 1599)
+            for invalid in (b"", b"x", bytes(31 * 32000)):
+                with self.assertRaises(AudioError):
+                    audio.transcribe_pcm(invalid)
+            self.assertFalse(audio.turn.locked())
+
     def test_visual_cache_retries_retain_speech(self):
         from serve.engine.media_file import Media, MediaFile, MediaManifest
 
