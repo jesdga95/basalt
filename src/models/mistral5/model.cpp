@@ -593,15 +593,20 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    // the KV pool: the startup reserve covers one conversation of the whole context's cells and every slot's own state
+    // (a few allocation granules each beside). On non-TP2 VMM starts, the pool cap grows lazily across all slots up to
+    // slots x context without displacing experts at start (Session::ensure). Unless the tier is frozen and cannot give
+    // slots up, extra pages map as conversations grow.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, free_b);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
-    kv_pool_[0].pool.set_budget(sz.pool);
+    // Let the pool grow across all slots when VMM backs pages lazily (non-TP2), while keeping
+    // size_start()'s startup reservation and memory_plan's single-context projection unchanged.
+    const bool grow_pool = req.gpus.mode != program::GpuMode::Tensor && slots_ > 1 && vmm_lazy_ok(req);
+    const uint64_t pool_budget =
+        sz.pool + (grow_pool ? (uint64_t) (slots_ - 1) * sz.kv_per_token * (uint64_t) want : 0);
+    kv_pool_[0].pool.set_budget(pool_budget);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f%s, a slot's state %.0f), shared scratch %.0f MiB",

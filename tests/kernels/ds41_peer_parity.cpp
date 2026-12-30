@@ -103,7 +103,7 @@ T* dalloc(size_t n) {
 
 const char* nm(int t) {
     return t == GGML_TYPE_IQ2_XXS ? "IQ2_XXS" : t == GGML_TYPE_IQ2_XS ? "IQ2_XS" : t == GGML_TYPE_IQ1_M ? "IQ1_M"
-         : t == GGML_TYPE_NVFP4 ? "NVFP4" : "?";
+         : t == GGML_TYPE_IQ1_S ? "IQ1_S" : t == GGML_TYPE_NVFP4 ? "NVFP4" : "?";
 }
 
 void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaStream_t s) {
@@ -284,9 +284,12 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         ck(cudaHostAlloc((void**) &back, L.bytes, cudaHostAllocPortable), "back");
         constexpr uint64_t kPiece = 1ull << 20;
         const auto exchange = [&](uint8_t* to, const uint8_t* from) {
-            for (uint64_t off = 0; off < L.bytes; off += kPiece) peer.slot_out(0, to, off, std::min<uint64_t>(kPiece, L.bytes - off));
-            for (uint64_t off = 0; off < L.bytes; off += kPiece) peer.slot_in(0, from, off, std::min<uint64_t>(kPiece, L.bytes - off));
-            return peer.read_until(peer.mark_in(), err);
+            for (uint64_t off = 0; off < L.bytes; off += kPiece)
+                if (peer.slot_out(0, to, off, std::min<uint64_t>(kPiece, L.bytes - off)) != cudaSuccess) return false;
+            for (uint64_t off = 0; off < L.bytes; off += kPiece)
+                if (peer.slot_in(0, from, off, std::min<uint64_t>(kPiece, L.bytes - off)) != cudaSuccess) return false;
+            int64_t mark = -1;
+            return peer.mark_in(mark) == cudaSuccess && peer.read_until(mark, err);
         };
         std::memcpy(stage, blob[1].data(), L.bytes);
         bool ok = exchange(out, stage) && !std::memcmp(out, blob[0].data(), L.bytes);
@@ -735,10 +738,11 @@ int main(int argc, char** argv) {
     std::memcpy(h_x + 2 * H, h_x, H * sizeof(float));
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
-    // the format pairs a GSQ-RCO pack mixes, and NVFP4
+    // the format pairs a GSQ-RCO pack mixes, a UD-IQ1_S pack's (IQ1_S gate/up rows), and NVFP4
     const int pairs[][2] = {{GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_M},   {GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ1_M},
                             {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS}, {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ1_M},
                             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS},  {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XS},
+                            {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_S},     {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_XXS},
                             {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4}};
     for (const auto& p : pairs) one_pair(p[0], p[1], bench, h_x, h_rows, s);
     stq_v8_mixed(h_x, h_rows, s);

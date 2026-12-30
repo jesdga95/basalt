@@ -1,5 +1,5 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to chunk_rows() rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
+// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Every product is W4A4 on the FP4 block-scaled
 // tensor cores (prefill/fp4_dense.hpp) against the release's NVFP4 weights: the attention's activations rounded to NVFP4
 // with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
 // A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
@@ -40,7 +40,7 @@ public:
     /// when `has_stq`; with `mx8` an 8-bit pack's MXFP8 planes in place of the FP4 ones; `split`: the layers are divided over cards).
     static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false,
                           size_t min_stage_bytes = 0, bool split = false);
-    /// One chunk: `rows` (at most chunk_rows()) tokens at positions pos0.. through every layer, their keys and values written to
+    /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
     /// (model/beside.hpp), at most two slices in flight. `l1` (>= 0): only layers 0 .. l1 - 1 (a split's main card).
@@ -55,7 +55,7 @@ public:
     void chunk(const int32_t* tokens, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false,
                int l1 = -1, int adapter = -1, bool taps = true, bool kv_only = false, std::span<const PictureRows> pics = {});
     /// [vision] A picture's rows in place of embedded tokens: `rows` fp32 [n][n_embd] (host memory, staged before the call
-    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most chunk_rows() and not past
+    /// returns; the projector's rows enter the residual stream as they are) at positions pos0.., at most kChunk and not past
     /// the next multiple of it, through every layer as chunk() runs them (`l1` >= 0: layers 0 .. l1 - 1).
     void picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1 = -1,
                  int adapter = -1);
@@ -153,8 +153,7 @@ private:
     uint64_t range_bytes_ = 0;
     bool map_pieces(size_t bytes);
     void free_base();
-    int cap() const;                   // the most rows of a chunk
-    int32_t* io_h_ = nullptr;          // pinned: tokens [cap()], positions [cap()]
+    int32_t* io_h_ = nullptr;          // pinned: tokens [chunk], positions [chunk]
     cudaEvent_t staged_ = nullptr;     // the last chunk's staging read
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]

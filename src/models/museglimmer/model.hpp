@@ -30,16 +30,11 @@ namespace basalt::models::museglimmer {
 constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
 
 constexpr int64_t kDefaultContext = 8192;
-/// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 4096;
 constexpr int kCheckpointGrid = 2048;
 /// An interval that cuts a full chunk in half keeps the smaller grid throughout the read.
-constexpr int prompt_grid(int64_t interval) {
-    return interval % kChunk ? kCheckpointGrid : kChunk;
+constexpr int prompt_grid(int64_t interval, int chunk) {
+    return interval % chunk ? kCheckpointGrid : chunk;
 }
-/// The most rows of a start's prompt chunks, which its buffers and rings are sized for. Tensor mode reads two chunks at a
-/// time, so each card holds two sets of buffers: it stays on the smaller grid.
-inline int chunk_rows(const Geometry& g) { return g.tensor ? kCheckpointGrid : kChunk; }
 
 /// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
 /// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
@@ -102,9 +97,8 @@ inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
 
 /// The grid a model's prompt chunks end on. Two cards that overlap their chunks take the shorter one: at a read's two ends one
 /// card waits for the other, half as long with chunks half as long, and more of a chunk's taps fit on the second card.
-/// Tensor mode has buffers for no more (chunk_rows).
 inline int prompt_grid(const Pack& pack, const CardCut& cut, int64_t interval) {
-    return pack.geo.tensor || split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval);
+    return split_ahead(pack, cut, false) ? kCheckpointGrid : prompt_grid(interval, pack.geo.chunk);
 }
 
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
@@ -228,6 +222,12 @@ inline constexpr uint64_t kAutoTableSlack = 80ull << 20;
 /// `dev`: the floor shape with every cell in VRAM; `workspace`, `reserve`, `conv`: SingleCardPlacement's for that layout.
 bool device_kv_fits(const core::KvFloorShape& dev, int64_t kv_floor, uint64_t workspace, uint64_t reserve, uint64_t conv,
                     uint64_t free_b);
+
+/// The prompt chunk of a `--kv-resident auto` start on one card: kSmallChunk where only its smaller buffers and rings keep
+/// every global layer in VRAM, else kChunk, which reads faster and spills about as much once both spill. `spare`: the reserve without an image
+/// encoder's room; `free_b`: the card's free bytes beside its weights.
+int auto_chunk(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, uint64_t gran, int rows, uint64_t spare,
+               uint64_t free_b);
 
 /// Holds the KV floor (--kv-pool) beside one conversation of `one_conv` bytes, then selects how many global layers stay in
 /// VRAM once `--kv-resident auto` spills (device_kv_fits is false), with the exact `kv_floor_shape` helper, and recomputes
@@ -429,7 +429,7 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
                       bool text_split = false, bool split = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + chunk_rows(g) + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + g.chunk + 95) / 96 * 96; }
 /// A cell of a window layer (`window`) or a global one under --kv `kv`.
 inline uint64_t cell_bytes(const Geometry& g, KvType kv, bool window, int n_kv_override = 0) {
     return (uint64_t) kv_cell_bytes(layer_kv(kv, window), n_kv_override > 0 ? n_kv_override : g.n_kv, g.hd);

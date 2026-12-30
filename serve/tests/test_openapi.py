@@ -110,6 +110,16 @@ class Spec(unittest.TestCase):
         self.assertNotIn("reasoning_budget_tokens", chat["required"])
         self.assertNotIn("default", budget)  # sending zero would opt out of the answer reserve
 
+    def test_raw_completion_advertises_only_its_own_stream_controls(self):
+        schemas = openapi.spec()["components"]["schemas"]
+        raw = schemas["CompletionRequest"]
+        chat = schemas["ChatRequest"]["properties"]
+        for key in ("logprobs", "top_logprobs", "stream_options"):
+            self.assertNotIn(key, raw["properties"])
+            self.assertIn(key, chat)
+        self.assertIn("usage", raw["properties"]["stream"]["description"])
+        self.assertTrue(raw["additionalProperties"])   # existing clients may still send extra fields
+
     def test_response_timings_match_the_engine_fields(self):
         from jsonschema import Draft202012Validator
         from serve.service_core import request_timings

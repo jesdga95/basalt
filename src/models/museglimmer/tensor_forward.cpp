@@ -120,7 +120,7 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
             if (!p2p) {   // the main card also sends the embedded rows
                 const size_t row = r == 0 ? (size_t) m.geo().n_embd * sizeof(float) : bk::tp_row10_bytes(m.geo().n_embd);
                 ok = ok && cudaStreamCreateWithFlags(&a.recv[r], cudaStreamNonBlocking) == cudaSuccess &&
-                     cudaHostAlloc(&a.stage[r], (size_t) chunk_rows(m.geo()) * row, cudaHostAllocPortable) == cudaSuccess;
+                     cudaHostAlloc(&a.stage[r], (size_t) m.geo().chunk * row, cudaHostAllocPortable) == cudaSuccess;
                 for (auto& part : a.left[r])
                     for (cudaEvent_t& e : part) event(e);
             }

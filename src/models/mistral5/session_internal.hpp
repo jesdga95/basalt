@@ -357,7 +357,7 @@ private:
     void running_view(core::RunningState& st) const;
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
-    bool ensure(int64_t positions, bool& refused, std::string& err);
+    bool ensure(int64_t positions, bool& refused, std::string& err, bool* host_pressure = nullptr);
     model::Result ensured(int64_t positions);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
