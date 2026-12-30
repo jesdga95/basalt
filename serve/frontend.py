@@ -577,10 +577,14 @@ def _object_list(value, name: str) -> list[dict]:
     if value is None:
         return []
     if isinstance(value, str):
+        from serve.handler_body import JSON_MAX_DEPTH, _json_depth
+        # imported here, not at the top: handler_body -> engine.process -> api.grammar -> this module
         try:
             value = json.loads(value)
-        except ValueError:
+        except (ValueError, RecursionError):    # a string nested deep enough overflows the decoder itself
             raise ValueError(f"{name} must be a list of objects (a string was sent that is not JSON)") from None
+        if _json_depth(value) > JSON_MAX_DEPTH:
+            raise ValueError(f"{name} must be a list of objects (it nests more than {JSON_MAX_DEPTH} levels deep)")
     if not isinstance(value, list) or not all(isinstance(m, dict) for m in value):
         raise ValueError(f"{name} must be a list of objects")
     return value
@@ -696,11 +700,66 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
+# A tool call id that names the response which issued it: "call_<16 hex>_<n>" (DeepseekParser).
+_STEP_ID = re.compile(r"call_([0-9a-f]{16})_\d+\Z")
+
+
+def _split_tool_steps(messages: list[dict]) -> list[dict]:
+    """Restore the prompt prefix when a client merges several tool steps into one assistant message.
+    Group adjacent calls by response ID and keep each group's results in arrival order. Leave ambiguous
+    histories unchanged. Reasoning goes with the last step. Text goes with the first step during the turn
+    and becomes a closing assistant message once the conversation moves on."""
+    out, i = [], 0
+    while i < len(messages):
+        m = messages[i]
+        i += 1
+        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not isinstance(calls, list) or not all(isinstance(c, dict) and isinstance(c.get("id"), str) for c in calls):
+            out.append(m)                               # an id that is no string: left for the checks further on
+            continue
+        steps: list[tuple[str, list[dict]]] = []        # (response mark, its calls in order)
+        marked = True
+        for c in calls:
+            found = _STEP_ID.match(c["id"])
+            if not found:
+                marked = False
+                break
+            if steps and steps[-1][0] == found.group(1):
+                steps[-1][1].append(c)
+            else:
+                steps.append((found.group(1), [c]))
+        j = i
+        while j < len(messages) and messages[j].get("role") == "tool":
+            j += 1
+        owner = {c["id"]: n for n, (_, cs) in enumerate(steps) for c in cs}
+        answered = [r.get("tool_call_id") for r in messages[i:j]]
+        # exactly one result for every call: a missing, repeated or unknown one leaves the history as it was sent
+        if not marked or len(steps) < 2 or len({mark for mark, _ in steps}) != len(steps) or len(owner) != len(calls) \
+                or len(answered) != len(calls) or any(not isinstance(a, str) for a in answered) or set(answered) != set(owner):
+            out.append(m)
+            continue
+        went_on = j < len(messages)
+        results: list[list[dict]] = [[] for _ in steps]     # each step's results, in the order they were sent
+        for r in messages[i:j]:
+            results[owner[r["tool_call_id"]]].append(r)
+        for n, (_, cs) in enumerate(steps):
+            step = {"role": "assistant", "content": m.get("content") if n == 0 and not went_on else None,
+                    "tool_calls": cs}
+            if n == len(steps) - 1:                     # thinking arrives under either name
+                step.update({k: m[k] for k in ("reasoning_content", "reasoning") if k in m})
+            out.append(step)
+            out.extend(results[n])
+        if went_on and m.get("content"):
+            out.append({"role": "assistant", "content": m["content"]})
+        i = j
+    return out
+
+
 def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
     a system turn after the first message (place_late_system)."""
     messages = []
-    for m in _object_list(req.get("messages"), "messages"):
+    for m in _split_tool_steps(_object_list(req.get("messages"), "messages")):
         role = m.get("role")
         if not isinstance(role, str) or not role:
             raise ValueError("each message must have a string role")
@@ -725,12 +784,18 @@ def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict]
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
-                    # a call the model left unparsable (cut off, unescaped) is history like any other: it goes to
-                    # the template as written, beside the client's error result, so the model sees what it sent
+                    from serve.handler_body import JSON_MAX_DEPTH, _json_depth
+                    # imported here, not at the top: handler_body -> engine.process -> api.grammar -> this module
+                    # a call the model left unparsable (cut off, unescaped) or one that decodes but nests past the
+                    # depth bound (the template's tojson walker would recurse to death on the parsed value) is
+                    # history like any other: it goes to the template as written, beside the client's error
+                    # result, so the model sees what it sent
                     try:
                         args = json.loads(args) if args.strip() else {}
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, RecursionError):
                         pass
+                    if _json_depth(args) > JSON_MAX_DEPTH:
+                        args = fn["arguments"]          # the string goes to the template as it was sent
                 calls.append(_checked_tool_call(
                     {"function": {"name": fn.get("name"), "arguments": args}, "_call_id": c.get("id")},
                     "each tool call"))

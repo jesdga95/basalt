@@ -27,6 +27,11 @@ from serve.handler_body import _checked_max_tokens, _clean_log_token
 HOSTED_TOOLS_NOTED_MAX = 64                 # cap tracked unknown hosted-tool names per service
 
 
+def json_bytes(obj) -> bytes:
+    # Keep lone surrogates in echoed request fields as JSON escapes and valid text as UTF-8.
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", errors="backslashreplace")
+
+
 class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
@@ -80,7 +85,7 @@ class ChatRoutes:
                                 self.wfile.write(b": keep-alive\n\n")      # SSE comment
                                 self.wfile.flush()
                                 continue
-                            self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.write(b"data: " + json_bytes(c) + b"\n\n")
                             if more is None or not more():
                                 self.wfile.flush()
                         self.wfile.write(b"data: [DONE]\n\n")
@@ -159,8 +164,7 @@ class ChatRoutes:
         last = time.monotonic()
 
         def send(e):
-            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " +
-                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.write(f"event: {e['type']}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
 
         more = getattr(self.svc.engine, "has_buffered_token", None)
         try:
@@ -329,8 +333,7 @@ class ChatRoutes:
                                 self.wfile.flush()
                                 continue
                             name, e = item
-                            self.wfile.write(f"event: {name}\n".encode() + b"data: " +
-                                             json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                            self.wfile.write(f"event: {name}\n".encode() + b"data: " + json_bytes(e) + b"\n\n")
                             if more is None or not more():
                                 self.wfile.flush()
                         self.wfile.flush()

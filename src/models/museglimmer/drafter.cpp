@@ -50,7 +50,7 @@ void Session::drafter_tap_into(int j, const float* x, int rows, void* act, float
 
 // The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
 void* PromptPath::saved_tap(int j) const {
-    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kChunk * m_->geo().n_embd;
+    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kCheckpointGrid * m_->geo().n_embd;
 }
 
 void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st) {

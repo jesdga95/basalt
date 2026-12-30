@@ -536,6 +536,16 @@ int main() {
         }
     }
 
+    {
+        using basalt::platform::FileCache;
+        for (const bool several_cards : {false, true}) {
+            CHECK(refill_cache(true, several_cards, 27, 27) == FileCache::Use);
+            CHECK(refill_cache(true, several_cards, 27, 26) == FileCache::BypassOnLinux);
+        }
+        CHECK(refill_cache(false, true, 27, 100) == FileCache::Bypass);
+        CHECK(refill_cache(false, false, 27, 100) == FileCache::BypassOnLinux);
+    }
+
     // split_ram_share: a split card's tier owns only a slice of the model's layers and shares the machine's expert RAM
     // room proportionally so ram_cap stays invariant with the whole-model tier instead of doubling on every card.
     {
@@ -827,6 +837,17 @@ int main() {
         CHECK(b_pf == 1950 * MiB);
         // Extreme shortage yields 0.
         CHECK(peer_share_tune_budget(100 * MiB, 200 * MiB, 600 * MiB, acc_keep, 0) == 0);
+    }
+    // explicit --resident-budget-gib warning fires only when available RAM room cuts the budget and leaves experts file-backed
+    {
+        constexpr uint64_t GiB = 1ull << 30;
+        CHECK(!resident_budget_limited_by_ram(0, 8 * GiB, 10));                      // automatic sizing (no explicit budget)
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 0));                // all off-card experts fit in RAM
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 13 * GiB, 10));              // user budget itself was the limit
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 20 * GiB, 10));              // ample free RAM above budget
+        CHECK(!resident_budget_limited_by_ram(13 * GiB, 8 * GiB, 10, true));         // --diag-tier-ram overrides budget
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 9 * GiB, 1));                 // explicit budget cut with file spill
+        CHECK(resident_budget_limited_by_ram(13 * GiB, 0, 64));                      // zero available RAM room with spill
     }
 
     if (g_fail) return 1;

@@ -155,6 +155,16 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     __shared__ int s_above;
     const unsigned rank = cl_rank();
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
+        for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
+        return;
+    }
     if (t == 0) {
         for (int i = 0; i < 13; ++i) mbar_init(smem_u32(&mbar[i]), 1);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
@@ -166,16 +176,6 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
         mbar_expect(smem_u32(&mbar[12]), CL_N * 8);
     }
     cl_arrive();                                        // phase 0: this CTA runs and its barriers exist
-    pdl_launch_dependents();
-    pdl_wait();
-    const int64_t qi = blockIdx.y;
-    const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
-    int32_t* out = ids + qi * cap;
-    if (n_kv <= width) {                                // the identity, split over the cluster; no remote access
-        for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
-        return;
-    }
     // the tail block n_bid weighs its cells (0..3); with none it is not a candidate (the reference skips w == 0)
     const int wtail = (int) (n_kv - n_bid * R);
     const int64_t nbe = n_bid + (wtail > 0 ? 1 : 0);
@@ -185,7 +185,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     const int n = (int) (hi - lo);
     const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
     const float* sc = scores + qi * max_blocks;
-    const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
+    const uint32_t tail_key = wtail > 0 ? kTailOrderKey : 0;
     if (t < 256) hloc[0][t] = 0;
     __syncthreads();
     uint32_t prefix = 0;
@@ -203,7 +203,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
             if (i + CL_T < n) nx = sc[lo + i + CL_T];
             int bin = -1;
             if (i < n) {
-                const uint32_t k = order_key(cur);
+                const uint32_t k = block_order_key(cur, i == tail_i);
                 if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
             }
             const unsigned same = __match_any_sync(0xffffffffu, bin);
@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* _
     unsigned long long m_gt2 = 0, m_eq2 = 0;
     unsigned long long m_gt3 = 0, m_eq3 = 0;
     for (int i = s0; i < s1; ++i) {
-        const uint32_t k = order_key(sc[lo + i]), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
+        const uint32_t k = block_order_key(sc[lo + i], i == tail_i), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
         const int d = i - s0;
         if (k > thr) {
             gt += w;
