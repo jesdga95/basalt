@@ -498,7 +498,11 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 int64_t early_rows(const Call& c) {
     if (c.fmt != Format::Nvfp4 || c.n != 1) return 0;
     const Plan p = plan_for(c);
-    return p.whole < c.m[0].rows ? p.whole : 0;
+    if (!c.rounds || p.whole > 0 || p.ks == 1) return p.whole < c.m[0].rows ? p.whole : 0;
+    // Every tile in slices: the items go to the blocks in the tiles' order, so the tiles whose slices all lie in the rounds
+    // before the last are out while the last one runs.
+    const int64_t R = resident(*p.k), items = (int64_t) p.tiles * p.ks, before = (items - 1) / R * R;
+    return before / p.ks * 128;
 }
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {

@@ -801,12 +801,13 @@ int main(int argc, char** argv) {
             fails += !ok;
             prev_x = g0;
         }
-    {   // unlike cards plan as either one: a large one's products may have no early values, a smaller one's do
+    {   // unlike cards plan as either one. A large one may have no early values; at 4/3 to 2 blocks a tile the MLP's down must
         int sms[2] = {};
         for (int r = 0; r < 2; ++r) check_cuda(cudaDeviceGetAttribute(&sms[r], cudaDevAttrMultiProcessorCount, r), "SM count");
         int early = beside_product(tl, st, rng, 0);
         if (sms[1] != sms[0]) early = std::max(early, beside_product(tl, st, rng, 1));
-        if (early == 0) std::printf("note: no product had early values on these cards\n");
+        const bool must = std::any_of(sms, sms + 2, [](int n) { return 3 * n >= 4 * (kWidth / 128) && n < 2 * (kWidth / 128); });
+        if (early == 0) fails += must, std::printf("%s: no product had early values on these cards\n", must ? "FAIL" : "note");
     }
 
     if (bench) {

@@ -100,7 +100,8 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
 
 /// The first rows of a Call::ready product, which come well before the rest (0: all come at its end): the tiles that go over the
-/// whole K in whole rounds of the card's blocks, before those cut into slices.
+/// whole K in whole rounds of the card's blocks, before those cut into slices; where every tile is cut into slices, the tiles whose
+/// slices all run before the last round.
 int64_t early_rows(const Call& c);
 
 /// The smallest multiple of K a call in format f can take (its kernels' narrowest chunk).
