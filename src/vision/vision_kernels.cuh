@@ -46,9 +46,9 @@ void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, _
 void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s);
 /// y[t][c] = bf16(gelu_erf(g[t][c] + bias[c]))
 void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s);
-/// Merged rows c0 .. c0 + count from g [count][cols] + bias written as lines of `ow` rows, each followed by `newline`.
-void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int c0, int count,
-                            int cols, int ow, cudaStream_t s);
+/// The m merged rows g[m][cols] + bias as lines of `ow` rows, each followed by `newline`: y[m + m / ow][cols].
+void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int m, int cols, int ow,
+                            cudaStream_t s);
 
 // The ViT with a class token: 20-pixel patches of a picture on whole 40-pixel cells, a learned
 // position table resampled per grid, a class token in front, 2D rotary positions on interleaved pairs, layer scale.

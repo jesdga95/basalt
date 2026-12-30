@@ -203,17 +203,14 @@ __global__ void bias_gelu_erf_k(const float* g, const float* bias, __nv_bfloat16
     if (i < total) y[i] = __float2bfloat16_rn(gelu_erf(g[i] + bias[i % cols]));
 }
 
-// merged rows c0 .. c0 + count from g[count][cols] + bias as lines of `ow` rows, each followed by the newline row
-__global__ void bias_copy_lines_k(const float* g, const float* bias, const float* newline, float* y, size_t total, int c0,
-                                  int cols, int ow) {
+// m merged rows g[m][cols] + bias as lines of `ow` rows, each followed by the newline row: y[m + m / ow][cols]
+__global__ void bias_copy_lines_k(const float* g, const float* bias, const float* newline, float* y, size_t total, int cols, int ow) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const size_t r = i / cols;
     const int c = (int) (i % cols);
-    const size_t idx = (size_t) c0 + r;
-    const size_t line = idx / ow, col = idx % ow;
-    y[(line * (ow + 1) + col) * cols + c] = g[i] + bias[c];
-    if (col == (size_t) (ow - 1)) y[(line * (ow + 1) + ow) * cols + c] = newline[c];
+    const size_t line = r / (ow + 1), col = r % (ow + 1);
+    y[i] = col == (size_t) ow ? newline[c] : g[(line * ow + col) * cols + c] + bias[c];
 }
 
 // ---- the class-token tower ------------------------------------------------------------------------------------------
@@ -494,10 +491,10 @@ void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, flo
 void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s) {
     bias_gelu_erf_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
 }
-void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int c0, int count,
-                            int cols, int ow, cudaStream_t s) {
-    const size_t total = (size_t) count * cols;
-    if (total > 0) bias_copy_lines_k<<<blocks(total, 256), 256, 0, s>>>(g, bias, newline, y, total, c0, cols, ow);
+void launch_bias_copy_lines(const float* g, const float* bias, const float* newline, float* y, int m, int cols, int ow,
+                            cudaStream_t s) {
+    const size_t rows = (size_t) m + (size_t) (m / ow);
+    bias_copy_lines_k<<<blocks(rows * cols, 256), 256, 0, s>>>(g, bias, newline, y, rows * cols, cols, ow);
 }
 
 
