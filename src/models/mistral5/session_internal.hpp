@@ -567,6 +567,7 @@ private:
     int head_rows_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    int64_t batch_keys_ = 0;                // greatest key bucket in the verification window
     bool any_head_ = false;
     int scan_fork_ = -1;
     bool join_pending_ = false;

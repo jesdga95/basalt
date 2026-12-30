@@ -362,6 +362,11 @@ struct IdxSeg {
 /// scratch is sized by idx_topk_scratch_bytes for the whole window and context. Both are reused between tiles.
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
+/// Verification: device segment ranges and per-row index caches, one common stride and key bucket. The staged
+/// positions give each row's exact length. Scores hold at least one row of max_keys floats.
+void idx_select_batch(const float* qf, const float* qw, const int32_t* pos, int rows, const GdpSeg* segs, int count,
+                      const uint8_t* const* row_idx, int64_t stride, int heads, int top_k, int64_t max_keys,
+                      float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream);
 /// Bytes of attention scratch for `rows` rows attending to at most top_k of at most `max_keys` keys.
 size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// Each row's attention over its keys (sel's top_k when pos[r] + 1 > top_k, else 0..pos[r]): q [rows][heads][256] at

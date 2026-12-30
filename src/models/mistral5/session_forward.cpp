@@ -467,18 +467,21 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     if (segs_.empty() || state == -1) {
         attend(c, 0, rows, keys);
     } else {
-        // Index selection skips short segments. Only the indexer tiles; attention stays whole.
-        IdxSeg index[kBatchCap];
-        int count = 0;
-        int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            index[count++] = {&seg_cache(sg, state), sg.row0, sg.rows, sg.keys};
-            most = std::max(most, sg.keys);
-        }
-        idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
-        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const BatchScratch& b = m_.batch();
         const int layer = state == kMtpState ? g_.sdsa_layers() : state;
-        window_attend(0, rows, c0, most, m_.batch().row_kv + (size_t) (2 * layer) * kBatchCap);
+        auto* table = b.row_kv + (size_t) (2 * layer) * kBatchCap;
+        if (state == kMtpState) {
+            // The drafter stages only KV. Its graph key includes the individual index caches and buckets.
+            IdxSeg index[kBatchCap];
+            int count = 0;
+            for (const Seg& sg : segs_) index[count++] = {&sg.s->mtp_cache_, sg.row0, sg.rows, sg.keys};
+            idx_select_segs(w.qf, w.qw, pos, index, count, H, g_.top_k, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
+        } else if (keys > g_.top_k) {
+            idx_select_batch(w.qf, w.qw, pos, rows, b.gseg, (int) segs_.size(), table + kBatchCap, idx_stride(c),
+                             H, g_.top_k, keys, w.scores, w.score_cap, w.sel, w.top_scr, stream_);
+        }
+        // Only the layout is common to all sessions. The row table supplies the cache itself.
+        window_attend(0, rows, {nullptr, nullptr, c.fmt, c.cs}, keys, table);
     }
     mx8(w, s.out, rows_f32 ? att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, att, rows, w.ad_z);
