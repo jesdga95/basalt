@@ -86,6 +86,7 @@ struct PinFacts {
     uint64_t checkpoint_topup = 0; // the slots' further checkpoint blocks, which the serve start locks from the RAM the copy leaves
     bool integrated = false;       // true when the primary device is an integrated unified-memory GPU
     int64_t loan_slot_cap = -1;    // upper bound on automatic prompt-loan slots (< 0: unbounded)
+    bool lent_backed = true;       // the slots the prompt path and the elastic KV borrow have copies (lent_slots_backed)
 };
 
 /// A pinned arena also holds spare places beyond the expert copy.
@@ -98,6 +99,12 @@ inline uint64_t resident_arena_budget(uint64_t budget, uint64_t room, bool pin) 
 inline uint64_t resident_copy_target(uint64_t complement, uint64_t budget, uint64_t automatic, uint64_t room, bool pin) {
     if (!budget) return std::min({automatic, complement, room});
     return std::min(complement, resident_arena_budget(budget, room, pin));
+}
+
+/// Whether the RAM copy also backs the cache slots the prompt path and the elastic KV borrow.  On an integrated GPU such
+/// a copy takes the memory it is meant to give back, so without an explicit budget those slots refill from the file.
+inline bool lent_slots_backed(bool integrated, bool one_card, bool budget_given) {
+    return !integrated || !one_card || budget_given;
 }
 
 struct PinBytes {
@@ -118,9 +125,9 @@ inline uint64_t blob_sum(const std::vector<int64_t>& blobs, size_t from, size_t 
 
 /// The RAM copy's locked bytes are the experts no GPU tier holds at the start (the profile's hottest, as far as each
 /// tier's room goes; none without a profile), plus those of the cache's last slots, which the prompt path (as many as it
-/// may borrow) and the elastic KV (the slots within its bytes) take back, within the RAM the copy may take after the
-/// solo chain's checkpoint blocks; 0 when the experts stay in the file or the copy is not locked.  The checkpoint pool
-/// (the solo chain's blocks and the slots' top-up) is locked whatever the experts do.
+/// may borrow) and the elastic KV (the slots within its bytes) take back when those have copies (`lent_backed`), within
+/// the RAM the copy may take after the solo chain's checkpoint blocks; 0 when the experts stay in the file or the copy is
+/// not locked.  The checkpoint pool (the solo chain's blocks and the slots' top-up) is locked whatever the experts do.
 inline PinBytes pinned_after_cache(const PinFacts& f) {
     PinBytes b;
     b.checkpoints = f.checkpoints + f.checkpoint_topup;
@@ -136,7 +143,7 @@ inline PinBytes pinned_after_cache(const PinFacts& f) {
         covered += ((uint64_t) bl[n - 1 - tail] + 255) / 256 * 256;
     int64_t loan = f.prompt_lends ? std::max<int64_t>(lend_slots_most((int64_t) n, f.lend_auto ? kMaxLendPct : 100), 0) : 0;
     if (f.lend_auto && f.loan_slot_cap >= 0) loan = std::min(loan, f.loan_slot_cap);
-    const size_t back = std::min(n, (size_t) loan + tail);
+    const size_t back = f.lent_backed ? std::min(n, (size_t) loan + tail) : 0;
     const uint64_t lent = blob_sum(bl, n - back, n);
     const uint64_t ram = f.resident_budget > 0 ? f.resident_budget
                        : f.ram_known         ? less(f.pinnable, f.ram_reserve + f.checkpoints)

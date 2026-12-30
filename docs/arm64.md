@@ -84,12 +84,13 @@ faults in). Without a larger shared segment or host readings, both figures stay 
 no DXGI non-local budget: host registrations take what the driver grants, as on Linux.
 
 When an integrated GPU holds every routed expert in device memory and no explicit `--resident-budget-gib` is set, the
-planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked
-checkpoint pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). Evicted or lent slots
-refill directly from the mapped expert file instead of copying back into host RAM homes. When `--ple-io` is omitted on
-an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net of any
-dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available physical
-RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
+planner skips duplicating lendable expert slots and adaptive swap spares in host RAM (charging only the locked checkpoint
+pool ahead of cache sizing rather than probing `cudaHostAlloc` against unified memory). When only part of the experts fit,
+the RAM copy holds the experts no cache slot holds and the adaptive swaps' free places, not the slots the prompt path and
+the elastic KV borrow. In both cases evicted or lent slots refill directly from the mapped expert file. When `--ple-io` is
+omitted on an integrated GPU, Basalt selects `--ple-io ram` automatically only when the n-gram table, routed experts (net
+of any dedicated carve-out for physical RAM), `--ram-reserve-mib`, and a 6 GiB safety margin fit within both available
+physical RAM and remaining OS commit charge; passing `--ple-io direct` or `--ple-io ram` always takes precedence.
 
 ## Benchmarks
 

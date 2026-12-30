@@ -272,20 +272,42 @@ int main() {
         check(pinned_after_cache(explicit_budget).experts == 2 * GiB,
               "integrated GPU honors explicit resident budget when sizing pin plan");
 
-        // partial residency clamps automatic prompt loan to loan_slot_cap and avoids double-charging experts
+        // partial residency copies only the experts no slot holds: neither the prompt loan's nor the elastic KV's slots
         PinFacts partial = uma64;
         partial.cache_room = 8000 * (1688 * 1024ull);
         partial.kv_tail_bytes = 0;
+        partial.lent_backed = lent_slots_backed(true, true, false);
         const PinBytes pb = pinned_after_cache(partial);
-        const uint64_t expected_experts = (2240ull + 1637ull) * (1688 * 1024ull);
+        const uint64_t expected_experts = 2240ull * (1688 * 1024ull);
         check(pb.experts == expected_experts && pb.checkpoints == 632 * MiB &&
                   late_pin_charge(partial, pb, GiB, GiB) == 632 * MiB,
-              "integrated partial fit clamps automatic loan to cap and avoids probe double-charge");
+              "integrated partial fit copies only the experts outside the cache and avoids probe double-charge");
+        PinFacts partial_tail = partial;
+        partial_tail.kv_tail_bytes = 2900 * MiB;
+        check(pinned_after_cache(partial_tail).experts == expected_experts, "integrated partial fit: no copy of the KV's tail");
+        PinFacts partial_explicit = partial;
+        partial_explicit.lend_auto = false;
+        check(pinned_after_cache(partial_explicit).experts == expected_experts,
+              "integrated partial fit: no copy for an explicit prefill chunk's loan");
+        PinFacts partial_budget = partial_tail;
+        partial_budget.resident_budget = 8 * GiB;
+        partial_budget.lent_backed = lent_slots_backed(true, true, true);
+        check(pinned_after_cache(partial_budget).experts == 8 * GiB, "integrated partial fit: an explicit budget is kept whole");
 
-        partial.lend_auto = false;
-        const uint64_t expected_explicit = (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull);
-        check(pinned_after_cache(partial).experts == expected_explicit,
+        // the same placement on a discrete GPU: the loan, clamped to its cap, and the tail keep their copies
+        PinFacts partial_discrete = partial;
+        partial_discrete.integrated = false;
+        partial_discrete.lent_backed = lent_slots_backed(false, true, false);
+        check(pinned_after_cache(partial_discrete).experts == (2240ull + 1637ull) * (1688 * 1024ull),
+              "discrete partial fit clamps automatic loan to cap");
+        partial_discrete.lend_auto = false;
+        check(pinned_after_cache(partial_discrete).experts ==
+                  (2240ull + (uint64_t) lend_slots_most(8000, 100)) * (1688 * 1024ull),
               "explicit prefill chunk is not clamped by automatic loan cap");
+
+        check(!lent_slots_backed(true, true, false) && lent_slots_backed(true, false, false) &&
+                  lent_slots_backed(true, true, true) && lent_slots_backed(false, true, false),
+              "borrowed slots go unbacked only on one integrated GPU without a budget");
     }
 
     // unified 128 GiB with 96 GiB carve-out and 128 GiB without carve-out/commit limit
