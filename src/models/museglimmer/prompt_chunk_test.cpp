@@ -17,6 +17,7 @@ void check_prompt_chunk(void (*check)(bool, const char*), const Pack& pack, KvTy
     // to its own last byte, and below that, where both spill, in the larger one again.
     Pack whole = pack;
     whole.geo.n_ff = 9216, whole.geo.draft = {};
+    whole.mx8 = true;   // size the workspace without querying window GEMM occupancy on a GPU
     basalt::model::LoadRequest lone_req;
     lone_req.draft = false;
     lone_req.vram_reserve_given = true;

@@ -3,6 +3,7 @@
 #include "run.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include <string>
 
@@ -77,6 +79,16 @@ bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
     return true;
 }
 
+bool Prefill::Run::Chunk::skip_last_layer_tail(int64_t l) const {
+    if (std::getenv("BASALT_QSA_DUMP") != nullptr) return false;
+    static const bool tp_check = basalt::core::exp_flag("qsa_select_3x", 0) == 0 &&
+                                 basalt::core::exp_flag("qsa_two_pass_check", 0) != 0;
+    if (tp_check) return false;
+    return last_layer_tail_dead(l, g.n_layers, owner.next_ != nullptr, owner.keep_last_, m.tp_sync != nullptr,
+                                needs_final_rows(), m.hist_on, owner.df_taps_ != nullptr, owner.df_hc_mean_,
+                                owner.df_layers_);
+}
+
 bool Prefill::Run::Chunk::layer(int64_t l) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
@@ -98,6 +110,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     const bool block_input = owner.df_taps_ != nullptr && !owner.df_hc_mean_;   // what the block drafter's taps read
+    const bool dead_tail = skip_last_layer_tail(l);
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -245,9 +258,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
         } else if (half == 0) {
-            if (!qsa(v)) return false;
+            if (!qsa(v, dead_tail)) return false;
         } else {
             if (!moe(l, v)) return false;
+        }
+        // Final layer with no downstream consumer of `R`: session KV/indexer or GDN state is already updated.
+        if (dead_tail) {
+            m.comb = HcCombine{};
+            m.tp_comb = Impl::TpComb{};
+            sliced_out = nullptr;
+            return true;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
         // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)

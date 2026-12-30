@@ -212,9 +212,17 @@ public:
     int max_lookup_window() const override {
         return m_.slots() == 1 && (m_.drafts() == kMaxDrafts || (m_.drafts() > 0 && !m_.tp2())) ? w_.R : max_window();
     }
+    int max_greedy_lookup_window() const override {
+        // The verification work buffer already holds the wider window; only a greedy, unconstrained
+        // lookup may use it in tensor mode below three drafts.
+        return m_.tp2() && m_.slots() == 1 && m_.drafts() > 0 ? w_.R : max_lookup_window();
+    }
     int window_limit(int64_t pos) const override {
-        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        // Use only already mapped KV pages for extra lookup rows, on either rank. Crossing a page
+        // belongs to the normal reservation.
+        const int ceiling = std::max(max_lookup_window(), max_greedy_lookup_window());
+        if (ceiling <= max_window()) return 0;
+        return pk_.growth(pos + w_.R) != 0 || (m_.tp2() && r1_.pk.growth(pos + w_.R) != 0) ? max_window() : 0;
     }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }

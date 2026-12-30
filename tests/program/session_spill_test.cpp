@@ -483,7 +483,8 @@ RunOutcome run_restart_case(const std::string& dir, const EngineCfg& base,
     return r;
 }
 
-void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed) {
+void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode mode, int disk_mib, bool streamed,
+                    size_t slots = 1) {
     remove_dir(dir);
     {
         EngineCfg cfg;
@@ -495,7 +496,7 @@ void test_idle_park(const std::string& dir, bool pool, bool integrated, ParkMode
         e.rt->conversations.emplace(16u << 20, 4);
         e.rt->conversations->set_spill(e.rt->disk.enabled());
         e.run_gen(32, make_tokens(1024, 11));
-        e.rt->bs.resize(1);
+        e.rt->bs.resize(slots);
         if (pool) CHECK(e.rt->pool_park(-1, false, nullptr));
         else (void) e.rt->park_idle_slot(-1);  // returns cells freed, zero for FakeSession
         CHECK(e.rt->live.empty());
@@ -759,6 +760,7 @@ int main() {
         test_idle_park(dir, pool, true, ParkMode::Image, 128, false);
         test_idle_park(dir, pool, true, ParkMode::Stream, 0, false);
         test_idle_park(dir, pool, true, ParkMode::Auto, 1, false);  // refused before writing
+        test_idle_park(dir, pool, false, ParkMode::Auto, 0, false, /*slots=*/0);  // an engine without batch slots
         test_idle_image_short_ram(dir, pool, 0);
     }
     test_idle_image_short_ram(base_dir + "-idle", true, 256);
