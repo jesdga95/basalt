@@ -2,6 +2,7 @@
 // and aligner output are fp32; the inputs of the products are bf16. Attention runs one head at a time as two products
 // around a row softmax. The graph follows llama.cpp's mtmd deepseek4v encoder (MIT).
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
 
 #include <cublas_v2.h>
@@ -171,10 +172,25 @@ struct VisionEncoder::Impl {
         for (void* p : work) cudaFree(p);
     }
 
+    // WDDM may satisfy cudaMalloc by evicting other allocations. Stay within the
+    // resident budget measured before each upload or work-buffer growth.
+    static size_t budget() {
+        if (!basalt::platform::gpu_memory_pages()) return SIZE_MAX;
+        size_t available = 0, total = 0;
+        if (basalt::core::gpu_mem_info(&available, &total) != cudaSuccess) {
+            cudaGetLastError();
+            return 0;
+        }
+        return available;
+    }
+    size_t upload_left = 0;
+
     // A failed cudaMalloc stays the thread's last error, which the next launch check would read as its own: it is cleared.
     template <class T>
     T* upload(const basalt::vision::TensorRef* t) {
         void* p = nullptr;
+        if (t->bytes > upload_left) return nullptr;
+        upload_left -= t->bytes;
         if (cudaMalloc(&p, t->bytes) != cudaSuccess) {
             cudaGetLastError();
             return nullptr;
@@ -208,6 +224,7 @@ struct VisionEncoder::Impl {
             e = "unexpected projector hyper-parameters";
             return false;
         }
+        upload_left = budget();
         layers = hp.layers;
         proj = hp.proj;
         eps = hp.eps;
@@ -265,6 +282,7 @@ struct VisionEncoder::Impl {
         if (n <= cap && ng <= ng_cap && ntok <= tok_cap) return true;
         const int want = std::max(n, cap), want_ng = std::max(ng, ng_cap), want_tok = std::max(ntok, tok_cap);
         drop_work();
+        if (work_bytes(want, want_ng, want_tok) > budget()) return false;
         const size_t N = want;
         const bool ok = alloc(d_rows, N * kVisionPatchValues) && alloc(x, N * E) && alloc(g, N * QKV) && alloc(g2, N * F) &&
                         alloc(q, N * E) && alloc(k, N * E) && alloc(v, N * E) && alloc(ao, N * E) && alloc(S, N * N) &&

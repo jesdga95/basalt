@@ -284,17 +284,28 @@ int main() {
         uint64_t free_b = 0, total_b = 0;
         check(basalt::core::device_memory(-1, free_b, total_b, err), "read the card's memory");
         const uint64_t all = (total_b / gran + 1) * gran;
+        basalt::core::KvReservoir bounded;
         ElasticArray src, dst, fill;
         check(src.open(gran, err, 1, true) && dst.open(gran, err, 1, true) && fill.open(all, err, 1),
               "open two arrays and one larger than the card");
         check(src.ensure(gran, 0, err) && dst.share_prefix_from(src, gran, err) == gran, "share one granule");
-        for (uint64_t step = all; step >= gran; step = step / 2 / gran * gran)
-            while (fill.backed() + step <= all && fill.ensure(fill.backed() + step, 0, err)) {}
+        // A paging driver can evict the filler. Bound the page source instead, still mapping real pages.
+        basalt::core::KvReservoir* pool = nullptr;
+        if (basalt::platform::gpu_memory_pages()) {
+            left = 1;
+            pool = &bounded;
+            check(pool->hold(gran, gran, scarce, err) && fill.ensure(gran, 0, err, nullptr, pool),
+                  "consume the last available page");
+            check(!fill.ensure(2 * gran, 0, err, nullptr, pool), "cannot grow past the last page");
+        } else {
+            for (uint64_t step = all; step >= gran; step = step / 2 / gran * gran)
+                while (fill.backed() + step <= all && fill.ensure(fill.backed() + step, 0, err)) {}
+        }
         check(fill.out_of_memory() && fill.usable() && fill.backed() > 0, "fill the card");
-        check(!dst.privatize_from(0, 0, err) && dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
+        check(!dst.privatize_from(0, 0, err, nullptr, pool) && dst.out_of_memory() && dst.usable(), "a copy on a full card is out of memory");
         check(dst.shared_bytes() == gran, "the page stays shared");
-        fill.trim(0);
-        check(dst.privatize_from(0, 0, err) && dst.shared_bytes() == 0, "the copy works once the card has the page");
+        fill.trim(0, pool);
+        check(dst.privatize_from(0, 0, err, nullptr, pool) && dst.shared_bytes() == 0, "the copy works once the card has the page");
     }
     {   // a session's back that maps its first cache and fails on its second gives the first one's pages back, so nothing
         // stays pinned that a trim could not reach; pages_growth counts from nothing, growth from what is backed
