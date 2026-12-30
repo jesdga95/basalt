@@ -476,6 +476,55 @@ async function main() {
     console.log("models view: delete asks and passes");
   }
 
+  // a pack whose file is gone offers no Load; a loaded one can still Unload
+  {
+    const cat = catalog();
+    cat.models.push({ id: "Missing-7B", name: "Missing 7B", type: "dense", maxContext: 32768, input: ["text"],
+      pack: null, downloaded: true, configured: true,
+      packs: [
+        { alias: "Missing-NVFP4", file: "Missing-NVFP4.basalt", path: M + "Missing-NVFP4.basalt", size: null, registered: true,
+          serve: { loaded: false, loading: false, asleep: false } },
+        { alias: "Loaded-Missing-NVFP4", file: "Loaded-Missing-NVFP4.basalt", path: M + "Loaded-Missing-NVFP4.basalt", size: null, registered: true,
+          serve: { loaded: true, loading: false, asleep: false } },
+      ] });
+    const { els, state, view } = boot();
+    state.answer = { status: 200, body: cat };
+    view.start(); await tick();
+    const html = els.grid.innerHTML;
+    assert.ok(!html.includes('data-act="load" data-serve="Missing-NVFP4"'), "a missing pack offers no Load");
+    assert.ok(html.includes('data-act="unload" data-serve="Loaded-Missing-NVFP4"'), "a loaded pack can still Unload");
+    assert.ok(html.includes('data-act="load" data-serve="Delta-NVFP4"'), "a pack on disk still offers Load");
+    view.stop();
+    console.log("models view: a pack missing from disk offers no Load");
+  }
+
+  // a slow lookup is polled at once, so the resolving record's Pause and Cancel show while its POST is in flight
+  {
+    const { ctx, els, state, view } = boot();
+    view.start(); await tick();
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const realFetch = ctx.fetch;
+    ctx.fetch = async (url, opts) => {
+      if (String(url).endsWith("/download") && opts && opts.method === "POST") await gate;
+      return realFetch(url, opts);
+    };
+    const pollsBefore = state.urls.filter(u => u === "api/model-catalog/downloads").length;
+    const downloading = view.download("Beta-27B");
+    await tick();
+    assert.ok(state.urls.filter(u => u === "api/model-catalog/downloads").length > pollsBefore,
+      "the lookup is polled while its POST is in flight");
+    assert.ok(state.timer && state.timer.ms === 1000, "the poll keeps going while the request is pending");
+    state.downloadsAnswer = { status: 200, body: { downloads: {
+      "Beta-27B": { state: "resolving", file: "Beta.basalt", done: 0, total: 100, speed: 0, error: null } } } };
+    await state.timer.fn();
+    const html = els.grid.innerHTML;
+    assert.ok(html.includes(">Pause<") && html.includes(">Cancel<"), "the resolving record's controls are drawn");
+    release();
+    await downloading; await tick(); await tick();
+    view.stop();
+    console.log("models view: a slow lookup is polled while its POST is in flight");
+  }
     console.log("Web models view: passed");
 }
 

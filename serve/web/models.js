@@ -41,7 +41,7 @@ const ICON = {
   warn: `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8z"/><path d="M8 6.4v3.2M8 11.3v.1"/></svg>`,
 };
 let active = false, catalog = null, error = "", timer = null, loaded = new Set(), expanded = new Set();
-let downloads = {}, pending = new Set(), progressTimer = null;
+let downloads = {}, pending = new Set(), starting = new Set(), progressTimer = null, pollSeq = 0;
 let servePend = new Set(), serveErr = {};
 let configing = new Set(), deleting = new Set(), packErr = {};
 let catDir = "", catCustom = false, dirEditing = false, dirBusy = false, dirError = "", dirSaved = 0, dirInput = "";
@@ -66,6 +66,7 @@ function serveButton(pack) {
   if (s.loading || servePend.has(alias)) {
     return `<button type="button" class="btn q sm" disabled>${ICON.spinner}<span>${esc(BTI18N.t('ui.loading'))}</span></button>`;
   }
+  if (pack.size == null && !s.loaded) return "";   // a missing file cannot be loaded; a loaded one can still unload
   const act = s.loaded ? "unload" : "load";
   return `<button type="button" class="btn sm" data-act="${act}" data-serve="${esc(alias)}">${act === "unload" ? ICON.unload : ICON.download}<span>${esc(BTI18N.t(act === "unload" ? 'ui.unload' : 'ui.load'))}</span></button>`;
 }
@@ -134,7 +135,9 @@ function downloadBlock(model) {
   if (model.downloaded || !model.pack) return "";
   const rec = downloads[model.id];
   const name = esc(model.name || model.id);
-  if (pending.has(model.id) && !rec) {
+  const waiting = pending.has(model.id) && (!rec || (starting.has(model.id)
+    && rec.state !== "resolving" && rec.state !== "downloading"));
+  if (waiting) {
     return `<div class="mdown"><p class="mprogline"><span class="mstat">${ICON.spinner}<span>${esc(BTI18N.t('models.starting'))}</span></span></p></div>`;
   }
   if (rec && (rec.state === "resolving" || rec.state === "downloading")) {
@@ -316,37 +319,45 @@ async function pollDownloads() {
   clearTimeout(progressTimer);
   progressTimer = null;
   if (!active) return;
+  const seq = ++pollSeq;
   try {
     const r = await fetch("api/model-catalog/downloads", { cache: "no-store", headers: headers() });
+    if (seq !== pollSeq || !active) return;
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     const body = await r.json();
+    if (seq !== pollSeq || !active) return;
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
     BTLock.hide();
     downloads = body.downloads || {};
-    for (const id of Array.from(pending)) if (downloads[id]) pending.delete(id);
+    for (const id of Array.from(pending)) if (downloads[id] && !starting.has(id)) pending.delete(id);
     draw();
-    const running = Object.values(downloads).some(d => d.state === "downloading" || d.state === "resolving");
+    const running = pending.size > 0 || Object.values(downloads).some(d => d.state === "downloading" || d.state === "resolving");
     if (running) { progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS); return; }
     if (Object.values(downloads).some(d => d.state === "done")) refresh();
   } catch (e) {
-    if (active) progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS * 3);
+    if (active && seq === pollSeq) progressTimer = setTimeout(pollDownloads, DOWNLOAD_POLL_MS * 3);
   }
 }
 
 async function requestDownload(id) {
   if (!id || pending.has(id)) return;
   pending.add(id);
+  starting.add(id);
   delete downloads[id];
   draw();
   try {
-    const r = await fetch("api/model-catalog/download", { method: "POST", cache: "no-store",
+    const response = fetch("api/model-catalog/download", { method: "POST", cache: "no-store",
       headers: Object.assign({ "Content-Type": "application/json" }, headers()),
       body: JSON.stringify({ model: id }) });
+    pollDownloads();      // the lookup can take a while: keep showing the resolving record it already holds
+    const r = await response;
     const body = await r.json().catch(() => ({}));
     if (r.status === 401) { BTLock.show(!!apiKey()); throw new Error(BTI18N.t('models.needKey')); }
     if (!r.ok) throw new Error((body.error && body.error.message) || `HTTP ${r.status}`);
+    starting.delete(id);
     pollDownloads();
   } catch (e) {
+    starting.delete(id);
     pending.delete(id);
     downloads[id] = { state: "failed", error: e.message || String(e) };
     draw();
@@ -483,7 +494,7 @@ function onAction(ev) {
 
 function resumePolling() { pollDownloads(); }
 function start() { active = true; draw(); refresh(); resumePolling(); }
-function stop() { active = false; clearTimeout(timer); clearTimeout(progressTimer); progressTimer = null; }
+function stop() { active = false; pollSeq++; clearTimeout(timer); clearTimeout(progressTimer); progressTimer = null; }
 function unlocked() { refresh(); resumePolling(); }
 function state(data) { loaded = statuses(data); if (active) draw(); }
 BTI18N.onChange(() => { if (active) draw(); });
