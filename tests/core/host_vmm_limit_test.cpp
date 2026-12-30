@@ -75,6 +75,9 @@ int run_host_vmm_limit_test() {
         low_nvml.add(1, gib(2.00), true, gib(2.00));
         check(!low_nvml.has_headroom(), "card at NVML 512 MiB headroom triggers rollback");
 
+        low_nvml.add(2, gib(2.00), false, 0);
+        check(!low_nvml.has_headroom(), "a missing peer reading must not hide another card at the NVML limit");
+
         MappedVram no_nvml_ok{0, 0};
         no_nvml_ok.add(0, gib(0.50), false, 0);
         check(no_nvml_ok.has_headroom(), "without NVML, CUDA above 256 MiB keeps headroom");
