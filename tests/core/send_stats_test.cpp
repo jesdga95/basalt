@@ -794,6 +794,59 @@ void layer_split_stages_commit_one_logical_window() {
     });
     t.join();
 }
+
+void later_stage_thread_failed_window_is_discarded() {
+    // The batch pipeline's stage-1 thread runs only later stages (lb_ != 0), so its exec_begin always passes
+    // reset_staging = false.  It never ran a first stage, so window_open stays false on it and every exec_begin
+    // resets - a window that fails after its feeds (its drain never completes, so the call site aborts and
+    // returns before window_end) leaves its samples staged on that thread, and the next good window's exec_begin
+    // discards them instead of committing them.  Mirrors the reviewer's replay: one stage-1 thread, 20 layers,
+    // 10 entries per layer, good -> failed -> good.  Without the reset the failed window's 20 layers and 200
+    // entries leak into the third window (60 layers, 600 entries); with it the interval reports only the two good
+    // windows (40 layers, 400 entries).
+    std::thread t([] {
+        constexpr int kLayers = 20;        // layers the stage-1 thread plans per window
+        constexpr int64_t kEntries = 10;   // expert entries per layer
+        ss::ExecEvents st;
+        // good window 1: plan this thread's layers, resolve, close
+        ss::exec_begin(st, nullptr, false);  // a later stage: no open window on this thread, so it resets
+        for (int i = 0; i < kLayers; ++i) {
+            ss::feed_layer(30000);
+            ss::expert_plan(2, kEntries, 1);
+        }
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        // failed window: feeds staged, the drain fails, the call site aborts and returns before window_end
+        ss::exec_begin(st, nullptr, false);
+        for (int i = 0; i < kLayers; ++i) {
+            ss::feed_layer(30000);
+            ss::expert_plan(2, kEntries, 1);
+        }
+        ss::exec_end(st, nullptr);
+        ss::exec_abort(st);   // the call site's drain-failure path
+        CHECK(ssd::exec_dropped == 1);           // the abandoned measurement is counted dropped
+        CHECK(ssd::t_feed_recorded == kLayers);  // the failed window's feed is still staged, pending
+        // good window 2: this thread's exec_begin resets, discarding the failed window's staged samples
+        ss::exec_begin(st, nullptr, false);
+        CHECK(ssd::t_feed_recorded == 0);         // the failed window's feed discarded
+        CHECK(ssd::t_expert_layers == 0);         // ... and its expert volume
+        for (int i = 0; i < kLayers; ++i) {
+            ss::feed_layer(30000);
+            ss::expert_plan(2, kEntries, 1);
+        }
+        ss::exec_end(st, nullptr);
+        ss::exec_resolve(st);
+        ss::window_end();
+        CHECK(ssd::windows == 2);                         // only the two good windows counted
+        CHECK(ssd::feed_recorded == 2 * kLayers);         // the failed window's 20 layers did not leak in
+        CHECK(ssd::expert_layers == 2 * kLayers);
+        CHECK(ssd::expert_entries_sum == 2 * kLayers * kEntries);
+        CHECK(ssd::exec_recorded == 2);                   // the two good windows' exec samples
+        CHECK(ssd::exec_dropped == 1);                    // the failed window's abort, counted once
+    });
+    t.join();
+}
 #endif
 
 }  // namespace
@@ -824,6 +877,7 @@ int main() {
     tp_batch_peers_commit_one_logical_window();
     tp_batch_excludes_a_failed_peer_and_window();
     layer_split_stages_commit_one_logical_window();
+    later_stage_thread_failed_window_is_discarded();
 #endif
     if (g_fail) return 1;
     std::printf("send_stats_test: all passed\n");
