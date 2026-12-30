@@ -5,6 +5,7 @@
 #include "basalt/core/kv_floor.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/models/gemma4/context_refusal.hpp"
+#include "basalt/models/gemma4/vram_room.hpp"
 
 #include <cstdio>
 #include <string>
@@ -148,6 +149,17 @@ int main() {
               "fp16: fp8 or nvfp4 is suggested when there is room");
         check(basalt::models::context_room_refusal(128000, 3125 * kMiB, 0, 1).find("<1 MiB available after weights") != std::string::npos,
               "a fraction of a MiB is not zero");
+    }
+    {   // Gemma 4 VRAM room: vision_room stays off avail, plan_free falls back to raw_free when avail_after_spare is 0
+        using namespace basalt::models::gemma4;
+        const VramRoom idle = compute_vram_room(1176 * kMiB, 1500 * kMiB, 1024 * kMiB, 0);
+        check(idle.avail == 1176 * kMiB && idle.plan_free == 2200 * kMiB, "reserve-adjusted room and pre-reserve total");
+        const VramRoom vis = compute_vram_room(1176 * kMiB, 1500 * kMiB, 1024 * kMiB, 500 * kMiB);
+        check(vis.avail == 676 * kMiB && vis.plan_free == 2200 * kMiB, "vision workspace subtracted separately from avail");
+        const VramRoom tight_vis = compute_vram_room(300 * kMiB, 1500 * kMiB, 1024 * kMiB, 500 * kMiB);
+        check(tight_vis.avail == 0, "vision workspace past avail clamps to 0");
+        const VramRoom zero = compute_vram_room(0, 900 * kMiB, 1024 * kMiB, 0);
+        check(zero.avail == 0 && zero.plan_free == 900 * kMiB, "zero availability falls back to raw free bytes");
     }
     if (fails == 0) std::printf("kv_floor_test: ok\n");
     return fails == 0 ? 0 : 1;

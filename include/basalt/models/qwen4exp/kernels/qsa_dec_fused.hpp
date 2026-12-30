@@ -60,6 +60,9 @@ struct QsaDecQPost {
     bool rot = false;
     /// 0: the query and indexer query heads; 1: only the query heads; 2: only the indexer query heads (the same bits)
     int part = 0;
+    /// qsa_dec_idx_post only, for one contiguous sequence. Queries are unused while every row selects its prefix.
+    bool skip_identity = false;
+    bool replay_index = false;    // index appends will be replayed on commit
 };
 
 bool qsa_dec_fused_supported(const QsaShapes& s);

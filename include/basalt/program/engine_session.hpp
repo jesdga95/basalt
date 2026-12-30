@@ -21,6 +21,16 @@ struct Done {
     std::string finish;
 };
 
+/// Token bursts use seconds from the batch's start, as do submission and completion.
+struct Burst { double at_s; long long tokens; };
+struct SlotResult {
+    Done d;
+    double submitted_s = 0, completed_s = 0;
+    // Done::wall_s and first_token_s are relative to this slot's submission.
+    long long windows = 0;
+    std::vector<Burst> bursts;
+};
+
 /// The engine started with `--serve`; stdin / stdout are the protocol, stderr goes to a log file.
 class Engine {
 public:
@@ -33,6 +43,9 @@ public:
     /// One GEN request. `keys` are the sampling keys, each with a leading space.
     bool request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d);
     bool slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d);
+    /// Submit a batch of distinct slots and collect their admission and window timings.
+    bool batch_request(const std::string& keys, long long max_new, const std::vector<std::vector<int64_t>>& prompts,
+                       std::vector<SlotResult>& slots, std::string& err);
 
     /// Sends one command line and collects the reply lines up to and including the first that starts with
     /// `end_prefix`. False (with `err`) on an ERR line or when the engine exits first.

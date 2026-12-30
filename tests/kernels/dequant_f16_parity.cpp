@@ -29,6 +29,12 @@ void cpu_q8_0(const uint8_t* b, float* o) { basalt::dequantize_q8_0(b, o); }
 void cpu_iq4_xs(const uint8_t* b, float* o) { basalt::dequantize_iq4_xs(b, o); }
 void cpu_q5_k(const uint8_t* b, float* o) { basalt::dequantize_q5_K(b, o); }
 void cpu_q6_k(const uint8_t* b, float* o) { basalt::dequantize_q6_K(b, o); }
+void cpu_bf16(const uint8_t* b, float* o) {
+    for (int i = 0; i < 32; ++i) {
+        const uint32_t bits = ((uint32_t) b[2 * i] | ((uint32_t) b[2 * i + 1] << 8)) << 16;
+        std::memcpy(o + i, &bits, 4);
+    }
+}
 
 }  // namespace
 
@@ -36,7 +42,8 @@ int main(int argc, char** argv) {
     const int64_t rows = argc > 1 ? std::atoll(argv[1]) : 10240, cols = argc > 2 ? std::atoll(argv[2]) : 2560;
     const int iters = argc > 3 ? std::atoi(argv[3]) : 50;
     const Ty tys[] = {{23, 256, 136, "IQ4_XS", cpu_iq4_xs}, {8, 32, 34, "Q8_0", cpu_q8_0},
-                      {13, 256, 176, "Q5_K", cpu_q5_k}, {14, 256, 210, "Q6_K", cpu_q6_k}};
+                      {13, 256, 176, "Q5_K", cpu_q5_k}, {14, 256, 210, "Q6_K", cpu_q6_k},
+                      {30, 32, 64, "BF16", cpu_bf16}};
     int fails = 0;
     std::mt19937 rng(7);
     for (const Ty& t : tys) {
@@ -44,12 +51,22 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> blk((size_t) (rows * row_bytes));
         for (auto& x : blk) x = (uint8_t) rng();
         // a normal scale in every block (random bytes make NaN/inf scales that the comparison cannot order)
-        for (int64_t b = 0; b < rows * cols / t.be; ++b) {
-            uint8_t* p = blk.data() + (size_t) b * t.bb;
-            const int off = (t.type == 14) ? 208 : 0;
-            const __half h = __float2half(0.001f + (float) (rng() % 1000) * 1e-4f);
-            std::memcpy(p + off, &h, 2);
-            if (t.type == 12 || t.type == 13) { const __half m = __float2half(0.01f); std::memcpy(p + 2, &m, 2); }
+        if (t.type == 30) {
+            for (int64_t i = 0; i < n; ++i) {
+                const float v = -2.0f + (float) (rng() % 4001) * 1e-3f;
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                const uint16_t bf = (uint16_t) (u >> 16);
+                std::memcpy(blk.data() + (size_t) i * 2, &bf, 2);
+            }
+        } else {
+            for (int64_t b = 0; b < rows * cols / t.be; ++b) {
+                uint8_t* p = blk.data() + (size_t) b * t.bb;
+                const int off = (t.type == 14) ? 208 : 0;
+                const __half h = __float2half(0.001f + (float) (rng() % 1000) * 1e-4f);
+                std::memcpy(p + off, &h, 2);
+                if (t.type == 12 || t.type == 13) { const __half m = __float2half(0.01f); std::memcpy(p + 2, &m, 2); }
+            }
         }
         uint8_t* d_b = nullptr;
         uint16_t *d_h = nullptr, *d_h2 = nullptr;
