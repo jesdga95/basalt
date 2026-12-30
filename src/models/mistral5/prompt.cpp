@@ -80,7 +80,7 @@ PromptPath::~PromptPath() {
     close_files();
     routed_close();
     for (cudaEvent_t e : {copied_[0], copied_[1], done_[0], done_[1], staged_, pass_ev_[0], pass_ev_[1], link_ev_[0], link_ev_[1], pass_link_ev_[0], pass_link_ev_[1],
-                          kv_src_ready_, kv_copied_})
+                          ahead_ev_, free_ev_[0], free_ev_[1], kv_src_ready_, kv_copied_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
@@ -417,6 +417,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     int most = most_off();
     off_host_.assign((size_t) NL * NE, nullptr);
     routed_ = most > 0 && rows <= rows_ && routed_pays(rows);
+    off_most_ = most;
+    plan_ahead(routed_ ? rows : 0);
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
@@ -481,7 +483,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // without partial_lend (homes on the card, or non-VMM copies), borrow only the needed tail of ext_ as
         // temporary scratch first; fall back to shrinking all ext_ slots if even the full ext_ tail is not enough.
         if (ext_eligible && !skip_shrink) {
-            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? kRoutedStage : 0)) {
+            if (tier->lend_ext(own + loan_extra, NL, slot, routed_ ? stage_of(NE) : 0)) {
                 ext_lent = true;
                 ext_guard.active = true;
                 extra = loan_extra;
@@ -537,8 +539,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && routed_) {   // no room even for this: the read takes the way of a longer one
-            routed_ = false, round = -1;
+        if (!lent && routed_) {   // no room even for this: without experts ahead, and then the read takes the way of a longer one
+            routed_ = routed_stage_.any();
+            plan_ahead(0);
+            round = -1;
             continue;
         }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them: one chunk fewer
@@ -587,7 +591,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // streams above the floor), the allocations fit outside it. Protect even its last slot.
     const uint64_t loan = tier->lent_bytes();
     const uint64_t sav = savings();
+    off_most_ = most;
     stage_n_ = stage_of(most);
+    routed_stage_.slots = 2 * stage_n_;
     small_ = routed_;   // neither its staging nor its tables hold what a pass needs
     uint64_t free_out_b = 0, need_outside = 1;
     if (direct_staging && loan > 0 && loan <= sav) {
@@ -941,6 +947,10 @@ bool PromptPath::issue(int l, int rows, cudaStream_t st, std::string& err) {
 void PromptPath::start(cudaStream_t st) {
     first_pending_ = staging_ && m_.geo().n_moe > 0 && !routed_;
     pass_rows_ = 0;
+    if (staging_ && routed_) {   // the first layer's experts have the blocks before its choices to arrive
+        cudaEventRecord(free_ev_[0], st);
+        copy_ahead(0);
+    }
     if (!first_pending_) return;
     cudaEventRecord(done_[0], st);   // the previous pass has finished reading both buffers
     cudaEventRecord(done_[1], st);

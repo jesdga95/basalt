@@ -333,6 +333,21 @@ private:
     bool write_tables(cudaStream_t st);
     void experts_routed(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     int stage_of(int off) const;
+    // From a layer's last copy until the next layer's choices are back the link has nothing to do. So the experts that layer most likely
+    // needs come over meanwhile, as many as fit into that time: its rows that chose them find them on the card, the others are split as before.
+    void plan_ahead(int rows);
+    /// Whether nothing but a routed read's experts crosses the link, and without the host. K/V it holds would come behind the experts ahead: all
+    /// copies in share one queue, and the wait would look like time in which the link was free.
+    bool link_free() const { return all_locked_ && !m_.kv_host_vmm(); }
+    void copy_ahead(int l);
+    uint8_t* routed_slot(int k) const { return staging_ + (size_t) k * m_.stage_slot(); }
+    RoutedStage routed_stage_;
+    int off_most_ = 0;                              // the most experts a layer has off the card while the path is open
+    int ahead_layer_ = -1;                          // the layer that ahead_ is for: its experts by slot,
+    std::vector<int32_t> ahead_, ahead_hit_;        // and the slots of those its rows chose
+    cudaEvent_t ahead_ev_ = nullptr;                // the experts ahead have landed
+    cudaEvent_t free_ev_[2] = {nullptr, nullptr};   // the link is free: a layer's own copies have landed, until the next choices are back
+    uint64_t r_ahead_ = 0, r_ahead_hit_ = 0;
     struct PoolPair {
         int pair, expert;      // [row * n_used + choice]
         const uint8_t* blob;   // the expert in RAM

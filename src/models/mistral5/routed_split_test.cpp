@@ -2,9 +2,12 @@
 // pays for on a slow and on a fast link (routed_split.hpp).
 #include "models/mistral5/routed_split.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 using namespace basalt::models::mistral5;
 
@@ -72,6 +75,80 @@ int main() {
     std::vector<uint8_t> held = off;
     for (int e = 0; e < 40; ++e) held[(size_t) e] = 0;
     check(seen.expect(0, held.data(), 4096, 256, JOB, 0.5, 0.07).pool_rows < 4096 * K / 20, "experts on the card are not counted");
+
+    // the experts a layer gets while the card works towards its choices: the likeliest off the card, as many as the link brings meanwhile
+    std::vector<int32_t> next;
+    seen.likely(0, [](int) { return true; }, 40, next);
+    check(next.size() == 40 && next.front() == 0 && next.back() == 39, "the experts the reads before chose come first");
+    seen.likely(0, [&](int e) { return held[(size_t) e] != 0; }, 8, next);
+    check(next.size() == 8 && next.front() == 40, "none that is on the card already");
+    seen.likely(0, [](int e) { return e < 3; }, 8, next);
+    check(next.size() == 3, "no more than are off the card");
+    const RoutedSplit late = seen.expect(0, off.data(), 4096, 256, JOB, 0.5, 0.07), early = seen.expect(0, off.data(), 4096, 256, JOB, 0.5, 0.07, 40);
+    check(early.pool_units < late.pool_units && early.pool_rows < 4096 * K / 20, "the pool and the link are spared those that came ahead");
+    const RoutedSplit none_left = seen.expect(0, off.data(), 4096, 256, JOB, 0.5, 0.07, NE);
+    check(none_left.copies == 0 && none_left.pool_rows == 0, "all of them ahead: nothing is left to split");
+
+    // as many as the link brings in the time it was free before the layer's choices, by the rows, the reads before at half the weight
+    RoutedChoices timed;
+    timed.open(2, NE, K);
+    check(timed.ahead(0, 1000, 0.07) == 0, "none before the layer's first read");
+    timed.saw(0, busy, 1000, 5);
+    check(timed.ahead(0, 1000, 0.07) == 71 && timed.ahead(0, 500, 0.07) == 35, "what fits into the time, less for fewer rows");
+    check(timed.ahead(0, 100000, 0.07) == RoutedStage::kAhead, "no more than the staging has room for");
+    check(timed.ahead(1, 1000, 0.07) == 0, "every layer has its own time");
+    check(timed.ahead(0, 1000, 0) == 0 && timed.ahead(0, 1000, -1) == 0, "none on a link that was not timed");
+    timed.saw(0, busy, 1000, 2);
+    check(timed.ahead(0, 1000, 0.01) == 200 && timed.ahead(0, 1000, 0.03) == 100, "two thirds of the last read's time and one of that before");
+    timed.saw(0, busy, 1000);
+    check(timed.ahead(0, 1000, 0.03) < 100, "a read whose time could not be taken lowers it");
+
+    // reads of different lengths tell what a layer takes whatever its rows
+    RowTime both;
+    check(!both.known() && both.at(1000) == 0, "nothing is known before the first read");
+    both.saw(130, 1.0 + 130 * 0.002);
+    check(near(both.at(1300), 12.6), "one length: all of it goes with the rows");
+    both.saw(2000, 1.0 + 2000 * 0.002);
+    check(std::fabs(both.at(1000) - 3.0) < 1e-6 && std::fabs(both.at(130) - 1.26) < 1e-6 && std::fabs(both.at(4000) - 9.0) < 1e-6, "two lengths: a part for every row and a part for none");
+    RowTime falls;
+    falls.saw(500, 4), falls.saw(1500, 3);
+    check(falls.at(100) >= 3 && falls.at(100) <= 4 && falls.at(10000) <= 4, "a time that did not grow with the rows does not grow with them");
+    RowTime steep;
+    steep.saw(500, 1), steep.saw(1000, 4);
+    check(steep.at(0) >= 0 && steep.at(100) >= 0, "never less than none");
+
+    // the staging: what a layer's rows read never lies where the next layer's experts arrive, and all that is left to copy in has room
+    uint32_t rnd = 1;
+    const auto next_int = [&rnd](int n) { return (int) ((rnd = rnd * 1664525u + 1013904223u) >> 8) % n; };
+    bool apart = true, inside = true, enough = true, exact = true;
+    for (int round = 0; round < 2000; ++round) {
+        const int off = 1 + next_int(NE), layers = 1 + next_int(6);
+        RoutedStage stage;
+        for (int l = 0; l < layers; ++l) stage.ahead.push_back(std::min(off, next_int(RoutedStage::kAhead + 1)));
+        stage.ahead.push_back(0);
+        stage.slots = stage.need(off);
+        exact = exact && stage.slots <= 2 * off;
+        RoutedStage as_open = stage;
+        as_open.fit(off);
+        exact = exact && as_open.ahead == stage.ahead;
+        if (round % 2) stage.slots = std::max(1, stage.slots - next_int(stage.slots)), stage.fit(off);   // a staging opened for a shorter read
+        for (int l = 0; l < layers; ++l) {
+            const int got = stage.ahead[(size_t) l], own = stage.own_room(l, got);
+            enough = enough && (round % 2 || own >= std::min(off - got, RoutedStage::kOwn));
+            std::vector<int> used((size_t) stage.slots, 0);
+            const auto take = [&](int at) {
+                if (at < 0 || at >= stage.slots) inside = false;
+                else apart = apart && ++used[(size_t) at] == 1;
+            };
+            for (int k = 0; k < got; ++k) take(stage.ahead_at(l, k));
+            for (int k = 0; k < own; ++k) take(stage.own_at(l, k));
+            for (int k = 0; k < stage.ahead[(size_t) l + 1]; ++k) take(stage.ahead_at(l + 1, k));
+        }
+    }
+    check(apart, "no slot is written while a layer still reads it");
+    check(inside, "every slot is inside the staging");
+    check(enough, "a layer has room for every expert left to copy in, or for kOwn of them");
+    check(exact, "never more than two layers' experts, and a plan that fits stays as it is");
 
     // a layer of a card with a slow link and most experts off it, and of one with a fast link and fewer off it
     const auto pays = [&](int n, double copy_ms, int n_off, double card_ms_a_row) {
