@@ -235,9 +235,11 @@ void PrefillFfnImpl::plan_peer() {
 // the pinned ring. Piece `seq` of that order sits in ring slot seq % ring_pieces_; a slot is read again once the copy
 // out of it is done. The card's layers, in its order: l is the tier's index too.
 bool PrefillFfnImpl::start_ahead() {
-    // With file-backed experts the ahead reader fetches even groups that receive no tokens.
-    // Use the routed list for disk reads on a single card.
-    if (!tier_->peer() && tier_->spill().experts > 0) return false;
+    // A wide solo read in a batch can cross kAheadPairs. With spill, stage only routed experts
+    // instead of reading the entire file tier, including groups that receive no tokens.
+    if (m_.sessions() > 1 && m_.cards() == 1 && !tier_->peer() && tier_->spill().experts > 0 &&
+        !m_.tiers().reproducible)
+        return false;
     const int nl = run_layers_;
     plan_peer();
     pf_idx_.assign((size_t) nl, std::vector<int32_t>((size_t) g_.n_expert, -1));
