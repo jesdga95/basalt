@@ -87,7 +87,8 @@ model::Result Session::read_image_group(const model::PrefillImageSpan* images, i
     // The ordinary text read registers this span exactly once. Defer it until every shared layer has completed so a
     // declined, stopped or failed grouped read cannot publish future dynamic-vocabulary tokens.
     if (text) {
-        m_.draft_ctx(text->tokens, text->n_tokens, -1, stream_);
+        if (!m_.draft_ctx(text->tokens, text->n_tokens, -1, stream_))
+            return {model::Status::Error, "mistral5: the draft vocabulary update failed"};
         if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess)
             return {model::Status::Error, "mistral5: the text's draft context failed: " + core::cuda_error_text(e)};
     }
