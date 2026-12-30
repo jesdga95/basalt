@@ -124,6 +124,7 @@ public:
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
     ngram::PleReader& engram_reader() const { return *engram_; }
+    const char* ple_io() const { return engram_ ? (engram_ram_.data() ? "ram" : "direct") : ""; }
     int experts_fd() const { return experts_fd_; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.

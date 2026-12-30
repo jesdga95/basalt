@@ -72,7 +72,7 @@ class Startup(unittest.TestCase):
                     mock.patch.object(server, "signal"), \
                     mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
                         "args": [], "engine_bin": str(eng), "log": None, "tokenizer": tok, "model_name": spec.alias or Path(spec.path).name}), \
-                    mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
+                    mock.patch("serve.start_models.model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
                     mock.patch.object(server, "flag_refused", side_effect=refused or (lambda *a: False)), \
                     mock.patch.object(server, "engine_flags_of", return_value={"--kv", "--max-context", "--spec", "--pool-workers"}), \
                     mock.patch.object(server, "Registry", Spy), mock.patch.object(server.threading, "Thread", thread), \

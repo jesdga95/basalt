@@ -26,6 +26,102 @@ namespace bk = basalt::kernels;
 
 namespace {
 
+// The small-window path keeps only the codes and scales. Check both planes and
+// the final product, including inputs exactly at quantization half steps.
+void test_output_q8() {
+    auto saved_rng = rng;
+    constexpr int E = 3072;
+    cudaStream_t st = nullptr;
+    cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+    for (int K : {8192, 16384}) {
+        const int blocks = K / 32;
+        std::vector<int8_t> weights(E * K + 2 * E * blocks);
+        for (int i = 0; i < E * K; ++i) weights[i] = int8_t(int(rng() % 255) - 127);
+        std::vector<uint16_t> scales(E * blocks);
+        for (auto& s : scales) s = f2h(float(1 + rng() % 32) / 1024.f);
+        std::memcpy(weights.data() + E * K, scales.data(), scales.size() * 2);
+        auto* w = dev(weights);
+        for (int R : {2, 3}) {
+            const int n = R * K;
+            auto x = randn(n), gate = randn(n, 2.f);
+            for (int i = 0; i < K; i += 32) {
+                const float a = i == 0 ? 0.f : i == 32 ? 1.e8f : std::fabs(x[i]);
+                std::fill_n(gate.begin() + i, 32, 30.f);
+                x[i] = a;
+                for (int j = 1; j < 32; ++j)
+                    x[i + j] = (a / 127.f) * (float(rng() % 126) + .5f) * (j & 1 ? -1.f : 1.f);
+            }
+            auto* g = dev(gate);
+            auto* u = dev(x);
+            auto* v = dev(x);
+            auto* a = devf(R * E);
+            auto* b = devf(R * E);
+            const size_t bytes = bk::native_q8_1_bytes(K, R);
+            auto* qa = dev(std::vector<int8_t>(bytes));
+            auto* qb = dev(std::vector<int8_t>(bytes));
+            // dev() stages pageable uploads on the default stream. The test stream is non-blocking.
+            failures += cudaStreamSynchronize(nullptr) != cudaSuccess;
+            mul_sigmoid(g, u, n, st);
+            bk::native_quantize_q8_1(u, qa, K, R, st);
+            bk::native_q8_planes_mmvq(w, qa, a, K, E, R, st);
+            for (int r : {1, 4}) failures += try_output_q8(w, g, v, qb, b, r, K, E, st);
+            bool same = try_output_q8(w, g, v, qb, b, R, K, E, st);
+            same &= cudaStreamSynchronize(st) == cudaSuccess;
+            auto ref = host(a, R * E), got = host(b, R * E);
+            auto q = host(qa, bytes), p = host(qb, bytes);
+            for (int i = 0; i < n / 32; ++i) {
+                same &= !std::memcmp(&q[36 * i], &p[n + 2 * i], 2);
+                same &= !std::memcmp(&q[36 * i + 4], &p[32 * i], 32);
+            }
+            same &= !std::memcmp(got.data(), ref.data(), got.size() * sizeof(float));
+            for (float z : got) same &= std::isfinite(z);
+            // Move each token through every position of both window widths.
+            if (R == 3) {
+                for (int shift = 1; shift <= R; ++shift) {
+                    std::rotate(gate.begin(), gate.begin() + K, gate.end());
+                    std::rotate(x.begin(), x.begin() + K, x.end());
+                    same &= cudaMemcpyAsync(g, gate.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                    same &= cudaMemcpyAsync(v, x.data(), n * sizeof(float), cudaMemcpyHostToDevice, st) == cudaSuccess;
+                    for (int width : {2, 3}) {
+                        same &= try_output_q8(w, g, v, qb, b, width, K, E, st);
+                        same &= cudaStreamSynchronize(st) == cudaSuccess;
+                        const auto moved = host(b, width * E);
+                        for (int t = 0; t < width; ++t)
+                            same &= !std::memcmp(&moved[t * E], &ref[((t + shift) % R) * E], E * sizeof(float));
+                    }
+                }
+            }
+            std::printf("output Q8 %d x %d same bits %s, hash %016llx\n", R, K, same ? "ok" : "FAIL",
+                        (unsigned long long) fnv(got));
+            failures += !same;
+            std::vector<double> cpu(R * E);
+            for (int t = 0; t < R; ++t) {
+                for (int row = 0; row < E; ++row) {
+                    for (int j = 0; j < blocks; ++j) {
+                        const int wi = row * blocks + j, xi = (t * blocks + j) * 36;
+                        uint16_t scale;
+                        std::memcpy(&scale, &q[xi], 2);
+                        int dot = 0;
+                        for (int k = 0; k < 32; ++k) dot += weights[wi * 32 + k] * q[xi + 4 + k];
+                        cpu[t * E + row] += double(h2f(scale)) * h2f(scales[wi]) * dot;
+                    }
+                }
+            }
+            report("output Q8 vs CPU", got, cpu, 1.e-5);
+            cudaFree(g);
+            cudaFree(u);
+            cudaFree(v);
+            cudaFree(a);
+            cudaFree(b);
+            cudaFree(qa);
+            cudaFree(qb);
+        }
+        cudaFree(w);
+    }
+    cudaStreamDestroy(st);
+    rng = saved_rng;
+}
+
 void test_hc() {
     const int E = 3072, T = 3;
     for (int n_mix : {8, 4}) {
@@ -566,6 +662,7 @@ int main() {
         std::printf(failures ? "FAILED\n" : "all ok\n");
         return failures ? 1 : 0;
     }
+    test_output_q8();
     test_hc();
     test_add_norm_rows();
     test_gemv();

@@ -1,8 +1,8 @@
 // The prompt path's MXFP8 experts (type 46 at N x FF, gate, up and down) on the FP8 block-scaled tensor cores
 // (prefill/moe_mxfp8.hpp), the weights read in place from the blobs: the tokens' activations as MXFP8 once per layer,
-// gate/up with the SwiGLU into FP32 H rows, H to MXFP8, down into Dm's FP32 rows. Every chunk size takes it: the
-// streamed walk's layers grouped on the GPU (mx8_flat, no host sync), the others in the host-planned groups of
-// Group::compute_mx8.
+// gate/up with fused SwiGLU + MXFP8 quantization into H planes (or FP32 H + quantize_range when an adapter needs FP32
+// H), down into Dm's FP32 rows. Every chunk size takes it: the streamed walk's layers grouped on the GPU (mx8_flat,
+// no host sync), the others in the host-planned groups of Group::compute_mx8.
 #include "experts.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/log.hpp"
@@ -19,7 +19,7 @@ namespace {
 // the products of n experts whose blob addresses `t` holds: rows bounds[0] .. bounds[n] (device, absolute rows of the
 // layer; at most max_rows of them), gate/up reading token src[row] of the activation planes
 void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bounds, int64_t max_rows, const int32_t* src,
-                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, cudaStream_t cs) {
+                  int64_t tokens, int64_t rows_total, size_t down_off, float* dm, cudaStream_t cs, bool need_hf = false) {
     const int n = t.n;
     mxfp8::write_table(t, p.blobs, cs);
     mxfp8::plan_blocks(bounds, n, p.blk_off, cs);
@@ -35,11 +35,17 @@ void mx8_products(const Mx8Ptrs& p, const mxfp8::BlobTable& t, const int32_t* bo
     gu.blk_off = p.blk_off;
     gu.blocks = blocks;
     gu.ids = src;
-    gu.dst = p.hf;
-    gu.ld_dst = FF;
     gu.swiglu = true;
-    mxfp8::run(gu, cs);
-    mxfp8::quantize_range(p.hf, FF, FF, p.ha, rows_total, bounds, bounds + n, max_rows, cs);
+    if (!need_hf) {
+        gu.swiglu_act = p.ha;
+        gu.swiglu_rows = rows_total;
+        mxfp8::run(gu, cs);
+    } else {
+        gu.dst = p.hf;
+        gu.ld_dst = FF;
+        mxfp8::run(gu, cs);
+        mxfp8::quantize_range(p.hf, FF, FF, p.ha, rows_total, bounds, bounds + n, max_rows, cs);
+    }
     mxfp8::Product dn;
     dn.blobs = p.blobs;
     dn.w_off = down_off;
@@ -103,7 +109,7 @@ bool Prefill::Run::Chunk::Experts::mx8_flat() {
             if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
-        mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs);
+        mx8_products(p, t, off_dev + e0, T * K, m.src_dev, T, T * K, f.down_off, m.Dm, m.cs, chunk.expert_steps);
         if (chunk.expert_steps) {
             std::vector<int32_t> of((size_t) t.n);
             for (int i = 0; i < t.n; ++i) of[(size_t) i] = e0 + i;
@@ -129,7 +135,8 @@ bool Prefill::Run::Chunk::Experts::Group::mx8_flush() {
     for (int i = 0; i < fp4_n; ++i) t.blob[i] = fp4_blob[i];
     // prepare_products' absolute bounds of the walk's experts: the group's rows are contiguous
     const int64_t rows = m.bounds_host[fp4_j0 + (size_t) fp4_n] - m.bounds_host[fp4_j0];
-    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs);
+    mx8_products(p, t, m.bounds_dev + fp4_j0, rows, m.src_dev, T, T * K, lay.fmt[(size_t) l].down_off, m.Dm, m.cs,
+                 chunk.expert_steps);
     chunk.adapt_experts(l, order.data() + fp4_j0, t.n, rows, m.bounds_dev + fp4_j0, p.hf, basalt::adapter::Num::F32, 0, m.Dm,
                         basalt::adapter::Num::F32);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
