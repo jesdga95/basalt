@@ -37,6 +37,7 @@ target_link_libraries(model_xing41 PUBLIC
     xing41_kernels
     core
     kernels
+    stq_dense_kernels
     mmq
     expert_tier
     cublas_library

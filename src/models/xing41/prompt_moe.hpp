@@ -172,6 +172,10 @@ private:
     int32_t* stq_ident_ = nullptr;
     void* stq_fused_scr_ = nullptr;
     void* stq_fused_plan_ = nullptr;
+    uint32_t* stq_v8_plan_ = nullptr;
+    uint32_t* stq_v8_plan_h_ = nullptr;
+    size_t stq_v8_plan_words_ = 0;
+    int stq_v8_max_rows_ = 0;
     uint64_t stq_blob_seq_ = 0;
     uint64_t stq_dq_seq_ = 0;
     uint64_t stq_fused_seq_ = 0;

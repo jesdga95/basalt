@@ -4,7 +4,9 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/ggml/ggml.h"
 
+#include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 
 namespace basalt::models::xing41 {
@@ -122,6 +124,137 @@ bool supported_expert_pair(int gu, int dn) noexcept {
         }
     };
     return is_native(gu) && is_native(dn);
+}
+
+bool is_dense_stq_protected(const std::string& name) noexcept {
+    if (name == "token_embd.weight" || name == "output.weight" || name == "output_norm.weight") return true;
+    auto ends = [&](const char* suf) {
+        const size_t sl = std::strlen(suf);
+        return name.size() >= sl && name.compare(name.size() - sl, sl, suf) == 0;
+    };
+    return ends(".attn_kv_b.weight") || ends(".indexer.weights_proj.weight") || ends(".ffn_gate_inp.weight") ||
+           ends(".ffn_exp_probs_b") || name.find("norm") != std::string::npos;
+}
+
+bool parse_dense_stq(const Json& meta, Pack& p, const std::string& path, std::string& err) {
+    const Json* ds = meta.get("dense_stq");
+    if (!ds) return true;
+    if (!ds->is_object()) {
+        err = path + ": meta.dense_stq must be an object";
+        return false;
+    }
+    const Json* sec_j = ds->get("section");
+    const Json* tens_j = ds->get("tensors");
+    if (!sec_j || !sec_j->is_string() || !tens_j || !tens_j->is_object()) {
+        err = path + ": meta.dense_stq missing section or tensors";
+        return false;
+    }
+    const core::ModelFile::Section* sec = p.file.find(sec_j->s);
+    if (!sec) {
+        err = path + ": meta.dense_stq references missing section '" + sec_j->s + "'";
+        return false;
+    }
+    if (const Json* had = ds->get("hadamard")) {
+        if (!had->is_number() || (int) had->num() != 128) {
+            err = path + ": meta.dense_stq hadamard must be 128";
+            return false;
+        }
+    }
+    if (const Json* to = ds->get("tile_order")) {
+        if (!to->is_string() || to->s != "pair_major") {
+            err = path + ": meta.dense_stq tile_order must be pair_major";
+            return false;
+        }
+    }
+    if (const Json* cd = ds->get("codebook_digest")) {
+        if (!cd->is_string() || cd->s != "c089b4eb") {
+            err = path + ": meta.dense_stq codebook_digest must be c089b4eb";
+            return false;
+        }
+    }
+    const Json* cb = ds->get("codebook");
+    if (cb && (!cb->is_string() ||
+               (cb->s != "pair1-w16-v1" && cb->s != "pair1-w18-v1" && cb->s != "pair1-w16+w18-v1"))) {
+        err = path + ": meta.dense_stq invalid codebook '" + (cb->is_string() ? cb->s : "") + "'";
+        return false;
+    }
+
+    bool has_w16 = false, has_w18 = false;
+    for (const auto& [name, jt] : tens_j->members) {
+        if (!jt.is_object()) {
+            err = path + ": meta.dense_stq tensor '" + name + "' must be an object";
+            return false;
+        }
+        if (is_dense_stq_protected(name)) {
+            err = path + ": meta.dense_stq refuses protected tensor '" + name + "'";
+            return false;
+        }
+        int tid = 0;
+        uint64_t off = 0, in_d = 0, out_d = 0;
+        const std::string ctx = path + " dense_stq " + name;
+        if (!req_int(jt, "type_id", tid, ctx, err) || !req_u64(jt, "offset", off, ctx, err) ||
+            !req_u64(jt, "in", in_d, ctx, err) || !req_u64(jt, "out", out_d, ctx, err)) {
+            return false;
+        }
+        int rate_n = 0, win = 16;
+        if (!parse_dense_stq_type(tid, rate_n, win)) {
+            err = ctx + ": unsupported dense STQ type_id " + std::to_string(tid);
+            return false;
+        }
+        if (in_d == 0 || out_d == 0 || (in_d % 128) != 0 || (out_d % 128) != 0) {
+            err = ctx + ": dims (" + std::to_string(in_d) + "x" + std::to_string(out_d) + ") must be multiples of 128";
+            return false;
+        }
+        const uint64_t trellis_b = (out_d * in_d * (uint64_t) rate_n) / 128ull;
+        const uint64_t blob_b = trellis_b + 2ull * in_d + 2ull * out_d;
+        if (off > sec->bytes || blob_b > sec->bytes - off) {
+            err = ctx + ": exceeds section '" + sec_j->s + "'";
+            return false;
+        }
+        const bool is_mtp = name.rfind("mtp.", 0) == 0;
+        if (is_mtp && !p.mtp.present) continue;
+        auto& dst_map = is_mtp ? p.mtp.tensors : p.tensors;
+        auto it = dst_map.find(name);
+        if (it != dst_map.end()) {
+            uint64_t prev_out = 1;
+            for (size_t a = 1; a < it->second.shape.size(); ++a) prev_out *= it->second.shape[a];
+            if (it->second.shape.empty() || it->second.shape[0] != in_d || prev_out != out_d) {
+                err = ctx + ": shape disagrees with existing tensor entry";
+                return false;
+            }
+        }
+        TensorRef tr;
+        tr.name = name;
+        tr.type = tid;
+        tr.shape = {in_d, out_d};
+        tr.offset = sec->offset + off;
+        tr.bytes = blob_b;
+        tr.dense_stq = true;
+        tr.stq_rate_n = rate_n;
+        tr.stq_window = win;
+        dst_map[name] = std::move(tr);
+
+        has_w16 = has_w16 || (win == 16);
+        has_w18 = has_w18 || (win == 18);
+        p.has_dense_stq = true;
+        p.dense_stq_max_k = std::max<int64_t>(p.dense_stq_max_k, (int64_t) in_d);
+        p.dense_stq_max_out = std::max<int64_t>(p.dense_stq_max_out, (int64_t) out_d);
+        if (name.find("ffn_gate") != std::string::npos || name.find("ffn_up") != std::string::npos) {
+            p.dense_stq_max_ff = std::max<int64_t>(p.dense_stq_max_ff, (int64_t) out_d);
+        } else if (name.find("ffn_down") != std::string::npos) {
+            p.dense_stq_max_ff = std::max<int64_t>(p.dense_stq_max_ff, (int64_t) in_d);
+        }
+    }
+    if (cb && p.has_dense_stq) {
+        const std::string want = (has_w16 && has_w18) ? "pair1-w16+w18-v1"
+                                                      : (has_w18 ? "pair1-w18-v1" : "pair1-w16-v1");
+        if (cb->s != want) {
+            err = path + ": meta.dense_stq codebook '" + cb->s + "' disagrees with tensor windows (expected '" + want +
+                  "')";
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -492,6 +625,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         p.mtp.experts_range = core::FileRange(path, ms->offset + exp_off, total_exp_bytes);
         p.mtp.present = true;
     }
+
+    if (!parse_dense_stq(meta, p, path, err)) return false;
 
     return true;
 }

@@ -73,7 +73,25 @@ struct TensorRef {
     std::vector<uint64_t> shape;   ///< GGUF order, innermost first
     uint64_t offset = 0;           ///< absolute file offset
     uint64_t bytes = 0;
+    bool dense_stq = false;        ///< true when backed by meta.dense_stq (PAIR1 trellis + suh + svh)
+    int stq_rate_n = 0;            ///< even PAIR1 rate in 24..64 when dense_stq == true
+    int stq_window = 16;           ///< 16 (W16) or 18 (W18) when dense_stq == true
 };
+
+/// True when `type_id` is a dense STQ-PAIR1 type (192..212 W16 n24..64, or 217..227 W18 n44..64).
+inline bool parse_dense_stq_type(int type_id, int& rate_n, int& window) noexcept {
+    if (type_id >= 192 && type_id <= 212) {
+        rate_n = 24 + 2 * (type_id - 192);
+        window = 16;
+        return true;
+    }
+    if (type_id >= 217 && type_id <= 227) {
+        rate_n = 44 + 2 * (type_id - 217);
+        window = 18;
+        return true;
+    }
+    return false;
+}
 
 /// True when `type` is an EXL3 or STQ-PAIR1 trellis expert format.
 inline bool is_stq_type(int type) noexcept {
@@ -132,6 +150,10 @@ struct Pack {
     std::vector<ExpertLayer> experts;   ///< indexed by layer [0..n_layers-1]; present=false for dense layers
     core::FileRange experts_range;
     MtpPack mtp;
+    bool has_dense_stq = false;
+    int64_t dense_stq_max_k = 0;
+    int64_t dense_stq_max_out = 0;
+    int64_t dense_stq_max_ff = 0;
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

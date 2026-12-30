@@ -5,6 +5,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "models/xing41/cache.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/model.hpp"
@@ -24,7 +25,114 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
+kernels::StqDenseMat make_stq_mat(const DevTensor& w, int N, int K) {
+    const auto* base = static_cast<const uint8_t*>(w.ptr);
+    const size_t trellis_b = ((size_t) N * (size_t) K * (size_t) w.stq_rate_n) / 128u;
+    const auto* suh = reinterpret_cast<const uint16_t*>(base + trellis_b);
+    const auto* svh = suh + K;
+    kernels::StqDenseMat m;
+    m.trellis = base;
+    m.suh = suh;
+    m.svh = svh;
+    m.rows = N;
+    m.K = K;
+    m.rate_n = w.stq_rate_n;
+    m.window = w.stq_window;
+    return m;
+}
+
 }  // namespace
+
+bool XingForward::init_dense_stq_decode(std::string& err) {
+    if (stq_dec_base_) return true;
+    const Pack& p = model_.pack();
+    if (!p.has_dense_stq) return true;
+    const int64_t mk = std::max<int64_t>({p.dense_stq_max_k, p.dense_stq_max_ff, 128});
+    const int64_t mo = std::max<int64_t>({p.dense_stq_max_out, p.dense_stq_max_ff, 128});
+    const size_t bytes = kernels::stq_decode_scratch_bytes(kExpertRows, mk, mo);
+    if (!ck(cudaMalloc(&stq_dec_base_, bytes), "dense STQ decode scratch", err)) return false;
+    kernels::stq_decode_scratch_init(stq_dec_scr_, stq_dec_base_, kExpertRows, mk, mo);
+    held_bytes_ += bytes;
+    return true;
+}
+
+void XingForward::free_dense_stq_prompt_scratch() {
+    if (stq_pmt_base_) {
+        cudaFree(stq_pmt_base_);
+        stq_pmt_base_ = nullptr;
+    }
+    stq_pmt_scr_ = kernels::StqPromptScratch{};
+    stq_pmt_bytes_ = 0;
+    stq_pmt_rows_ = 0;
+}
+
+void XingForward::free_dense_stq_scratch() {
+    free_dense_stq_prompt_scratch();
+    if (stq_dec_base_) {
+        cudaFree(stq_dec_base_);
+        stq_dec_base_ = nullptr;
+    }
+    stq_dec_scr_ = kernels::StqDecodeScratch{};
+}
+
+bool XingForward::proj_dense_stq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err) {
+    cudaStream_t st = model_.stream(card_);
+    const kernels::StqDenseMat m = make_stq_mat(w, N, K);
+    if (T <= kMmvqCols) {
+        if (!stq_dec_base_ && !init_dense_stq_decode(err)) return false;
+        kernels::stq_dense_gemm(m, x, /*x_bf16=*/false, y, N, T, stq_dec_scr_, st);
+        return true;
+    }
+    const int chunk = std::min(T, kAttStripe);
+    if (!stq_pmt_base_ || stq_pmt_rows_ < chunk) {
+        free_dense_stq_prompt_scratch();
+        const Pack& p = model_.pack();
+        const int64_t me = std::max<int64_t>({p.dense_stq_max_k, (int64_t) K, 128});
+        const int64_t mf = std::max<int64_t>({p.dense_stq_max_ff, (int64_t) chunk, 128});
+        const size_t bytes = kernels::stq_prompt_scratch_bytes(chunk, me, mf);
+        if (!ck(cudaMalloc(&stq_pmt_base_, bytes), "dense STQ prompt scratch", err)) return false;
+        kernels::stq_prompt_scratch_init(stq_pmt_scr_, stq_pmt_base_, chunk, me, mf);
+        stq_pmt_bytes_ = bytes;
+        stq_pmt_rows_ = chunk;
+    }
+    for (int t0 = 0; t0 < T; t0 += stq_pmt_rows_) {
+        const int nt = std::min(stq_pmt_rows_, T - t0);
+        kernels::stq_prompt_gemm(m, x + (size_t) t0 * (size_t) K, /*x_bf16=*/false, y + (size_t) t0 * (size_t) N, N,
+                                 nt, stq_pmt_scr_, st);
+    }
+    return true;
+}
+
+bool XingForward::run_dense_stq_mlp(const DevTensor& wg, const DevTensor& wu, const DevTensor& wd, const float* x,
+                                    float* y, int T, int ff_dim, int embd_dim, std::string& err) {
+    cudaStream_t st = model_.stream(card_);
+    const kernels::StqDenseMat mg = make_stq_mat(wg, ff_dim, embd_dim);
+    const kernels::StqDenseMat mu = make_stq_mat(wu, ff_dim, embd_dim);
+    const kernels::StqDenseMat md = make_stq_mat(wd, embd_dim, ff_dim);
+    if (T <= kMmvqCols) {
+        if (!stq_dec_base_ && !init_dense_stq_decode(err)) return false;
+        kernels::stq_dense_mlp(mg, mu, md, x, /*x_bf16=*/false, y, embd_dim, T, stq_dec_scr_, st);
+        return true;
+    }
+    const int chunk = std::min(T, kAttStripe);
+    if (!stq_pmt_base_ || stq_pmt_rows_ < chunk) {
+        free_dense_stq_prompt_scratch();
+        const Pack& p = model_.pack();
+        const int64_t me = std::max<int64_t>({p.dense_stq_max_k, (int64_t) embd_dim, 128});
+        const int64_t mf = std::max<int64_t>({p.dense_stq_max_ff, (int64_t) ff_dim, (int64_t) chunk, 128});
+        const size_t bytes = kernels::stq_prompt_scratch_bytes(chunk, me, mf);
+        if (!ck(cudaMalloc(&stq_pmt_base_, bytes), "dense STQ prompt scratch", err)) return false;
+        kernels::stq_prompt_scratch_init(stq_pmt_scr_, stq_pmt_base_, chunk, me, mf);
+        stq_pmt_bytes_ = bytes;
+        stq_pmt_rows_ = chunk;
+    }
+    for (int t0 = 0; t0 < T; t0 += stq_pmt_rows_) {
+        const int nt = std::min(stq_pmt_rows_, T - t0);
+        kernels::stq_prompt_mlp(mg, mu, md, x + (size_t) t0 * (size_t) embd_dim, /*x_bf16=*/false,
+                                y + (size_t) t0 * (size_t) embd_dim, embd_dim, nt, stq_pmt_scr_, st);
+    }
+    return true;
+}
 
 void XingGraphCache::clear(int device) {
     bool any = false;
@@ -51,6 +159,22 @@ bool XingForward::ensure_batch_logits(std::string& err) {
     const size_t bytes = (size_t) kExpertRows * (size_t) geo_.n_vocab * sizeof(float);
     if (!ck(cudaMalloc(reinterpret_cast<void**>(&batch_logits_), bytes), "batch logits", err)) return false;
     held_bytes_ += bytes;
+    return true;
+}
+
+bool XingForward::ensure_scores_buf(int rows, int stride, std::string& err) {
+    const size_t need = (size_t) rows * (size_t) stride;
+    if (need <= idx_scores_floats_) return true;
+    if (idx_scores_) {
+        invalidate_graphs();
+        cudaFree(idx_scores_);
+        idx_scores_ = nullptr;
+        idx_scores_floats_ = 0;
+        idx_graph_stride_ = 0;
+    }
+    if (!ck(cudaMalloc(reinterpret_cast<void**>(&idx_scores_), need * sizeof(float)), "indexer scores", err))
+        return false;
+    idx_scores_floats_ = need;
     return true;
 }
 

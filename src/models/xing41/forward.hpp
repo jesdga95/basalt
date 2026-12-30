@@ -3,6 +3,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "models/xing41/kernels/mla_dsa.hpp"
 #include "models/xing41/pack.hpp"
 
@@ -180,6 +181,12 @@ private:
               bool q8_ready = false, const void* q8_override = nullptr);
     bool proj_mmq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err,
                   bool xq_ready = false);
+    bool init_dense_stq_decode(std::string& err);
+    bool proj_dense_stq(const DevTensor& w, const float* x, float* y, int T, int N, int K, std::string& err);
+    bool run_dense_stq_mlp(const DevTensor& wg, const DevTensor& wu, const DevTensor& wd, const float* x, float* y,
+                           int T, int ff_dim, int embd_dim, std::string& err);
+    void free_dense_stq_prompt_scratch();
+    void free_dense_stq_scratch();
     bool quantize_act(const float* x, int T, int K, int w_type, std::string& err);
     const float* f32_weight(int layer, const char* suffix, std::string& err);
 
@@ -261,6 +268,14 @@ private:
     std::vector<int64_t> mmq_tiles_;
     std::vector<const void*> mmq_src_;
     std::vector<void*> mmq_pad_;
+
+    // Dense STQ-PAIR1 (meta.dense_stq) scratch (zero allocation when !pack.has_dense_stq)
+    void* stq_dec_base_ = nullptr;
+    kernels::StqDecodeScratch stq_dec_scr_{};
+    void* stq_pmt_base_ = nullptr;
+    kernels::StqPromptScratch stq_pmt_scr_{};
+    uint64_t stq_pmt_bytes_ = 0;
+    int stq_pmt_rows_ = 0;
 
     // Routed expert block buffers (kExpertRows wide) + batched PromptMoe prefill path
     std::unique_ptr<PromptMoe> prompt_moe_;

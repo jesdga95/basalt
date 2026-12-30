@@ -34,6 +34,9 @@ struct DevTensor {
     int type = 0;
     uint64_t bytes = 0;
     std::vector<uint64_t> shape;
+    bool dense_stq = false;
+    int stq_rate_n = 0;
+    int stq_window = 16;
 };
 
 class XingModel final : public model::LoadedModel, public model::SplitHooks {

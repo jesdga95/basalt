@@ -10,6 +10,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/stq_dense.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "basalt/platform/file.hpp"
@@ -313,6 +314,9 @@ bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
+        d.dense_stq = t.dense_stq;
+        d.stq_rate_n = t.stq_rate_n;
+        d.stq_window = t.stq_window;
         if (cudaMalloc(&d.ptr, (size_t) d.bytes) != cudaSuccess) {
             err = "out of device memory loading " + name + " on CUDA" + std::to_string(dev);
             return false;
@@ -341,6 +345,9 @@ bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
             d.type = t.type;
             d.bytes = t.bytes;
             d.shape = t.shape;
+            d.dense_stq = t.dense_stq;
+            d.stq_rate_n = t.stq_rate_n;
+            d.stq_window = t.stq_window;
             if (cudaMalloc(&d.ptr, (size_t) d.bytes) != cudaSuccess) {
                 err = "out of device memory loading MTP tensor " + name + " on CUDA" + std::to_string(hdev);
                 return false;
@@ -361,7 +368,7 @@ bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
                           pack_.mtp.layer, pack_.mtp.tensors.size(), (double) mtp_dense / 1048576.0, hdev);
     }
 
-    // Upload the 32-float YaRN inverse-frequency table onto every active card.
+    // Upload the 32-float YaRN inverse-frequency table onto every active card and prepare dense STQ kernels if used.
     const RopeTable rt = make_yarn_rope_table(g.qk_rope, g.rope_theta, g.yarn_factor, g.yarn_orig_ctx,
                                               g.yarn_beta_fast, g.yarn_beta_slow);
     for (int c = 0; c < cards(); ++c) {
@@ -371,6 +378,7 @@ bool XingModel::load_dense_weights(core::LoadPlan& reads, std::string& err) {
             err = "failed to upload YaRN rope table on CUDA" + std::to_string(card_device(c));
             return false;
         }
+        if (pack_.has_dense_stq) kernels::stq_dense_prepare_device();
     }
 
     int n_moe_layers = 0;
@@ -553,6 +561,7 @@ core::ExpertTierSpec XingModel::tier_spec(int card) const {
     s.lend_segment = kExpertLendSegment;
     s.fetch_scratch = kFetchScratchBlobs;
     s.fetch_spill_hits = (!split() && req_.gpus.cards.size() <= 1);
+    s.shared_ram_ok = true;
     s.admit_uses = kAdmitUses;
     s.claims_per_row = kClaimsPerRow;
     s.victim_half_life = kVictimHalfLife;

@@ -348,7 +348,14 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     core::ExpertTier* dt = model_.draft_tier();
     dt->begin_token(1);
     dt->pump(0, 3);
-    kernels::native_quantize_q8_1(s_.normed, mtp_x_q8_, E, 1, st);
+    const int sh = geo_.n_shared * geo_.n_ff_exp;
+    const DevTensor* w_shg = sh > 0 ? model_.tensor("mtp.ffn_gate_shexp.weight") : nullptr;
+    const DevTensor* w_shu = sh > 0 ? model_.tensor("mtp.ffn_up_shexp.weight") : nullptr;
+    const DevTensor* w_shd = sh > 0 ? model_.tensor("mtp.ffn_down_shexp.weight") : nullptr;
+    const bool sh_all_stq = w_shg && w_shu && w_shd && w_shg->dense_stq && w_shu->dense_stq && w_shd->dense_stq;
+    const bool need_mtp_q8 = !model_.mtp_is_stq() || (sh > 0 && !sh_all_stq && w_shg && !w_shg->dense_stq &&
+                                                      w_shg->type != 0 && w_shg->type != 30);
+    if (need_mtp_q8) kernels::native_quantize_q8_1(s_.normed, mtp_x_q8_, E, 1, st);
 
     int32_t uniq[kMaxExpertsPerToken];
     core::ExpertTier::Use use[kMaxExpertsPerToken];
@@ -402,21 +409,23 @@ bool XingForward::mtp_step_one(int32_t tok, int64_t cache_pos, int32_t& out_id, 
     }
 
     // Overlap Layer-45 shared expert with CPU routed experts.
-    const int sh = geo_.n_shared * geo_.n_ff_exp;
     if (sh > 0) {
-        const DevTensor* w_g = model_.tensor("mtp.ffn_gate_shexp.weight");
-        const DevTensor* w_u = model_.tensor("mtp.ffn_up_shexp.weight");
-        const DevTensor* w_d = model_.tensor("mtp.ffn_down_shexp.weight");
-        if (q8x_mmvq_supported(E) && w_g && w_u && w_g->type == 8 && w_u->type == 8) {
-            const Q8xMat mats[2] = {{w_g->ptr, mtp_x_q8_, s_.ff_g, sh}, {w_u->ptr, mtp_x_q8_, s_.ff_u, sh}};
-            q8x_mmvq(mats, 2, E, 1, st);
+        if (sh_all_stq) {
+            if (!run_dense_stq_mlp(*w_shg, *w_shu, *w_shd, s_.normed, s_.sh_out, 1, sh, E, err)) return false;
         } else {
-            if (!proj(w_g, s_.normed, s_.ff_g, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_) ||
-                !proj(w_u, s_.normed, s_.ff_u, 1, sh, E, err, /*q8_ready=*/true, mtp_x_q8_)) {
-                return false;
+            if (q8x_mmvq_supported(E) && w_shg && w_shu && w_shg->type == 8 && w_shu->type == 8) {
+                const Q8xMat mats[2] = {{w_shg->ptr, mtp_x_q8_, s_.ff_g, sh}, {w_shu->ptr, mtp_x_q8_, s_.ff_u, sh}};
+                q8x_mmvq(mats, 2, E, 1, st);
+            } else {
+                const bool q8r = need_mtp_q8;
+                const void* q8o = need_mtp_q8 ? mtp_x_q8_ : nullptr;
+                if (!proj(w_shg, s_.normed, s_.ff_g, 1, sh, E, err, q8r, q8o) ||
+                    !proj(w_shu, s_.normed, s_.ff_u, 1, sh, E, err, q8r, q8o)) {
+                    return false;
+                }
             }
+            if (!swiglu_down(w_shd, 1, sh, s_.sh_out, err)) return false;
         }
-        if (!swiglu_down(w_d, 1, sh, s_.sh_out, err)) return false;
     }
 
     core::JoinWord jw;

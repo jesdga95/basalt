@@ -126,19 +126,24 @@ uint64_t xing41_forward_footprint_bytes(const Geometry& g, const Pack& pack) {
     int kqmax = 0;
     for (const auto& [name, t] : pack.tensors) {
         if (name == "token_embd.weight") continue;
-        if (t.type != kF32 && t.type != kBF16 && !t.shape.empty()) {
+        if (t.type != kF32 && t.type != kBF16 && !t.dense_stq && !t.shape.empty()) {
             kqmax = std::max(kqmax, (int) t.shape[0]);
         }
     }
     if (pack.mtp.present) {
         for (const auto& [name, t] : pack.mtp.tensors) {
-            if (t.type != kF32 && t.type != kBF16 && !t.shape.empty()) {
+            if (t.type != kF32 && t.type != kBF16 && !t.dense_stq && !t.shape.empty()) {
                 kqmax = std::max(kqmax, (int) t.shape[0]);
             }
         }
         bytes += 8ull << 20;  // Layer-45 MTP fixed scratch + multi-row logits
     }
     if (kqmax > 0) bytes += kernels::native_q8_1_bytes(kqmax, kMmvqCols) + kQ8Slack;
+    if (pack.has_dense_stq) {
+        const int64_t mk = std::max<int64_t>({pack.dense_stq_max_k, pack.dense_stq_max_ff, 128});
+        const int64_t mo = std::max<int64_t>({pack.dense_stq_max_out, pack.dense_stq_max_ff, 128});
+        bytes += kernels::stq_decode_scratch_bytes(kExpertRows, mk, mo);
+    }
 
     bool any_moe = false, any_stq = false;
     for (const ExpertLayer& e : pack.experts) {
@@ -169,7 +174,13 @@ uint64_t xing41_window_bytes(const Pack& pack, uint64_t context, int tokens, boo
                                        (uint64_t) g.kv_lora * sizeof(uint16_t)
                                  : 0;
     const uint64_t pmoe = prompt_moe_window_bytes(pack, tokens, peer_share);
-    return p.total + scores + mmq + kvb_f16 + pmoe;
+    uint64_t dstq = 0;
+    if (pack.has_dense_stq && tokens > kMmvqCols) {
+        const int64_t me = std::max<int64_t>(pack.dense_stq_max_k, 128);
+        const int64_t mf = std::max<int64_t>({pack.dense_stq_max_ff, (int64_t) a, 128});
+        dstq = kernels::stq_prompt_scratch_bytes(a, me, mf);
+    }
+    return p.total + scores + mmq + kvb_f16 + pmoe + dstq;
 }
 
 uint64_t XingForward::scratch_bytes() const {
@@ -178,8 +189,8 @@ uint64_t XingForward::scratch_bytes() const {
         (mmq_cap_ > 0 && kqmax_ > 0)
             ? (prefill::mmq::q8_bytes(mmq_cap_, kqmax_) + (uint64_t) mmq_cap_ * sizeof(int32_t))
             : 0;
-    return scratch_bytes_ + prefill_kvb_bytes_ + prefill_kv_stage_bytes_ + prefill_idx_stage_bytes_ + sc_b + mmq_b +
-           (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
+    return scratch_bytes_ + prefill_kvb_bytes_ + prefill_kv_stage_bytes_ + prefill_idx_stage_bytes_ + stq_pmt_bytes_ +
+           sc_b + mmq_b + (prompt_moe_ ? prompt_moe_->holding_bytes() : 0);
 }
 
 void XingForward::bind_session(XingSession& sess) {
@@ -228,7 +239,7 @@ XingForward::XingForward(const XingModel& model, int card, std::string& err)
                 return;
             }
         }
-        if (t.type == kF32 || t.type == kBF16) continue;
+        if (t.type == kF32 || t.type == kBF16 || t.dense_stq) continue;
         if (!kernels::native_mmvq_supported(t.type)) {
             err = "xing41 forward: dense tensor '" + name + "' has unsupported type " + ggml_type_name(t.type);
             return;
@@ -282,6 +293,8 @@ XingForward::XingForward(const XingModel& model, int card, std::string& err)
         }
     }
 
+    if (model_.pack().has_dense_stq && !init_dense_stq_decode(err)) return;
+
     if (model_.tier(card_)) {
         const size_t xq_b = kernels::native_q8_1_bytes(E, kExpertRows);
         const size_t scr_b = std::max(kernels::native_expert_scratch_bytes(kMaxSumRows, geo_.n_ff_exp),
@@ -320,6 +333,7 @@ XingForward::~XingForward() {
     (void) finish_pending_moe(ign);
     if (model_.stream(card_)) cudaStreamSynchronize(model_.stream(card_));
     free_host_vmm_stage();
+    free_dense_stq_scratch();
     free_mtp();
     if (batch_logits_) cudaFree(batch_logits_);
     prompt_moe_.reset();
@@ -470,7 +484,7 @@ bool XingForward::grow_scratch(int T, std::string& err) {
 void XingForward::release_wide_window() {
     const core::OnDevice here(device_);
     if (cap_ > kExpertRows || mmq_cap_ > 0 || w_uk_f16_ || w_uv_f16_ || prefill_kv_stage_ || prefill_idx_stage_ ||
-        (prompt_moe_ && prompt_moe_->holding_bytes() > 0)) {
+        stq_pmt_base_ || (prompt_moe_ && prompt_moe_->holding_bytes() > 0)) {
         cudaStreamSynchronize(model_.stream(card_));
     }
     if (prompt_moe_) prompt_moe_->release_buffers();
@@ -479,6 +493,7 @@ void XingForward::release_wide_window() {
     }
     free_prefill_kvb();
     free_prefill_host_stage();
+    free_dense_stq_prompt_scratch();
     if (idx_scores_ && idx_scores_floats_ > (size_t) kExpertRows * 65536u) {
         invalidate_graphs();
         cudaFree(idx_scores_);
@@ -495,22 +510,6 @@ void XingForward::release_wide_window() {
         mmq_xq_k_ = 0;
         mmq_xq_t_ = 0;
     }
-}
-
-bool XingForward::ensure_scores_buf(int rows, int stride, std::string& err) {
-    const size_t need = (size_t) rows * (size_t) stride;
-    if (need <= idx_scores_floats_) return true;
-    if (idx_scores_) {
-        invalidate_graphs();
-        cudaFree(idx_scores_);
-        idx_scores_ = nullptr;
-        idx_scores_floats_ = 0;
-        idx_graph_stride_ = 0;
-    }
-    if (!ck(cudaMalloc(reinterpret_cast<void**>(&idx_scores_), need * sizeof(float)), "indexer scores", err))
-        return false;
-    idx_scores_floats_ = need;
-    return true;
 }
 
 bool XingForward::ensure_host_rows(int T, std::string& err) {
@@ -636,7 +635,7 @@ bool XingForward::proj_mmq(const DevTensor& w, const float* x, float* y, int T, 
 
 bool XingForward::quantize_act(const float* x, int T, int K, int w_type, std::string& err) {
     if (T <= kMmvqCols) {
-        if (dq8_) kernels::native_quantize_q8_1(x, dq8_, K, T, model_.stream(card_));
+        if (dq8_ && K <= kqmax_) kernels::native_quantize_q8_1(x, dq8_, K, T, model_.stream(card_));
         return true;
     }
     if (mmq_ && w_type >= 0 && prefill::mmq::supported(w_type)) {
@@ -673,6 +672,9 @@ bool XingForward::proj(const DevTensor* w, const float* x, float* y, int T, int 
     if (w->type == kBF16) {
         kernels::bf16_gemv_fp32_mmvf_multi(x, K, static_cast<const uint16_t*>(w->ptr), y, N, K, N, T, st);
         return true;
+    }
+    if (w->dense_stq) {
+        return proj_dense_stq(*w, x, y, T, N, K, err);
     }
     if (!dq8_ && !q8_override) {
         err = "xing41 forward: missing q8_1 activation buffer for '" + w->name + "'";

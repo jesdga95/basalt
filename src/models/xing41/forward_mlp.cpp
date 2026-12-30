@@ -91,10 +91,15 @@ bool XingForward::shared_experts(int layer, const float* normed, int T, float* o
     const DevTensor* w_g = model_.tensor(layer, "ffn_gate_shexp.weight");
     const DevTensor* w_u = model_.tensor(layer, "ffn_up_shexp.weight");
     const DevTensor* w_d = model_.tensor(layer, "ffn_down_shexp.weight");
+    const bool all_stq = w_g && w_u && w_d && w_g->dense_stq && w_u->dense_stq && w_d->dense_stq;
     for (int a0 = 0; a0 < T; a0 += kAttStripe) {
         const int A = std::min(kAttStripe, T - a0);
         const float* x_s = normed + (size_t) a0 * (size_t) E;
         float* y_s = out + (size_t) a0 * (size_t) E;
+        if (all_stq) {
+            if (!run_dense_stq_mlp(*w_g, *w_u, *w_d, x_s, y_s, A, sh, E, err)) return false;
+            continue;
+        }
         const void* q8_in = (T <= kMmvqCols && a0 == 0) ? q8_override : nullptr;
         if (!q8_in && !quantize_act(x_s, A, E, w_g ? w_g->type : -1, err)) return false;
         const void* q8_act = q8_in ? q8_in : dq8_;
@@ -213,10 +218,15 @@ bool XingForward::mlp(int layer, const float* normed, int T, std::string& err) {
         const DevTensor* w_g = model_.tensor(layer, "ffn_gate.weight");
         const DevTensor* w_u = model_.tensor(layer, "ffn_up.weight");
         const DevTensor* w_d = model_.tensor(layer, "ffn_down.weight");
+        const bool all_stq = w_g && w_u && w_d && w_g->dense_stq && w_u->dense_stq && w_d->dense_stq;
         for (int a0 = 0; a0 < T; a0 += kAttStripe) {
             const int A = std::min(kAttStripe, T - a0);
             const float* x_s = normed + (size_t) a0 * (size_t) E;
             float* y_s = s_.ffn_out + (size_t) a0 * (size_t) E;
+            if (all_stq) {
+                if (!run_dense_stq_mlp(*w_g, *w_u, *w_d, x_s, y_s, A, geo_.n_ff, E, err)) return false;
+                continue;
+            }
             if (!quantize_act(x_s, A, E, w_g ? w_g->type : -1, err)) return false;
             if (A <= kMmvqCols && dq8_ && q8x_mmvq_supported(E) && w_g && w_u && w_g->type == 8 && w_u->type == 8) {
                 const Q8xMat mats[2] = {{w_g->ptr, dq8_, s_.ff_g, geo_.n_ff}, {w_u->ptr, dq8_, s_.ff_u, geo_.n_ff}};

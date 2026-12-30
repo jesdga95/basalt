@@ -262,12 +262,24 @@ void test_experts_layout_stq_v8() {
     check(!parse_experts_layout(bad_max, g, 100000, out, err), "mismatched v8 slot max bytes rejected");
 }
 
+void test_dense_stq_type_parser() {
+    int rn = 0, win = 0;
+    check(parse_dense_stq_type(192, rn, win) && rn == 24 && win == 16, "W16 n24 parsed");
+    check(parse_dense_stq_type(212, rn, win) && rn == 64 && win == 16, "W16 n64 parsed");
+    check(parse_dense_stq_type(217, rn, win) && rn == 44 && win == 18, "W18 n44 parsed");
+    check(parse_dense_stq_type(227, rn, win) && rn == 64 && win == 18, "W18 n64 parsed");
+    check(!parse_dense_stq_type(213, rn, win), "sub-24 W16 n16 rejected for dense_stq");
+    check(!parse_dense_stq_type(216, rn, win), "sub-24 W16 n22 rejected for dense_stq");
+    check(!parse_dense_stq_type(8, rn, win) && !parse_dense_stq_type(228, rn, win), "non-PAIR1 types rejected");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     test_index_share_geometry();
     test_experts_layout_nvfp4();
     test_experts_layout_stq_v8();
+    test_dense_stq_type_parser();
     test_meta_validation(argv[0]);
     if (argc > 1) test_open_real_pack(argv[1]);
     if (g_fail) {

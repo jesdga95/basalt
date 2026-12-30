@@ -192,7 +192,7 @@ bool run_pack(const std::string& pack_path, const std::string& kv_mode, const st
     return true;
 }
 
-bool write_synthetic_stq_v8_pack(const std::string& path) {
+bool write_synthetic_stq_v8_pack(const std::string& path, bool with_dense_stq = false) {
     using namespace basalt::core;
     const int n_layers = 3, n_dense = 1, E = 256, n_ff = 512, n_ff_exp = 128, V = 256;
     const int n_head = 8, q_lora = 128, kv_lora = 512, qk_nope = 128, qk_rope = 64, v_dim = 128;
@@ -315,6 +315,43 @@ bool write_synthetic_stq_v8_pack(const std::string& path) {
         mtp_sec.insert(mtp_sec.end(), b.begin(), b.end());
     }
 
+    // Optional meta.dense_stq section (mixed W16 n40 + W18 n56 PAIR1 across Dense MLP, Attention, Shared Experts & MTP).
+    std::vector<uint8_t> dstq_sec;
+    std::ostringstream dstq_json;
+    if (with_dense_stq) {
+        std::uniform_int_distribution<int> bd(0, 255);
+        bool first_ds = true;
+        auto add_dstq = [&](const std::string& name, uint64_t in_d, uint64_t out_d, int tid, int rate_n) {
+            while (dstq_sec.size() % 256) dstq_sec.push_back(0);
+            const uint64_t off = dstq_sec.size();
+            const uint64_t tr_b = (out_d * in_d * (uint64_t) rate_n) / 128ull;
+            const uint64_t tot_b = tr_b + 2ull * in_d + 2ull * out_d;
+            dstq_sec.resize(off + tot_b);
+            for (uint64_t i = 0; i < tr_b; ++i) dstq_sec[off + i] = (uint8_t) bd(rng);
+            for (uint64_t i = tr_b; i + 2 <= tot_b; i += 2) {
+                const uint16_t h = (bd(rng) & 1) ? 0x3000u : 0xb000u;
+                std::memcpy(dstq_sec.data() + off + i, &h, 2);
+            }
+            if (!first_ds) dstq_json << ",";
+            first_ds = false;
+            dstq_json << "\"" << name << "\":{\"type_id\":" << tid << ",\"in\":" << in_d << ",\"out\":" << out_d
+                      << ",\"offset\":" << off << "}";
+        };
+        add_dstq("blk.0.ffn_gate.weight", (uint64_t) E, (uint64_t) n_ff, 200, 40);
+        add_dstq("blk.0.ffn_up.weight", (uint64_t) E, (uint64_t) n_ff, 223, 56);
+        add_dstq("blk.0.ffn_down.weight", (uint64_t) n_ff, (uint64_t) E, 223, 56);
+        add_dstq("blk.1.attn_q_b.weight", (uint64_t) q_lora, (uint64_t) (n_head * (qk_nope + qk_rope)), 223, 56);
+        add_dstq("blk.1.attn_output.weight", (uint64_t) (n_head * v_dim), (uint64_t) E, 200, 40);
+        add_dstq("blk.1.ffn_gate_shexp.weight", (uint64_t) E, (uint64_t) n_ff_exp, 200, 40);
+        add_dstq("blk.1.ffn_up_shexp.weight", (uint64_t) E, (uint64_t) n_ff_exp, 223, 56);
+        add_dstq("blk.1.ffn_down_shexp.weight", (uint64_t) n_ff_exp, (uint64_t) E, 223, 56);
+        add_dstq("blk.2.attn_q_b.weight", (uint64_t) q_lora, (uint64_t) (n_head * (qk_nope + qk_rope)), 223, 56);
+        add_dstq("blk.2.attn_output.weight", (uint64_t) (n_head * v_dim), (uint64_t) E, 200, 40);
+        add_dstq("mtp.ffn_gate_shexp.weight", (uint64_t) E, (uint64_t) n_ff_exp, 200, 40);
+        add_dstq("mtp.ffn_up_shexp.weight", (uint64_t) E, (uint64_t) n_ff_exp, 223, 56);
+        add_dstq("mtp.ffn_down_shexp.weight", (uint64_t) n_ff_exp, (uint64_t) E, 223, 56);
+    }
+
     std::ostringstream meta;
     meta << "{\"arch\":\"xing41\",\"gguf_kv\":{"
          << "\"xing41.block_count\":" << n_layers << ",\"xing41.leading_dense_block_count\":" << n_dense
@@ -335,18 +372,25 @@ bool write_synthetic_stq_v8_pack(const std::string& path) {
          << ",\"expert_gu_type\":[" << rates[0] << "," << rates[1] << "," << rates[2] << "," << rates[3] << "]"
          << ",\"expert_d_type\":[" << rates[0] << "," << rates[1] << "," << rates[2] << "," << rates[3] << "]"
          << ",\"expert_bytes\":[" << blob_sz[0] << "," << blob_sz[1] << "," << blob_sz[2] << "," << blob_sz[3]
-         << "]}}}";
+         << "]}}";
+    if (with_dense_stq) {
+        meta << ",\"dense_stq\":{\"section\":\"dense_stq\",\"hadamard\":128,\"tile_order\":\"pair_major\","
+             << "\"codebook_digest\":\"c089b4eb\",\"codebook\":\"pair1-w16+w18-v1\",\"tensors\":{" << dstq_json.str()
+             << "}}";
+    }
+    meta << "}";
 
     const std::string meta_s = meta.str();
     const std::string lay_s = layout.str();
     struct Sec { std::string name; const uint8_t* data; uint64_t bytes; };
-    const std::vector<Sec> secs = {
+    std::vector<Sec> secs = {
         {"meta", reinterpret_cast<const uint8_t*>(meta_s.data()), meta_s.size()},
         {"experts.layout", reinterpret_cast<const uint8_t*>(lay_s.data()), lay_s.size()},
         {"gguf", gguf_sec.data(), gguf_sec.size()},
         {"experts", exp_sec.data(), exp_sec.size()},
         {"mtp", mtp_sec.data(), mtp_sec.size()},
     };
+    if (with_dense_stq) secs.push_back({"dense_stq", dstq_sec.data(), dstq_sec.size()});
 
     auto align_up = [](uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); };
     uint64_t cur = kSectionAlign;
@@ -382,12 +426,13 @@ bool write_synthetic_stq_v8_pack(const std::string& path) {
     return f.good();
 }
 
-bool test_synthetic_stq_v8_parity() {
+bool test_synthetic_stq_v8_parity(bool with_dense_stq = false) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return true;
 
-    const std::string pack_path = "/tmp/xing41_synth_stq_v8_test.basalt";
-    if (!write_synthetic_stq_v8_pack(pack_path)) return fail("failed writing synthetic STQ v8 pack");
+    const std::string pack_path =
+        with_dense_stq ? "/tmp/xing41_synth_dense_stq_v8_test.basalt" : "/tmp/xing41_synth_stq_v8_test.basalt";
+    if (!write_synthetic_stq_v8_pack(pack_path, with_dense_stq)) return fail("failed writing synthetic STQ v8 pack");
     struct Unlink {
         std::string p;
         ~Unlink() { std::remove(p.c_str()); }
@@ -433,6 +478,7 @@ bool test_synthetic_stq_v8_parity() {
             return false;
         }
         if (!model.has_stq_layers() || !model.mtp_is_stq()) return fail("expected STQ main + MTP flags");
+        if (with_dense_stq && !model.pack().has_dense_stq) return fail("expected has_dense_stq == true");
 
         basalt::model::ModelSession& sess = *sessions[0];
         const int V = (int) model.desc().n_vocab;
@@ -521,8 +567,9 @@ bool test_synthetic_stq_v8_parity() {
 
     const double d_gpu_cpu = rel_l2(log_gpu, log_cpu);
     const double d_prefill = rel_l2(log_prefill, log_gpu);
-    std::printf("  stq_v8_parity (1-GPU): gpu_vs_mixed_cpu rel_l2=%.3e prefill_vs_seq rel_l2=%.3e drafts=%zu (match=%d) picks_match=(%d,%d)\n",
-                d_gpu_cpu, d_prefill, dr_gpu.size(), (int) (dr_gpu == dr_cpu), (int) (pk_gpu == pk_cpu),
+    const char* tag = with_dense_stq ? "dense_stq+v8" : "stq_v8";
+    std::printf("  %s_parity (1-GPU): gpu_vs_mixed_cpu rel_l2=%.3e prefill_vs_seq rel_l2=%.3e drafts=%zu (match=%d) picks_match=(%d,%d)\n",
+                tag, d_gpu_cpu, d_prefill, dr_gpu.size(), (int) (dr_gpu == dr_cpu), (int) (pk_gpu == pk_cpu),
                 (int) (pk_prefill == pk_gpu));
     if (d_gpu_cpu > 1e-2) return fail("STQ v8 GPU vs CPU logits rel_l2 > 1e-2");
     if (d_prefill > 2e-2) return fail("STQ v8 prefill vs sequential decode logits rel_l2 > 2e-2");
@@ -535,8 +582,8 @@ bool test_synthetic_stq_v8_parity() {
         if (!eval_mode(/*diag_vram=*/2, /*frozen=*/true, /*use_prefill=*/true, basalt::program::GpuMode::Split, log_split, pk_split, dr_split)) return false;
         const double d_peer = rel_l2(log_peer, log_gpu);
         const double d_split = rel_l2(log_split, log_gpu);
-        std::printf("  stq_v8_parity (2-GPU): peer_prefill rel_l2=%.3e split_prefill rel_l2=%.3e picks_match=(%d,%d)\n",
-                    d_peer, d_split, (int) (pk_peer == pk_gpu), (int) (pk_split == pk_gpu));
+        std::printf("  %s_parity (2-GPU): peer_prefill rel_l2=%.3e split_prefill rel_l2=%.3e picks_match=(%d,%d)\n",
+                    tag, d_peer, d_split, (int) (pk_peer == pk_gpu), (int) (pk_split == pk_gpu));
         if (d_peer > 2e-2) return fail("STQ v8 2-GPU peer prefill rel_l2 > 2e-2");
         if (d_split > 2e-2) return fail("STQ v8 2-GPU split prefill rel_l2 > 2e-2");
     }
@@ -553,7 +600,7 @@ bool test_host_vmm_and_multislot_batch() {
         ~Cleanup() { std::remove(p.c_str()); }
     } cleanup{path};
 
-    if (!write_synthetic_stq_v8_pack(path)) return fail("could not build synthetic pack for Phase 6 test");
+    if (!write_synthetic_stq_v8_pack(path, /*with_dense_stq=*/true)) return fail("could not build synthetic pack for Phase 6 test");
 
     auto rel_l2 = [](const std::vector<float>& a, const std::vector<float>& b) {
         double num = 0.0, den = 0.0;
@@ -820,7 +867,8 @@ bool test_host_vmm_and_multislot_batch() {
 
 int main(int argc, char** argv) {
     if (!test_cache_layout_sizing()) return 1;
-    if (!test_synthetic_stq_v8_parity()) return 1;
+    if (!test_synthetic_stq_v8_parity(/*with_dense_stq=*/false)) return 1;
+    if (!test_synthetic_stq_v8_parity(/*with_dense_stq=*/true)) return 1;
     if (!test_host_vmm_and_multislot_batch()) return 1;
 
     std::string pack_path;
