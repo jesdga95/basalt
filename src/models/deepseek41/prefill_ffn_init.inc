@@ -130,15 +130,38 @@ bool PrefillFfnImpl::init(std::string& err, bool peer_windows) {
              cudaEventCreateWithFlags(&h_done_[i], cudaEventDisableTiming) == cudaSuccess;
     }
     const size_t stage_cap = all_stq_ ? 1 : (size_t) kStageExperts;
-    for (int i = 0; i < 2; ++i) {
+    // STQ routed Phase-2 staging ring: an all-STQ/EXL3 pack stages through kStqStageRing buffers (one expert each) so
+    // its blob copies run ahead of the products; every other pack keeps the two launches of kStageExperts. The pinned
+    // host twins are PromptHost::stage (pinned before the tier read the free RAM). Stages 2.. are optional: missing
+    // host twins or a failed device allocation fall back to ring 2, never fail init.
+    int ring = all_stq_ ? prefillp::kStqStageRing : 2;
+    for (int i = 2; i < ring; ++i)
+        if (!host.stage[i]) {
+            basalt::log::warn("basalt deepseek41", "STQ staging ring: host stage %d unavailable -> ring 2", i);
+            ring = 2;
+            break;
+        }
+    for (int i = 0; i < ring; ++i) {
         Stage& b = stage_[i];
         b.host = host.stage[i];
+        const bool before = ok;
         ok = ok && dev(b.blobs, slot_ * stage_cap + (has_iq_ ? 16 : 0)) && dev(b.tok, R * 4) &&
              dev(b.w_gu, kStageExperts * sizeof(void*)) && dev(b.w_dn, kStageExperts * sizeof(void*)) &&
              pin(b.h_w_gu, kStageExperts * sizeof(void*)) && pin(b.h_w_dn, kStageExperts * sizeof(void*)) &&
              cudaEventCreateWithFlags(&b.copied, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&b.done, cudaEventDisableTiming) == cudaSuccess;
+        if (!ok && before && i >= 2) {   // an extra ring stage did not fit: clear the error, fall back to ring 2
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt deepseek41", "STQ staging ring: stage %d allocation failed -> ring 2", i);
+            ring = 2;
+            ok = true;
+            break;
+        }
     }
+    stq_ring_ = ring;
+    if (all_stq_)
+        basalt::log::info("basalt deepseek41", "STQ staging ring: %d stages (%d extra, %llu MiB dev)",
+                          ring, ring - 2, (unsigned long long) ((uint64_t) (ring - 2) * (slot_ * stage_cap + R * 4) >> 20));
     ok = ok && cudaStreamCreateWithFlags(&copy_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaStreamCreateWithFlags(&ids_st_, cudaStreamNonBlocking) == cudaSuccess &&
          cudaEventCreateWithFlags(&ids_ev_in_, cudaEventDisableTiming) == cudaSuccess &&
