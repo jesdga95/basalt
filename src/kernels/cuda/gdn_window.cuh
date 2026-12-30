@@ -507,6 +507,13 @@ __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T)
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }
+// 32 rows: past the static shared memory of a block
+template<int NJ>
+__global__ void __launch_bounds__(S) rec_tree32_split_kernel(const DecRecArgs a, int T) {
+    extern __shared__ __align__(16) unsigned char dyn_smem[];
+    auto& sm = *reinterpret_cast<RecSmem<NJ, 32, true>*>(dyn_smem);
+    rec_block<32, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+}
 
 // A segment's arguments: its state, its window rows and, with `dst`, its own sequence's rows
 __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRow& r, size_t state_off, const SegDst* dst,

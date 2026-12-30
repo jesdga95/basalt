@@ -81,16 +81,31 @@ void dec_gdn_rec_seg_split_fold(const DecRecArgs& a, const SegRow* rows, size_t 
                         "dec_gdn_rec_seg_split_fold");
 }
 
+template<int NJ>
+static void launch_tree32_split(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
+    constexpr size_t smem = sizeof(RecSmem<NJ, 32, true>);
+    static thread_local int previous = -1;   // the opt-in is per device and kernel
+    int dev;
+    check_gdn(cudaGetDevice(&dev), "dec_gdn_rec_split");
+    if (dev != previous) {
+        check_gdn(cudaFuncSetAttribute(rec_tree32_split_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+                  "dec_gdn_rec_split");
+        previous = dev;
+    }
+    launch_pdl(rec_tree32_split_kernel<NJ>, grid, block, smem, s, a, n_tok);
+}
+
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     gdn_files::load_modules();
-    if (n_tok < 1 || n_tok > kSegMaxT || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
+    if (n_tok < 1 || n_tok > kRecBlockRows || !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || !a.o ||
         mapped_heads(a) < 1) {
         basalt::log::error("basalt", "dec_gdn_rec_split: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
+    if (n_tok > kSegMaxT) by_nj(a.n_embd, [&](auto nj) { launch_tree32_split<decltype(nj)::value>(a, n_tok, grid, block, s); });
+    else by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 

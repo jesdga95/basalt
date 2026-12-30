@@ -92,7 +92,7 @@ int main() {
         a.gamma = up(randn(SS, 1.f));
         a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f;
         // two windows, each with its own outputs
-        float *h[2], *gate[2], *beta[2], *y[2];
+        float *h[2], *gate[2], *beta[2], *y[2], *o[2];
         uint16_t* y16[2];
         void* yq[2];
         for (int p = 0; p < 2; ++p) {
@@ -101,12 +101,13 @@ int main() {
             gate[p] = (float*) zeros((size_t) rows * g.h_v * 4);
             beta[p] = (float*) zeros((size_t) rows * g.h_v * 4);
             y[p] = (float*) zeros((size_t) rows * VD * 4);
+            o[p] = (float*) zeros((size_t) rows * VD * 4);   // dec_gdn_rec's raw output where it runs as two launches
             y16[p] = (uint16_t*) zeros((size_t) rows * VD * 2);
             yq[p] = zeros((size_t) rows * (VD / 32) * 36);
         }
         for (int p = 0; p < 2; ++p) {
             const int rows = p == 0 ? short_rows : long_rows;
-            a.h = h[p]; a.gate = gate[p]; a.beta = beta[p]; a.y = y[p]; a.y16 = y16[p]; a.yq = yq[p];
+            a.h = h[p]; a.gate = gate[p]; a.beta = beta[p]; a.y = y[p]; a.o = o[p]; a.y16 = y16[p]; a.yq = yq[p];
             dec_gdn_rec(a, rows, S0);
         }
         bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
@@ -121,7 +122,7 @@ int main() {
                     ok ? "bitwise" : "FAIL");
         if (!ok) ++fails;
         for (int p = 0; p < 2; ++p) {
-            cudaFree(h[p]); cudaFree(gate[p]); cudaFree(beta[p]); cudaFree(y[p]); cudaFree(y16[p]); cudaFree(yq[p]);
+            cudaFree(h[p]); cudaFree(gate[p]); cudaFree(beta[p]); cudaFree(y[p]); cudaFree(o[p]); cudaFree(y16[p]); cudaFree(yq[p]);
         }
         for (void* p : {(void*) state, (void*) a.qkv, (void*) a.conv_w, (void*) a.x, (void*) a.w_alpha, (void*) a.w_beta,
                         (void*) a.dt, (void*) a.ssm_a, (void*) a.z, (void*) a.gamma})

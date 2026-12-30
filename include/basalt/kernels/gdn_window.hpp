@@ -20,7 +20,7 @@ namespace basalt::kernels {
 constexpr int kDecMaxT = 32;   // rows the general GDN window kernel supports
 constexpr int kRecBlockRows = 32;   // rows one recurrence block holds (rec_tree32_kernel); independent of the mixer split's shared rows
 constexpr int kGlueMaxT = 8;   // one fused glue tile's rows (hc_fused): the read's published counts are one tile
-constexpr int kSegMaxT = 16;   // the segmented and split kernels' rows: by_width dispatches at most this many
+constexpr int kSegMaxT = 16;   // the segmented kernels' rows; the split and one-launch kernels have a wider one of their own (kRecBlockRows)
 constexpr int kDecBatchRows = 256;   // rows a batched GDN call (gates, segmented recurrence) takes in all
 
 /// The activation on z in the closing gated RMS norm: y = rms_norm(o) * gamma * act(z).
@@ -166,7 +166,7 @@ void gdn_fold_check(const GdnFoldCheck& c, void* stream);
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
 /// dec_gdn_rec in two launches: the split kernel (conv, gates, recurrence; never reads z) writes the raw output to
 /// a.o, dec_gdn_rec_norm applies the gated RMS norm and writes a.yq (and a.y); the same bits as dec_gdn_rec.  The z
-/// projection can run beside the split kernel.
+/// projection can run beside the split kernel.  At most kRecBlockRows rows.
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
 /// The verify window's GDN block around native q8_1 + qkv/z/out projections, as run: dec_gdn_rec_split beside the z
