@@ -149,4 +149,13 @@ inline Plan plan_context(int64_t requested, int64_t native, uint64_t free_bytes,
     return p;
 }
 
+/// Whether a captured DeepSeek 4.1 decode graph should instantiate with `cudaGraphInstantiateFlagUseNodePriority`.
+/// Single-token head graphs (T == 1) keep per-node stream priority so the attention branches run ahead of the main
+/// chain and hyper-connection mixes; multi-token verify windows (T > 1) and `--reproducible` runs use uniform launch
+/// priority (0) so verification stays deterministic and bit-identical to the eager path, and tail graphs have no side
+/// branches.
+inline bool graph_use_node_priority(bool head, int T, bool reproducible) {
+    return head && T == 1 && !reproducible;
+}
+
 }  // namespace basalt::models::deepseek41::ctxp

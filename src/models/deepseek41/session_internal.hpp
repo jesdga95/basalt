@@ -4,6 +4,7 @@
 // collapse, router, routed and shared experts, expansion. Prefill runs the same path token by token.
 #pragma once
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device.hpp"
@@ -322,7 +323,7 @@ private:
 
     // Captures `body` once into a graph and launches it; later calls launch the instance.
     template <class F>
-    bool run_graph(cudaGraphExec_t& exec, F&& body) {
+    bool run_graph(cudaGraphExec_t& exec, bool use_node_priority, F&& body) {
         if (!exec && graph_pause_ > 0) {
             --graph_pause_;
             return body();
@@ -335,9 +336,11 @@ private:
             const cudaError_t ce = cudaStreamEndCapture(stream_, &g);
             if (!ok || ce != cudaSuccess) {
                 if (g) cudaGraphDestroy(g);
-                return ok ? fail(std::string("graph capture: ") + cudaGetErrorString(ce)) : false;
+                return ok ? fail(std::string("graph capture: ") + core::cuda_error_text(ce)) : false;
             }
-            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
+            const unsigned long long flags =
+                use_node_priority ? (unsigned long long) cudaGraphInstantiateFlagUseNodePriority : 0ULL;
+            const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, flags);
             cudaGraphDestroy(g);
             if (ci == cudaErrorMemoryAllocation) {   // the card is full: the same kernels, launched one by one
                 (void) cudaGetLastError();
@@ -346,7 +349,7 @@ private:
                 basalt::log::warn("basalt deepseek41", "no device memory for a window's graph: its kernels are launched one by one");
                 return body();
             }
-            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + core::cuda_error_text(ci));
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
@@ -357,7 +360,9 @@ private:
     int graph_row(int T) const { return T - 1; }
     bool run_head(int il, int64_t pos, int32_t token, bool with_prev_tail, int T = 1);
     bool run_tail(int il, int64_t pos, int T = 1) {
-        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
+        return run_graph(tail_g_[((adapter_ >= 0 ? kMaxWindow : 0) + (size_t) graph_row(T)) * g_.n_layers + il],
+                         ctxp::graph_use_node_priority(false, T, m_.tiers().reproducible),
+                         [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
                             const std::function<bool()>& stop, std::string& err);
