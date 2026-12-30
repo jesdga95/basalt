@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import shutil
 import struct
 import sys
 import tempfile
@@ -16,6 +17,8 @@ import dspine2_attach as D  # noqa: E402
 from checkpoint_deepseek41 import E4M3, mxfp8_values  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
+from model_sections import _dequantize  # noqa: E402
+from quant_codecs import q6_k, q8_0  # noqa: E402
 
 H, FF, KV, Q, NE, BLOCK, VOCAB = 256, 128, 128, 128, 8, 8, 320
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, 0, -.5, -1, -1.5, -2, -3, -4, -6], np.float32)
@@ -227,22 +230,34 @@ class Dspine2AttachTest(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "--ggml-lib"):
             self.export("--expert-type", "iq2_xs")
 
-    def pack(self, arch="deepseek41", table="BF16"):
+    def pack(self, arch="deepseek41", table="BF16", head="BF16"):
         path = self.dir / "p.basalt"
         rng = np.random.default_rng(9)
-        self.head = bf16(rng.standard_normal((VOCAB, H)) * 0.02)
-        emb, bytes_ = bf16(rng.standard_normal((VOCAB, H))), VOCAB * H * 2
+        values = rng.standard_normal((VOCAB, H)).astype(np.float32) * 0.02
+        self.head = widened(bf16(values)) if head == "BF16" else values
+
+        def matrix(x, ty):   # other types: BF16 bytes under the type's name, for the refusals
+            return q8_0(x) if ty == "Q8_0" else q6_k(x.reshape(-1)) if ty == "Q6_K" else bf16(x).tobytes()
+        emb, out = matrix(rng.standard_normal((VOCAB, H)).astype(np.float32), table), matrix(values, head)
         w = ModelWriter(str(path))
-        w.add_bytes("gguf", emb.tobytes() + self.head.tobytes())
+        w.add_bytes("gguf", emb + out)
         w.add_bytes("dspark/gguf", b"d" * 100)
         w.add_bytes("meta", json.dumps({"arch": arch, "sources": [], "tensors": {
-            "token_embd.weight": {"type": table, "bytes": bytes_, "offset": 0},
-            "output.weight": {"type": "BF16", "bytes": bytes_, "offset": bytes_}}}).encode())
+            "token_embd.weight": {"type": table, "bytes": len(emb), "offset": 0},
+            "output.weight": {"type": head, "bytes": len(out), "offset": len(emb)}}}).encode())
         w.close()
         return path
 
     def test_attach_and_roll_back(self):
-        path = self.pack()
+        self.attach_and_roll_back()
+
+    def test_attach_and_roll_back_on_quantized_matrices(self):
+        for table, head in (("Q8_0", "Q6_K"), ("Q6_K", "BF16")):
+            with self.subTest(table=table, head=head):
+                self.attach_and_roll_back(table=table, head=head)
+
+    def attach_and_roll_back(self, **kinds):
+        path = self.pack(**kinds)
         before = path.read_bytes()
         args = ("--drafter", self.dir / "drafter", "--into", path, "--undo-dir", self.dir / "undo", "--tail-type", "iq4_nl")
         self.run_tool(*args)
@@ -262,14 +277,21 @@ class Dspine2AttachTest(unittest.TestCase):
         b = np.frombuffer(section, np.uint8, t.expected_bytes(), g.data_start + t.offset).reshape(-1, 18)
         codes = np.concatenate([b[:, 2:] & 15, b[:, 2:] >> 4], 1)   # values j and j + 16 share a byte
         got = (IQ4_NL[codes] * b[:, :2].copy().view("<f2").astype(np.float32)).reshape(VOCAB, H)
-        self.assertLess(np.sqrt(np.mean((got - widened(self.head)) ** 2)), 0.1 * 0.02)
+        head = self.head
+        if kinds.get("head") == "Q6_K":   # the shortlist is of the decoded Q6_K rows
+            raw = np.frombuffer(m.read("gguf"), np.uint8, offset=json.loads(m.read("meta"))["tensors"]["output.weight"]["offset"])
+            head = _dequantize(raw.reshape(VOCAB, -1), "Q6_K").reshape(VOCAB, H)
+        self.assertLess(np.sqrt(np.mean((got - head) ** 2)), 0.1 * 0.02)
         with self.assertRaisesRegex(SystemExit, "already"):
             self.run_tool(*args)
         self.run_tool("--roll-back", "--into", path, "--undo-dir", self.dir / "undo")
         self.assertEqual(path.read_bytes(), before)
+        shutil.rmtree(self.dir / "undo")
+        path.unlink()
 
     def test_packs_the_drafter_cannot_join_stay_as_they_are(self):
-        for pack, why in ((dict(arch="hy4flash"), "no deepseek41 pack"), (dict(table="Q6_K"), "token_embd.weight is not the BF16")):
+        for pack, why in ((dict(arch="hy4flash"), "no deepseek41 pack"), (dict(table="Q4_0"), "token_embd.weight is not a"),
+                          (dict(head="Q8_0"), "output.weight is not a")):
             path = self.pack(**pack)
             before = path.read_bytes()
             with self.assertRaisesRegex(SystemExit, why):

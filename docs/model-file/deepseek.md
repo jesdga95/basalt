@@ -23,6 +23,7 @@ python3 tools/convert/dspine2_attach.py --drafter DIR --into PACK.basalt --undo-
 
   A `dspine2` GGUF: dense projections MXFP8, experts MXFP4 as released (or Q2_0, IQ2_XXS, IQ2_XS), norms, routers and
   hyper-connection weights F32, and `shortlist.weight`, the pack's output matrix once more as IQ4_NL. `meta.dspine2` records it.
+  It joins a pack with a BF16, Q8_0, Q6_K or Q5_K `token_embd.weight` and a BF16 or Q6_K `output.weight`.
 
 ## Separate Engram GGUF input
 

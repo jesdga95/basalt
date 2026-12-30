@@ -123,7 +123,8 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t token_table = 0;   // the DSpine2 drafter's, pinned in host memory
     if (req.draft && !m.pack_.dspine2.empty()) {
         c.weights += m.pack_.dspine2.bytes;
-        token_table = m.pack_.find("token_embd.weight")->bytes;
+        const TensorRef* embd = m.pack_.find("token_embd.weight");
+        token_table = embd->shape[0] * embd->shape[1] * sizeof(uint16_t);   // in BF16, whatever the pack stores
         p.host.pinned += token_table;
     } else if (req.draft && !m.pack_.dspark.empty()) {
         uint64_t dsp = 0, dsp_host = 0;

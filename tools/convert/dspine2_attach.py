@@ -6,10 +6,12 @@
     python3 tools/convert/dspine2_attach.py --roll-back --into PACK.basalt --undo-dir DIR
 
   --drafter DIR      the checkpoint: config.json and its safetensors (FP8 and MXFP4 as released, or BF16)
-  --into PACK        a deepseek41 pack with BF16 token_embd.weight and output.weight. No other section moves, and
-                     --roll-back restores the pack bit for bit. The section also holds the pack's output matrix as
-                     IQ4_NL (`shortlist.weight`), which the drafter's first pass over the vocabulary reads
-  --out FILE         the GGUF alone, for ds41_dspine2_parity; without shortlist.weight that pass reads the BF16 matrix
+  --into PACK        a deepseek41 pack with a BF16, Q8_0, Q6_K or Q5_K token_embd.weight and a BF16 or Q6_K
+                     output.weight. No other section moves, and --roll-back restores the pack bit for bit. The section
+                     also holds the pack's output matrix as IQ4_NL (`shortlist.weight`), which the drafter's first pass
+                     over the vocabulary reads
+  --out FILE         the GGUF alone, for ds41_dspine2_parity; without shortlist.weight that pass reads the output matrix,
+                     which must then be BF16
   --keep-experts N   the N most routed experts of each stage (default 0: all); a file without them is smaller
   --ranking FILE     which those are (default: the shipped data/profiles/deepseek41-dspine2-3x128.prof)
   --expert-type T    mxfp4 (default, the released codes bit for bit), q2_0, iq2_xxs or iq2_xs
@@ -45,7 +47,7 @@ from dflash2_attach import staged_file  # noqa: E402
 from dfly_attach import die, read_header  # noqa: E402
 from gguf_writer import TYPE_IDS, GGUFWriter  # noqa: E402
 from model_file import ModelFile, append_section, undo_append  # noqa: E402
-from model_sections import ConvertError, bounded_imap  # noqa: E402
+from model_sections import ConvertError, _dequantize, bounded_imap  # noqa: E402
 from quant_codecs import _bf16_to_f32, iq4_nl  # noqa: E402
 
 SECTION = "dspine2/gguf"
@@ -55,6 +57,9 @@ EXPERT_TYPES = ("mxfp4", "q2_0", "iq2_xxs", "iq2_xs")
 TAIL_TYPES = ("mxfp8", "iq4_nl")
 GGML_ROW = {"iq2_xxs": (256, 66), "iq2_xs": (256, 74)}   # values and bytes of a block
 ROWS_PER_JOB = 2048
+# the types the drafter reads the pack's matrices in: values and bytes of a block
+TABLE_TYPES = {"BF16": (1, 2), "Q8_0": (32, 34), "Q5_K": (256, 176), "Q6_K": (256, 210)}
+HEAD_TYPES = {t: TABLE_TYPES[t] for t in ("BF16", "Q6_K")}
 
 
 def q2_0_weighted(x: np.ndarray, weight: np.ndarray | None) -> bytes:
@@ -211,8 +216,12 @@ def _rows(name: str, ty: str, cols: tuple[int, int] | None, weight: np.ndarray |
 
 
 def _shortlist_rows(job) -> bytes:
-    path, at, rows, cols = job
-    return iq4_nl(_bf16_to_f32(np.fromfile(path, "<u2", rows * cols, offset=at)))
+    path, at, rows, cols, ty = job
+    if ty == "BF16":
+        return iq4_nl(_bf16_to_f32(np.fromfile(path, "<u2", rows * cols, offset=at)))
+    block, size = HEAD_TYPES[ty]
+    raw = np.fromfile(path, "u1", rows * cols // block * size, offset=at)
+    return iq4_nl(_dequantize(raw.reshape(rows, -1), ty))
 
 
 def read_ranking(path: Path, stages: int, experts: int) -> list[list[int]]:
@@ -344,8 +353,10 @@ class Build:
             self.dense(f"tail.{part}_e.weight", f"{tail}{part}_proj.weight", tail_type, (half, 2 * half))
         self.dense("tail.down.weight", tail + "down_proj.weight", tail_type)
 
-    def shortlist(self, path: str, at: int, n_vocab: int, n_embd: int) -> None:
-        jobs = [(path, at + r * n_embd * 2, min(ROWS_PER_JOB, n_vocab - r), n_embd) for r in range(0, n_vocab, ROWS_PER_JOB)]
+    def shortlist(self, path: str, at: int, n_vocab: int, n_embd: int, ty: str) -> None:
+        block, size = HEAD_TYPES[ty]
+        stride = n_embd // block * size
+        jobs = [(path, at + r * stride, min(ROWS_PER_JOB, n_vocab - r), n_embd, ty) for r in range(0, n_vocab, ROWS_PER_JOB)]
         self.spooled(SHORTLIST, [n_embd, n_vocab], "iq4_nl", _shortlist_rows, jobs)
 
     def write(self, f) -> None:
@@ -392,12 +403,14 @@ def attach(a) -> None:
     with building(a, pack.resolve().parent) as b:
         c = b.ck.config
         n_vocab, n_embd = int(c["vocab_size"]), int(c["hidden_size"])
-        for name in ("token_embd.weight", "output.weight"):
+        for name, types in (("token_embd.weight", TABLE_TYPES), ("output.weight", HEAD_TYPES)):
             t = meta["tensors"].get(name, {})
-            if t.get("type") != "BF16" or t.get("bytes") != n_vocab * n_embd * 2:
-                die(f"{pack}: {name} is not the BF16 [{n_vocab}, {n_embd}] matrix the drafter reads")
-        path, at, _ = m.at(meta["tensors"]["output.weight"].get("section", "gguf"))
-        b.shortlist(path, at + meta["tensors"]["output.weight"]["offset"], n_vocab, n_embd)
+            block, size = types.get(t.get("type"), (1, 0))
+            if t.get("bytes") != n_vocab * (n_embd // block) * size:
+                die(f"{pack}: {name} is not a [{n_vocab}, {n_embd}] matrix in {', '.join(types)}, which the drafter reads")
+        head = meta["tensors"]["output.weight"]
+        path, at, _ = m.at(head.get("section", "gguf"))
+        b.shortlist(path, at + head["offset"], n_vocab, n_embd, head["type"])
         meta["dspine2"] = {"section": SECTION, "bytes": b.gguf.size(), "architecture": "dspine2",
                            "experts": b.gguf.metadata["dspine2.expert_count"][1], "expert_type": a.expert_type.upper(),
                            "tail_type": a.tail_type.upper()}

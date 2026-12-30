@@ -125,8 +125,9 @@ void dspine2_tail_act(const float* gh, const float* uh, int h_stride, int h_row,
 /// m = h + scale * d; out[s] = m * rms(h) / rms(m), h row s * h_stride + h_row.
 void dspine2_tail_state(const float* h, int h_stride, int h_row, const float* d, float scale, int n_slots, float* out,
                         void* stream);
-/// score[s][i] = head[cand[s * c_stride + c_row][i]] . h[s * h_stride + h_row] in fp32; -inf where cand is -1.
-void dspine2_cand_scores(const uint16_t* head, const int32_t* cand, int c_stride, int c_row, const float* h, int h_stride,
+/// score[s][i] = head[cand[s * c_stride + c_row][i]] . h[s * h_stride + h_row] in fp32; -inf where cand is -1. The rows
+/// of head are BF16, or with q6k Q6_K blocks, decoded as dequantize_q6_K does.
+void dspine2_cand_scores(const void* head, bool q6k, const int32_t* cand, int c_stride, int c_row, const float* h, int h_stride,
                          int h_row, int n_slots, float* score, void* stream);
 /// Draws slot `step` of each block from its scores (greedy where meta's temperature is not above 0): the token to
 /// tok[s * kDspine2Tok + step + 1], the proposal to row s * rows + step of q_ids and q_p, and the probability of the

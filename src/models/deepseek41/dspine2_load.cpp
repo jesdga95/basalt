@@ -4,14 +4,17 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/ggml/ggml.h"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
+#include "models/deepseek41/dspine2_rows.hpp"
 #include "models/deepseek41/model.hpp"
 
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace basalt::models::deepseek41 {
 using namespace dspine2_detail;
@@ -263,6 +266,11 @@ bool Dspine2Drafter::Impl::load_weights(const core::FileRange& section, std::str
     }
     if (err = file_problem(g->metadata(), g->tensors(), g->file_size() - g->data_start(), src.n_vocab, meta); !err.empty())
         return false;
+    if (src.head_type != kBf16 && !g->find(kShortlist)) {
+        err = "dspine2: the output matrix is not BF16, so the drafter needs shortlist.weight: add the section with "
+              "tools/convert/dspine2_attach.py --into";
+        return false;
+    }
 
     // a read to the card or to host memory: queued with the model's start, or done at once
     std::vector<uint8_t> staged;
@@ -372,7 +380,26 @@ bool Dspine2Drafter::Impl::load_weights(const core::FileRange& section, std::str
     host_allocs.push_back(table);
     if (cudaHostGetDevicePointer(&mapped, table, 0) != cudaSuccess) return false;
     tokens = static_cast<const uint16_t*>(mapped);
-    read(src.tokens, 0, table_bytes, table, true);
+    if (!src.tokens.empty()) {
+        read(src.tokens, 0, table_bytes, table, true);
+        return err.empty();
+    }
+    // the pack's table is quantized and the tail reads BF16: decode it, a run of rows a thread
+    const int64_t threads = std::clamp<int64_t>(std::thread::hardware_concurrency(), 1, 16);
+    std::vector<std::string> errors((size_t) threads);
+    std::vector<std::thread> workers;
+    for (int64_t w = 0; w < threads; ++w)
+        workers.emplace_back([&, w] {
+            std::vector<float> values(kN);
+            for (int64_t id = src.n_vocab * w / threads; id < src.n_vocab * (w + 1) / threads; ++id) {
+                if (!src.embedding_row((int32_t) id, values.data(), errors[(size_t) w])) return;
+                uint16_t* out = static_cast<uint16_t*>(table) + (size_t) id * kN;
+                for (int k = 0; k < kN; ++k) out[k] = kernels::bf16_from_f32(values[(size_t) k]);
+            }
+        });
+    for (std::thread& t : workers) t.join();
+    for (const std::string& e : errors)
+        if (!e.empty()) err = e;
     return err.empty();
 }
 
@@ -434,14 +461,16 @@ std::unique_ptr<Dspine2Drafter> Dspine2Drafter::create(const DsModel& main, int 
     const DevTensor* head = main.tensor("output.weight");
     const TensorRef* table = main.pack().find("token_embd.weight");
     if (!main.planning()) err = "dspine2: the drafter loads only while the model starts";
-    else if (!head || head->type != kBf16 || head->device != device) err = "dspine2: no BF16 output matrix on the drafter's card";
-    else if (!table || table->type != kBf16) err = "dspine2: the token table is not BF16";
+    else if (!head || !dspine2_reads_head(head->type) || head->device != device)
+        err = "dspine2: no BF16 or Q6_K output matrix on the drafter's card";
+    else if (!table || !dspine2_reads_table(table->type)) err = "dspine2: no token table this build decodes";
     if (!err.empty()) return nullptr;
     auto d = std::make_unique<Impl>();
     d->device = device;
     d->src.n_vocab = (int) main.geo().n_vocab;
-    d->src.head = static_cast<const uint16_t*>(head->ptr);
-    d->src.tokens = core::FileRange(main.pack().gguf_path, table->offset, table->bytes);
+    d->src.head = head->ptr;
+    d->src.head_type = head->type;
+    if (table->type == kBf16) d->src.tokens = core::FileRange(main.pack().gguf_path, table->offset, table->bytes);
     d->src.embedding_row = [&main](int32_t id, float* out, std::string& e) { return main.embedding_row(id, out, e); };
     d->src.plan = main.planning();
     core::OnDevice g(device);

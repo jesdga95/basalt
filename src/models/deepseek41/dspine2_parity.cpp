@@ -22,6 +22,7 @@
 #include <random>
 #include <set>
 #include <sstream>
+#include <utility>
 
 using namespace basalt::models::deepseek41;
 using namespace basalt::models::deepseek41::dspine2_detail;
@@ -457,6 +458,34 @@ void must(bool ok, const std::string& err) {
     std::exit(1);
 }
 
+/// ms of the second pass alone: one slot's candidates, spread over the vocabulary, on BF16 rows and on Q6_K rows.
+void time_cand_scores(const World& world) {
+    Rng r(33);
+    std::vector<uint8_t> q6((size_t) world.V * kN / 256 * 210);
+    for (uint8_t& b : q6) b = (uint8_t) r.next();   // any codes: only the time counts
+    std::vector<int32_t> ids(kDspine2CandCap);
+    for (int32_t& id : ids) id = (int32_t) (r.next() % (uint64_t) world.V);
+    Dev<uint8_t> d_q6(q6);
+    Dev<int32_t> cand(ids);
+    Dev<float> h(r.normals(kN, 0, 1)), score((size_t) kDspine2CandCap);
+    double each[2] = {};
+    for (const bool q6k : {false, true}) {
+        const void* head = q6k ? (const void*) d_q6.p : (const void*) world.d_head.p;
+        std::chrono::steady_clock::time_point t0;
+        for (int i = -10; i < 1000; ++i) {
+            if (i == 0) {
+                need(cudaDeviceSynchronize(), "cand_scores");
+                t0 = std::chrono::steady_clock::now();
+            }
+            dspine2_cand_scores(head, q6k, cand.p, 1, 0, h.p, 1, 0, 1, score.p, nullptr);
+        }
+        need(cudaDeviceSynchronize(), "cand_scores");
+        each[q6k] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 1000;
+    }
+    std::printf("ms of the candidate scores alone, %d rows of %d: BF16 %.4f, Q6_K %.4f\n", kDspine2CandCap, world.V,
+                each[0], each[1]);
+}
+
 /// The tokens of a slot's shortlist.
 std::set<int32_t> shortlist_of(const Dspine2Drafter::Impl& p, int row) {
     const std::vector<int32_t> v = fetch(p.cand + (size_t) row * kDspine2CandCap, kDspine2CandCap, p.st);
@@ -509,6 +538,16 @@ void block_tests() {
               std::all_of(a.conf, a.conf + B, [](float c) { return c > 0 && c <= 1; }), "tokens and confidences in range");
     const DsparkDraft again = draft(0, rows, B);
     check(same_tokens(a, again, B) && h_base(0, B) == h8, "the replayed graphs give the same bits");
+    {   // a quantized token table has no BF16 rows to read: a drafter that decodes them drafts the same
+        const basalt::core::FileRange file = std::exchange(world.tokens, {});
+        Dspine2Drafter::Impl* unused = nullptr;
+        const std::unique_ptr<Dspine2Drafter> e = world.drafter(f.path, 1, false, unused);
+        world.tokens = file;
+        DsparkDraft o;
+        must(e->commit_rows(world.rows(0, 0, 0, rows, true), err) && e->draft_begin(0, 1234, rows, B, ctx, err) &&
+                 e->draft_end(o, err), err);
+        check(same_tokens(a, o, B), "a token table decoded row by row drafts the same as the BF16 one read");
+    }
     for (int n : {1, 5}) {
         const DsparkDraft o = draft(0, rows, n);
         check_close(h_base(0, n), std::vector<float>(h8.begin(), h8.begin() + n * kN), 2e-2,
@@ -793,6 +832,7 @@ void time_blocks(std::string gguf, const std::string& weights) {
             }
         }
     }
+    time_cand_scores(world);
 }
 
 }  // namespace

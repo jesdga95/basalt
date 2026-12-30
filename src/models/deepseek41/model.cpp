@@ -190,9 +190,9 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
 }
 
 bool DsModel::keep_drafter(const model::LoadRequest& req, std::string& note) {
-    const auto bf16 = [&](const char* name) {
+    const auto type = [&](const char* name) {
         const TensorRef* t = pack_.find(name);
-        return t && t->type == 30;
+        return t ? t->type : -1;
     };
     DrafterChoice c;
     c.name = req.drafter;
@@ -201,7 +201,7 @@ bool DsModel::keep_drafter(const model::LoadRequest& req, std::string& note) {
     c.fp8 = cache_format_ == CacheFormat::Fp8;
     c.split = req.gpus.mode == program::GpuMode::Split;
     c.main_card = req.drafter_device < 0 || req.gpus.cards.empty() || req.drafter_device == req.gpus.cards[0].device;
-    c.bf16 = bf16("token_embd.weight") && bf16("output.weight");
+    c.matrices = dspine2_reads_table(type("token_embd.weight")) && dspine2_reads_head(type("output.weight"));
     bool refused = false;
     const std::string section = drafter_section(c, note, refused);
     if (section != "dspine2/gguf") pack_.dspine2 = {};

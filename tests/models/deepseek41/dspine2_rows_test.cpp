@@ -96,14 +96,18 @@ void choices() {
     // a start DSpine2 cannot run on: DSpark by default, a refusal when it was asked for
     for (int k = 0; k < 4; ++k) {
         c = both;
-        (k == 0 ? c.fp8 : k == 1 ? c.main_card : c.bf16) = false;
-        if (k == 3) c.bf16 = true, c.split = true;
+        (k == 0 ? c.fp8 : k == 1 ? c.main_card : c.matrices) = false;
+        if (k == 3) c.matrices = true, c.split = true;
         CHECK(section(c, false, true) == "dspark/gguf");
         c.dspark = false;
         CHECK(section(c, false, true).empty());
         c.name = "dspine2";
         CHECK(section(c, true, true).empty());
     }
+    // the matrices it reads: BF16, Q8_0, Q6_K and Q5_K token tables, BF16 and Q6_K output matrices
+    for (int type : {30, 8, 14, 13}) CHECK(dspine2_reads_table(type));
+    CHECK(dspine2_reads_head(30) && dspine2_reads_head(14) && !dspine2_reads_head(8) && !dspine2_reads_head(13));
+    CHECK(!dspine2_reads_table(0) && !dspine2_reads_table(46) && !dspine2_reads_head(-1));
     DrafterChoice none;
     CHECK(section(none, false, false).empty());
     none.name = "dspark";

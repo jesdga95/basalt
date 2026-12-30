@@ -18,12 +18,17 @@ constexpr int kDspine2IndexLayers[2] = {32, 36};
 constexpr int kDspine2WindowLayers[3] = {37, 38, 39};
 constexpr int kDspine2GlobalLayer = 20;
 
+/// The ggml types of the target's matrices the drafter reads: the token table in any type DsModel::embedding_row decodes
+/// (BF16, Q8_0, Q6_K, Q5_K), the output matrix BF16 or Q6_K.
+inline bool dspine2_reads_table(int type) { return type == 30 || type == 8 || type == 14 || type == 13; }
+inline bool dspine2_reads_head(int type) { return type == 30 || type == 14; }
+
 struct DrafterChoice {
     std::string name;             ///< --drafter: dspine2, dspark, or empty for the pack's own order
     bool dspine2 = false;         ///< the pack has the section
     bool dspark = false;
-    // what the DSpine2 drafter needs: the target's FP8/FP4 caches and its BF16 token rows, on the main card
-    bool fp8 = true, split = false, main_card = true, bf16 = true;
+    // what the DSpine2 drafter needs: the target's FP8/FP4 caches and token matrices it reads, on the main card
+    bool fp8 = true, split = false, main_card = true, matrices = true;
 };
 /// The section a start drafts with, empty for none. `note` says why it is not the DSpine2 one a pack carries, or, with
 /// `refused` set, why the drafter --drafter names cannot run.
@@ -40,7 +45,7 @@ inline std::string drafter_section(const DrafterChoice& c, std::string& note, bo
                       : !c.fp8       ? "it reads --kv fp8 caches"
                       : c.split      ? "it does not run with --gpu-mode split"
                       : !c.main_card ? "it runs on the main card (--diag-drafter-gpu)"
-                      : !c.bf16      ? "it needs BF16 token_embd.weight and output.weight"
+                      : !c.matrices  ? "it needs a BF16, Q8_0, Q6_K or Q5_K token_embd.weight and a BF16 or Q6_K output.weight"
                                      : nullptr;
     if (!why) return "dspine2/gguf";
     refused = c.name == "dspine2";

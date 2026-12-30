@@ -197,7 +197,7 @@ void Dspine2Drafter::Impl::run_tail(int S, int n) {
             dspine2_tail_state(h_base, n, j, td, meta.tail_scale, S, h_tail, st);
             h = h_tail;
         }
-        dspine2_cand_scores(src.head, cand, n, j, h, j > 0 ? 1 : n, 0, S, score, st);
+        dspine2_cand_scores(src.head, src.head_type == kQ6k, cand, n, j, h, j > 0 ? 1 : n, 0, S, score, st);
         dspine2_pick(score, cand, n, j, draw, j, S, n, o.tok, o.q_ids, o.q_p, o.conf, st);
     }
     if (cudaMemcpyAsync(h_tok, in.tok, Draws::words((size_t) S, (size_t) rows) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) !=

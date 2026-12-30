@@ -1,6 +1,7 @@
 // src/models/deepseek41/dspine2_parity_kernels.cpp - ds41_dspine2_parity: the DSpine2 kernels against host references.
 #include "models/deepseek41/dspine2_parity.hpp"
 
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "models/deepseek41/dspine2_kernels.hpp"
@@ -457,25 +458,41 @@ void tail_kernels(cudaStream_t s) {
         if (i % kDspine2CandCap < 1100) cand[i] = (int32_t) ((i * 7) % V);
     Dev<int32_t> d_cand(cand);
     Dev<float> score((size_t) S * kDspine2CandCap);
-    dspine2_cand_scores(d_emb.p, d_cand.p, n, row, out.p, 1, 0, S, score.p, s);
-    const Floats got = fetch(score.p, score.n, s);
-    Floats have, wanted;
-    bool empty = true;
-    for (int q = 0; q < S; ++q)
-        for (int i = 0; i < kDspine2CandCap; ++i) {
-            const int32_t id = cand[(size_t) (q * n + row) * kDspine2CandCap + (size_t) i];
-            const float g = got[(size_t) q * kDspine2CandCap + (size_t) i];
-            if (id < 0) {
-                empty = empty && std::isinf(g) && g < 0;
-                continue;
+    // `values`: the rows of `head` as floats
+    const auto check_scores = [&](const void* head, bool q6k, const Floats& values, const std::string& what) {
+        dspine2_cand_scores(head, q6k, d_cand.p, n, row, out.p, 1, 0, S, score.p, s);
+        const Floats got = fetch(score.p, score.n, s);
+        Floats have, wanted;
+        bool empty = true;
+        for (int q = 0; q < S; ++q)
+            for (int i = 0; i < kDspine2CandCap; ++i) {
+                const int32_t id = cand[(size_t) (q * n + row) * kDspine2CandCap + (size_t) i];
+                const float g = got[(size_t) q * kDspine2CandCap + (size_t) i];
+                if (id < 0) {
+                    empty = empty && std::isinf(g) && g < 0;
+                    continue;
+                }
+                double a = 0;
+                for (int k = 0; k < kN; ++k) a += (double) values[(size_t) id * kN + (size_t) k] * want[(size_t) (q * kN + k)];
+                have.push_back(g);
+                wanted.push_back((float) a);
             }
-            double a = 0;
-            for (int k = 0; k < kN; ++k) a += (double) bf16_value(emb[(size_t) id * kN + (size_t) k]) * want[(size_t) (q * kN + k)];
-            have.push_back(g);
-            wanted.push_back((float) a);
-        }
-    check_close(have, wanted, 1e-5, "cand_scores");
-    check(empty, "cand_scores: -inf where there is no candidate");
+        check_close(have, wanted, 1e-5, what);
+        check(empty, what + ": -inf where there is no candidate");
+    };
+    Floats values(emb.size());
+    for (size_t i = 0; i < emb.size(); ++i) values[i] = bf16_value(emb[i]);
+    check_scores(d_emb.p, false, values, "cand_scores");
+    // Q6_K rows of random codes and scales under a small step, against dequantize_q6_K
+    std::vector<uint8_t> q6((size_t) V * kN / 256 * 210);
+    for (uint8_t& b : q6) b = (uint8_t) r.next();
+    for (size_t b = 0; b * 210 < q6.size(); ++b) {
+        const uint16_t step = half_bits(.001f + .001f * r.uniform());
+        std::memcpy(&q6[b * 210 + 208], &step, 2);
+        basalt::dequantize_q6_K(&q6[b * 210], &values[b * 256]);
+    }
+    Dev<uint8_t> d_q6(q6);
+    check_scores(d_q6.p, true, values, "cand_scores, Q6_K rows");
 }
 
 void pick_kernel(cudaStream_t s) {

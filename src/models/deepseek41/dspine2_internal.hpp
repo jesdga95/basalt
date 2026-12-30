@@ -38,6 +38,7 @@ constexpr float kBridgeEps = 1e-6f;         // the tail's norms
 constexpr float kExpertClamp = 10.f;
 constexpr float kExpertWeightScale = 1.5f;
 constexpr int kBf16 = 30;
+constexpr int kQ6k = 14;
 constexpr int kMxfp8 = 46;
 constexpr int kMinBlock = 5;                // of a file, and of a pass over several sessions (fewer graphs)
 constexpr const char* kShortlist = "shortlist.weight";   // the output matrix again, quantized: the first pass reads it
@@ -108,8 +109,9 @@ struct Draws {
 /// What the drafter reads of the target.
 struct Source {
     int n_vocab = 0;
-    const uint16_t* head = nullptr;     ///< the BF16 output matrix, on the drafter's card
-    core::FileRange tokens;             ///< the BF16 token table
+    const void* head = nullptr;         ///< the output matrix, on the drafter's card
+    int head_type = kBf16;              ///< its ggml type: BF16 or Q6_K
+    core::FileRange tokens;             ///< the BF16 token table; empty: load() fills one from embedding_row
     std::function<bool(int32_t, float*, std::string&)> embedding_row;
     core::LoadPlan* plan = nullptr;     ///< the start's reads; null: the files are read at once (tests)
 };

@@ -401,7 +401,25 @@ k_tail_state(const float* __restrict__ h, int h_stride, int h_row, const float* 
 }
 
 constexpr int kCandRows = 4;   // candidates a block scores
+constexpr int kQ6kBlock = 105; // uint16s of a Q6_K block: 128 bytes of low nibbles, 64 of high bits, 16 scales, a step
+static_assert(kN % 256 == 0);
 
+/// Values k..k+3 (k a multiple of 4) of a Q6_K block, the floats dequantize_q6_K (artifact/dequant.hpp) makes.
+__device__ __forceinline__ float4 q6k_quad(const uint16_t* __restrict__ block, int k) {
+    const int h = k >> 7, quarter = (k >> 5) & 3, l = k & 31;
+    const uint16_t* ql = block + (64 * h + 32 * (quarter & 1) + l) / 2;
+    const uint16_t* qh = block + (128 + 32 * h + l) / 2;
+    const uint32_t lo = (ql[0] | (uint32_t) ql[1] << 16) >> (4 * (quarter >> 1));
+    const uint32_t hi = (qh[0] | (uint32_t) qh[1] << 16) >> (2 * quarter);
+    const int8_t scale = reinterpret_cast<const int8_t*>(block)[192 + 8 * h + l / 16 + 2 * quarter];
+    const float d = __half2float(*reinterpret_cast<const __half*>(block + 104)) * (float) scale;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = d * (float) ((int) (((lo >> 8 * j) & 15u) | (((hi >> 8 * j) & 3u) << 4)) - 32);
+    return make_float4(v[0], v[1], v[2], v[3]);
+}
+
+template <bool Q6K>
 __global__ void __launch_bounds__(kThreads)
 k_cand_scores(const uint16_t* __restrict__ head, const int32_t* __restrict__ cand, int c_stride, int c_row,
               const float* __restrict__ h, int h_stride, int h_row, float* __restrict__ score) {
@@ -418,7 +436,20 @@ k_cand_scores(const uint16_t* __restrict__ head, const int32_t* __restrict__ can
     for (int r = 0; r < kCandRows; ++r) {
         id[r] = ids[r];
         float a = 0.0f;
-        if (id[r] >= 0) {
+        if constexpr (Q6K) {
+            if (id[r] >= 0) {
+                const uint16_t* row = head + (size_t) id[r] * (kN / 256 * kQ6kBlock);
+#pragma unroll
+                for (int k = 0; k < kQuads; ++k) {
+                    const int i = 4 * (k * kThreads + tid);
+                    const float4 w = q6k_quad(row + i / 256 * kQ6kBlock, i % 256);
+                    a = fmaf(w.x, v[k].x, a);
+                    a = fmaf(w.y, v[k].y, a);
+                    a = fmaf(w.z, v[k].z, a);
+                    a = fmaf(w.w, v[k].w, a);
+                }
+            }
+        } else if (id[r] >= 0) {
             const uint2* row = reinterpret_cast<const uint2*>(head + (size_t) id[r] * kN);
 #pragma unroll
             for (int k = 0; k < kQuads; ++k) {
@@ -759,10 +790,11 @@ void dspine2_tail_state(const float* h, int h_stride, int h_row, const float* d,
     check("dspine2_tail_state");
 }
 
-void dspine2_cand_scores(const uint16_t* head, const int32_t* cand, int c_stride, int c_row, const float* h, int h_stride,
+void dspine2_cand_scores(const void* head, bool q6k, const int32_t* cand, int c_stride, int c_row, const float* h, int h_stride,
                          int h_row, int n_slots, float* score, void* stream) {
-    k_cand_scores<<<dim3(kDspine2CandCap / kCandRows, n_slots), kThreads, 0, (cudaStream_t) stream>>>(
-        head, cand, c_stride, c_row, h, h_stride, h_row, score);
+    const auto kernel = q6k ? k_cand_scores<true> : k_cand_scores<false>;
+    kernel<<<dim3(kDspine2CandCap / kCandRows, n_slots), kThreads, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint16_t*>(head), cand, c_stride, c_row, h, h_stride, h_row, score);
     check("dspine2_cand_scores");
 }
 
@@ -791,7 +823,8 @@ void dspine2_preload_kernels() {
     (void) cudaFuncGetAttributes(&a, k_tail_embed);
     (void) cudaFuncGetAttributes(&a, k_tail_act);
     (void) cudaFuncGetAttributes(&a, k_tail_state);
-    (void) cudaFuncGetAttributes(&a, k_cand_scores);
+    (void) cudaFuncGetAttributes(&a, k_cand_scores<false>);
+    (void) cudaFuncGetAttributes(&a, k_cand_scores<true>);
     (void) cudaFuncGetAttributes(&a, k_pick);
     (void) cudaGetLastError();
 }
