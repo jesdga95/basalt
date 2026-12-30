@@ -242,6 +242,8 @@ void show_in_battery_usage() {
 
 bool gpu_memory_pages() { return true; }
 
+bool iommu_in_use(const std::string&) { return false; }   // not read on this OS
+
 bool StayAwake::supported() noexcept { return true; }
 
 StayAwake StayAwake::acquire(const char* reason) {
@@ -386,6 +388,11 @@ void show_in_battery_usage() {}   // nothing to show on this OS
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+
+bool iommu_in_use(const std::string& groups_dir) {
+    std::error_code ec;
+    return std::filesystem::directory_iterator(groups_dir, ec) != std::filesystem::directory_iterator{};
+}
 
 bool StayAwake::supported() noexcept { return false; }
 

@@ -86,7 +86,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
         const bool greedy = sp.greedy || sp.temperature <= 0.0f;
         const bool constrained = sl.guard && sl.guard->on();
-        const int widest = s.max_lookup_window();
+        const int widest =
+            greedy && !constrained && !sl.script_guard.on ? s.max_greedy_lookup_window() : s.max_lookup_window();
         // sampled or constrained: as wide as this request's own copies have earned, as in the solo loop
         int copy_cap = 0, series_cap = 0;
         if ((!greedy || constrained) && widest > most && available > most) {

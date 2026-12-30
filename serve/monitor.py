@@ -327,6 +327,7 @@ class Monitor:
                                   it.get("arguments") or "", True))
                 elif kind in ("response.completed", "response.incomplete"):
                     usage = (item.get("response") or {}).get("usage")
+                    timings = item.get("timings")
         except (AttributeError, IndexError, TypeError, KeyError):
             return
         if not (content or reasoning or usage or timings or calls):
