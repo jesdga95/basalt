@@ -1,0 +1,356 @@
+// src/models/xing41/kernels/kernels_parity.cpp - GPU parity tests for Xing4.1-Flash MLA + DSA + IndexShare kernels.
+#include "models/xing41/kernels/mla_dsa.hpp"
+
+#include "basalt/ggml/ggml.h"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <set>
+#include <vector>
+
+using namespace basalt::models::xing41;
+
+namespace {
+
+int g_fail = 0;
+
+void ck(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::printf("CUDA FAIL (%s): %s\n", what, cudaGetErrorString(e));
+        ++g_fail;
+    }
+}
+
+void check(bool ok, const char* msg) {
+    if (!ok) {
+        std::printf("FAIL: %s\n", msg);
+        ++g_fail;
+    }
+}
+
+template <typename T>
+struct DevBuf {
+    T* p = nullptr;
+    size_t n = 0;
+    explicit DevBuf(size_t count) : n(count) {
+        if (count) ck(cudaMalloc(&p, count * sizeof(T)), "cudaMalloc");
+    }
+    ~DevBuf() {
+        if (p) cudaFree(p);
+    }
+    void upload(const std::vector<T>& v) { ck(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "H2D"); }
+    void zero() { ck(cudaMemset(p, 0, n * sizeof(T)), "memset"); }
+    std::vector<T> download() const {
+        std::vector<T> out(n);
+        ck(cudaMemcpy(out.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "D2H");
+        return out;
+    }
+};
+
+double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        num += d * d;
+        den += (double) b[i] * (double) b[i];
+    }
+    return std::sqrt(num / (den + 1e-24));
+}
+
+std::vector<float> rand_vec(std::mt19937& rng, size_t n, float scale = 0.5f) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> v(n);
+    for (float& x : v) x = dist(rng);
+    return v;
+}
+
+void test_yarn_math() {
+    // Anti-tautology ground truth for Xing4.1-Flash release config:
+    // qk_head_dim=192, factor=32, mscale_all_dim=1.0:
+    // mscale = 0.1 * ln(32) + 1 = 1.34657359028 -> mscale^2 / sqrt(192) = 0.13086055...
+    const float sc = yarn_attn_scale(192, 32.0f, 1.0f);
+    check(std::fabs(sc - 0.13086055f) < 1e-6f, "yarn_attn_scale matches analytical ground truth");
+
+    const RopeTable rt = make_yarn_rope_table(64, 100000.0f, 32.0f, 32768, 32.0f, 1.0f);
+    // First pair (i=0) is high frequency (ramp=0): inv_freq = 1 / 100000^0 = 1.0
+    check(std::fabs(rt.step[0] - 1.0f) < 1e-6f, "YaRN high-freq pair 0 stays unscaled (1.0)");
+    // Last pair (i=31) is low frequency (ramp=1): inv_freq = 1 / (32 * 100000^(62/64))
+    const double want31 = 1.0 / (32.0 * std::pow(100000.0, 62.0 / 64.0));
+    check(std::fabs((double) rt.step[31] - want31) / want31 < 1e-5, "YaRN low-freq pair 31 interpolated by 1/32");
+}
+
+void test_indexer_and_mla(bool fp8) {
+    std::mt19937 rng(fp8 ? 102 : 101);
+    const int T = 28;        // > top_k so both seq_len <= top_k and seq_len > top_k are exercised
+    const int NH = 16;
+    const int NOPE = 128;
+    const int ROPE = 64;
+    const int LORA = 512;
+    const int IH = 64;
+    const int IDIM = 128;
+    const int TOPK = 16;
+
+    const RopeTable rt = make_yarn_rope_table(ROPE, 100000.0f, 32.0f, 32768, 32.0f, 1.0f);
+    DevBuf<float> d_rope_step(32);
+    d_rope_step.upload(std::vector<float>(rt.step, rt.step + 32));
+    const float attn_scale = yarn_attn_scale(NOPE + ROPE, 32.0f, 1.0f);
+
+    std::vector<int32_t> pos(T);
+    for (int t = 0; t < T; ++t) pos[t] = t;
+
+    // 1. Indexer prepare + causal Top-K
+    auto h_iq = rand_vec(rng, (size_t) T * IH * IDIM, 0.3f);
+    auto h_ik = rand_vec(rng, (size_t) T * IDIM, 0.5f);
+    auto h_knw = rand_vec(rng, IDIM, 0.2f);
+    for (float& x : h_knw) x += 1.0f;
+    auto h_knb = rand_vec(rng, IDIM, 0.05f);
+    auto h_iw = rand_vec(rng, (size_t) T * IH, 0.4f);
+
+    // Independent FP64 CPU reference for indexer
+    std::vector<double> ref_iq(h_iq.begin(), h_iq.end());
+    std::vector<double> ref_ik(h_ik.begin(), h_ik.end());
+    for (int t = 0; t < T; ++t) {
+        double mean = 0.0;
+        for (int d = 0; d < IDIM; ++d) mean += ref_ik[(size_t) t * IDIM + d];
+        mean /= IDIM;
+        double var = 0.0;
+        for (int d = 0; d < IDIM; ++d) {
+            const double diff = ref_ik[(size_t) t * IDIM + d] - mean;
+            var += diff * diff;
+        }
+        const double inv = 1.0 / std::sqrt(var / IDIM + 1e-6);
+        for (int d = 0; d < IDIM; ++d) {
+            ref_ik[(size_t) t * IDIM + d] = (ref_ik[(size_t) t * IDIM + d] - mean) * inv * h_knw[d] + h_knb[d];
+        }
+        // NeoX partial RoPE on ik and iq
+        for (int i = 0; i < ROPE / 2; ++i) {
+            const double ang = (double) t * (double) rt.step[i];
+            const double c = std::cos(ang), s = std::sin(ang);
+            double& k0 = ref_ik[(size_t) t * IDIM + i];
+            double& k1 = ref_ik[(size_t) t * IDIM + i + ROPE / 2];
+            const double nk0 = k0 * c - k1 * s, nk1 = k0 * s + k1 * c;
+            k0 = nk0;
+            k1 = nk1;
+            for (int h = 0; h < IH; ++h) {
+                double& q0 = ref_iq[((size_t) t * IH + h) * IDIM + i];
+                double& q1 = ref_iq[((size_t) t * IH + h) * IDIM + i + ROPE / 2];
+                const double nq0 = q0 * c - q1 * s, nq1 = q0 * s + q1 * c;
+                q0 = nq0;
+                q1 = nq1;
+            }
+        }
+    }
+
+    DevBuf<float> d_iq(h_iq.size()), d_ik(h_ik.size()), d_knw(IDIM), d_knb(IDIM), d_iw(h_iw.size());
+    DevBuf<int32_t> d_pos(T), d_sel((size_t) T * TOPK);
+    const size_t idx_row_bytes = fp8 ? (size_t) kIdxFp4RowBytes : (size_t) IDIM * 2;
+    DevBuf<uint8_t> d_idx_cache((size_t) T * idx_row_bytes);
+    DevBuf<float> d_scores((size_t) T * T);
+    d_iq.upload(h_iq);
+    d_ik.upload(h_ik);
+    d_knw.upload(h_knw);
+    d_knb.upload(h_knb);
+    d_iw.upload(h_iw);
+    d_pos.upload(pos);
+
+    dsa_indexer_prepare(d_iq.p, d_ik.p, d_knw.p, d_knb.p, d_pos.p, T, IH, IDIM, ROPE, 1e-6f, d_rope_step.p,
+                        d_idx_cache.p, fp8, nullptr);
+    dsa_indexer_topk(d_iq.p, d_iw.p, d_idx_cache.p, d_pos.p, T, IH, IDIM, TOPK, fp8, d_scores.p, T, d_sel.p, nullptr);
+    ck(cudaDeviceSynchronize(), "indexer sync");
+    const auto got_sel = d_sel.download();
+
+    int bad_bounds = 0, exact_matches = 0, total_checked = 0;
+    const double wscale = 1.0 / std::sqrt((double) (IDIM * IH));
+    for (int t = 0; t < T; ++t) {
+        const int seq_len = t + 1;
+        std::set<int32_t> got_set;
+        for (int j = 0; j < TOPK; ++j) {
+            const int32_t c = got_sel[(size_t) t * TOPK + j];
+            if (j < seq_len) {
+                if (c < 0 || c > t) ++bad_bounds;
+                got_set.insert(c);
+            } else if (c != -1) {
+                ++bad_bounds;
+            }
+        }
+        if ((int) got_set.size() != std::min(TOPK, seq_len)) ++bad_bounds;
+        if (seq_len > TOPK) {
+            std::vector<std::pair<double, int>> sc(seq_len);
+            for (int k = 0; k < seq_len; ++k) {
+                double tot = 0.0;
+                for (int h = 0; h < IH; ++h) {
+                    double dot = 0.0;
+                    for (int d = 0; d < IDIM; ++d)
+                        dot += ref_iq[((size_t) t * IH + h) * IDIM + d] * ref_ik[(size_t) k * IDIM + d];
+                    if (dot > 0.0) tot += dot * (double) h_iw[(size_t) t * IH + h] * wscale;
+                }
+                sc[k] = {tot, k};
+            }
+            std::stable_sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            for (int j = 0; j < TOPK; ++j) {
+                ++total_checked;
+                if (got_set.count(sc[j].second)) ++exact_matches;
+            }
+        }
+    }
+    check(bad_bounds == 0, fp8 ? "indexer fp8 causal bounds & uniqueness" : "indexer fp16 causal bounds & uniqueness");
+    const double overlap = (double) exact_matches / (double) std::max(total_checked, 1);
+    std::printf("  indexer (%s): top-%d overlap vs fp64 = %.4f (%d/%d)\n", fp8 ? "fp8/mxfp4" : "fp16", TOPK, overlap,
+                exact_matches, total_checked);
+    check(overlap >= (fp8 ? 0.85 : 0.99), fp8 ? "indexer fp8/mxfp4 top-k overlap >= 85%" : "indexer fp16 top-k overlap >= 99%");
+
+    // 2. MLA Q/KV RoPE + Store + Pre-absorbed Sparse Attention (NO sink, explicit YaRN attn_scale)
+    auto h_q = rand_vec(rng, (size_t) T * NH * (NOPE + ROPE), 0.3f);
+    auto h_kva = rand_vec(rng, (size_t) T * (LORA + ROPE), 0.4f);
+    auto h_kvnw = rand_vec(rng, LORA, 0.1f);
+    for (float& x : h_kvnw) x += 1.0f;
+    auto h_qlat = rand_vec(rng, (size_t) NH * T * LORA, 0.25f);
+
+    DevBuf<float> d_q(h_q.size()), d_kva(h_kva.size()), d_kvnw(LORA), d_qlat(h_qlat.size()), d_olat((size_t) NH * T * LORA);
+    const size_t kv_row_bytes = fp8 ? (size_t) kDsaFp8RowBytes : (size_t) (LORA + ROPE) * 2;
+    DevBuf<uint8_t> d_kv_cache((size_t) T * kv_row_bytes);
+    d_q.upload(h_q);
+    d_kva.upload(h_kva);
+    d_kvnw.upload(h_kvnw);
+    d_qlat.upload(h_qlat);
+
+    dsa_qkv_rope_and_store(d_q.p, d_kva.p, d_kvnw.p, d_pos.p, T, NH, NOPE, ROPE, LORA, 1e-6f, d_rope_step.p,
+                           d_kv_cache.p, fp8, nullptr);
+    dsa_mla_attention_preabsorbed(d_qlat.p, d_q.p, d_kv_cache.p, d_sel.p, T, NH, NOPE, TOPK, attn_scale, fp8, d_olat.p,
+                                  nullptr);
+    ck(cudaDeviceSynchronize(), "mla sync");
+    const auto got_olat = d_olat.download();
+
+    // Independent FP64 CPU reference for MLA
+    std::vector<double> ref_ckv((size_t) T * LORA), ref_kpe((size_t) T * ROPE);
+    for (int t = 0; t < T; ++t) {
+        double ss = 0.0;
+        for (int c = 0; c < LORA; ++c) {
+            const double v = h_kva[(size_t) t * (LORA + ROPE) + c];
+            ss += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(ss / LORA + 1e-6);
+        for (int c = 0; c < LORA; ++c) ref_ckv[(size_t) t * LORA + c] = h_kva[(size_t) t * (LORA + ROPE) + c] * inv * h_kvnw[c];
+        for (int pr = 0; pr < ROPE / 2; ++pr) {
+            const double ang = (double) t * (double) rt.step[pr];
+            const double cs = std::cos(ang), sn = std::sin(ang);
+            const double x0 = h_kva[(size_t) t * (LORA + ROPE) + LORA + 2 * pr];
+            const double x1 = h_kva[(size_t) t * (LORA + ROPE) + LORA + 2 * pr + 1];
+            ref_kpe[(size_t) t * ROPE + 2 * pr] = x0 * cs - x1 * sn;
+            ref_kpe[(size_t) t * ROPE + 2 * pr + 1] = x0 * sn + x1 * cs;
+        }
+    }
+    std::vector<float> ref_olat((size_t) NH * T * LORA, 0.0f);
+    for (int t = 0; t < T; ++t) {
+        for (int h = 0; h < NH; ++h) {
+            std::vector<double> qpe(ROPE);
+            for (int pr = 0; pr < ROPE / 2; ++pr) {
+                const double ang = (double) t * (double) rt.step[pr];
+                const double cs = std::cos(ang), sn = std::sin(ang);
+                const size_t base = ((size_t) t * NH + h) * (NOPE + ROPE) + NOPE + 2 * pr;
+                qpe[2 * pr] = h_q[base] * cs - h_q[base + 1] * sn;
+                qpe[2 * pr + 1] = h_q[base] * sn + h_q[base + 1] * cs;
+            }
+            std::vector<int> cells;
+            std::vector<double> scs;
+            double m = -1e300;
+            for (int j = 0; j < TOPK; ++j) {
+                const int c = got_sel[(size_t) t * TOPK + j];
+                if (c < 0) break;
+                double dot = 0.0;
+                for (int d = 0; d < LORA; ++d) dot += (double) h_qlat[((size_t) h * T + t) * LORA + d] * ref_ckv[(size_t) c * LORA + d];
+                for (int d = 0; d < ROPE; ++d) dot += qpe[d] * ref_kpe[(size_t) c * ROPE + d];
+                dot *= (double) attn_scale;
+                if (dot > m) m = dot;
+                cells.push_back(c);
+                scs.push_back(dot);
+            }
+            double l = 0.0;
+            for (double& s : scs) {
+                s = std::exp(s - m);
+                l += s;
+            }
+            for (int d = 0; d < LORA; ++d) {
+                double acc = 0.0;
+                for (size_t i = 0; i < cells.size(); ++i) acc += (scs[i] / l) * ref_ckv[(size_t) cells[i] * LORA + d];
+                ref_olat[((size_t) h * T + t) * LORA + d] = (float) acc;
+            }
+        }
+    }
+    const double err = rel_l2(got_olat, ref_olat);
+    std::printf("  mla_preabsorbed (%s, no sink, YaRN): rel_l2 = %.3e\n", fp8 ? "fp8" : "fp16", err);
+    check(err < (fp8 ? 3e-2 : 2e-3), fp8 ? "mla fp8 rel_l2 < 3e-2" : "mla fp16 rel_l2 < 2e-3");
+}
+
+void test_ops() {
+    std::mt19937 rng(7);
+    const int T = 5, K = 4, E = 256;
+    auto h_rows = rand_vec(rng, (size_t) T * K * E);
+    auto h_w = rand_vec(rng, (size_t) T * K);
+    auto h_out = rand_vec(rng, (size_t) T * E);
+    auto ref_out = h_out;
+    for (int t = 0; t < T; ++t) {
+        for (int d = 0; d < E; ++d) {
+            double acc = ref_out[(size_t) t * E + d];
+            for (int k = 0; k < K; ++k) acc += (double) h_w[(size_t) t * K + k] * h_rows[((size_t) t * K + k) * E + d];
+            ref_out[(size_t) t * E + d] = (float) acc;
+        }
+    }
+    DevBuf<float> d_rows(h_rows.size()), d_w(h_w.size()), d_out(h_out.size());
+    d_rows.upload(h_rows);
+    d_w.upload(h_w);
+    d_out.upload(h_out);
+    expert_weighted_sum_add(d_rows.p, d_w.p, T, K, E, d_out.p, nullptr);
+    ck(cudaDeviceSynchronize(), "expert_sum sync");
+    const double err = rel_l2(d_out.download(), ref_out);
+    check(err < 1e-6, "expert_weighted_sum_add matches fp64 ref");
+
+    // Verify mla_unpack_kv_b_f32 for F32
+    const int NH = 4, NOPE = 128, VD = 128, LORA = 512;
+    auto h_kvb = rand_vec(rng, (size_t) NH * (NOPE + VD) * LORA);
+    DevBuf<float> d_kvb(h_kvb.size()), d_uk((size_t) NH * NOPE * LORA), d_uv((size_t) NH * VD * LORA);
+    d_kvb.upload(h_kvb);
+    mla_unpack_kv_b_f32(d_kvb.p, 0 /* F32 */, NH, NOPE, VD, LORA, d_uk.p, d_uv.p, nullptr);
+    ck(cudaDeviceSynchronize(), "unpack kv_b sync");
+    const auto uk = d_uk.download();
+    const auto uv = d_uv.download();
+    bool exact = true;
+    for (int h = 0; h < NH; ++h) {
+        for (int r = 0; r < NOPE; ++r)
+            for (int c = 0; c < LORA; ++c)
+                if (uk[((size_t) h * NOPE + r) * LORA + c] != h_kvb[((size_t) h * (NOPE + VD) + r) * LORA + c]) exact = false;
+        for (int r = 0; r < VD; ++r)
+            for (int c = 0; c < LORA; ++c)
+                if (uv[((size_t) h * VD + r) * LORA + c] != h_kvb[((size_t) h * (NOPE + VD) + NOPE + r) * LORA + c]) exact = false;
+    }
+    check(exact, "mla_unpack_kv_b_f32 F32 splits W_UK and W_UV bit-exact");
+}
+
+}  // namespace
+
+int main() {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
+        std::printf("xing41_kernels_parity: no GPU, skipping\n");
+        return 77;
+    }
+    test_yarn_math();
+    test_indexer_and_mla(false);
+    test_indexer_and_mla(true);
+    test_ops();
+    if (g_fail) {
+        std::printf("xing41_kernels_parity: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    std::printf("xing41_kernels_parity: ok\n");
+    return 0;
+}

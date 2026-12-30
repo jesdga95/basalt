@@ -1,0 +1,114 @@
+// src/models/xing41/kernels/mla_dsa.hpp - Xing4.1-Flash MLA + DSA + IndexShare CUDA kernel declarations.
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace basalt::models::xing41 {
+
+// Compressed MLA KV cache row in FP8 mode: 512 E4M3 codes + 4 fp32 scales (128-ch groups) + 64 BF16 rope = 656 B.
+inline constexpr int kDsaFp8RowBytes = 512 + (512 / 128) * 4 + 64 * 2;
+// Compressed Indexer K cache row in FP8/MXFP4 mode: 64 packed E2M1 bytes + 4 UE8M0 scales (32-ch groups) = 68 B.
+inline constexpr int kIdxFp4RowBytes = 64 + 4;
+
+struct RopeTable {
+    float step[32]{};
+};
+
+/// Builds the YaRN inverse-frequency table shared by interleaved MLA RoPE and NeoX partial indexer RoPE.
+inline RopeTable make_yarn_rope_table(int rope_dim, float theta, float factor, int orig_ctx, float beta_fast,
+                                      float beta_slow) {
+    RopeTable rt{};
+    const int half = std::min(rope_dim / 2, 32);
+    const double d = (double) rope_dim;
+    const double log_base = std::log((double) theta);
+    auto find_corr = [&](double n_rot) {
+        return (d * std::log((double) orig_ctx / (n_rot * 2.0 * 3.14159265358979323846))) / (2.0 * log_base);
+    };
+    const double low = std::max(std::floor(find_corr((double) beta_fast)), 0.0);
+    double high = std::min(std::ceil(find_corr((double) beta_slow)), d - 1.0);
+    if (low == high) high += 0.001;
+
+    for (int i = 0; i < half; ++i) {
+        const double pos_freq = std::pow((double) theta, (2.0 * i) / d);
+        const double inv_extrap = 1.0 / pos_freq;
+        const double inv_interp = 1.0 / ((double) factor * pos_freq);
+        double ramp = ((double) i - low) / (high - low);
+        if (ramp < 0.0) ramp = 0.0;
+        if (ramp > 1.0) ramp = 1.0;
+        const double inv = (factor > 1.0f) ? (inv_interp * ramp + inv_extrap * (1.0 - ramp)) : inv_extrap;
+        rt.step[i] = (float) inv;
+    }
+    return rt;
+}
+
+/// YaRN attention softmax scale: (qk_head_dim^-0.5) * mscale^2 when factor > 1 and mscale_all_dim != 0.
+inline float yarn_attn_scale(int qk_head_dim, float factor, float mscale_all_dim) {
+    double s = 1.0 / std::sqrt((double) qk_head_dim);
+    if (factor > 1.0f && mscale_all_dim != 0.0f) {
+        const double m = 0.1 * (double) mscale_all_dim * std::log((double) factor) + 1.0;
+        s *= m * m;
+    }
+    return (float) s;
+}
+
+// ---- Utility / Elementwise kernels (ops.cu) ----
+
+/// Full LayerNorm (mean + variance + weight + bias) over [n_rows, dim].
+void layernorm_f32(const float* x, const float* w, const float* b, int n_rows, int dim, float eps, float* out,
+                   void* stream);
+
+/// Orthonormal 128-dim Walsh-Hadamard transform in place over [n_rows, 128].
+void hadamard_128_f32(float* x, int n_rows, void* stream);
+
+/// SwiGLU: out[i] = silu(gate[i]) * up[i] over n elements.
+void swiglu_f32(const float* gate, const float* up, int64_t n, float* out, void* stream);
+
+/// Weighted routed expert sum: out[t, d] += sum_{k=0}^{top_k-1} weights[t, k] * rows[(t*top_k + k), d].
+void expert_weighted_sum_add(const float* rows, const float* weights, int n_tokens, int top_k, int n_embd,
+                             float* out, void* stream);
+
+/// Unpacks kv_b_proj (F32=0, BF16=30, or Q8_0=8) of shape [n_heads * (qk_nope + v_dim), kv_lora] into
+/// contiguous FP32 W_UK [n_heads, qk_nope, kv_lora] and W_UV [n_heads, v_dim, kv_lora].
+void mla_unpack_kv_b_f32(const void* kv_b, int ggml_type, int n_heads, int qk_nope, int v_dim, int kv_lora,
+                         float* w_uk, float* w_uv, void* stream);
+
+/// Packs q_nope from q [T, n_heads, qk_nope + qk_rope] into [n_heads, T, qk_nope] FP32 for strided batched GEMM.
+void mla_pack_q_nope_f32(const float* q, int n_tokens, int n_heads, int qk_nope, int qk_rope, float* q_nope_ht,
+                         void* stream);
+
+/// Transposes attention output from [n_heads, T, v_dim] into [T, n_heads * v_dim] FP32 for o_proj.
+void mla_transpose_o_f32(const float* o_ht, int n_tokens, int n_heads, int v_dim, float* o_th, void* stream);
+
+// ---- MLA + DSA + IndexShare kernels (mla_dsa.cu) ----
+
+/// Interleaved YaRN RoPE on q_rot [T, n_heads, qk_nope + qk_rope], RMSNorm(lora_rms_eps) + interleaved YaRN RoPE
+/// on kv_a [T, kv_lora + qk_rope], and store into kv_cache (FP16 or FP8 fp8_ds_mla).
+/// `d_rope_step` is a device array of qk_rope/2 floats uploaded from RopeTable::step.
+void dsa_qkv_rope_and_store(float* q, const float* kv_a, const float* kv_norm_w, const int32_t* pos, int n_tokens,
+                            int n_heads, int qk_nope, int qk_rope, int kv_lora, float lora_rms_eps,
+                            const float* d_rope_step, uint8_t* kv_cache, bool fp8, void* stream);
+
+/// Lightning Indexer prepare: LayerNorm(eps) on ik, partial NeoX YaRN RoPE on leading rope_dim of iq and ik,
+/// optional Hadamard-128 when fp8 is true, and store ik into idx_k_cache (FP16 or MXFP4).
+void dsa_indexer_prepare(float* iq, float* ik, const float* k_norm_w, const float* k_norm_b, const int32_t* pos,
+                         int n_tokens, int idx_heads, int idx_dim, int rope_dim, float ln_eps,
+                         const float* d_rope_step, uint8_t* idx_k_cache, bool fp8, void* stream);
+
+/// Causal DSA indexer scoring + Top-K selection (win_size == 0):
+/// writes top min(top_k, pos[t]+1) indices (lower index wins ties, -1 padded) into out_idx [T, top_k].
+/// `scores_buf` must hold at least n_tokens * scores_stride floats where scores_stride >= max(pos[t]) + 1.
+void dsa_indexer_topk(const float* iq, const float* iweights, const uint8_t* idx_k_cache, const int32_t* pos,
+                      int n_tokens, int idx_heads, int idx_dim, int top_k, bool fp8, float* scores_buf,
+                      int scores_stride, int32_t* out_idx, void* stream);
+
+/// Pre-absorbed sparse MLA attention (kv_lora == 512, qk_rope == 64, NO attention sink):
+/// reads q_lat [n_heads, T, 512], q_full [T, n_heads, qk_nope + 64], kv_cache (FP16 or FP8), sel_idx [T, top_k],
+/// applies explicit `attn_scale`, and writes o_lat [n_heads, T, 512] FP32.
+void dsa_mla_attention_preabsorbed(const float* q_lat, const float* q_full, const uint8_t* kv_cache,
+                                   const int32_t* sel_idx, int n_tokens, int n_heads, int qk_nope, int top_k,
+                                   float attn_scale, bool fp8, float* o_lat, void* stream);
+
+}  // namespace basalt::models::xing41
