@@ -432,6 +432,13 @@ int main() {
     // own buffers: the read's bytes fit in free memory with the reserve left free after them, and the check never
     // wraps
     {
+        CHECK(own_headroom(0, 4190, 4352) == (128ull << 20));
+        CHECK(own_headroom(1, 4190, 4352) == (128ull << 20));
+        CHECK(own_headroom(1, 11264, 11264) == (128ull << 20));
+        CHECK(own_headroom(1, 11265, 11264) == (1ull << 30));
+        CHECK(own_headroom(1, 33322, 11264) == (1ull << 30));
+        CHECK(own_headroom(0, 33322, 11264) == (1ull << 30));
+        CHECK(own_headroom(2, 4190, 4352) == (1ull << 30));
         CHECK(own_buffers_fit(1000, 100, 500));   // room to spare
         CHECK(own_buffers_fit(1000, 100, 900));   // exactly fits: need == free - reserve
         CHECK(!own_buffers_fit(1000, 100, 901));  // one byte over

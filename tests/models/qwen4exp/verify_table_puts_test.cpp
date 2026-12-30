@@ -10,6 +10,7 @@ namespace {
 using basalt::core::verify_detail::kMirrorUnknown;
 using basalt::core::verify_detail::TablePuts;
 using basalt::core::verify_detail::publish_table_puts;
+using basalt::core::verify_detail::publish_peer_puts;
 using basalt::kernels::DmTablePut;
 
 constexpr size_t kEntries = 40 * 256;   // Qwen4-35B-A3B: layers x experts
@@ -122,6 +123,25 @@ int main() {
                 !expect(c.publish() == TablePuts::Skipped && c.dev.calls == calls, "the synced tables launched again"))
                 return 1;
         }
+    // Two peer address puts after the residency upload. Either launch can fail, leaving the two tables out of sync.
+    for (int fail_at : {-1, 0, 1}) {
+        Case c(start);
+        for (uint32_t i = 0; i <= (uint32_t) basalt::kernels::kDmTablePutMax; ++i) {
+            c.ch.push_back(i * 3);
+            c.want[i * 3] = i % 2 == 0 ? (int32_t) (100000 + i) : -1;
+        }
+        c.mirror = c.want;
+        std::memcpy(c.dev.res.data(), c.want.data(), c.want.size() * 4);
+        c.dev.fail_at = fail_at;
+        const bool ok = publish_peer_puts(c.mirror, c.ch, c.dev.ptab.data(), [&](size_t i) { return addr(c.mirror[i]); },
+                                          [&](const DmTablePut& p) { return c.dev.launch(p); });
+        if (!expect(ok == (fail_at < 0) && c.dev.holds(c.want) == ok, "peer address puts") ||
+            !expect(c.dev.calls == (fail_at < 0 ? 2 : fail_at + 1), "peer address put count") ||
+            !expect(ok ? c.mirror == c.want
+                       : std::all_of(c.mirror.begin(), c.mirror.end(), [](int32_t v) { return v == kMirrorUnknown; }),
+                    "peer mirror after the address puts"))
+            return 1;
+    }
     {   // one half of a residency pair: the other half is written back unchanged
         Case c(start);
         c.want[7] = 4242;

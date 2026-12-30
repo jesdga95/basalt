@@ -157,6 +157,35 @@ int main() {
         check(!MappedFile::open_ro(path + ".missing", &err).has_value() && !err.empty(), "a missing file is refused");
     }
     {
+        using basalt::platform::OpenedFile;
+        const std::string other = path + ".other";
+        if (std::FILE* f = basalt::platform::open_file_utf8(other, "wb")) {
+            const bool written = std::fputc(42, f) != EOF;
+            check(std::fclose(f) == 0 && written, "write a different file for the diagnostic path");
+        } else {
+            check(false, "open a different file for the diagnostic path");
+        }
+        auto file = OpenedFile::open(path);
+        check(file && file->size() == total, "retained descriptor: regular file size");
+        check(!OpenedFile::open(basalt::platform::temp_dir()), "retained descriptor: a directory is refused");
+        const int fd = file ? basalt::platform::duplicate_fd(file->fd()) : -1;
+        file.reset();
+        const MapOptions section{123, 64, false};
+        auto m = MappedFile::open_ro_fd(fd, other, &err, section);
+        uint8_t first = 0;
+        check(fd >= 0 && basalt::platform::pread_all(fd, &first, 1, section.offset) &&
+                  first == byte_at(section.offset), "mapping leaves the duplicate descriptor open");
+        basalt::platform::close_fd(fd);
+        check(m && m->size() == section.bytes && m->file_size() == total, "borrowed mapping: descriptor size");
+        bool same = m && m->size() == section.bytes;
+        for (uint64_t i = 0; same && i < section.bytes; ++i) same = m->data()[i] == byte_at(section.offset + i);
+        check(same, "borrowed mapping: descriptor bytes after both descriptors close");
+        err.clear();
+        check(!MappedFile::open_ro_fd(-1, other, &err).has_value() && !err.empty(),
+              "borrowed mapping: an invalid descriptor is refused");
+        std::remove(other.c_str());
+    }
+    {
         const int fd = basalt::platform::open_fd_utf8(path);
         std::vector<uint8_t> got(total);
         check(fd >= 0 && basalt::platform::pread_all(fd, got.data(), total, 0), "pread_all reads the whole file");

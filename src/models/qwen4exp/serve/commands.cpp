@@ -221,7 +221,7 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
-    for (float* dh : df_tap_hosts)
+    for (uint16_t* dh : df_tap_hosts)
         if (dh != nullptr) cudaFreeHost(dh);
     df_tap_hosts.clear();
     df_pf_tap_dev.clear();
@@ -286,7 +286,7 @@ std::string Engine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return line + kv_room_info;
+    return std::string(line) + (ple_table.is_open() ? "ple_io=" + o.ple_io + " " : "") + kv_room_info;
 }
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made

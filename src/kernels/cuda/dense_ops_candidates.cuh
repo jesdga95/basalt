@@ -64,6 +64,21 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         if (first_valid < 0) first_valid = k;
         if (!isnan(score[k]) && (best < 0 || score[k] > best_s)) { best = k; best_s = score[k]; }
     }
+    if (draw.alternate) {
+        CandidateDraw::Alternate alt{-1, 0.f};
+        if (isfinite(best_s)) {
+            float second = -INFINITY;
+            for (int k = 0; k < top; ++k) {
+                const int32_t token = __float_as_int(row[2 + 2 * k]);
+                if (k != best && token >= 0 && score[k] > second) {
+                    alt.id = token;
+                    second = score[k];
+                }
+            }
+            if (alt.id >= 0) alt.ratio = expf(second - best_s);
+        }
+        draw.alternate[p] = alt;
+    }
     if (draw.q_ids)
         for (int k = 0; k < top; ++k) draw.q_ids[(size_t) p * top + k] = __float_as_int(row[2 + 2 * k]);
     if (first_valid < 0) {
@@ -233,13 +248,12 @@ __device__ __forceinline__ int walk_pick(const float* __restrict__ lp_rows, int 
     return candidate_pick(row, score, top, p, draw, id, conf);
 }
 
-__global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
-                                                                     const int32_t* __restrict__ anchor, int n,
-                                                                     const float* __restrict__ pairs, int32_t* __restrict__ ids,
-                                                                     float* __restrict__ conf, CandidateDraw draw,
-                                                                     const float* __restrict__ u_scale,
-                                                                     const float* __restrict__ c_scale) {
-    pdl_wait();
+__device__ __forceinline__ void candidate_walk(const float* __restrict__ lp_rows, int stride, int top,
+                                               const int32_t* __restrict__ anchor, int n,
+                                               const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                               float* __restrict__ conf, const CandidateDraw& draw,
+                                               const float* __restrict__ u_scale,
+                                               const float* __restrict__ c_scale) {
     __shared__ int8_t picks[kWalkStates];   // [position in the chunk][state]: the pick, -1 none
     __shared__ uint8_t walked[kWalkStates / 2];
     __shared__ int state0;
@@ -247,6 +261,7 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
     CandidateDraw quiet = draw;
     quiet.q_ids = nullptr;
     quiet.q_p = nullptr;
+    quiet.alternate = nullptr;
     if (tid == 0) state0 = *anchor >= 0 ? 0 : top;
     for (int p0 = 0; p0 < n; p0 += chunk) {
         const int np = min(chunk, n - p0);
@@ -270,6 +285,28 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
             (void) walk_pick(lp_rows, stride, top, pairs, p0 + j, walked[j], draw, u_scale, c_scale, ids + p0 + j, conf + p0 + j);
         __syncthreads();
     }
+}
+
+__global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
+                                                                      const int32_t* __restrict__ anchor, int n,
+                                                                      const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                                                      float* __restrict__ conf, CandidateDraw draw,
+                                                                      const float* __restrict__ u_scale,
+                                                                      const float* __restrict__ c_scale) {
+    pdl_wait();
+    candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, draw, u_scale, c_scale);
+}
+
+// The same walk with its draw read from device memory as it runs: a captured graph's, which cannot take it as an argument.
+__global__ void __launch_bounds__(kWalkThreads, 1) candidate_walk_dev_kernel(const float* __restrict__ lp_rows, int stride, int top,
+                                                                          const int32_t* __restrict__ anchor, int n,
+                                                                          const float* __restrict__ pairs, int32_t* __restrict__ ids,
+                                                                          float* __restrict__ conf, const CandidateDraw* draw,
+                                                                          const float* __restrict__ u_scale,
+                                                                          const float* __restrict__ c_scale) {
+    pdl_wait();
+    const CandidateDraw d = *draw;
+    candidate_walk(lp_rows, stride, top, anchor, n, pairs, ids, conf, d, u_scale, c_scale);
 }
 
 }  // namespace

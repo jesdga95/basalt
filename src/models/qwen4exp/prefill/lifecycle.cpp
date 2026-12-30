@@ -48,7 +48,7 @@ void Prefill::release() {
         if (impl_->used[i]) { cudaEventDestroy(impl_->used[i]); impl_->used[i] = nullptr; }
     }
     for (int b = 0; b < 2; ++b) {
-        if (impl_->hand[b]) { cudaFreeHost(impl_->hand[b]); impl_->hand[b] = nullptr; }
+        free_hand_off_buffer(impl_->hand[b], impl_->hand_pinned[b]);
         if (impl_->ple_copied[b]) { cudaEventDestroy(impl_->ple_copied[b]); impl_->ple_copied[b] = nullptr; }
         if (impl_->ple_go) { cudaEventDestroy(impl_->ple_go); impl_->ple_go = nullptr; }
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
@@ -65,6 +65,14 @@ void Prefill::release() {
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
+    // the dense STQ-Trellis rows live in `owned` above; the fields go with them (init re-scans and re-allocates)
+    impl_->has_dense_stq = false;
+    impl_->stq_bounds = StqBounds{};
+    impl_->stq_scr = basalt::kernels::StqPromptScratch{};
+    impl_->stq_out = nullptr;
+    impl_->stq_x = nullptr;
+    impl_->stq_chunk = 0;
+    impl_->yn = nullptr;
     impl_->tok_dev = nullptr;
     impl_->hist = nullptr;
     impl_->ident_table = nullptr;
@@ -107,8 +115,8 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (next_ != nullptr && m.hand[0] == nullptr) m.hand_row_bytes = (size_t) D * 2;   // a layer split hands its rows on in BF16
     for (int b = 0; next_ != nullptr && b < 2; ++b)
-        if (!m.hand[b] && core::host_alloc((void**) &m.hand[b], (size_t) chunk * m.hand_row_bytes, cudaHostAllocPortable) != cudaSuccess) {
-            err = "prefill: the layer split's hand-off buffers";
+        if (!m.hand[b] && !alloc_hand_off_buffer(m.hand[b], m.hand_pinned[b], (size_t) chunk * m.hand_row_bytes, b, err)) {
+            for (int j = 0; j < b; ++j) free_hand_off_buffer(m.hand[j], m.hand_pinned[j]);
             return false;
         }
     if (next_ != nullptr) m.hand_rows = std::max(m.hand_rows, chunk);
@@ -222,10 +230,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
     }
+    // dense STQ-Trellis (meta.dense_stq): scan this card's weight table before carving so yn (in the shared GDN
+    // region), stq_out, stq_x, and stq_scr come from the same Alloc `o` (borrowed loan or owned) as every other
+    // prefill buffer and are counted in Prefill::bytes_needed.
+    m.stq_bounds = stq_scan(wt, stage_lb_, stage_le_);
+    m.has_dense_stq = m.stq_bounds.any;
+    m.stq_chunk = m.has_dense_stq ? kStqPromptChunk : 0;
     if (!carve(T, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
+    if (m.has_dense_stq) basalt::kernels::stq_dense_prepare_device();
     return true;
 }
 

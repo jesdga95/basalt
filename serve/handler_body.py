@@ -9,9 +9,10 @@ import selectors
 import socket
 import threading
 import time
+from tempfile import SpooledTemporaryFile
 
 from serve.engine.process import WakeEvent
-from serve.protocol import StreamCancelled, StreamClosed
+from serve.protocol import InputStream, StreamCancelled, StreamClosed
 
 
 def _client_gone(sock) -> bool:
@@ -34,6 +35,70 @@ class BadBody(Exception):
         self.status = status
 
 
+_INPUT_SPOOL_MEMORY = 64 << 10
+
+
+class _LineSpool:
+    """Raw NDJSON pending in the HTTP input queue. InputStream serializes all accesses."""
+
+    def __init__(self):
+        self.file = SpooledTemporaryFile(max_size=_INPUT_SPOOL_MEMORY, mode="w+b")
+        self.head = self.tail = 0
+
+    def __bool__(self):
+        return self.head < self.tail
+
+    def append(self, line: bytes) -> None:
+        try:
+            if self.tail + len(line) + 1 > _INPUT_SPOOL_MEMORY:
+                self.file.rollover()    # roll before writing a large record to the memory spool
+            self.file.seek(self.tail)
+            self.file.write(line)
+            self.file.write(b"\n")
+            self.tail = self.file.tell()
+        except OSError as e:
+            raise BadBody(500, "could not buffer the streaming input") from e
+
+    def popleft(self) -> bytes:
+        try:
+            self.file.seek(self.head)
+            line = self.file.readline(self.tail - self.head)
+            if not line.endswith(b"\n"):
+                raise OSError("incomplete buffered line")
+            self.head = self.file.tell()
+            if self.head == self.tail:
+                self.file.seek(0)
+                self.file.truncate()
+                self.head = self.tail = 0
+            return line[:-1]
+        except OSError as e:
+            raise BadBody(500, "could not read the buffered streaming input") from e
+
+    def clear(self) -> None:
+        self.head = self.tail = 0
+        try:
+            self.file.close()
+        except OSError:
+            pass
+
+
+class BodyInputStream(InputStream):
+    """Spool input to let an upload finish even while the caller is still waiting to read its response.
+    Decode only the next queued line, so a stalled reply does not retain the decoded request body."""
+
+    def __init__(self, decode):
+        super().__init__()
+        self._chunks = _LineSpool()
+        self._decode = decode
+
+    def push(self, item: bytes) -> None:
+        self._push(item)
+
+    def get(self, timeout: float | None = None):
+        line = super().get(timeout)
+        return None if line is None else self._decode(line)
+
+
 def _size_text(n: int) -> str:
     return f"{n >> 20} MiB" if n >= 1 << 20 else f"{n >> 10} KiB"
 
@@ -54,12 +119,41 @@ def _checked_max_tokens(req: dict, *keys: str) -> int:
     return picked
 
 
+JSON_MAX_DEPTH = 100      # the nesting a request's JSON may hold: the walkers that read it recurse
+
+
+def _json_depth(value) -> int:
+    """The nesting depth of a parsed JSON value, walked with a stack of iterators (a recursive walk would
+    itself overflow on the bodies this bounds)."""
+    if not isinstance(value, (dict, list)):
+        return 0
+    deepest = depth = 1
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
+    while stack:
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                depth += 1
+                deepest = max(deepest, depth)
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
+            depth -= 1
+    return deepest
+
+
 def _json_object(body: bytes) -> dict:
-    """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was) or
-    "send a JSON object" for JSON that is not an object."""
-    req = json.loads(body)
+    """A request body as a JSON object: the body's own JSON error (a ValueError, its message as it was),
+    "send a JSON object" for JSON that is not an object, or a ValueError for JSON the walkers that read a
+    request could not survive."""
+    try:
+        req = json.loads(body)
+    except RecursionError:
+        raise ValueError("the request body nests too deeply") from None
     if not isinstance(req, dict):
         raise ValueError("send a JSON object")
+    if _json_depth(req) > JSON_MAX_DEPTH:
+        raise ValueError(f"the request body nests more than {JSON_MAX_DEPTH} levels deep")
     return req
 
 
@@ -398,11 +492,11 @@ def body_reading(shared):
             finally:
                 self.rfile.raw.deadline = None
 
-        def _read(self, n: int) -> bytes:
-            """rfile.read with the stalled client named: the handler's timeout (HTTP_BODY_S) turns a connection that
-            stopped arriving into a 408 and gives the thread back, instead of holding it for the life of the server."""
+        def _read(self, n: int, *, available: bool = False) -> bytes:
+            """Read up to n available bytes for streaming payloads, otherwise read n bytes. The socket timeout
+            becomes a 408 rather than holding the thread for the life of the server."""
             try:
-                return self.rfile.read(n)
+                return self.rfile.read1(n) if available else self.rfile.read(n)
             except (TimeoutError, OSError) as e:
                 self.close_connection = True
                 raise BadBody(408, "the request body stopped arriving") from e
@@ -511,7 +605,7 @@ def body_reading(shared):
                             raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
                         left = size
                         while left > 0:
-                            piece = self._read(min(left, 1 << 20))
+                            piece = self._read(min(left, 1 << 20), available=True)
                             if not piece:
                                 raise BadBody(400, "the chunked request body ended early")
                             left -= len(piece)
@@ -531,21 +625,30 @@ def body_reading(shared):
                         raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
                     left = length
                     while left > 0:
-                        piece = self._read(min(left, 1 << 20))
+                        piece = self._read(min(left, 1 << 20), available=True)
                         if not piece:
                             raise BadBody(400, "the request body ended before Content-Length bytes arrived")
                         left -= len(piece)
                         seen += len(piece)
                         yield piece
 
-            buf = b""
+            # The carry contains no newline. Only search each new piece.
+            carry = bytearray()
             for piece in pieces():
-                buf += piece
-                while b"\n" in buf:
-                    line, buf = buf.split(b"\n", 1)
+                start = 0
+                while (end := piece.find(b"\n", start)) != -1:
+                    line = piece[start:end]
+                    if carry:
+                        carry.extend(line)
+                        line = bytes(carry)
+                        carry.clear()
                     yield line[:-1] if line.endswith(b"\r") else line
-            if buf:
-                yield buf
+                    start = end + 1
+                carry.extend(piece[start:])
+            if carry:
+                line = bytes(carry)
+                carry.clear()
+                yield line
 
         def _is_json_content_type(self) -> bool:
             return (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower() == "application/json"

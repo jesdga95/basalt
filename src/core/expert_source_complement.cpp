@@ -8,6 +8,7 @@
 #include "basalt/core/pinned.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -55,10 +56,11 @@ basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemor
 
 namespace {
 
-uint64_t complement_fingerprint(const std::string& path, uint64_t file_off, uint64_t bytes,
+uint64_t complement_fingerprint(const std::string& path, const std::string& identity, uint64_t file_off, uint64_t bytes,
                                 const std::vector<uint64_t>& offsets) {
     uint64_t h = 14695981039346656037ull;
     h = mix_canonical_path(h, path);
+    h = fnv1a64(reinterpret_cast<const uint8_t*>(identity.data()), identity.size(), h);
     h = fnv1a64(reinterpret_cast<const uint8_t*>(&file_off), sizeof(file_off), h);
     h = fnv1a64(reinterpret_cast<const uint8_t*>(&bytes), sizeof(bytes), h);
     if (!offsets.empty())
@@ -139,6 +141,26 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t budget_room = 0;       // the room a forced budget was sized to reach (total RAM capped by a container)
     bool forced_budget = false;
     bool synthesized_budget = false;   // a budget derived here, not supplied by the caller
+    // The free places after the experts (see set_spares).  A swap takes a place of its layer's blob size and gives one
+    // of the same size back, so each size keeps its own share of the n places: its layers' share, at least 8.
+    std::vector<std::pair<uint64_t, int64_t>> spare_sizes;   // (blob bytes, places)
+    uint64_t spare_bytes = 0;
+    uint64_t max_spare_blob = 0;
+    if (spares_want_ > 0 && n_layers_ > 0) {
+        for (const uint64_t b : layer_blob_bytes_) {
+            if (b == 0) continue;
+            auto it = std::find_if(spare_sizes.begin(), spare_sizes.end(), [&](const auto& x) { return x.first == b; });
+            if (it == spare_sizes.end()) spare_sizes.emplace_back(b, 1);
+            else ++it->second;
+        }
+        for (auto& [b, n] : spare_sizes) {
+            n = std::max<int64_t>(8, (spares_want_ * n + n_layers_ - 1) / n_layers_);
+            const uint64_t sb = stride(b);
+            spare_bytes += (uint64_t) n * sb;
+            max_spare_blob = std::max(max_spare_blob, sb);
+        }
+    }
+
     // Under the Windows driver model (Windows, and WSL2, which reaches the GPU through the Windows driver) a
     // page-locked complement is bounded by what the machine will really pin, budget or not: free RAM is not that
     // bound, and an oversized pin leaves the allocations that follow to fail.  The complement takes at most 45% of
@@ -152,18 +174,42 @@ bool FileExpertSource::plan_cache_complement(
             uint64_t room = ram_tier_room(hm, ram_res, pin, extra_headroom);
             const uint64_t total = basalt::platform::total_physical_memory();
             room = detail::pinned_arena_roof(room, total);
+            uint64_t vmm_limit = 0;
+            std::string vmm_why;
+            bool vmm_bounded = false;
+            if constexpr (platform::kBoundHostRegistration) {
+                const uint64_t card_slots = (uint64_t) cache.mapped_bytes();
+                if (host_vmm_available_budget(vmm_limit, vmm_why, complement_all_devices_, nullptr, card_slots)) {
+                    uint64_t min_eligible = std::numeric_limits<uint64_t>::max();
+                    for (const auto& pr : *rank) {
+                        if (pr.first < 0 || pr.second < 0 || pr.first >= n_layers_ || pr.second >= n_expert_) continue;
+                        const size_t i = (size_t) pr.first * (size_t) n_expert_ + (size_t) pr.second;
+                        if (offsets[i] == kNoComplement) continue;
+                        min_eligible = std::min(min_eligible, size_at(pr.first, pr.second));
+                    }
+                    if (min_eligible == std::numeric_limits<uint64_t>::max()) min_eligible = 0;
+                    const uint64_t bounded = pinned_arena_vmm_bound(room, vmm_limit, vmm::host_granularity(),
+                                                                    min_eligible, spare_bytes, max_spare_blob);
+                    vmm_bounded = bounded < room;
+                    room = bounded;
+                }
+            }
+            char vmm_note[64] = "";
+            if (vmm_bounded)
+                std::snprintf(vmm_note, sizeof vmm_note, ", host VMM limit %.2f GiB",
+                              (double) vmm_limit / 1073741824.0);
             if (total > 0)
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: at most %llu%% of the "
-                                  "%.2f GiB total RAM, %.2f GiB pinnable",
+                                  "%.2f GiB total RAM, %.2f GiB pinnable%s",
                                   (double) room / 1073741824.0,
                                   (unsigned long long) detail::kPinnedArenaRoofPercent,
-                                  (double) total / 1073741824.0, (double) physical / 1073741824.0);
+                                  (double) total / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             else
                 basalt::log::info("basalt",
                                   "FileExpertSource: page-locked complement bounded to %.2f GiB: %.2f GiB pinnable "
-                                  "(no total RAM reading, no roof)",
-                                  (double) room / 1073741824.0, (double) physical / 1073741824.0);
+                                  "(no total RAM reading, no roof)%s",
+                                  (double) room / 1073741824.0, (double) physical / 1073741824.0, vmm_note);
             budget_bytes = room;
             synthesized_budget = true;
             budget_hm = hm;
@@ -214,23 +260,6 @@ bool FileExpertSource::plan_cache_complement(
             forced_budget = true;
         }
     }
-    // The free places after the experts (see set_spares).  A swap takes a place of its layer's blob size and gives one
-    // of the same size back, so each size keeps its own share of the n places: its layers' share, at least 8.
-    std::vector<std::pair<uint64_t, int64_t>> spare_sizes;   // (blob bytes, places)
-    uint64_t spare_bytes = 0;
-    if (spares_want_ > 0 && n_layers_ > 0) {
-        for (const uint64_t b : layer_blob_bytes_) {
-            if (b == 0) continue;
-            auto it = std::find_if(spare_sizes.begin(), spare_sizes.end(), [&](const auto& x) { return x.first == b; });
-            if (it == spare_sizes.end()) spare_sizes.emplace_back(b, 1);
-            else ++it->second;
-        }
-        for (auto& [b, n] : spare_sizes) {
-            n = std::max<int64_t>(8, (spares_want_ * n + n_layers_ - 1) / n_layers_);
-            spare_bytes += (uint64_t) n * stride(b);
-        }
-    }
-
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
     // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
     // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
@@ -255,8 +284,6 @@ bool FileExpertSource::plan_cache_complement(
         // The places have to fit in the RAM the budget may reach: pack the experts to the budget, but never past what
         // leaves the places room beside it.  A budget with room to spare beside it keeps its experts whole.  A forced
         // budget may reach into the total RAM, not only the free reading.
-        uint64_t max_spare_blob = 0;
-        for (const auto& [b, n] : spare_sizes) max_spare_blob = std::max(max_spare_blob, stride(b));
         const uint64_t pack_room = (forced_budget || synthesized_budget)
                                        ? budget_room
                                        : ram_tier_room(budget_hm, ram_res, pin, extra_headroom);
@@ -402,7 +429,7 @@ bool FileExpertSource::plan_cache_complement(
     if (bytes > 0) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
         if (!should_keep_page_cache(mapped_bytes_, bytes))
-            basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+            basalt::platform::advise_dontneed(file_ ? file_->fd() : -1, file_off_, mapped_bytes_);
     }
 
     // The copy is allocated here and given its pages by the reads that fill it; it is pinned once they have landed
@@ -423,9 +450,10 @@ bool FileExpertSource::plan_cache_complement(
         else basalt::platform::free_aligned(arena);
         arena = nullptr;
     };
-    if (bytes > 0 && !share_group.empty()) {
+    std::string identity;
+    if (bytes > 0 && !share_group.empty() && file_->identity(identity)) {
         const std::string key = SharedRamRegion::make_key(
-            share_group, "exp", complement_fingerprint(path_, file_off_, bytes, offsets));
+            share_group, "exp", complement_fingerprint(path_, identity, file_off_, bytes, offsets));
         if (complement_shared_.open(key, ram_padded(bytes), "cache complement")) {
             arena = complement_shared_.data();
             host = static_cast<const uint8_t*>(arena);
@@ -502,7 +530,7 @@ bool FileExpertSource::plan_cache_complement(
     // on the file are not placed at all.
     uint64_t read_bytes = 0;
     if (!attached_shared) {
-        const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
+        const int load_file = load_plan.file(path_, file_);
         for (int64_t layer = 0; layer < n_layers_; ++layer)
             for (int64_t expert = 0; expert < n_expert_; ++expert) {
                 const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -644,7 +672,7 @@ bool FileExpertSource::finish_complement(bool unbuffered, std::string& err) {
     const bool lend = pc.lend;
     const int64_t n_slots = pc.n_slots, lend_from_slot = pc.lend_from_slot;
     if (!unbuffered && !should_keep_page_cache(mapped_bytes_))
-        basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+        basalt::platform::advise_dontneed(file_ ? file_->fd() : -1, file_off_, mapped_bytes_);
     basalt::log::info("basalt", "FileExpertSource: cache complement: allocation %.1f s, registration %.1f s, %.2f GB read in "
                  "the start's pass (%s)", pc.alloc_s, pc.reg_s, (double) pc.read_bytes / 1e9, unbuffered ? "unbuffered" : "buffered");
     // The GPU cache's experts are not in the complement: refilling a lent slot reads them through the view again.
