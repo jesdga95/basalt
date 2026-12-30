@@ -74,8 +74,12 @@ int split_plan(Context& context) {
         std::vector<uint64_t> i8_l;
         uint64_t i8_sh = 0;   // (CUDA0's alone)
         context.dense_i8->bytes_by_layer(g.n_layers, i8_l, i8_sh);
+        std::vector<uint64_t> stq_l;
+        uint64_t stq_sh = 0;
+        context.dense_stq->bytes_by_layer(g.n_layers, stq_l, stq_sh);
         uint64_t widest = pool_sh + nat_sh;
-        for (int64_t l = 2; ok && l < g.n_layers; ++l) widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l];
+        for (int64_t l = 2; ok && l < g.n_layers; ++l)
+            widest += pool_l[(size_t) l] + nat_l[(size_t) l] + i8_l[(size_t) l] + stq_l[(size_t) l];
         const int64_t chunk = o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
         const int64_t rows = basalt::prefill::split_hand_rows(chunk, o.prompt_split_finite_draft_rows());
         for (size_t j = 0; ok && j < pstages.size(); ++j) {
@@ -287,7 +291,9 @@ int prompt_split(Context& context) {
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
                 st.i8_bytes = context.dense_i8->bytes(st.lo, st.hi, false);
-                st.image_bytes = st.arena_bytes + st.i8_bytes + basalt::core::NativeDense::slab_bytes(native) +
+                st.stq_bytes = context.dense_stq->bytes(st.lo, st.hi, false);
+                st.image_bytes = st.arena_bytes + st.i8_bytes + st.stq_bytes +
+                                 basalt::core::NativeDense::slab_bytes(native) +
                                  (basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0);
                 images += st.image_bytes;
             }
@@ -336,8 +342,12 @@ int prompt_split(Context& context) {
         if (ok && !context.dense_i8->empty())
             ok = context.dense_i8->place(*context.model_file, st.wt, w_at + st.arena_bytes, st.lo, st.hi, false, st.dev,
                                          nullptr, images[j], err);
+        // its dense STQ-Trellis projections after the int8 block (the prompt reads them; a prompt stage decodes nothing)
+        if (ok && !context.dense_stq->empty())
+            ok = context.dense_stq->place(*context.model_file, st.wt, w_at + st.arena_bytes + st.i8_bytes, st.lo, st.hi,
+                                          false, st.dev, nullptr, images[j], err);
         if (ok) {
-            const uint64_t at = st.arena_bytes + st.i8_bytes;
+            const uint64_t at = st.arena_bytes + st.i8_bytes + st.stq_bytes;
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
             // its layers' FP8 hyper-connection matrices last, at the first 256-byte boundary after the native slab
             const uint64_t fp8 = basalt::core::hc_fp8_loaded() ? basalt::core::hc_fp8_bytes(st.lo, st.hi) + 256 : 0;

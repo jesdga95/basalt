@@ -65,6 +65,14 @@ void Prefill::release() {
     if (impl_->guess_host) { cudaFreeHost(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) cudaFree(p);
     impl_->owned.clear();
+    // the dense STQ-Trellis rows live in `owned` above; the fields go with them (init re-scans and re-allocates)
+    impl_->has_dense_stq = false;
+    impl_->stq_bounds = StqBounds{};
+    impl_->stq_scr = basalt::kernels::StqPromptScratch{};
+    impl_->stq_out = nullptr;
+    impl_->stq_x = nullptr;
+    impl_->stq_chunk = 0;
+    impl_->yn = nullptr;
     impl_->tok_dev = nullptr;
     impl_->hist = nullptr;
     impl_->ident_table = nullptr;
@@ -222,10 +230,17 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (!ok) { err = "prefill: GEMM scratch does not fit"; return false; }
         if (!m.gemm.init_external(stream, gs, GEMM_SCRATCH, ws, GEMM_WS, err)) return false;
     }
+    // dense STQ-Trellis (meta.dense_stq): scan this card's weight table before carving so yn (in the shared GDN
+    // region), stq_out, stq_x, and stq_scr come from the same Alloc `o` (borrowed loan or owned) as every other
+    // prefill buffer and are counted in Prefill::bytes_needed.
+    m.stq_bounds = stq_scan(wt, stage_lb_, stage_le_);
+    m.has_dense_stq = m.stq_bounds.any;
+    m.stq_chunk = m.has_dense_stq ? kStqPromptChunk : 0;
     if (!carve(T, &o)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
+    if (m.has_dense_stq) basalt::kernels::stq_dense_prepare_device();
     return true;
 }
 

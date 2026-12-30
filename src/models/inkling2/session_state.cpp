@@ -287,6 +287,13 @@ size_t Session::running_bytes() const {
     return n + dspark_.running_bytes();   // DSPARK HOOK
 }
 
+// A checkpoint holds the main card's rings, the drafter's, then the second card's: over another cut the same number of bytes is
+// another order. One card's is a cut at 0: a file without words may be a split's from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = "rings cut " + std::to_string(m_.split_cut());
+    return true;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (pos < 0 || pos > m_.context() || (save && pos > cells_valid_))
         return {model::Status::Error, "inkling2: checkpoint past valid cells"};

@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import math
 import os
-import tempfile
 import time
 from pathlib import Path
+
+from serve.util.atomic_file import create_temp_file
 
 TOTALS_KEYS = ("requests", "prompt", "reused", "written", "prompt_ms", "decode_ms")
 
@@ -89,7 +90,7 @@ def totals_write_file(path: str | Path, totals: dict) -> None:
         if key in totals:
             data[key] = totals[key]
     directory = os.path.dirname(os.path.abspath(path))
-    fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+    fd, tmp = create_temp_file(directory, prefix=".basalt-totals-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)

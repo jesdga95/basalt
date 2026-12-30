@@ -512,7 +512,7 @@ class EngineStart(unittest.TestCase):
                     mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
                     mock.patch.object(server, "engine_flags_of", return_value=set(flags)), \
-                    mock.patch.object(server, "model_plan", return_value=ONE_CARD):
+                    mock.patch("serve.start_models.model_plan", return_value=ONE_CARD):
                 try:
                     server.main()
                 except Stop:

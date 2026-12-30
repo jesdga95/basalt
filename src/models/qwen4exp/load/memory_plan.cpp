@@ -349,6 +349,7 @@ struct PlanPack {
     core::FileRange hc_fp8;
     uint64_t arena = 0, native = 0;
     DenseI8 i8;
+    DenseStq stq;
     engine_local::LayerSplit::DenseBytes split_dense;
     int64_t n_vocab = 0;
     core::NativeHead::Form head_form;
@@ -449,7 +450,10 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
         !core::NativeDense::plan_bytes(shards, true, 0, -1, k.native, err))
         return refuse(err);
     if (!k.i8.open(meta.get("dense_i8"), k.names, err)) return refuse(err);
-    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, nullptr))
+    if (!k.stq.open(meta.get("dense_stq"), k.names, err)) return refuse(err);
+    g.dense_stq = !k.stq.empty();
+    if (g.dense_stq) k.stq.prompt_bounds(0, g.n_layers, true, g.dense_stq_max_in, g.dense_stq_max_out, g.dense_stq_max_ff);
+    if (split && !k.split_dense.read(pack, shards, g.n_layers, k.i8, &k.stq, nullptr))
         return refuse("the dense weights by layer cannot be read from the pack");
     const core::Json* et = tensors ? tensors->get("token_embd.weight") : nullptr;
     const core::Json* es = et ? et->get("shape") : nullptr;
@@ -483,6 +487,7 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
     if (o.gpus.mode == program::GpuMode::Tensor) {
+        if (!k.stq.empty()) return refuse("gpu-mode tensor does not support meta.dense_stq packs yet");
         const auto* head_i8 = meta.get("head_i8");
         if (k.i8.empty() || k.mf.range(k.i8.section()).empty() || !k.hc_fp8.bytes || !k.head_form.i8 ||
             !head_i8 || !head_i8->get("scales_offset") || k.mf.range("head_i8").empty() || k.n_vocab <= 0)
@@ -641,6 +646,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += adapters.dense + (split ? 0 : adapters.experts);
     c.weights += core::cuda_malloc_bytes(k.arena) + core::cuda_malloc_bytes(k.native);
     c.weights += core::cuda_malloc_bytes(k.i8.bytes(0, g.n_layers, true));
+    c.weights += core::cuda_malloc_bytes(k.stq.bytes(0, g.n_layers, true));
     c.weights += k.hc_fp8.bytes > 0 ? core::cuda_malloc_bytes(k.hc_fp8.bytes)
                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");

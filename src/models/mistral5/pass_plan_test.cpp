@@ -15,6 +15,7 @@ using basalt::models::mistral5::pass_chunks;
 using basalt::models::mistral5::pass_serves;
 using basalt::models::mistral5::pass_target_chunks;
 using basalt::models::mistral5::pass_width_meets_target;
+using basalt::models::mistral5::progress_due;
 using basalt::models::mistral5::PromptWidthStep;
 using basalt::models::mistral5::prompt_borrowable_bytes;
 using basalt::models::mistral5::prompt_chunk_from;
@@ -69,6 +70,10 @@ std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
 }  // namespace
 
 int main() {
+    // windows report as they pass a multiple of 1,024 rows, which they need not meet behind a lead of any length
+    expect(progress_due(1032, W, 3 * R, W, 64 * W), true, "a window past a multiple reports");
+    expect(progress_due(R, R, 3 * R, W, 64 * W), true, "a chunk reports");
+    expect(progress_due(1016, W, 3 * R, W, 64 * W), false, "a window short of a multiple does not");
     // where a read runs as chunks: 320 rows, two windows on a resident tensor pair, 1,024 rows beside a peer that holds enough
     expect(prompt_chunk_from(false, false, W), 320, "one card, or a peer that holds little");
     expect(prompt_chunk_from(true, false, W), 2 * W, "a resident tensor pair");

@@ -300,7 +300,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             running_view(st);
             if (!r.checkpoint(win_pos_, st, err)) return {model::Status::Error, "mistral5: " + err};
         }
-        if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
+        if (r.progress && progress_due(t0, n, r.n_tokens, kRows, 64 * kRows)) {
             if (const cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) {
                 head_rows_ = 0;
                 return {model::Status::Error, "mistral5: the prompt failed before reporting progress: " + core::cuda_error_text(e)};
@@ -479,6 +479,13 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
                 return {model::Status::Error, "mistral5: " + err};
             hist_.insert(hist_.end(), (size_t) n, g_.img_token);
             t0 += n;
+            if (callbacks.progress && progress_due(t0, n, n_rows, w_.R, 64 * w_.R)) {   // a picture is read in windows only
+                bool p0 = false, p1 = false;
+                m_.tp_worker().run_pair([&] { p0 = cudaStreamSynchronize(stream_) == cudaSuccess; },
+                                        [&] { p1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+                if (!p0 || !p1) return {model::Status::Error, "mistral5: the picture failed"};
+                callbacks.progress(t0);
+            }
         }
         head_rows_ = 0;
         head_full_ = true;
@@ -510,7 +517,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), (size_t) n, g_.img_token);
         t0 += n;
-        if (callbacks.progress && (n > kRows || t0 == n_rows)) {
+        if (callbacks.progress && progress_due(t0, n, n_rows, kRows, 64 * kRows)) {
             if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the picture failed"};
             callbacks.progress(t0);
         }

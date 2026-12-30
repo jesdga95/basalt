@@ -297,6 +297,12 @@ bool Engine::kv_drain(std::string& e) {
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     if (!vis_loan_return(e)) return false;
+    bool any_lent = false;
+    for (const PfPart& p : pf_parts) any_lent = any_lent || !p.lent.empty();
+    if (any_lent) {
+        loan_part_complete_ = false;
+        if (!loan_release({}, false, e)) return false;
+    }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
