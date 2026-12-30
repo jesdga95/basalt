@@ -166,21 +166,13 @@ int32_t ExpertTier::take_home_place(int layer, int incoming_e, uint64_t need_byt
     if (const int32_t p = take(free_places_[(size_t) layer]); p >= 0) return p;
     if ((size_t) layer < vacant_ram_.size())
         if (const int32_t p = take(vacant_ram_[(size_t) layer]); p >= 0) return p;
-    // RAM caches the file here, so its least recently used expert can go without being written anywhere.
+    // The file still holds the victim. Protect the incoming copy and any other active readers.
     const size_t base = (size_t) layer * n_expert_;
     const std::vector<uint64_t>& used = visit_reads_ ? visited_ : stamp_;
-    int best = -1;
-    uint64_t best_cap = 0;
-    for (int v = 0; v < n_expert_; ++v) {
-        const int32_t p = ram_idx_[base + v];
-        if (p < 0 || v == incoming_e) continue;
-        const uint64_t cap = place_cap(layer, p);
-        if (cap < need_bytes) continue;
-        if (best >= 0 && (used[base + v] != used[base + best] ? used[base + v] > used[base + best] : cap >= best_cap)) continue;
-        if (!ram_evictable(layer, v)) continue;
-        best = v;
-        best_cap = cap;
-    }
+    const auto evictable = [&](int v) { return v != incoming_e && ram_evictable(layer, v); };
+    const int best = core::policy::pick_fitting_victim_by_use(
+        &ram_idx_[base], &used[base], ram_looks(base), n_expert_, tick_, core::policy::recent_look_span(n_layers_),
+        need_bytes, cap_of, evictable);
     return best < 0 ? -1 : std::exchange(ram_idx_[base + best], -1);
 }
 

@@ -4,6 +4,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/clock.hpp"
+#include "basalt/platform/system.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -289,11 +290,14 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
     std::string reason;
     if (!verify_peer_link(from, to, reason)) {
         disable_pair_both_ways_locked(from, to);
-        basalt::log::warn(
-            "basalt",
-            "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through host memory "
-            "(on Linux, the kernel option iommu=pt can fix the link)",
-            from, to, reason.c_str());
+        // iommu=pt acts on this kernel's own IOMMU; a guest without one has its cards translated by the host
+        const char* hint = platform::iommu_in_use()
+                               ? "the kernel option iommu=pt can fix the link"
+                               : "in a virtual machine, the host must map each card's memory for the other";
+        basalt::log::warn("basalt",
+                          "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through "
+                          "host memory (%s)",
+                          from, to, reason.c_str(), hint);
         return false;
     }
 

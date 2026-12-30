@@ -64,14 +64,15 @@ inline bool prompt_first_windows_before_resume(bool at_start, bool resumed_parti
 inline bool prompt_first_turn_takes_lines(bool resumed, bool yieldable) { return resumed && yieldable; }
 
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
-/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), and a stop for a slot
-/// that is not running (one that ended meanwhile, or the slot being admitted). These lines do not hold running slots
-/// behind a long read. Any other command keeps its place before the next window.
+/// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), "BYIELD <slot>" (the read
+/// it names takes it at its chunk's end, dispatch drops it), and a stop for a slot that is not running (one that ended
+/// meanwhile, or the slot being admitted). These lines do not hold running slots behind a long read. Any other command
+/// keeps its place before the next window.
 template <class Slot>
 bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     for (size_t i = 0; i < lines.size();) {
         const std::string& cmd = lines[i];
-        if (cmd == "TRACE") { ++i; continue; }   // passed over, not popped
+        if (cmd == "TRACE" || cmd.rfind("BYIELD ", 0) == 0) { ++i; continue; }   // passed over, not popped
         if (cmd.rfind("BSTOP ", 0) != 0) return false;
         const int b = std::atoi(cmd.c_str() + 6);
         if (b < 0 || b >= (int) slots.size() || !slots[(size_t) b].active) { ++i; continue; }
@@ -141,6 +142,12 @@ inline bool admission_gridded(bool batch_on, int admit_slot, size_t n_slots, boo
 
 inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, int prompt_cache) {
     return admit_slot >= 0 && n_slots > 1 && (size_t) admit_slot < n_slots && !has_ppl && prompt_cache > 0;
+}
+
+/// Whether the engine can park and resume a prompt that carries media (`prefill_yield_media=1` in INFO): either
+/// cooperative mid-chunk yield (`prefill_yieldable`), or batched chunk-boundary admission yield (`BYIELD <slot>`).
+inline bool prefill_yields_media(bool yieldable, int batch, int prompt_cache, int window_rows, int alone_rows) {
+    return yieldable || (batch > 1 && prompt_cache > 0 && (window_rows > 0 || alone_rows > 0));
 }
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.

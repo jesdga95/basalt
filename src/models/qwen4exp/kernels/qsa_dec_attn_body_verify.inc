@@ -48,56 +48,24 @@ __device__ __forceinline__ uint32_t v_expand2(uint32_t xored, unsigned sel, __ha
     return *reinterpret_cast<const unsigned*>(&value);
 }
 
-struct VCombine4 {
-    alignas(8) float2 acc[HD / 16][2][32];
-    float m[G], l[G];
-};
-struct VCombineQuarter {
-    alignas(8) float2 acc[HD / 64][2][32];
-    float m[G], l[G];
-};
-struct VTotHalf {
-    alignas(16) float2 acc[HD / 32][2][32];
-};
-struct VTot {
-    alignas(16) float acc[G][HD];
-    float l[G];
-};
+struct VCombine4 { alignas(8) float2 acc[HD / 16][2][32]; float m[G], l[G]; };
+struct VCombineQuarter { alignas(8) float2 acc[HD / 64][2][32]; float m[G], l[G]; };
+struct VTotHalf { alignas(16) float2 acc[HD / 32][2][32]; };
+struct VTot { alignas(16) float acc[G][HD]; float l[G]; };
 struct VSmemI8Tiles {
-    alignas(16) int8_t kr[2][16][HD];
-    alignas(16) int8_t vr[2][16][HD];
-    alignas(16) uint16_t ks[2][16][NSC];
-    alignas(16) uint16_t vs[2][16][NSC];
+    alignas(16) int8_t kr[2][16][HD], vr[2][16][HD];
+    alignas(16) uint16_t ks[2][16][NSC], vs[2][16][NSC];
 };
-struct VSmemI8Direct {
-    union {
-        VSmemI8Tiles s;
-        VCombine4 cb;
-    };
-};
+struct VSmemI8Direct { union { VSmemI8Tiles s; VCombine4 cb; }; };
 struct VSmemI8Fused {
-    union {
-        VSmemI8Tiles s;
-        VTot tot;
-    };
+    union { VSmemI8Tiles s; VTot tot; };
     VTotHalf tot_hi;      // high half of running span fold (n = 8..15); low half stays in warp 0's registers
     VCombineQuarter cb;   // disjoint from s so next-span cp.async overlaps warp combine (total 23,104 B -> 4 CTAs/SM)
 };
-struct VSmem4Tiles {
-    alignas(16) unsigned char kr[2][16 * NV4_ROWB];
-    alignas(16) unsigned char vr[2][16 * NV4_ROWB];
-};
-struct VSmem4Direct {
-    union {
-        VSmem4Tiles s;
-        VCombine4 cb;
-    };
-};
+struct VSmem4Tiles { alignas(16) unsigned char kr[2][16 * NV4_ROWB], vr[2][16 * NV4_ROWB]; };
+struct VSmem4Direct { union { VSmem4Tiles s; VCombine4 cb; }; };
 struct VSmem4Fused {
-    union {
-        VSmem4Tiles s;
-        VTot tot;
-    };
+    union { VSmem4Tiles s; VTot tot; };
     VTotHalf tot_hi;
     VCombineQuarter cb;
 };
@@ -118,11 +86,19 @@ __device__ __forceinline__ void v_load_qf(const AttnArgs& a, int row, int kvh, i
     }
 }
 
+template <bool SEG>
+__device__ __forceinline__ int v_fork_cell(const int32_t* st, int n_ids, bool is_prefix) {
+    if constexpr (SEG) return -1;
+    if (!is_prefix) return -1;
+    const int cell = __ldg(st + kStepPos);
+    return cell >= n_ids ? cell : -1;
+}
+
 __device__ __forceinline__ int v_load_row(const AttnArgs& a, const QsaAttnPools& pools, const int32_t* ids,
-                                          int n_ids, bool is_prefix, int kvh, int tile_base, int lane) {
+                                          int n_ids, bool is_prefix, int fork_cell, int kvh, int tile_base, int lane) {
     const int e = tile_base + (lane & 15);
     if (e >= n_ids) return -1;
-    const int cell = is_prefix ? e : __ldg(ids + e);
+    const int cell = is_prefix ? (fork_cell >= 0 && e == n_ids - 1 ? fork_cell : e) : __ldg(ids + e);
     const int page = pools.page_table[cell / a.page_size];
     return page >= 0 ? (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size) : -1;
 }
@@ -315,7 +291,7 @@ __device__ __forceinline__ void v_stage_i8_warp(int rows, const int8_t* src, con
 }
 
 __device__ __forceinline__ void v_span_i8(const AttnArgs& a, const QsaAttnPools& pools, const int32_t* ids, int n_ids,
-                                          bool is_prefix, int kvh, int e0, bool has_next_span, int& cur_rows,
+                                          bool is_prefix, int fork_cell, int kvh, int e0, bool has_next_span, int& cur_rows,
                                           const uint32_t (&qf)[HD / 16][2], VSmemI8Tiles& s, int warp, int lane,
                                           float (&acc)[HD / 16][4], float (&m_run)[2], float (&l_run)[2]) {
     const int gid = lane >> 2, lid = lane & 3;
@@ -330,7 +306,7 @@ __device__ __forceinline__ void v_span_i8(const AttnArgs& a, const QsaAttnPools&
         const bool more_in_span = tile + 1 < ntiles;
         const bool has_next = more_in_span || has_next_span;
         const int next_e0 = more_in_span ? (e0 + (tile + 1) * VT) : (e0 + VSPAN);
-        const int next_rows = has_next ? v_load_row(a, pools, ids, n_ids, is_prefix, kvh, next_e0 + warp * 16, lane) : -1;
+        const int next_rows = has_next ? v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, next_e0 + warp * 16, lane) : -1;
         cp_async_wait<1>();
         __syncwarp();
         float sq[4][4] = {};
@@ -450,12 +426,13 @@ __global__ void __launch_bounds__(64, 4) verify_attn_i8(AttnArgs a) {
         const int32_t* st = a.steps + (size_t) z * kStepCount;
         const int n_ids = __ldg(st + kStepWidth);
         const bool is_prefix = (n_ids == __ldg(st + kStepNKv));
+        const int fork_cell = v_fork_cell<SEG>(st, n_ids, is_prefix);
         const int e0 = span * VSPAN;
         if (e0 >= n_ids) return;
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
 
-        int cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, kvh, e0 + warp * 16, lane);
+        int cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, e0 + warp * 16, lane);
         v_stage_i8_warp(cur_rows, pools.k_q, pools.k_scale, sm.s.kr[warp], sm.s.ks[warp], lane);
         cp_async_commit();
         v_stage_i8_warp(cur_rows, pools.v_q, pools.v_scale, sm.s.vr[warp], sm.s.vs[warp], lane);
@@ -465,7 +442,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_i8(AttnArgs a) {
         v_load_qf(a, z, kvh, gid, lid, qf);
 
         float acc[HD / 16][4], m_run[2], l_run[2];
-        v_span_i8(a, pools, ids, n_ids, is_prefix, kvh, e0, false, cur_rows, qf, sm.s, warp, lane, acc, m_run, l_run);
+        v_span_i8(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, e0, false, cur_rows, qf, sm.s, warp, lane, acc, m_run, l_run);
         cp_async_wait<0>();
 
         __syncthreads();
@@ -520,6 +497,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_i8_fused(AttnArgs a) {
         const int32_t* st = a.steps + (size_t) z * kStepCount;
         const int n_ids = __ldg(st + kStepWidth);
         const bool is_prefix = (n_ids == __ldg(st + kStepNKv));
+        const int fork_cell = v_fork_cell<SEG>(st, n_ids, is_prefix);
         const int nc = min(a.n_chunks, (n_ids + VSPAN - 1) / VSPAN);
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
@@ -528,7 +506,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_i8_fused(AttnArgs a) {
         int cur_rows = -1;
         uint32_t qf[HD / 16][2];
         if (nc > 0) {
-            cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, kvh, warp * 16, lane);
+            cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, warp * 16, lane);
             v_stage_i8_warp(cur_rows, pools.k_q, pools.k_scale, sm.s.kr[warp], sm.s.ks[warp], lane);
             cp_async_commit();
             v_stage_i8_warp(cur_rows, pools.v_q, pools.v_scale, sm.s.vr[warp], sm.s.vs[warp], lane);
@@ -545,7 +523,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_i8_fused(AttnArgs a) {
         for (int span = 0; span < nc; ++span) {
             const bool more_spans = span + 1 < nc;
             float acc[HD / 16][4], m_run[2], l_run[2];
-            v_span_i8(a, pools, ids, n_ids, is_prefix, kvh, span * VSPAN, more_spans, cur_rows, qf, sm.s, warp, lane,
+            v_span_i8(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, span * VSPAN, more_spans, cur_rows, qf, sm.s, warp, lane,
                       acc, m_run, l_run);
             v_fold_span_hybrid(sm.cb, sm.tot_hi, acc, m_run, l_run, tot_lo, tot_m, tot_l, warp, lane, gid, lid, more_spans);
         }
@@ -595,7 +573,7 @@ __device__ __forceinline__ void v_stage_nv4_warp(int rows, const uint8_t* src4, 
 }
 
 __device__ __forceinline__ void v_span_nvfp4(const AttnArgs& a, const QsaAttnPools& pools, const int32_t* ids,
-                                             int n_ids, bool is_prefix, int kvh, int e0, bool has_next_span,
+                                             int n_ids, bool is_prefix, int fork_cell, int kvh, int e0, bool has_next_span,
                                              int& cur_rows, const uint32_t (&qf)[HD / 16][2], VSmem4Tiles& s, int warp,
                                              int lane, float (&acc)[HD / 16][4], float (&m_run)[2], float (&l_run)[2]) {
     const int gid = lane >> 2, lid = lane & 3;
@@ -609,7 +587,7 @@ __device__ __forceinline__ void v_span_nvfp4(const AttnArgs& a, const QsaAttnPoo
         const bool more_in_span = tile + 1 < ntiles;
         const bool has_next = more_in_span || has_next_span;
         const int next_e0 = more_in_span ? (e0 + (tile + 1) * VT) : (e0 + VSPAN);
-        const int next_rows = has_next ? v_load_row(a, pools, ids, n_ids, is_prefix, kvh, next_e0 + warp * 16, lane) : -1;
+        const int next_rows = has_next ? v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, next_e0 + warp * 16, lane) : -1;
         cp_async_wait<1>();
         __syncwarp();
         float sq[4][4] = {};
@@ -728,12 +706,13 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         const int32_t* st = a.steps + (size_t) z * kStepCount;
         const int n_ids = __ldg(st + kStepWidth);
         const bool is_prefix = (n_ids == __ldg(st + kStepNKv));
+        const int fork_cell = v_fork_cell<SEG>(st, n_ids, is_prefix);
         const int e0 = span * VSPAN;
         if (e0 >= n_ids) return;
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
 
-        int cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, kvh, e0 + warp * 16, lane);
+        int cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, e0 + warp * 16, lane);
         v_stage_nv4_warp(cur_rows, pools.k_q4, sm.s.kr[warp], lane);
         cp_async_commit();
         v_stage_nv4_warp(cur_rows, pools.v_q4, sm.s.vr[warp], lane);
@@ -743,7 +722,7 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         v_load_qf(a, z, kvh, gid, lid, qf);
 
         float acc[HD / 16][4], m_run[2], l_run[2];
-        v_span_nvfp4(a, pools, ids, n_ids, is_prefix, kvh, e0, false, cur_rows, qf, sm.s, warp, lane, acc, m_run, l_run);
+        v_span_nvfp4(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, e0, false, cur_rows, qf, sm.s, warp, lane, acc, m_run, l_run);
         cp_async_wait<0>();
 
         __syncthreads();
@@ -794,6 +773,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_nvfp4_fused(AttnArgs a) {
         const int32_t* st = a.steps + (size_t) z * kStepCount;
         const int n_ids = __ldg(st + kStepWidth);
         const bool is_prefix = (n_ids == __ldg(st + kStepNKv));
+        const int fork_cell = v_fork_cell<SEG>(st, n_ids, is_prefix);
         const int nc = min(a.n_chunks, (n_ids + VSPAN - 1) / VSPAN);
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
@@ -802,7 +782,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_nvfp4_fused(AttnArgs a) {
         int cur_rows = -1;
         uint32_t qf[HD / 16][2];
         if (nc > 0) {
-            cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, kvh, warp * 16, lane);
+            cur_rows = v_load_row(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, warp * 16, lane);
             v_stage_nv4_warp(cur_rows, pools.k_q4, sm.s.kr[warp], lane);
             cp_async_commit();
             v_stage_nv4_warp(cur_rows, pools.v_q4, sm.s.vr[warp], lane);
@@ -819,7 +799,7 @@ __global__ void __launch_bounds__(64, 4) verify_attn_nvfp4_fused(AttnArgs a) {
         for (int span = 0; span < nc; ++span) {
             const bool more_spans = span + 1 < nc;
             float acc[HD / 16][4], m_run[2], l_run[2];
-            v_span_nvfp4(a, pools, ids, n_ids, is_prefix, kvh, span * VSPAN, more_spans, cur_rows, qf, sm.s, warp, lane,
+            v_span_nvfp4(a, pools, ids, n_ids, is_prefix, fork_cell, kvh, span * VSPAN, more_spans, cur_rows, qf, sm.s, warp, lane,
                          acc, m_run, l_run);
             v_fold_span_hybrid(sm.cb, sm.tot_hi, acc, m_run, l_run, tot_lo, tot_m, tot_l, warp, lane, gid, lid, more_spans);
         }
