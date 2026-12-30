@@ -90,7 +90,7 @@ slots beside them adapt. The engine logs which at the start; no flag.
   spare VRAM buffer of the same size, before the RAM tier is sized. The prompt path's host buffers are allocated at
   start, before the RAM tier: the pinned ring of file
   reads (only when experts may stay in the file, at most 240 experts), the staging of a short read, a peer card's prompt
-  rows, and a chunk's Engram reads. A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
+  rows, and a chunk's Engram reads (for 16,384 tokens at start; the first longer chunk of a long read grows them once). A picture's decoded pixels and patch rows are ordinary memory that grows while a request's pictures are read and
   is freed after them (the largest picture takes a few hundred MiB); with `--vision dynamic` nothing is held for pictures at rest — the
   plan still charges the vision room, because a request's pictures can open the encoder, while `--vision off` takes it back (see
   **VRAM** below). The tier then leaves `--ram-reserve-mib` free beside the driver's tracking of its

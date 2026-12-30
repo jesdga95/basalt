@@ -15,6 +15,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <new>
 #include <numeric>
 #include <type_traits>
 
@@ -139,8 +140,12 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
             return false;
         }
         bytes_ += rows_bytes;
-        engram_layer = (size_t) (prefillp::kMaxChunk + prefillp::kRideRows) * cols * en.row_bytes;
+        engram_row_ = cols * en.row_bytes;
+        engram_layers_ = en.layers.size();
+        engram_layer = (size_t) prefillp::kMaxChunk * engram_row_;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
+        // counted now, though reserve_engram allocates it later: the tier sizes from bytes() once, at open
+        bytes_ += 2 * (size_t) prefillp::kRideRows * engram_row_ * en.layers.size();
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing
     // buffers sized for the largest picture would take RAM from the experts' homes at rest
@@ -164,6 +169,20 @@ bool PromptHost::set_ring(int pieces, std::string& err) {
     ring_pieces = pieces;
     pinned_ += (uint64_t) pieces * slot;
     bytes_ += (uint64_t) pieces * slot;
+    return true;
+}
+
+bool PromptHost::reserve_engram(int rows) {
+    const size_t layer = (size_t) rows * engram_row_;
+    if (layer <= engram_layer) return true;
+    try {
+        // one at a time, so that one old buffer at most stands beside its successor; a failure between the two leaves
+        // the old stride, which the grown buffer holds too
+        for (std::vector<uint8_t>& r : engram_raw) std::vector<uint8_t>(layer * engram_layers_).swap(r);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    engram_layer = layer;
     return true;
 }
 

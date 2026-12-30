@@ -18,7 +18,8 @@ class DsModel;
 uint64_t staged_stride(const ExpertLayer& e);
 
 /// What the prompt path and the image path take in host RAM at their peak. It is allocated before the RAM tier reads the
-/// free memory, so the tier sizes beside it, and nothing large is allocated per request after it. Prompts are read one at
+/// free memory, so the tier sizes beside it, and nothing large is allocated per request after it (the Engram reads grow once, at
+/// the first long chunk, and are counted from the start). Prompts are read one at
 /// a time, so the prompt buffers are one set; each slot has its own image buffers.
 class PromptHost {
 public:
@@ -64,8 +65,11 @@ public:
     bool act_pinned = false;            ///< an STQ pack: act is page-locked and read_cpu_inputs fills it directly
     std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
-    std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][(kMaxChunk + kRideRows) * n_cols][row_bytes]
+    std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][rows * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw
+    /// engram_raw holds kMaxChunk rows from open; a longer chunk (ride_chunk) grows it here, the first time one is
+    /// planned, so a session that never reads one keeps the smaller buffers. No Engram read may be in flight.
+    bool reserve_engram(int rows);
 
     struct Image {
         vision::Image picture;          ///< the decoded image
@@ -77,6 +81,8 @@ public:
 private:
     std::vector<Image> images_;
     int images_taken_ = 0;
+    size_t engram_row_ = 0;             ///< bytes of one row of one layer in engram_raw, 0 without Engram
+    size_t engram_layers_ = 0;          ///< Engram layers, each with its rows in both sets
     uint64_t pinned_ = 0, bytes_ = 0;
 };
 

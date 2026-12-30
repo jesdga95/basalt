@@ -351,7 +351,8 @@ bool Session::make_prefill_fit(int tokens, std::string& err) {
     }
     // the rest of a long read rides with its full chunks when one workspace that much larger fits
     if (const int ride = ride_chunk(tokens);
-        ride && fit.chunk == prefillp::kMaxChunk && prefillp::chunk_bytes(d, ride, tokens) + margin <= free_b)
+        ride && fit.chunk == prefillp::kMaxChunk && prefillp::chunk_bytes(d, ride, tokens) + margin <= free_b &&
+        m_.prompt_host().reserve_engram(prefillp::kMaxChunk + prefillp::kRideRows))
         fit.chunk = ride;
     for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap = cap > prefillp::kMaxChunk ? prefillp::kMaxChunk : cap / 2) {
         std::string e;
