@@ -419,6 +419,77 @@ void test_single_and_multi_file_parity() {
         CHECK(woke == 0);
     }
 
+    // 3c. submit_batch dispatches across drives in one batch and accepts only the valid prefix before an invalid entry.
+    {
+        DriveSpec d0;
+        d0.path = p_primary;
+        d0.workers = 2;
+        d0.full_coverage = true;
+
+        DriveSpec d1;
+        d1.path = p_mirror;
+        d1.workers = 2;
+        d1.full_coverage = true;
+
+        MultiDirectFile pool;
+        std::string err;
+        CHECK(pool.open({d0, d1}, err));
+        uint8_t* bufs = static_cast<uint8_t*>(DirectFile::alloc_aligned(kTotal));
+        CHECK(bufs != nullptr);
+        std::memset(bufs, 0xA5, kTotal);
+
+        using basalt::platform::ReadRequest;
+        std::vector<ReadRequest> reqs(kChunks);
+        for (size_t ch = 0; ch < kChunks; ++ch) {
+            reqs[ch] = ReadRequest{(uint64_t) ch * kChunk, bufs + ch * kChunk, kChunk, 1000 + ch};
+        }
+        CHECK(pool.submit_batch(reqs.data(), reqs.size(), err) == kChunks);
+        size_t got = 0;
+        std::vector<Completion> done(kChunks);
+        while (got < kChunks) {
+            const int n = pool.wait(done.data(), (int) done.size(), 5000);
+            CHECK(n > 0);
+            if (n <= 0) break;
+            for (int i = 0; i < n; ++i) {
+                CHECK(done[(size_t) i].ok && done[(size_t) i].bytes == kChunk);
+                const size_t ch = (size_t) (done[(size_t) i].tag - 1000);
+                CHECK(ch < kChunks);
+                if (ch < kChunks) CHECK(std::memcmp(bufs + ch * kChunk, data.data() + ch * kChunk, kChunk) == 0);
+            }
+            got += (size_t) n;
+        }
+        const auto st = pool.drive_stats();
+        CHECK(st.size() == 2 && st[0].reads > 0 && st[1].reads > 0 && st[0].reads + st[1].reads == kChunks);
+
+        // Partial prefix: 3 valid entries, then an unaligned entry, then a valid tail that must not be submitted.
+        std::memset(bufs, 0x3C, kTotal);
+        ReadRequest partial[5] = {
+            {0, bufs, kChunk, 2000},
+            {kChunk, bufs + kChunk, kChunk, 2001},
+            {2 * kChunk, bufs + 2 * kChunk, kChunk, 2002},
+            {123, bufs + 3 * kChunk, kChunk, 2003},
+            {4 * kChunk, bufs + 4 * kChunk, kChunk, 2004},
+        };
+        err.clear();
+        CHECK(pool.submit_batch(partial, 5, err) == 3 && !err.empty());
+        size_t pgot = 0;
+        while (pgot < 3) {
+            const int n = pool.wait(done.data(), 5, 5000);
+            CHECK(n > 0);
+            if (n <= 0) break;
+            for (int i = 0; i < n; ++i) {
+                CHECK(done[(size_t) i].ok && done[(size_t) i].bytes == kChunk);
+                const size_t ch = (size_t) (done[(size_t) i].tag - 2000);
+                CHECK(ch < 3);
+                if (ch < 3) CHECK(std::memcmp(bufs + ch * kChunk, data.data() + ch * kChunk, kChunk) == 0);
+            }
+            pgot += (size_t) n;
+        }
+        CHECK(pool.wait(done.data(), 1, 20) == 0);
+        DirectFile::free_aligned(bufs);
+        pool.close();
+    }
+
     // 4. Error paths: missing file, unaligned extent, unsorted extents, out-of-bounds extent
     {
         MultiDirectFile bad;

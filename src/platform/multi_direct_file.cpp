@@ -460,10 +460,60 @@ size_t MultiDirectFile::submit_batch(const ReadRequest* reqs, size_t count, std:
         err = "MultiDirectFile: unaligned request";
         return 0;
     }
+    const size_t nd = impl_->drives.size();
+    std::vector<ReadRequest> per_drive[kMaxDrives];
     size_t accepted = 0;
-    for (size_t i = 0; i < count; ++i) {
-        if (!submit(reqs[i].offset, reqs[i].buffer, reqs[i].length, reqs[i].tag, err)) break;
-        ++accepted;
+    const double now = now_us();
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        for (size_t i = 0; i < count; ++i) {
+            const ReadRequest& r = reqs[i];
+            if (r.buffer == nullptr || r.length == 0 || (r.offset % kAlign) != 0 || (r.length % kAlign) != 0 ||
+                (reinterpret_cast<uintptr_t>(r.buffer) % kAlign) != 0) {
+                err = "MultiDirectFile: unaligned request";
+                break;
+            }
+            int candidates[kMaxDrives];
+            uint64_t local_offs[kMaxDrives];
+            size_t n_cand = 0;
+            for (size_t d = 0; d < nd; ++d) {
+                uint64_t loff = 0;
+                if (impl_->drives[d]->resolve(r.offset, r.length, loff)) {
+                    candidates[n_cand] = (int) d;
+                    local_offs[d] = loff;
+                    ++n_cand;
+                }
+            }
+            if (n_cand == 0) {
+                err = "MultiDirectFile: logical range has no covering drive";
+                break;
+            }
+            const int chosen = impl_->sched.select(candidates, n_cand, r.length);
+            if (chosen < 0) {
+                err = "MultiDirectFile: no candidate drive available";
+                break;
+            }
+            uint64_t internal_id = impl_->next_id++;
+            if (internal_id == 0 || internal_id == DirectFile::WAKE_TAG) internal_id = impl_->next_id++;
+            impl_->inflight.emplace(internal_id, Impl::InflightMeta{r.tag, r.length, chosen});
+            impl_->sched.on_submit(chosen, r.length, now);
+            per_drive[(size_t) chosen].push_back(ReadRequest{local_offs[(size_t) chosen], r.buffer, r.length, internal_id});
+            ++accepted;
+        }
+    }
+    for (size_t d = 0; d < nd; ++d) {
+        if (per_drive[d].empty()) continue;
+        Impl::Drive& drv = *impl_->drives[d];
+        bool need_wake = false;
+        {
+            std::lock_guard<std::mutex> ilk(drv.inbox_mu);
+            drv.inbox.insert(drv.inbox.end(), per_drive[d].begin(), per_drive[d].end());
+            if (!drv.wake_pending) {
+                drv.wake_pending = true;
+                need_wake = true;
+            }
+        }
+        if (need_wake) drv.file.wake();
     }
     return accepted;
 }
