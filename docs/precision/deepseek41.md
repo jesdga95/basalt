@@ -244,8 +244,25 @@ lower bound is at least -0.50 points, the PPL ratio upper bound is at most 1.010
 main by more than one standard error. The four PR runs pass. Main's second run does not, so single pairs vary from run to
 run: against main's second run the two width-3 PR runs are held, and the averages of both builds' two runs pass at both
 widths (chosen after the planned results). The frozen row is held: its top-1 lower bound is below -0.50, and its top-1
-mean is more than one standard error below main's. In that pair, `keep_hottest_ext` dropped a different layer-19 copy
-after the first window, likely because routing decides which copy was used last.
+mean is more than one standard error below main's. A second frozen run of each build repeats its first bit for bit. The
+two builds also kept one different main-card copy in layer 19: when the prompt workspace borrows the card's copy slots, the
+copies used most recently stay, and routing decides which copy was used last. Diagnostic builds of both revisions, not part
+of this change, keep the lowest expert ids instead, and their placement logs show the same home for every expert in both.
+Frozen comparisons over the same 20 windows:
+
+| Frozen comparison | Mean KLD | Top-1, points | PPL ratio | Different top token | Verdict |
+|---|---|---|---|---:|---|
+| main run 2 against main run 1 | 0 | 0 | 1.00000 | 0 rows | PASS |
+| PR against main | +0.000799 (-0.000961 to +0.002844) | -0.235 (-0.519 to +0.039) | 1.00023 (0.99559 to 1.00536) | 368 rows | HOLD |
+| PR against main, both with copies kept by id | +0.000051 (-0.001684 to +0.001747) | -0.176 (-0.607 to +0.254) | 0.99882 (0.99457 to 1.00279) | 364 rows | HOLD |
+| main with copies kept by id against main | -0.000933 (-0.003064 to +0.001094) | +0.068 (-0.284 to +0.411) | 0.99839 (0.99442 to 1.00221) | 378 rows | PASS |
+| PR with copies kept by id against PR | -0.001681 (-0.003866 to +0.000339) | +0.127 (-0.225 to +0.489) | 0.99698 (0.99187 to 1.00179) | 402 rows | PASS |
+
+With the same copies in both builds the PR pair is still held, so the copy difference does not account for it. Changing
+only one build's copies passes, but it moves 0.19% to 0.22% of routed rows between kernels against the PR split's 0.94%,
+so it does not show the PR pair to be placement noise. Neither PR pair meets a REJECT condition. Of the rows where only
+one build picks the reference's top token, main has 148 and the PR 124 with the production copies, and 150 and 132 with
+copies kept by id.
 
 ### 1214 STQ packs
 
