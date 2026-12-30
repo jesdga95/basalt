@@ -17,6 +17,7 @@
 #include "basalt/core/gpu_mem_info.hpp"         // gpu_mem_info, the card room a window is sized from
 #include "basalt/core/conversation_cache.hpp"   // ConversationKv, what a parked conversation keeps by position
 #include "basalt/core/checkpoint_regions.hpp"   // RunningState
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/glm5next/forward.hpp"
 #include "models/glm5next/model.hpp"
@@ -64,6 +65,15 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
               cudaGetErrorString(e_pick) + " (code " + std::to_string((int) e_pick) + ")";
         return;
     }
+    // here and not at the first request that asks: a full card then fails the start, not every client's engine
+    const size_t lp_floats = (size_t) kExpertRows * kernels::kLogprobStride +
+                             kernels::row_logprobs_scratch_floats(kExpertRows, n_vocab_);
+    const cudaError_t e_lp = cudaMalloc(reinterpret_cast<void**>(&lp_), lp_floats * sizeof(float));
+    if (e_lp != cudaSuccess) {
+        err = std::string("glm5next session: the log probability allocation was refused: ") +
+              cudaGetErrorString(e_lp) + " (code " + std::to_string((int) e_lp) + ")";
+        return;
+    }
     basalt::log::info("basalt glm5next session", "context=%llu n_seq=%d caches=%llu bytes", (unsigned long long) context,
                       n_seq, (unsigned long long) caches_.bytes());
 }
@@ -71,6 +81,7 @@ GlmSession::GlmSession(GlmModel& model, const CacheDims& dims, uint64_t context,
 GlmSession::~GlmSession() {
     forward_.reset();   // the pass queues on this session's stream, so it goes before the stream does
     if (logits_) cudaFree(logits_);
+    if (lp_) cudaFree(lp_);
     if (pick_) cudaFree(pick_);
     if (d_bias_) cudaFree(d_bias_);
     if (d_resample_bias_) cudaFree(d_resample_bias_);
@@ -324,7 +335,7 @@ model::Result GlmSession::draft_end(int32_t* ids, float* conf, int max_n, int& n
 }
 
 /// One row of the last window's head logits, the way the deepseek41 session does it: whatever the sampler
-/// read, never a recomputed head. The engine reads rows through this for `logprobs=K` and for every row of
+/// read, never a recomputed head. The engine reads rows through this for every row of
 /// a ppl-gate window, so a session without it fails those requests with the adapter's "this model keeps no
 /// logits" - which is what the GLM gate hit at its first chunk.
 model::Result GlmSession::copy_logits(int row, float* out) {
@@ -348,6 +359,25 @@ model::Result GlmSession::copy_logits(int row, float* out) {
     std::vector<float> host((size_t) rows * n_vocab_);
     if (!f->copy_row_logits(host.data(), err)) return {model::Status::Error, err};
     std::memcpy(out, host.data() + (size_t) row * n_vocab_, (size_t) n_vocab_ * sizeof(float));
+    return {};
+}
+
+/// The last window's rows as copy_logits reads them; the serve loop ends the engine when this read fails.
+model::Result GlmSession::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
+    if (!forward_) return {model::Status::Error, "glm5next: no window has run, so there are no logits to read"};
+    const int rows = forward_->logit_rows();
+    if (row0 < 0 || n < 1 || row0 + n > rows)
+        return {model::Status::Error, "glm5next: the session keeps the last window's logits only"};
+    const size_t out_floats = (size_t) kExpertRows * kernels::kLogprobStride;
+    const float* src = rows == 1 ? logits_ : forward_->row_logits() + (size_t) row0 * n_vocab_;
+    if (cudaMemcpyAsync(pick_, picks, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        return {model::Status::Error, "glm5next: the log probabilities failed"};
+    kernels::row_logprobs(src, n, n_vocab_, pick_, top, lp_, lp_ + out_floats, stream_);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaMemcpyAsync(out, lp_, (size_t) n * kernels::kLogprobStride * sizeof(float), cudaMemcpyDeviceToHost,
+                        stream_) != cudaSuccess ||
+        cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "glm5next: the log probabilities failed"};
     return {};
 }
 
