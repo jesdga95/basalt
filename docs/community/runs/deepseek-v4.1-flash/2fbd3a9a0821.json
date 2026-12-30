@@ -1,0 +1,58 @@
+{
+  "submitter": "Suppressor72",
+  "date": "2026-12-30",
+  "commit": "a7557e830c",
+  "engine_version": "0.12.0",
+  "preset": "community-1",
+  "model": "DeepSeek-V4.1-Flash",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 450,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2857,
+      "mem_mhz": 16551
+    },
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 450,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 28.8,
+      "sm_mhz": 2872,
+      "mem_mhz": 16551
+    },
+    {
+      "name": "RTX 4090",
+      "vram_gib": 24,
+      "power_w": 400,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 26.8,
+      "sm_mhz": 2670,
+      "mem_mhz": 12001
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper 3970X, 32 cores",
+  "ram_gbps": 74.4,
+  "os": "Linux",
+  "quant": "IQ1_M",
+  "kv": "fp8+fp4",
+  "ple_io": "direct",
+  "prefill_16k_tps": 3048.9,
+  "prefill_64k_tps": 3928.2,
+  "decode_tps": 272.4,
+  "decode_conv_tps": 151.9,
+  "decode_struct_tps": 346.2,
+  "decode_prose_tps": 146.3,
+  "accept_conv_pct": 70.6,
+  "accept_struct_pct": 97.9,
+  "accept_prose_pct": 62.5,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 5.5,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0,1,2 --gpu-mode peer --max-context 61709 --kv fp8",
+  "notes": "Local build of main 9a33e81a0 plus PRs 5458, 5235, 5415 and PEER_ADA on (RTX 4090 peer needs it); preset otherwise unmodified."
+}
