@@ -3,6 +3,7 @@
 
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
+#include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdint>
 #include <string>
@@ -39,7 +40,7 @@ public:
     size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
     uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
     int ring_pieces = 0;
-    uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
+    uint8_t* stage[prefillp::kStqStages] = {};   ///< pinned launches of a short read: 2 of [kStageExperts][slot], an all-STQ pack kStqStages of [slot]
     int share_rows = 0;                 ///< capacity in distinct inputs and in output pairs
     float* hrows = nullptr;             ///< [share_rows][n_embd] distinct inputs, then CPU outputs, pinned and mapped
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized inputs

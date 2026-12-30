@@ -244,7 +244,9 @@ int main() {
         both.native_experts = true;
         CHECK(ahead_bytes(both) == 0);
         CHECK(chunk_bytes(both, 16384, kLong) == workspace_bytes(both, 16384));
-        CHECK(fixed_bytes(both, 1024) - fixed_bytes(s, 1024) == 2 * (kStageExperts - 1) * d.expert_blob_bytes);
+        const uint64_t rows = (uint64_t) stage_rows(d.n_used, 1024, d.n_expert) * 4;   // a slot's token ids
+        CHECK(fixed_bytes(both, 1024) + kStqStages * (d.expert_blob_bytes + rows) ==
+              fixed_bytes(s, 1024) + 2 * (kStageExperts * d.expert_blob_bytes + rows));
         CHECK(per_token_bytes(both) == per_token_bytes(s) + (uint64_t) d.n_embd * 36 / 32);
     }
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short

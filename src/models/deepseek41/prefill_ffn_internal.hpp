@@ -248,7 +248,7 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
         int64_t blob_lo = 0, blob_hi = 0;
     };
-    Stage stage_[2];
+    Stage stage_[prefillp::kStqStages];
     prefillp::EarlyExperts early_;
     int early_layer_ = -1;
     std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk

@@ -470,7 +470,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged
                 err = "deepseek41: retained expert has no file input";
                 return false;
             }
-            Stage& B = stage_[stq_stage_seq_++ & 1];
+            Stage& B = stage_[stq_stage_seq_++ % (all_stq_ ? prefillp::kStqStages : 2)];
             staged = &B;
             cudaStreamWaitEvent(copy_, B.done, 0);
             if (src.pinned) {

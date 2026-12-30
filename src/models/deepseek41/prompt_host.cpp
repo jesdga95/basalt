@@ -58,7 +58,9 @@ bool PromptHost::read_cpu_inputs(const float* x, size_t n, const std::vector<int
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hrows, (void*) engram_rows})
+    for (void* p : {(void*) ring, (void*) hrows, (void*) engram_rows})
+        if (p) cudaFreeHost(p);
+    for (uint8_t* p : stage)
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
@@ -88,9 +90,8 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     };
     constexpr unsigned kPortable = cudaHostAllocPortable;
     ring_pieces = pieces;
-    bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable);
+    bool ok = pin(ring, (size_t) pieces * slot, kPortable);
+    for (int i = 0; ok && i < (all_stq ? prefillp::kStqStages : 2); ++i) ok = pin(stage[i], stage_cap * slot, kPortable);
     // Each distinct input serves at least one pair. Quantize all inputs before overwriting them with outputs.
     auto cpu_buffers = [&](int rows) {
         if (pin(hrows, (size_t) rows * n * sizeof(float), kPortable)) {
